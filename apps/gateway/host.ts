@@ -17,6 +17,7 @@ import {
   type PrecompressedPayload,
 } from './http-compression.js';
 import {
+  configuredAllowLocalHttp,
   configuredDataConnectionOptions,
   DataConnections,
   DEFAULT_MAX_UPLOAD_BYTES,
@@ -316,13 +317,21 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     next();
   });
   const licenseGate = options?.licenseGate === false ? undefined : (options?.licenseGate ?? createLicenseGateFromEnv());
+  const dataConnectionEnv: NodeJS.ProcessEnv = {
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
+    FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+    FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
+    FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
+    FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP:
+      config.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP ?? foundryEnv('DATA_CONNECTION_ALLOW_LOCAL_HTTP'),
+    MDN_COMPUTE_ALLOW_LOCAL_HTTP:
+      config.MDN_COMPUTE_ALLOW_LOCAL_HTTP ?? process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP,
+  };
   const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
-    ?? configuredDataConnectionOptions({
-      FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
-      FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
-      FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
-      FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
-    });
+    ?? configuredDataConnectionOptions(dataConnectionEnv);
+  const resolvedAllowLocalHttp = options?.dataConnections?.allowLocalHttp
+    ?? configuredDataConnections?.allowLocalHttp
+    ?? configuredAllowLocalHttp(dataConnectionEnv);
   const listenerSecrets = configuredDataConnections?.secrets ?? configuredComponentSourceSecrets();
   const inboundListeners = new InboundListeners(db, metadata, capabilities.functions, listenerSecrets);
   // External webhook delivery endpoint: authenticates via listener HMAC-SHA256 (±5m replay window) or listener Bearer token.
@@ -460,7 +469,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     ?? configuredModelEgress(db, { resilience: gatewayResilience });
   const computeRegistry = new ComputeRegistry(db, {
     secrets: computeSecrets,
-    allowLocalHttp: options?.compute?.allowLocalHttp ?? configuredDataConnections?.allowLocalHttp,
+    allowLocalHttp: options?.compute?.allowLocalHttp ?? resolvedAllowLocalHttp,
     dnsLookup: options?.compute?.dnsLookup ?? configuredDataConnections?.dnsLookup,
     resilience: gatewayResilience,
     modelEgress: gatewayModelEgress,
@@ -478,6 +487,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       name,
       {
         ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
+        allowLocalHttp: resolvedAllowLocalHttp,
         listenerSecrets,
         computeRegistry,
         workflowLlmDriver: options?.workflowLlmDriver,

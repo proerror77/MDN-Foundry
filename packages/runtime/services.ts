@@ -125,7 +125,7 @@ import {
 } from './pipelines.js';
 import {
   PipelineSyncScheduler,
-  configurePipelineSyncScheduleSchema,
+  configurePipelineSyncScheduleBaseSchema,
   setPipelineSyncScheduleEnabledSchema,
 } from './pipeline-sync.js';
 import {
@@ -246,6 +246,7 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
 export interface OntologyServicesOptions {
   listenerSecrets?: ListenerSecretResolver;
   dataConnections?: DataConnectionOptions;
+  allowLocalHttp?: boolean;
   computeRegistry?: ComputeRegistry;
   workflowLlmDriver?: WorkflowLlmDriver;
   modelEgress?: ModelEgressGateway;
@@ -571,7 +572,7 @@ export function ontologyServices(
     snapshotStorageRoot: connOpts?.snapshotStorageRoot,
     maxUploadBytes: connOpts?.maxUploadBytes,
     secrets: connOpts?.secrets,
-    allowLocalHttp: connOpts?.allowLocalHttp,
+    allowLocalHttp: connOpts?.allowLocalHttp ?? serviceOptions?.allowLocalHttp,
     httpFetch: connOpts?.httpFetch,
     dnsLookup: connOpts?.dnsLookup,
   });
@@ -1839,8 +1840,8 @@ export function ontologyServices(
   );
   register(
     'configure_pipeline_sync_schedule',
-    'Configure or update a periodic automated snapshot & pipeline sync schedule.',
-    configurePipelineSyncScheduleSchema,
+    'Configure or update a periodic interval or wall-clock dailyAt+timezone automated snapshot & pipeline sync schedule with optional fail-closed zero-retry auto-pause.',
+    configurePipelineSyncScheduleBaseSchema,
     true,
     async (a, input) => requirePipelineSync().configure(a, await active(), input),
   );

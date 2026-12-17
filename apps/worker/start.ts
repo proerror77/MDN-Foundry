@@ -11,7 +11,7 @@ import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js'
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
 import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
 import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
-import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import { configuredAllowLocalHttp, configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
 import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
 import type { Database } from '../../packages/runtime/database.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
@@ -37,12 +37,13 @@ export function createWorker(
   });
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
   const computeSecrets = connOpts?.secrets ?? configuredComponentSourceSecrets(env);
-  if (computeSecrets || connOpts?.allowLocalHttp !== undefined || connOpts?.dnsLookup !== undefined) {
+  const resolvedAllowLocalHttp = connOpts?.allowLocalHttp ?? configuredAllowLocalHttp(env);
+  if (computeSecrets || resolvedAllowLocalHttp || connOpts?.allowLocalHttp !== undefined || connOpts?.dnsLookup !== undefined) {
     capabilities.functions.attachRuntime({
       db,
       computeRegistry: new ComputeRegistry(db, {
         secrets: computeSecrets,
-        allowLocalHttp: connOpts?.allowLocalHttp,
+        allowLocalHttp: resolvedAllowLocalHttp,
         dnsLookup: connOpts?.dnsLookup,
         resilience: workerResilience,
         modelEgress: workerModelEgress,

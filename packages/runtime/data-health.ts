@@ -129,6 +129,7 @@ export const dataHealthReasonCodeSchema = z.enum([
   'NEVER_SYNCED',
   'LAST_BUILD_FAILED',
   'STUCK_BUILD',
+  'SCHEDULE_PAUSED',
   'QUARANTINE_THRESHOLD_EXCEEDED',
   'CONSUMER_LAG_EXCEEDED',
   'CHECK_EVALUATION_ERROR',
@@ -221,6 +222,7 @@ export const freshnessConfigSchema = z
     warningStalenessSeconds: z.number().finite().positive().max(365 * 86_400).optional(),
     stuckBuildTimeoutSeconds: z.number().finite().positive().max(365 * 86_400).optional(),
     maxConsecutiveFailures: z.number().int().min(1).max(1000).default(1),
+    alertOnSchedulePaused: z.boolean().optional(),
   })
   .superRefine((cfg, ctx) => {
     if (cfg.warningStalenessSeconds !== undefined && cfg.warningStalenessSeconds >= cfg.maxStalenessSeconds) {
@@ -308,26 +310,36 @@ const baseRegisterFields = {
   egressTarget: dataHealthEgressTargetSchema.nullable().optional(),
 };
 
-export const registerDataHealthCheckSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    ...baseRegisterFields,
-    kind: z.literal('freshness'),
-    target: freshnessTargetSchema,
-    config: freshnessConfigSchema,
-  }),
-  z.strictObject({
-    ...baseRegisterFields,
-    kind: z.literal('quarantine_spike'),
-    target: quarantineTargetSchema,
-    config: quarantineConfigSchema,
-  }),
-  z.strictObject({
-    ...baseRegisterFields,
-    kind: z.literal('consumer_lag'),
-    target: consumerLagTargetSchema,
-    config: consumerLagConfigSchema,
-  }),
-]);
+export const registerDataHealthCheckSchema = z
+  .discriminatedUnion('kind', [
+    z.strictObject({
+      ...baseRegisterFields,
+      kind: z.literal('freshness'),
+      target: freshnessTargetSchema,
+      config: freshnessConfigSchema,
+    }),
+    z.strictObject({
+      ...baseRegisterFields,
+      kind: z.literal('quarantine_spike'),
+      target: quarantineTargetSchema,
+      config: quarantineConfigSchema,
+    }),
+    z.strictObject({
+      ...baseRegisterFields,
+      kind: z.literal('consumer_lag'),
+      target: consumerLagTargetSchema,
+      config: consumerLagConfigSchema,
+    }),
+  ])
+  .superRefine((val, ctx) => {
+    if (val.kind === 'freshness' && val.config.alertOnSchedulePaused === true && val.target.kind !== 'pipeline') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['config', 'alertOnSchedulePaused'],
+        message: 'alertOnSchedulePaused is only supported for pipeline freshness targets',
+      });
+    }
+  });
 export type RegisterDataHealthCheckInput = z.input<typeof registerDataHealthCheckSchema>;
 
 /** Service-compatible flat object wrapper for MCP tool schema extension (`safeExtend`). */
@@ -2948,7 +2960,55 @@ export class DataHealthEngine {
         warningStalenessSeconds: config.warningStalenessSeconds ?? null,
         stuckBuildTimeoutSeconds: stuckTimeoutSeconds,
         maxConsecutiveFailures: config.maxConsecutiveFailures,
+        ...(config.alertOnSchedulePaused === true ? { alertOnSchedulePaused: true } : {}),
       };
+
+      // 0. Opt-in paused sync schedule check -> SCHEDULE_PAUSED (critical).
+      if (config.alertOnSchedulePaused === true) {
+        const pausedSchedule = (
+          await this.db.query<{
+            id: string;
+            enabled: boolean;
+            last_error: string | null;
+            consecutive_failures: number;
+            updated_at: Date;
+          }>(
+            `SELECT id, enabled, last_error, consecutive_failures, updated_at
+             FROM ${s}.pipeline_sync_schedules
+             WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
+             LIMIT 1`,
+            [scopeOwner, model.document.id, target.pipelineId],
+            client,
+          )
+        ).rows[0] ?? null;
+        if (pausedSchedule && !pausedSchedule.enabled) {
+          const scheduleLastError = pausedSchedule.last_error == null ? null : String(pausedSchedule.last_error);
+          const failClosed = typeof scheduleLastError === 'string' && scheduleLastError.startsWith('FAIL_CLOSED(');
+          const pausedDetails: Record<string, unknown> = {
+            ...baseDetails,
+            alertOnSchedulePaused: true,
+            scheduleId: pausedSchedule.id,
+            scheduleEnabled: false,
+            scheduleLastError,
+            scheduleConsecutiveFailures: Number(pausedSchedule.consecutive_failures ?? 0),
+            scheduleUpdatedAt: iso(pausedSchedule.updated_at),
+            failClosed,
+          };
+          const pausedMsg = scheduleLastError
+            ? `Pipeline ${pipeline.name}@${pipeline.version} sync schedule is paused (${scheduleLastError})`
+            : `Pipeline ${pipeline.name}@${pipeline.version} sync schedule is paused`;
+          return {
+            status: 'critical',
+            reasonCode: 'SCHEDULE_PAUSED',
+            measuredValue: stalenessSeconds,
+            threshold: config.maxStalenessSeconds,
+            unit: 'seconds',
+            message: truncateMessage(pausedMsg),
+            details: pausedDetails,
+            extraMetrics,
+          };
+        }
+      }
 
       // 1. Zero builds ever recorded -> NEVER_SYNCED (critical).
       if (!latestBuild) {

@@ -1,0 +1,1616 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { createHostApp } from '../apps/gateway/host.js';
+import { createWorker } from '../apps/worker/start.js';
+import { readConfig } from '../packages/core/config.js';
+import type { Principal } from '../packages/core/identity.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import {
+  DataConnections,
+  InputSnapshots,
+  configuredAllowLocalHttp,
+  configuredDataConnectionOptions,
+} from '../packages/runtime/data-connections.js';
+import { DataHealthEngine } from '../packages/runtime/data-health.js';
+import { Database } from '../packages/runtime/database.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import {
+  PipelineSyncScheduler,
+  computeNextWallClockRunAt,
+} from '../packages/runtime/pipeline-sync.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { OntologyClient } from '../packages/sdk/client.js';
+
+const xhsLeadOntology: OntologyDocument = {
+  id: 'XhsLeadSyncOps',
+  version: '1',
+  objectTypes: [
+    {
+      apiName: 'SocialLead',
+      displayName: 'Social Lead',
+      description: 'Social recruitment / B2B lead ingested from loopback source agent',
+      primaryKey: 'leadKey',
+      titleProperty: 'leadKey',
+      properties: {
+        leadKey: { description: 'Stable lead primary key', schema: { type: 'string' }, required: true },
+        noteId: { description: 'Note ID', schema: { type: 'string' }, required: true },
+        sourceUrl: { description: 'Source URL', schema: { type: 'string' }, required: true },
+        sourceChannel: { description: 'Source channel', schema: { type: 'string' }, required: true },
+        followUpChannel: { description: 'Follow up channel', schema: { type: 'string' }, required: true },
+        capturedAt: { description: 'Capture timestamp', schema: { type: 'string' }, required: false },
+      },
+      interfaces: {},
+    },
+  ],
+  interfaceTypes: [],
+  linkTypes: [],
+  actionTypes: [],
+  functionTypes: [
+    {
+      apiName: 'ReadSocialLeads',
+      description: 'Read social leads datasource',
+      parameters: { type: 'object' },
+      returns: { type: 'object' },
+      source: 'SocialLeadApi',
+    },
+  ],
+  dataSources: [
+    {
+      apiName: 'SocialLeadRawSource',
+      objectType: 'SocialLead',
+      function: 'ReadSocialLeads',
+      properties: {
+        leadKey: 'leadKey',
+        noteId: 'noteId',
+        sourceUrl: 'sourceUrl',
+        sourceChannel: 'sourceChannel',
+        followUpChannel: 'followUpChannel',
+        capturedAt: 'capturedAt',
+      },
+    },
+  ],
+};
+
+async function createRlsFixture() {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+  const schema = 'eigos_w2_' + randomUUID().replaceAll('-', '');
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-w2-196-'));
+  const inputDir = join(workDir, 'inputs');
+  const snapshotDir = join(workDir, 'snapshots');
+  mkdirSync(inputDir, { recursive: true });
+  mkdirSync(snapshotDir, { recursive: true });
+
+  const adminDb = new Database(url, schema);
+  const roleName = 'w2_rls_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  let rlsDb: Database | undefined;
+
+  const close = async () => {
+    try {
+      await rlsDb?.close();
+    } finally {
+      try {
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE USAGE ON SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`).catch(() => {});
+        await adminDb.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
+      } finally {
+        await adminDb.close();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    }
+  };
+
+  try {
+    await adminDb.initialize();
+    const { tables } = await installOwnerIsolation(adminDb);
+    for (const table of tables) {
+      await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);
+    }
+    await adminDb.query(`CREATE ROLE "${roleName}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
+    await adminDb.query(`GRANT USAGE ON SCHEMA ${adminDb.schema} TO "${roleName}"`);
+    await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+    await adminDb.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+
+    const roleUrl = new URL(url);
+    roleUrl.username = roleName;
+    roleUrl.password = 'synthetic-only';
+    rlsDb = new Database(roleUrl.toString(), schema, undefined, undefined, true);
+    await assertOwnerIsolation(rlsDb);
+
+    const capabilities = {
+      ...assembleRuntime(
+        rlsDb,
+        xhsLeadOntology.functionTypes,
+        new Map([['ReadSocialLeads', async () => []]]),
+        new Map([
+          [
+            'SocialLeadRawSource',
+            {
+              async assertCurrent() {},
+              async apply() {
+                return { receipt: { type: 'SocialLead', id: '0' }, objects: [] };
+              },
+            },
+          ],
+        ]),
+      ),
+      projectTaskResult: (value: unknown) => value,
+    };
+
+    await setGrants(adminDb, 'publisher', [{ resource: xhsLeadOntology.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(adminDb, { owner: 'publisher', scopes: [] });
+    const adminMeta = new Metadata(adminDb, xhsLeadOntology.id);
+    const model = await adminMeta.publish(xhsLeadOntology, capabilities, publisher);
+
+    const ownerA = 'user:xhs-tenant-a';
+    const ownerB = 'user:xhs-tenant-b';
+    const grants = [
+      ...businessGrants(model),
+      { resource: xhsLeadOntology.id, permission: 'view_definition' as const },
+      { resource: xhsLeadOntology.id, permission: 'edit_definition' as const },
+      { resource: xhsLeadOntology.id, permission: 'manage_definition' as const },
+      { resource: resource(xhsLeadOntology.id, 'datasource', 'SocialLeadRawSource'), permission: 'ingest_source' as const },
+      { resource: resource(xhsLeadOntology.id, 'source', 'SocialLeadApi'), permission: 'read_source' as const },
+    ];
+    await setGrants(adminDb, ownerA, grants);
+    await setGrants(adminDb, ownerB, grants);
+
+    const principalA: Principal = {
+      owner: ownerA,
+      scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
+    };
+    const principalB: Principal = {
+      owner: ownerB,
+      scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
+    };
+    const accessA = await Access.load(rlsDb, principalA);
+    const accessB = await Access.load(rlsDb, principalB);
+    const metadata = new Metadata(rlsDb, xhsLeadOntology.id);
+
+    return {
+      url,
+      roleUrl: roleUrl.toString(),
+      schema,
+      roleName,
+      adminDb,
+      rlsDb,
+      metadata,
+      model,
+      capabilities,
+      ownerA,
+      ownerB,
+      principalA,
+      principalB,
+      accessA,
+      accessB,
+      workDir,
+      inputDir,
+      snapshotDir,
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+test('Gap A: allowLocalHttp env precedence, loopback-only SSRF boundary, and Gateway/Worker parity', async t => {
+  // 1. Env parsing & precedence matrix
+  assert.equal(configuredAllowLocalHttp({}), false);
+  assert.equal(configuredAllowLocalHttp({ FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1' }), true);
+  assert.equal(configuredAllowLocalHttp({ FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: ' TRUE ' }), true);
+  assert.equal(configuredAllowLocalHttp({ FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'yes' }), true);
+  assert.equal(configuredAllowLocalHttp({ MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1' }), true);
+  assert.equal(configuredAllowLocalHttp({ MDN_COMPUTE_ALLOW_LOCAL_HTTP: 'true' }), true);
+  assert.equal(configuredAllowLocalHttp({ MDN_COMPUTE_ALLOW_LOCAL_HTTP: 'Yes' }), true);
+  // Explicit falsy primary MUST override truthy MDN_COMPUTE_ALLOW_LOCAL_HTTP fallback!
+  assert.equal(
+    configuredAllowLocalHttp({
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '0',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    }),
+    false,
+  );
+  assert.equal(
+    configuredAllowLocalHttp({
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'false',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: 'true',
+    }),
+    false,
+  );
+  assert.equal(
+    configuredAllowLocalHttp({
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'NO',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    }),
+    false,
+  );
+  // Invalid non-empty primary fails closed without crashing
+  assert.equal(
+    configuredAllowLocalHttp({
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'invalid-bool',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    }),
+    false,
+  );
+  // Empty primary falls back cleanly to MDN_COMPUTE_ALLOW_LOCAL_HTTP
+  assert.equal(
+    configuredAllowLocalHttp({
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '   ',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    }),
+    true,
+  );
+
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const optsPrimary = configuredDataConnectionOptions({
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+    FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1',
+  });
+  assert.equal(optsPrimary?.allowLocalHttp, true);
+
+  const optsFallback = configuredDataConnectionOptions({
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+    MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+  });
+  assert.equal(optsFallback?.allowLocalHttp, true);
+
+  const optsOverrideFalse = configuredDataConnectionOptions({
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+    FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '0',
+    MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+  });
+  assert.equal(optsOverrideFalse?.allowLocalHttp, false);
+
+  const optsDefault = configuredDataConnectionOptions({
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+  });
+  assert.equal(optsDefault?.allowLocalHttp ?? false, false);
+
+  // 2. Real loopback HTTP server
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        complete: true,
+        totalRows: 1,
+        items: [
+          {
+            leadKey: 'xhs:note-1',
+            noteId: 'note-1',
+            sourceUrl: 'https://www.xiaohongshu.com/explore/note-1',
+            sourceChannel: 'xiaohongshu',
+            followUpChannel: 'email',
+            capturedAt: '2026-12-17T01:20:00Z',
+          },
+        ],
+      }),
+    );
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  const port = (server.address() as AddressInfo).port;
+  const loopbackUrl = `http://127.0.0.1:${port}/v1/xhs/leads`;
+
+  // 3. Default allowLocalHttp=false rejects 127.0.0.1
+  const strictConns = new DataConnections(f.rlsDb, optsDefault);
+  await assert.rejects(
+    () =>
+      strictConns.register(f.accessA, f.model, {
+        name: 'blocked-loopback',
+        kind: 'http_json',
+        datasource: 'SocialLeadRawSource',
+        config: { url: loopbackUrl },
+      }),
+    /must use https/,
+  );
+
+  // 4. allowLocalHttp=true allows loopback (127.0.0.1, localhost, ::1) but STILL blocks metadata/RFC1918/private/DNS rebind!
+  const localConns = new DataConnections(f.rlsDb, {
+    ...optsPrimary!,
+    dnsLookup: async host => {
+      if (host === 'localhost') return [{ address: '127.0.0.1', family: 4 }];
+      if (host === 'imds-rebind.example.test') return [{ address: '169.254.169.254', family: 4 }];
+      if (host === 'rfc1918-rebind.example.test') return [{ address: '10.0.0.1', family: 4 }];
+      if (host === 'loopback-rebind.example.test') return [{ address: '127.0.0.1', family: 4 }];
+      return [{ address: '93.184.216.34', family: 4 }];
+    },
+  });
+
+  // Allowed loopback targets
+  await localConns.register(f.accessA, f.model, {
+    name: 'ok-127',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    config: { url: loopbackUrl, itemsPath: 'items' },
+  });
+  await localConns.register(f.accessA, f.model, {
+    name: 'ok-localhost',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    config: { url: `http://localhost:${port}/v1/xhs/leads`, itemsPath: 'items' },
+  });
+  await localConns.register(f.accessA, f.model, {
+    name: 'ok-ipv6-loopback',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    config: { url: `http://[::1]:${port}/v1/xhs/leads`, itemsPath: 'items' },
+  });
+
+  // Blocked non-loopback private/link-local/metadata/plain-http targets even when allowLocalHttp=true!
+  const blockedUrls = [
+    'http://169.254.169.254/latest/meta-data/',
+    'https://169.254.169.254/latest/meta-data/',
+    'http://10.0.0.1/internal',
+    'https://10.0.0.1/internal',
+    'https://172.16.0.1/internal',
+    'https://192.168.1.1/internal',
+    'https://[::ffff:169.254.169.254]/latest/meta-data/',
+    'https://[::ffff:10.0.0.1]/internal',
+    'https://[fe80::1]/link-local',
+    'https://0.0.0.0/zero',
+    'https://[::]/zero',
+    'http://public.example.com/plain-http-forbidden',
+    'https://printer.local/mdns',
+    'https://imds-rebind.example.test/meta',
+    'https://rfc1918-rebind.example.test/internal',
+    'https://loopback-rebind.example.test/rebind',
+  ];
+  for (const badUrl of blockedUrls) {
+    await assert.rejects(
+      () =>
+        localConns.register(f.accessA, f.model, {
+          name: 'blocked-' + randomUUID().slice(0, 8),
+          kind: 'http_json',
+          datasource: 'SocialLeadRawSource',
+          config: { url: badUrl },
+        }),
+      /must use https|private|link-local|localhost|local domains/i,
+      `allowLocalHttp=true must still block SSRF target: ${badUrl}`,
+    );
+  }
+
+  // 5. Real Gateway + real Worker parity using env vars (NO manual options.dataConnections override!)
+  const devToken = 'foundry-w2-gap-a-token-'.repeat(2);
+  const startGatewayWithEnv = async (extraEnv: Record<string, string>) => {
+    const config = readConfig({
+      DATABASE_URL: f.roleUrl,
+      EIGOS_AUTH_MODE: 'development',
+      EIGOS_DEV_TOKEN: devToken,
+      FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+      FOUNDRY_PIPELINE_INPUT_ROOTS: f.inputDir,
+      ...extraEnv,
+    });
+    const host = createHostApp(
+      config,
+      f.rlsDb,
+      f.capabilities,
+      xhsLeadOntology.id,
+      async token => {
+        if (token === devToken) return f.principalA;
+        throw new Error('Unauthorized');
+      },
+      undefined,
+      { licenseGate: false },
+    );
+    const srv = host.app.listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    return { baseUrl, close: () => new Promise<void>(r => srv.close(() => r())) };
+  };
+
+  // 5a. Gateway rejects loopback when FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=0 overrides MDN_COMPUTE_ALLOW_LOCAL_HTTP=1
+  const gwDenied = await startGatewayWithEnv({
+    FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '0',
+    MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+  });
+  t.after(gwDenied.close);
+  const deniedSdk = new OntologyClient({ baseUrl: gwDenied.baseUrl, token: devToken, ontology: xhsLeadOntology.id });
+  await assert.rejects(
+    () =>
+      deniedSdk.registerDataConnection({
+        name: 'gw-denied-loopback',
+        kind: 'http_json',
+        datasource: 'SocialLeadRawSource',
+        config: { url: loopbackUrl, itemsPath: 'items' },
+      }),
+    { status: 400 },
+  );
+
+  // 5b. Gateway + Worker BOTH succeed via MDN_COMPUTE_ALLOW_LOCAL_HTTP=1 fallback
+  const gwFallback = await startGatewayWithEnv({
+    MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+  });
+  t.after(gwFallback.close);
+  const fallbackSdk = new OntologyClient({ baseUrl: gwFallback.baseUrl, token: devToken, ontology: xhsLeadOntology.id });
+  await fallbackSdk.registerDataConnection({
+    name: 'gw-worker-parity-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    syncMode: 'snapshot',
+    config: { url: loopbackUrl, itemsPath: 'items' },
+  });
+  const probed = await fallbackSdk.probeDataConnection<{ rowCount: number }>('gw-worker-parity-conn');
+  assert.equal(probed.rowCount, 1);
+
+  const pipe = await fallbackSdk.registerPipeline<{ id: string }>({
+    name: 'parity-pipe',
+    version: '1.0.0',
+    targetDatasource: 'SocialLeadRawSource',
+    definition: {
+      primaryInput: 'xhs',
+      inputs: [{ alias: 'xhs', connectionName: 'gw-worker-parity-conn' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+  await fallbackSdk.configurePipelineSyncSchedule({
+    pipelineId: pipe.id,
+    intervalSeconds: 60,
+    mode: 'full',
+    enabled: true,
+    startImmediately: true,
+  });
+
+  const hitsBeforeWorker = hits;
+  const worker = createWorker(
+    f.rlsDb,
+    f.metadata,
+    f.capabilities,
+    { model: 'noop', async run() {} },
+    {
+      FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+      FOUNDRY_PIPELINE_INPUT_ROOTS: f.inputDir,
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    },
+  );
+  const didWork = await worker.runOne('pipeline-sync');
+  assert.equal(didWork, true);
+  assert.equal(hits, hitsBeforeWorker + 1, 'Worker must reach loopback upstream via MDN_COMPUTE_ALLOW_LOCAL_HTTP=1 fallback');
+  const schedules = await fallbackSdk.listPipelineSyncSchedules<{ pipelineId: string; lastBuildId: string | null; lastError: string | null }>();
+  const sched = schedules.items.find(s => s.pipelineId === pipe.id);
+  assert.ok(sched?.lastBuildId, 'Worker scheduled build must succeed via loopback connection');
+  assert.equal(sched?.lastError, null);
+});
+
+test('Gap B: http_json timeoutMs <= 600_000 validation, Forge PR #59 contract, and lease renewal across slow capture', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let delayMs = 0;
+  let concurrentSeen = 0;
+  let inFlight = 0;
+  let requests = 0;
+  const expectedToken = 'forge-pr59-xhs-token-0123456789abcdef';
+
+  const server = createServer(async (req, res) => {
+    requests++;
+    if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    inFlight++;
+    if (inFlight > concurrentSeen) concurrentSeen = inFlight;
+    try {
+      if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          complete: true,
+          totalRows: 1,
+          items: [
+            {
+              leadKey: 'xhs:slow-1',
+              noteId: 'slow-1',
+              sourceUrl: 'https://www.xiaohongshu.com/explore/slow-1',
+              sourceChannel: 'xiaohongshu',
+              followUpChannel: 'email',
+              capturedAt: '2026-12-17T01:20:00Z',
+            },
+          ],
+        }),
+      );
+    } finally {
+      inFlight--;
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(r => server.close(() => r())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const secrets = {
+    async get(ref: string) {
+      if (ref === 'xhs_source_agent_token') return expectedToken;
+      throw new Error('Unknown secret');
+    },
+  };
+  const connOpts = {
+    allowedInputRoots: [f.inputDir],
+    snapshotStorageRoot: f.snapshotDir,
+    allowLocalHttp: true,
+    secrets,
+  };
+
+  // Start Gateway to verify HTTP 400 validation via real HTTP service endpoint
+  const devToken = 'foundry-w2-gap-b-token-'.repeat(2);
+  const config = readConfig({
+    DATABASE_URL: f.roleUrl,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: devToken,
+  });
+  const host = createHostApp(
+    config,
+    f.rlsDb,
+    f.capabilities,
+    xhsLeadOntology.id,
+    async token => {
+      if (token === devToken) return f.principalA;
+      throw new Error('Unauthorized');
+    },
+    undefined,
+    { dataConnections: connOpts, licenseGate: false },
+  );
+  const gw = host.app.listen(0, '127.0.0.1');
+  await once(gw, 'listening');
+  t.after(() => new Promise<void>(r => gw.close(() => r())));
+  const gwUrl = `http://127.0.0.1:${(gw.address() as AddressInfo).port}`;
+  const sdk = new OntologyClient({ baseUrl: gwUrl, token: devToken, ontology: xhsLeadOntology.id });
+
+  // 1. Forge PR #59 exact config (timeoutMs: 480_000) + upper bound (600_000) + default (10_000)
+  const forgeConn = await sdk.registerDataConnection<{ config: { timeoutMs: number } }>({
+    name: 'mdn-xhs-social-leads-http',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    secretRef: 'xhs_source_agent_token',
+    syncMode: 'snapshot',
+    config: {
+      url: `${baseUrl}/v1/xhs/leads`,
+      itemsPath: 'items',
+      completeExport: { completePath: 'complete', totalRowsPath: 'totalRows' },
+      authHeader: 'Authorization',
+      authPrefix: 'Bearer ',
+      timeoutMs: 480_000,
+    },
+  });
+  assert.equal(forgeConn.config.timeoutMs, 480_000);
+
+  const maxConn = await sdk.registerDataConnection<{ config: { timeoutMs: number } }>({
+    name: 'max-timeout-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    secretRef: 'xhs_source_agent_token',
+    config: { url: `${baseUrl}/v1/xhs/leads`, itemsPath: 'items', timeoutMs: 600_000 },
+  });
+  assert.equal(maxConn.config.timeoutMs, 600_000);
+
+  const defaultConn = await sdk.registerDataConnection<{ config: { timeoutMs: number } }>({
+    name: 'default-timeout-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    secretRef: 'xhs_source_agent_token',
+    config: { url: `${baseUrl}/v1/xhs/leads`, itemsPath: 'items' },
+  });
+  assert.equal(defaultConn.config.timeoutMs, 10_000);
+
+  // 2. Reject invalid timeoutMs with HTTP 400
+  for (const badTimeout of [600_001, 0, -1000, 499, 1000.5]) {
+    await assert.rejects(
+      () =>
+        sdk.registerDataConnection({
+          name: 'bad-timeout-conn',
+          kind: 'http_json',
+          datasource: 'SocialLeadRawSource',
+          config: { url: `${baseUrl}/v1/xhs/leads`, timeoutMs: badTimeout },
+        }),
+      { status: 400 },
+      `timeoutMs=${badTimeout} must be rejected with HTTP 400`,
+    );
+  }
+
+  // 3. Lease renewal keeps schedule fenced and alive during slow http_json capture exceeding leaseDurationMs
+  const pipe = await sdk.registerPipeline<{ id: string }>({
+    name: 'slow-xhs-pipe',
+    version: '1.0.0',
+    targetDatasource: 'SocialLeadRawSource',
+    definition: {
+      primaryInput: 'xhs',
+      inputs: [{ alias: 'xhs', connectionName: 'mdn-xhs-social-leads-http' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+  const scheduler = new PipelineSyncScheduler(f.rlsDb, { ...connOpts, functions: f.capabilities.functions });
+  await scheduler.configure(f.accessA, f.model, {
+    pipelineId: pipe.id,
+    intervalSeconds: 300,
+    mode: 'full',
+    enabled: true,
+    startImmediately: true,
+  });
+
+  delayMs = 1500;
+  const tick1Promise = scheduler.tickOne(f.metadata, new Date(), { leaseDurationMs: 1000, renewIntervalMs: 250 });
+  // Wait long enough that without renewal the 1000ms lease would have expired, then attempt a concurrent claim!
+  await new Promise(r => setTimeout(r, 1150));
+  const concurrentTick = await scheduler.tickOne(f.metadata, new Date(), { leaseDurationMs: 1000, renewIntervalMs: 250 });
+  assert.equal(concurrentTick, null, 'Renewed lease must prevent duplicate concurrent run');
+
+  const tick1 = await tick1Promise;
+  assert.ok(tick1?.ok, `Slow capture must complete cleanly with lease renewal; got ${JSON.stringify(tick1)}`);
+  assert.equal(concurrentSeen, 1, 'Upstream must never see concurrent duplicate scrape');
+  assert.equal(requests, 1);
+});
+
+test('Gap C1: wall-clock dailyAt+timezone math (DST, restart stability), validation, and online migration parity', async t => {
+  // 1. Asia/Shanghai 09:20 math & restart stability (zero drift)
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-12-17T01:19:59.000Z'), '09:20', 'Asia/Shanghai').toISOString(),
+    '2026-12-17T01:20:00.000Z',
+  );
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-12-17T01:20:00.000Z'), '09:20', 'Asia/Shanghai').toISOString(),
+    '2026-12-18T01:20:00.000Z',
+  );
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-12-17T01:27:43.000Z'), '09:20', 'Asia/Shanghai').toISOString(),
+    '2026-12-18T01:20:00.000Z',
+  );
+  // Midnight rollover in Asia/Shanghai (2026-12-17T16:30Z = 2026-12-18 00:30 CST)
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-12-17T16:30:00.000Z'), '09:20', 'Asia/Shanghai').toISOString(),
+    '2026-12-18T01:20:00.000Z',
+  );
+  // Default UTC
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-12-31T23:59:00.000Z'), '00:15').toISOString(),
+    '2027-01-01T00:15:00.000Z',
+  );
+  // Leap year Feb 28 -> Feb 29 -> Mar 1
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2028-02-28T10:00:00.000Z'), '09:00', 'UTC').toISOString(),
+    '2028-02-29T09:00:00.000Z',
+  );
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2028-02-29T09:00:00.000Z'), '09:00', 'UTC').toISOString(),
+    '2028-03-01T09:00:00.000Z',
+  );
+
+  // 2. DST spring-forward nonexistent wall time (America/New_York 2026-03-08 02:30 -> jumps 01:59:59 EST to 03:00:00 EDT = 07:00Z)
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-03-08T06:30:00.000Z'), '02:30', 'America/New_York').toISOString(),
+    '2026-03-08T07:00:00.000Z',
+  );
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-03-08T07:00:00.000Z'), '02:30', 'America/New_York').toISOString(),
+    '2026-03-09T06:30:00.000Z',
+  );
+
+  // 3. DST fall-back repeated wall time (America/New_York 2026-11-01 01:30 occurs at 05:30Z EDT and 06:30Z EST)
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-11-01T05:00:00.000Z'), '01:30', 'America/New_York').toISOString(),
+    '2026-11-01T05:30:00.000Z',
+  );
+  // After executing at 05:30Z (and even 15 min later before second 01:30 at 06:30Z), MUST advance to 2026-11-02 (no double-fire!)
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-11-01T05:30:00.000Z'), '01:30', 'America/New_York').toISOString(),
+    '2026-11-02T06:30:00.000Z',
+  );
+  assert.equal(
+    computeNextWallClockRunAt(new Date('2026-11-01T05:45:00.000Z'), '01:30', 'America/New_York').toISOString(),
+    '2026-11-02T06:30:00.000Z',
+  );
+
+  // 4. HTTP validation, persistence, restart stability, and online upgrade parity
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        complete: true,
+        totalRows: 1,
+        items: [
+          {
+            leadKey: 'xhs:wc-1',
+            noteId: 'wc-1',
+            sourceUrl: 'https://www.xiaohongshu.com/explore/wc-1',
+            sourceChannel: 'xiaohongshu',
+            followUpChannel: 'email',
+            capturedAt: '2026-12-17T01:20:00Z',
+          },
+        ],
+      }),
+    );
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(r => server.close(() => r())));
+  const upstreamUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/xhs/leads`;
+
+  const connOpts = {
+    allowedInputRoots: [f.inputDir],
+    snapshotStorageRoot: f.snapshotDir,
+    allowLocalHttp: true,
+  };
+  const devToken = 'foundry-w2-gap-c1-token-'.repeat(2);
+  const config = readConfig({
+    DATABASE_URL: f.roleUrl,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: devToken,
+  });
+  const host = createHostApp(
+    config,
+    f.rlsDb,
+    f.capabilities,
+    xhsLeadOntology.id,
+    async token => {
+      if (token === devToken) return f.principalA;
+      throw new Error('Unauthorized');
+    },
+    undefined,
+    { dataConnections: connOpts, licenseGate: false },
+  );
+  const gw = host.app.listen(0, '127.0.0.1');
+  await once(gw, 'listening');
+  t.after(() => new Promise<void>(r => gw.close(() => r())));
+  const gwUrl = `http://127.0.0.1:${(gw.address() as AddressInfo).port}`;
+  const sdk = new OntologyClient({ baseUrl: gwUrl, token: devToken, ontology: xhsLeadOntology.id });
+
+  await sdk.registerDataConnection({
+    name: 'wc-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    config: { url: upstreamUrl, itemsPath: 'items' },
+  });
+  const pipe = await sdk.registerPipeline<{ id: string }>({
+    name: 'wc-pipe',
+    version: '1.0.0',
+    targetDatasource: 'SocialLeadRawSource',
+    definition: {
+      primaryInput: 'xhs',
+      inputs: [{ alias: 'xhs', connectionName: 'wc-conn' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+
+  // Mutual exclusivity & invalid format rejections -> HTTP 400
+  const invalidSchedules: Record<string, unknown>[] = [
+    { pipelineId: pipe.id }, // neither
+    { pipelineId: pipe.id, intervalSeconds: 60, dailyAt: '09:20' }, // both
+    { pipelineId: pipe.id, intervalSeconds: 60, timezone: 'Asia/Shanghai' }, // timezone without dailyAt
+    { pipelineId: pipe.id, dailyAt: '24:00', timezone: 'UTC' },
+    { pipelineId: pipe.id, dailyAt: '9:20', timezone: 'Asia/Shanghai' },
+    { pipelineId: pipe.id, dailyAt: '09:60', timezone: 'Asia/Shanghai' },
+    { pipelineId: pipe.id, dailyAt: '09:20', timezone: 'Mars/Olympus' },
+    { pipelineId: pipe.id, dailyAt: '09:20', timezone: ' Asia/Shanghai ' },
+    { pipelineId: pipe.id, dailyAt: '09:20', pauseOnFatalHttpStatuses: [200] },
+    { pipelineId: pipe.id, dailyAt: '09:20', pauseOnFatalHttpStatuses: [600] },
+  ];
+  for (const bad of invalidSchedules) {
+    await assert.rejects(
+      () => sdk.service('configure_pipeline_sync_schedule', bad),
+      { status: 400 },
+      `Invalid schedule must return HTTP 400: ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // Forge PR #59 exact schedule config via SDK
+  const configured = await sdk.configurePipelineSyncSchedule<{
+    id: string;
+    intervalSeconds: number | null;
+    dailyAt: string | null;
+    timezone: string | null;
+    pauseOnFatalHttpStatuses: number[];
+    pauseOnFailClosedHeader: boolean;
+    skipUnchanged: boolean;
+    nextRunAt: string;
+  }>({
+    pipelineId: pipe.id,
+    dailyAt: '09:20',
+    timezone: 'Asia/Shanghai',
+    mode: 'incremental',
+    enabled: true,
+    skipUnchanged: true,
+    pauseOnFatalHttpStatuses: [423, 451],
+    pauseOnFailClosedHeader: true,
+  });
+  assert.equal(configured.intervalSeconds, null);
+  assert.equal(configured.dailyAt, '09:20');
+  assert.equal(configured.timezone, 'Asia/Shanghai');
+  assert.deepEqual(configured.pauseOnFatalHttpStatuses, [423, 451]);
+  assert.equal(configured.pauseOnFailClosedHeader, true);
+  assert.equal(configured.skipUnchanged, true);
+
+  // Simulate late wake-up after restart (09:25 CST = 01:25Z) -> nextRunAt snaps strictly to next day's 09:20 CST (01:20Z)!
+  await f.adminDb.query(
+    `UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at = $2 WHERE id = $1`,
+    [configured.id, new Date('2026-12-17T01:20:00.000Z')],
+  );
+  const scheduler = new PipelineSyncScheduler(f.rlsDb, { ...connOpts, functions: f.capabilities.functions });
+  const tick = await scheduler.tickOne(f.metadata, new Date('2026-12-17T01:25:00.000Z'));
+  assert.ok(tick?.ok);
+
+  const afterList = await sdk.listPipelineSyncSchedules<{ id: string; nextRunAt: string; dailyAt: string; timezone: string }>();
+  assert.equal(afterList.items[0]!.nextRunAt, '2026-12-18T01:20:00.000Z', 'Wall-clock schedule must never drift after late start');
+
+  // Verify MCP tool surface still registers & accepts dailyAt + timezone cleanly
+  const mcpRes = await fetch(`${gwUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${devToken}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: randomUUID(),
+      method: 'tools/call',
+      params: {
+        name: 'ontology_configure_pipeline_sync_schedule',
+        arguments: {
+          pipelineId: pipe.id,
+          dailyAt: '09:20',
+          timezone: 'Asia/Shanghai',
+          pauseOnFatalHttpStatuses: [423, 451],
+          pauseOnFailClosedHeader: true,
+        },
+      },
+    }),
+  });
+  assert.equal(mcpRes.status, 200);
+  const mcpBody = (await mcpRes.json()) as { result?: { isError?: boolean; structuredContent?: { dailyAt?: string } } };
+  assert.notEqual(mcpBody.result?.isError, true);
+
+  // Online upgrade step `0.20.2-pipeline-sync-wallclock-failclosed` parity from pre-step DB state!
+  await f.adminDb.query(`DELETE FROM ${f.adminDb.schema}.pipeline_sync_schedules`);
+  await f.adminDb.query(`
+    ALTER TABLE ${f.adminDb.schema}.pipeline_sync_schedules DROP CONSTRAINT IF EXISTS pipeline_sync_schedules_timing_check;
+    ALTER TABLE ${f.adminDb.schema}.pipeline_sync_schedules DROP COLUMN IF EXISTS daily_at;
+    ALTER TABLE ${f.adminDb.schema}.pipeline_sync_schedules DROP COLUMN IF EXISTS timezone;
+    ALTER TABLE ${f.adminDb.schema}.pipeline_sync_schedules DROP COLUMN IF EXISTS pause_on_fatal_http_statuses;
+    ALTER TABLE ${f.adminDb.schema}.pipeline_sync_schedules DROP COLUMN IF EXISTS pause_on_fail_closed_header;
+    ALTER TABLE ${f.adminDb.schema}.pipeline_sync_schedules ALTER COLUMN interval_seconds SET NOT NULL;
+    DELETE FROM ${f.adminDb.schema}.schema_migrations WHERE id = '0.20.2-pipeline-sync-wallclock-failclosed';
+  `);
+  // Insert a legacy interval row before upgrading
+  await f.adminDb.query(
+    `INSERT INTO ${f.adminDb.schema}.pipeline_sync_schedules
+       (id, owner, ontology, pipeline_id, interval_seconds, mode, enabled, next_run_at, created_by)
+     VALUES ($1,$2,$3,$4,120,'incremental',true,now() + interval '2 minutes',$5)`,
+    [randomUUID(), f.ownerA, xhsLeadOntology.id, pipe.id, f.ownerA],
+  );
+  const up1 = await upgradePublicationStorage(f.adminDb, { mode: 'online' });
+  assert.ok(up1.applied.includes('0.20.2-pipeline-sync-wallclock-failclosed'));
+  const up2 = await upgradePublicationStorage(f.adminDb, { mode: 'online' });
+  assert.ok(up2.skipped.includes('0.20.2-pipeline-sync-wallclock-failclosed'));
+  // Legacy row survives & can be updated to wall-clock seamlessly!
+  const migrated = await sdk.configurePipelineSyncSchedule<{ dailyAt: string; intervalSeconds: number | null }>({
+    pipelineId: pipe.id,
+    dailyAt: '09:20',
+    timezone: 'Asia/Shanghai',
+  });
+  assert.equal(migrated.dailyAt, '09:20');
+  assert.equal(migrated.intervalSeconds, null);
+});
+
+test('Gap C2 & Gap D: FAIL_CLOSED zero-retry auto-pause, 2xx failClosed safety, transient retry, and DataHealth SCHEDULE_PAUSED under FORCE RLS', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  type Mode =
+    | 'ok_batch1'
+    | 'ok_batch2'
+    | 'fail_423_forge'
+    | 'fail_451_status_only'
+    | 'fail_200_body'
+    | 'transient_503'
+    | 'transient_503_with_header';
+  let mode: Mode = 'ok_batch1';
+  let requestCount = 0;
+
+  const server = createServer((_req, res) => {
+    requestCount++;
+    if (mode === 'ok_batch1') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          complete: true,
+          totalRows: 1,
+          items: [
+            {
+              leadKey: 'xhs:fc-1',
+              noteId: 'fc-1',
+              sourceUrl: 'https://www.xiaohongshu.com/explore/fc-1',
+              sourceChannel: 'xiaohongshu',
+              followUpChannel: 'email',
+              capturedAt: '2026-12-16T01:20:00Z',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (mode === 'ok_batch2') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          complete: true,
+          totalRows: 1,
+          items: [
+            {
+              leadKey: 'xhs:fc-2',
+              noteId: 'fc-2',
+              sourceUrl: 'https://www.xiaohongshu.com/explore/fc-2',
+              sourceChannel: 'xiaohongshu',
+              followUpChannel: 'xhs_manual_dm',
+              capturedAt: '2026-12-18T01:20:00Z',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (mode === 'fail_423_forge') {
+      res.writeHead(423, {
+        'content-type': 'application/json; charset=utf-8',
+        'x-foundry-fail-closed': 'true',
+      });
+      res.end(
+        JSON.stringify({
+          failClosed: true,
+          code: 'captcha_required',
+          message: '需要安全验证',
+          rotationBucket: 'odd',
+        }),
+      );
+      return;
+    }
+    if (mode === 'fail_451_status_only') {
+      res.writeHead(451, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'blocked by upstream policy' }));
+      return;
+    }
+    if (mode === 'fail_200_body') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          failClosed: true,
+          code: 'rate_limited_risk',
+          message: '访问频次异常\n暂停采集',
+          items: [
+            {
+              leadKey: 'xhs:must-never-ingest',
+              noteId: 'poison',
+              sourceUrl: 'https://www.xiaohongshu.com/explore/poison',
+              sourceChannel: 'xiaohongshu',
+              followUpChannel: 'email',
+              capturedAt: '2026-12-17T09:99:99Z',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (mode === 'transient_503') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'temporarily_unavailable' }));
+      return;
+    }
+    res.writeHead(503, {
+      'content-type': 'application/json',
+      'x-foundry-fail-closed': 'true',
+    });
+    res.end(JSON.stringify({ error: 'header_only_signal' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(r => server.close(() => r())));
+  const upstreamUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/xhs/leads`;
+
+  const connOpts = {
+    allowedInputRoots: [f.inputDir],
+    snapshotStorageRoot: f.snapshotDir,
+    allowLocalHttp: true,
+  };
+  const conns = new DataConnections(f.rlsDb, connOpts);
+  const snaps = new InputSnapshots(f.rlsDb, connOpts);
+  const pipes = new Pipelines(f.rlsDb, { ...connOpts, functions: f.capabilities.functions });
+  const scheduler = new PipelineSyncScheduler(f.rlsDb, { ...connOpts, functions: f.capabilities.functions });
+  const health = new DataHealthEngine(f.rlsDb);
+
+  await conns.register(f.accessA, f.model, {
+    name: 'xhs-fc-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    syncMode: 'incremental',
+    watermarkColumn: 'capturedAt',
+    config: { url: upstreamUrl, itemsPath: 'items', timeoutMs: 480_000 },
+  });
+  const pipe = await pipes.register(f.accessA, f.model, {
+    name: 'xhs-fc-pipe',
+    version: '1.0.0',
+    targetDatasource: 'SocialLeadRawSource',
+    definition: {
+      primaryInput: 'xhs',
+      inputs: [{ alias: 'xhs', connectionName: 'xhs-fc-conn' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+
+  // Gap D validation: alertOnSchedulePaused: true MUST be rejected on non-pipeline targets!
+  await assert.rejects(
+    () =>
+      health.registerCheck(f.accessA, f.model, {
+        name: 'bad-conn-paused-check',
+        kind: 'freshness',
+        target: { kind: 'data_connection', connectionName: 'xhs-fc-conn' },
+        config: { maxStalenessSeconds: 3600, alertOnSchedulePaused: true },
+      }),
+    /alertOnSchedulePaused is only supported for pipeline freshness targets/,
+  );
+  await assert.rejects(
+    () =>
+      health.registerCheck(f.accessA, f.model, {
+        name: 'bad-obj-paused-check',
+        kind: 'freshness',
+        target: { kind: 'object_type', objectType: 'SocialLead' },
+        config: { maxStalenessSeconds: 3600, alertOnSchedulePaused: true },
+      }),
+    /alertOnSchedulePaused is only supported for pipeline freshness targets/,
+  );
+
+  // Register Forge PR #59 exact freshness check + backward-compat control check (without alertOnSchedulePaused)
+  const pausedCheck = await health.registerCheck(f.accessA, f.model, {
+    name: 'mdn-xhs-freshness',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipe.id },
+    config: {
+      maxStalenessSeconds: 129600,
+      warningStalenessSeconds: 100800,
+      maxConsecutiveFailures: 1,
+      alertOnSchedulePaused: true,
+    },
+    cooldownSeconds: 3600,
+    enabled: true,
+  });
+  const controlCheck = await health.registerCheck(f.accessA, f.model, {
+    name: 'mdn-xhs-freshness-control',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipe.id },
+    config: {
+      maxStalenessSeconds: 129600,
+      maxConsecutiveFailures: 1,
+    },
+    cooldownSeconds: 3600,
+    enabled: true,
+  });
+
+  // Configure Forge PR #59 exact schedule
+  const sched = await scheduler.configure(f.accessA, f.model, {
+    pipelineId: pipe.id,
+    dailyAt: '09:20',
+    timezone: 'Asia/Shanghai',
+    mode: 'incremental',
+    enabled: true,
+    startImmediately: true,
+    skipUnchanged: true,
+    pauseOnFatalHttpStatuses: [423, 451],
+    pauseOnFailClosedHeader: true,
+  });
+
+  // Baseline healthy tick establishes checkpoint = '2026-12-16T01:20:00Z'
+  const t0 = new Date('2026-12-16T01:20:00.000Z');
+  await f.adminDb.query(`UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at=$2 WHERE id=$1`, [sched.id, t0]);
+  const baseTick = await scheduler.tickOne(f.metadata, t0);
+  assert.ok(baseTick?.ok);
+  const [afterBase] = await scheduler.list(f.accessA, f.model);
+  assert.deepEqual(afterBase!.checkpoints, { 'xhs-fc-conn': '2026-12-16T01:20:00Z' });
+  assert.equal(afterBase!.nextRunAt, '2026-12-17T01:20:00.000Z');
+
+  // --- Scenario (i): HTTP 423 + X-Foundry-Fail-Closed: true + Forge PR #59 JSON body ---
+  mode = 'fail_423_forge';
+  const t1 = new Date('2026-12-17T01:20:00.000Z');
+  const reqBefore423 = requestCount;
+  const tick423 = await scheduler.tickOne(f.metadata, t1);
+  assert.equal(tick423?.ok, false);
+  assert.equal(tick423?.paused, true);
+  assert.equal(tick423?.failClosed, true);
+  assert.equal(tick423?.error, 'FAIL_CLOSED(423:captcha_required): 需要安全验证');
+  assert.equal(requestCount, reqBefore423 + 1);
+
+  const [after423] = await scheduler.list(f.accessA, f.model);
+  assert.equal(after423!.enabled, false, 'Schedule must atomically pause on fail-closed 423');
+  assert.equal(after423!.lastError, 'FAIL_CLOSED(423:captcha_required): 需要安全验证');
+  assert.equal(after423!.consecutiveFailures, 1);
+  assert.deepEqual(after423!.checkpoints, { 'xhs-fc-conn': '2026-12-16T01:20:00Z' }, 'Checkpoints must remain 100% unchanged');
+
+  // Verify ZERO retries across multiple subsequent scheduler ticks (even hours later!)
+  assert.equal(await scheduler.tickOne(f.metadata, new Date(t1.getTime() + 60_000)), null);
+  assert.equal(await scheduler.tickOne(f.metadata, new Date(t1.getTime() + 7_200_000)), null);
+  assert.equal(await scheduler.tickOne(f.metadata, new Date(t1.getTime() + 86_400_000)), null);
+  assert.equal(requestCount, reqBefore423 + 1, 'Zero automatic retries must be sent after fail-closed auto-pause');
+
+  // Gap D: Immediate SCHEDULE_PAUSED critical alert MUST already exist!
+  const alerts423 = await health.listAlerts(f.accessA, f.model, { checkId: pausedCheck.id });
+  assert.equal(alerts423.length, 1, 'Auto-pause must immediately trigger DataHealth SCHEDULE_PAUSED alert');
+  assert.equal(alerts423[0]!.status, 'critical');
+  assert.equal(alerts423[0]!.reasonCode, 'SCHEDULE_PAUSED');
+  assert.equal(alerts423[0]!.details.failClosed, true);
+  assert.equal(alerts423[0]!.details.scheduleLastError, 'FAIL_CLOSED(423:captcha_required): 需要安全验证');
+  assert.equal(alerts423[0]!.recoveredAt, null);
+
+  // Cooldown dedup: re-evaluating within 3600s suppresses duplicate alert
+  const evalSuppressed = await health.evaluateCheck(
+    f.accessA,
+    f.model,
+    { checkId: pausedCheck.id },
+    { now: new Date(t1.getTime() + 60_000) },
+  );
+  assert.equal(evalSuppressed.status, 'critical');
+  assert.equal(evalSuppressed.statusCode, 2);
+  assert.equal(evalSuppressed.reasonCode, 'SCHEDULE_PAUSED');
+  assert.equal(evalSuppressed.alert.action, 'suppressed');
+  assert.equal(evalSuppressed.alert.suppressedCount, 1);
+  assert.equal((await health.listAlerts(f.accessA, f.model, { checkId: pausedCheck.id })).length, 1);
+
+  // Control check (alertOnSchedulePaused omitted/false) stays healthy (within 36h staleness)
+  const evalControl = await health.evaluateCheck(f.accessA, f.model, { checkId: controlCheck.id }, { now: t1 });
+  assert.equal(evalControl.status, 'healthy');
+  assert.equal(evalControl.reasonCode, 'OK');
+
+  // Tenant B isolation under FORCE RLS + NOSUPERUSER NOBYPASSRLS
+  assert.equal((await health.listAlerts(f.accessB, f.model)).length, 0);
+  const tenantBCrossCheck = await health.registerCheck(f.accessB, f.model, {
+    name: 'tenant-b-probe-a',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipe.id },
+    config: { maxStalenessSeconds: 3600, alertOnSchedulePaused: true },
+  });
+  const tenantBEval = await health.evaluateCheck(f.accessB, f.model, { checkId: tenantBCrossCheck.id }, { now: t1 });
+  assert.equal(tenantBEval.status, 'error');
+  assert.equal(tenantBEval.reasonCode, 'CHECK_EVALUATION_ERROR');
+  assert.equal(JSON.stringify(tenantBEval).includes('captcha_required'), false, 'Tenant B must never see Tenant A fail-closed details');
+
+  // Operator re-enables schedule -> clears SCHEDULE_PAUSED and recovers cleanly!
+  const reenabled = await scheduler.setEnabled(f.accessA, f.model, { pipelineId: pipe.id, enabled: true });
+  assert.equal(reenabled.enabled, true);
+  assert.ok(Date.parse(reenabled.nextRunAt) > Date.now(), 'Re-enabling must compute a fresh future nextRunAt');
+  const evalRecovered = await health.evaluateCheck(
+    f.accessA,
+    f.model,
+    { checkId: pausedCheck.id },
+    { now: new Date(t1.getTime() + 120_000) },
+  );
+  assert.equal(evalRecovered.status, 'healthy');
+  assert.equal(evalRecovered.statusCode, 0);
+  assert.equal(evalRecovered.reasonCode, 'OK');
+  assert.equal(evalRecovered.recovered, true);
+  const alertsAfterRecover = await health.listAlerts(f.accessA, f.model, { checkId: pausedCheck.id });
+  assert.ok(alertsAfterRecover[0]!.recoveredAt, 'Alert recoveredAt must be stamped upon schedule recovery');
+
+  // --- Scenario (ii): HTTP 451 via pauseOnFatalHttpStatuses (no fail-closed header or failClosed body) ---
+  mode = 'fail_451_status_only';
+  const t2 = new Date('2026-12-17T02:00:00.000Z');
+  await f.adminDb.query(`UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at=$2 WHERE id=$1`, [sched.id, t2]);
+  const tick451 = await scheduler.tickOne(f.metadata, t2);
+  assert.equal(tick451?.paused, true);
+  assert.equal(tick451?.error, 'FAIL_CLOSED(451): blocked by upstream policy');
+  const [after451] = await scheduler.list(f.accessA, f.model);
+  assert.equal(after451!.enabled, false);
+  assert.deepEqual(after451!.checkpoints, { 'xhs-fc-conn': '2026-12-16T01:20:00Z' });
+  const alertsAfter451 = await health.listAlerts(f.accessA, f.model, { checkId: pausedCheck.id });
+  assert.equal(alertsAfter451.length, 2, 'New pause after recovery must emit a fresh SCHEDULE_PAUSED alert');
+  assert.equal(alertsAfter451[0]!.reasonCode, 'SCHEDULE_PAUSED');
+
+  // Re-enable for scenario (iii)
+  await scheduler.setEnabled(f.accessA, f.model, { pipelineId: pipe.id, enabled: true });
+  await health.evaluateCheck(f.accessA, f.model, { checkId: pausedCheck.id }, { now: new Date(t2.getTime() + 60_000) });
+
+  // --- Scenario (iii): HTTP 200 + { failClosed: true, code, message, items } -> ZERO snapshot, ZERO build, ZERO checkpoint advance, auto-pause! ---
+  mode = 'fail_200_body';
+  const snapsBefore200 = (await snaps.list(f.accessA, f.model, 'xhs-fc-conn')).length;
+  const buildsBefore200 = (await pipes.listBuilds(f.accessA, f.model, { pipelineId: pipe.id })).length;
+  const t3 = new Date('2026-12-17T03:00:00.000Z');
+  await f.adminDb.query(`UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at=$2 WHERE id=$1`, [sched.id, t3]);
+  const tick200Fc = await scheduler.tickOne(f.metadata, t3);
+  assert.equal(tick200Fc?.ok, false);
+  assert.equal(tick200Fc?.paused, true);
+  assert.equal(tick200Fc?.failClosed, true);
+  assert.equal(tick200Fc?.error, 'FAIL_CLOSED(200:rate_limited_risk): 访问频次异常 暂停采集');
+
+  assert.equal((await snaps.list(f.accessA, f.model, 'xhs-fc-conn')).length, snapsBefore200, '2xx failClosed must NOT commit any input snapshot');
+  assert.equal((await pipes.listBuilds(f.accessA, f.model, { pipelineId: pipe.id })).length, buildsBefore200, '2xx failClosed must NOT create any pipeline build');
+  const [after200Fc] = await scheduler.list(f.accessA, f.model);
+  assert.equal(after200Fc!.enabled, false);
+  assert.deepEqual(after200Fc!.checkpoints, { 'xhs-fc-conn': '2026-12-16T01:20:00Z' });
+  const reqAfter200Fc = requestCount;
+  assert.equal(await scheduler.tickOne(f.metadata, new Date(t3.getTime() + 600_000)), null);
+  assert.equal(requestCount, reqAfter200Fc, 'Zero retries after 2xx failClosed auto-pause');
+
+  // --- Scenario (iv): Transient HTTP 503 does NOT auto-pause, uses backoff retry, then recovers cleanly to wall-clock ---
+  await scheduler.setEnabled(f.accessA, f.model, { pipelineId: pipe.id, enabled: true });
+  mode = 'transient_503';
+  const t4 = new Date('2026-12-17T04:00:00.000Z');
+  await f.adminDb.query(`UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at=$2 WHERE id=$1`, [sched.id, t4]);
+  const tick503 = await scheduler.tickOne(f.metadata, t4);
+  assert.equal(tick503?.ok, false);
+  assert.equal(tick503?.paused, undefined);
+  const [after503] = await scheduler.list(f.accessA, f.model);
+  assert.equal(after503!.enabled, true, 'Transient 503 must NOT auto-pause schedule');
+  assert.ok(Date.parse(after503!.nextRunAt) > t4.getTime(), 'Transient 503 must schedule backoff retry');
+  assert.deepEqual(after503!.checkpoints, { 'xhs-fc-conn': '2026-12-16T01:20:00Z' });
+
+  // Upstream recovers -> retry succeeds and snaps nextRunAt right back to wall-clock 09:20 Asia/Shanghai!
+  mode = 'ok_batch2';
+  const retryAt = new Date(Date.parse(after503!.nextRunAt));
+  const tickRecover = await scheduler.tickOne(f.metadata, retryAt);
+  assert.ok(tickRecover?.ok);
+  const [afterRecover] = await scheduler.list(f.accessA, f.model);
+  assert.equal(afterRecover!.enabled, true);
+  assert.equal(afterRecover!.lastError, null);
+  assert.equal(afterRecover!.consecutiveFailures, 0);
+  assert.deepEqual(afterRecover!.checkpoints, { 'xhs-fc-conn': '2026-12-18T01:20:00Z' });
+  assert.equal(afterRecover!.nextRunAt, '2026-12-18T01:20:00.000Z');
+
+  // --- Scenario (v): pauseOnFailClosedHeader: false ignores X-Foundry-Fail-Closed header on non-fatal status ---
+  await scheduler.configure(f.accessA, f.model, {
+    pipelineId: pipe.id,
+    dailyAt: '09:20',
+    timezone: 'Asia/Shanghai',
+    mode: 'incremental',
+    enabled: true,
+    pauseOnFatalHttpStatuses: [423],
+    pauseOnFailClosedHeader: false,
+  });
+  mode = 'transient_503_with_header';
+  const t5 = new Date('2026-12-18T01:20:00.000Z');
+  await f.adminDb.query(`UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at=$2 WHERE id=$1`, [sched.id, t5]);
+  const tickIgnoredHeader = await scheduler.tickOne(f.metadata, t5);
+  assert.equal(tickIgnoredHeader?.ok, false);
+  assert.equal(tickIgnoredHeader?.paused, undefined);
+  const [afterIgnored] = await scheduler.list(f.accessA, f.model);
+  assert.equal(afterIgnored!.enabled, true, 'pauseOnFailClosedHeader=false must not auto-pause on header-only 503');
+});
+
+test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulated Forge PR #59 /v1/xhs/leads', async t => {
+  const engineRoot = resolve('dist/engine');
+  assert.ok(
+    existsSync(join(engineRoot, 'apps/gateway/host.js')),
+    'dist/engine must be compiled (run npm run build before npm test)',
+  );
+
+  const loadEngine = (rel: string) => import(pathToFileURL(join(engineRoot, rel)).href);
+  const [
+    cfgMod,
+    dbMod,
+    metaMod,
+    asmMod,
+    rlsMod,
+    accessMod,
+    hostMod,
+    workerMod,
+  ] = await Promise.all([
+    loadEngine('packages/core/config.js'),
+    loadEngine('packages/runtime/database.js'),
+    loadEngine('packages/runtime/metadata.js'),
+    loadEngine('packages/runtime/assembly.js'),
+    loadEngine('packages/runtime/owner-isolation.js'),
+    loadEngine('packages/runtime/access.js'),
+    loadEngine('apps/gateway/host.js'),
+    loadEngine('apps/worker/start.js'),
+  ]);
+
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+  const schema = 'eigos_dist_e2e_' + randomUUID().replaceAll('-', '');
+  const roleName = 'dist_rls_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const workDir = mkdtempSync(join(tmpdir(), 'foundry-dist-e2e-'));
+  const snapshotDir = join(workDir, 'snapshots');
+  const inputDir = join(workDir, 'inputs');
+  mkdirSync(snapshotDir, { recursive: true });
+  mkdirSync(inputDir, { recursive: true });
+
+  const adminDb = new dbMod.Database(url, schema);
+  let rlsDb: InstanceType<typeof dbMod.Database> | undefined;
+  t.after(async () => {
+    try {
+      await rlsDb?.close();
+    } finally {
+      try {
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE USAGE ON SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`).catch(() => {});
+        await adminDb.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
+      } finally {
+        await adminDb.close();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  await adminDb.initialize();
+  const { tables } = await rlsMod.installOwnerIsolation(adminDb);
+  for (const table of tables) {
+    await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);
+  }
+  await adminDb.query(`CREATE ROLE "${roleName}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
+  await adminDb.query(`GRANT USAGE ON SCHEMA ${adminDb.schema} TO "${roleName}"`);
+  await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+  await adminDb.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+
+  const roleUrl = new URL(url);
+  roleUrl.username = roleName;
+  roleUrl.password = 'synthetic-only';
+  rlsDb = new dbMod.Database(roleUrl.toString(), schema, undefined, undefined, true);
+  await rlsMod.assertOwnerIsolation(rlsDb);
+
+  const capabilities = {
+    ...asmMod.assembleRuntime(
+      rlsDb,
+      xhsLeadOntology.functionTypes,
+      new Map([['ReadSocialLeads', async () => []]]),
+      new Map([
+        [
+          'SocialLeadRawSource',
+          {
+            async assertCurrent() {},
+            async apply() {
+              return { receipt: { type: 'SocialLead', id: '0' }, objects: [] };
+            },
+          },
+        ],
+      ]),
+    ),
+    projectTaskResult: (value: unknown) => value,
+  };
+
+  await accessMod.setGrants(adminDb, 'publisher', [{ resource: xhsLeadOntology.id, permission: 'manage_definition' }]);
+  const publisher = await accessMod.Access.load(adminDb, { owner: 'publisher', scopes: [] });
+  const model = await new metaMod.Metadata(adminDb, xhsLeadOntology.id).publish(xhsLeadOntology, capabilities, publisher);
+
+  const owner = 'user:compiled-xhs-ops';
+  await accessMod.setGrants(adminDb, owner, [
+    ...accessMod.businessGrants(model),
+    { resource: xhsLeadOntology.id, permission: 'view_definition' },
+    { resource: xhsLeadOntology.id, permission: 'edit_definition' },
+    { resource: xhsLeadOntology.id, permission: 'manage_definition' },
+    { resource: accessMod.resource(xhsLeadOntology.id, 'datasource', 'SocialLeadRawSource'), permission: 'ingest_source' },
+    { resource: accessMod.resource(xhsLeadOntology.id, 'source', 'SocialLeadApi'), permission: 'read_source' },
+  ]);
+
+  // Simulated Forge PR #59 loopback /v1/xhs/leads server
+  let failClosedMode = false;
+  let agentHits = 0;
+  const agentServer = createServer((req, res) => {
+    if (req.url?.startsWith('/v1/xhs/leads')) {
+      agentHits++;
+      if (failClosedMode) {
+        res.writeHead(423, {
+          'content-type': 'application/json; charset=utf-8',
+          'x-foundry-fail-closed': 'true',
+        });
+        res.end(
+          JSON.stringify({
+            failClosed: true,
+            code: 'captcha_required',
+            message: '需要安全验证',
+            rotationBucket: 'odd',
+            queriedAt: new Date().toISOString(),
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          complete: true,
+          totalRows: 1,
+          sourceChannel: 'xiaohongshu',
+          bossPaused: true,
+          rotationBucket: 'odd',
+          items: [
+            {
+              leadKey: 'xhs:e2e-1',
+              noteId: 'e2e-1',
+              sourceUrl: 'https://www.xiaohongshu.com/explore/e2e-1',
+              sourceChannel: 'xiaohongshu',
+              followUpChannel: 'email',
+              capturedAt: '2026-12-17T01:20:00Z',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  agentServer.listen(0, '127.0.0.1');
+  await once(agentServer, 'listening');
+  t.after(() => new Promise<void>(r => agentServer.close(() => r())));
+  const agentPort = (agentServer.address() as AddressInfo).port;
+  const agentUrl = `http://127.0.0.1:${agentPort}/v1/xhs/leads`;
+
+  // Boot compiled Gateway & compiled Worker using identical FOUNDRY_* env vars!
+  const devToken = 'compiled-dist-engine-e2e-token-'.repeat(2);
+  const sharedEnv = {
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: snapshotDir,
+    FOUNDRY_PIPELINE_INPUT_ROOTS: inputDir,
+    FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1',
+  };
+  const gwConfig = cfgMod.readConfig({
+    DATABASE_URL: roleUrl.toString(),
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: devToken,
+    ...sharedEnv,
+  });
+  const principal: Principal = {
+    owner,
+    scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
+  };
+  const compiledHost = hostMod.createHostApp(
+    gwConfig,
+    rlsDb,
+    capabilities,
+    xhsLeadOntology.id,
+    async (token: string) => {
+      if (token === devToken) return principal;
+      throw new Error('Unauthorized');
+    },
+    undefined,
+    { licenseGate: false },
+  );
+  const gwServer = compiledHost.app.listen(0, '127.0.0.1');
+  await once(gwServer, 'listening');
+  t.after(() => new Promise<void>(r => gwServer.close(() => r())));
+  const gwUrl = `http://127.0.0.1:${(gwServer.address() as AddressInfo).port}`;
+
+  const compiledWorker = workerMod.createWorker(
+    rlsDb,
+    new metaMod.Metadata(rlsDb, xhsLeadOntology.id),
+    capabilities,
+    { model: 'noop', async run() {} },
+    sharedEnv,
+  );
+
+  const sdk = new OntologyClient({ baseUrl: gwUrl, token: devToken, ontology: xhsLeadOntology.id });
+
+  // 1. Register Forge PR #59 connection, pipeline, wall-clock schedule, and DataHealth check over live HTTP!
+  await sdk.registerDataConnection({
+    name: 'mdn-xhs-social-leads-http',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    syncMode: 'snapshot',
+    config: {
+      url: agentUrl,
+      itemsPath: 'items',
+      completeExport: { completePath: 'complete', totalRowsPath: 'totalRows' },
+      authHeader: 'Authorization',
+      authPrefix: 'Bearer ',
+      timeoutMs: 480_000,
+    },
+  });
+  const probe = await sdk.probeDataConnection<{ rowCount: number }>('mdn-xhs-social-leads-http');
+  assert.equal(probe.rowCount, 1);
+
+  const pipe = await sdk.registerPipeline<{ id: string }>({
+    name: 'pipe-mdn-xhs-social-leads',
+    version: '1.0.0',
+    targetDatasource: 'SocialLeadRawSource',
+    definition: {
+      primaryInput: 'xhs',
+      inputs: [{ alias: 'xhs', connectionName: 'mdn-xhs-social-leads-http' }],
+      steps: [],
+      expectations: [
+        { name: 'pk', kind: 'primary_key', field: 'leadKey' },
+        { name: 'channel', kind: 'enum_in', field: 'sourceChannel', values: ['xiaohongshu'] },
+      ],
+    },
+  });
+
+  const sched = await sdk.configurePipelineSyncSchedule<{ id: string; dailyAt: string; timezone: string }>({
+    pipelineId: pipe.id,
+    dailyAt: '09:20',
+    timezone: 'Asia/Shanghai',
+    mode: 'incremental',
+    enabled: true,
+    startImmediately: true,
+    skipUnchanged: true,
+    pauseOnFatalHttpStatuses: [423, 451],
+    pauseOnFailClosedHeader: true,
+  });
+  assert.equal(sched.dailyAt, '09:20');
+  assert.equal(sched.timezone, 'Asia/Shanghai');
+
+  const dhCheck = await sdk.service<{ id: string }>('register_data_health_check', {
+    name: 'mdn-xhs-freshness',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipe.id },
+    cooldownSeconds: 3600,
+    enabled: true,
+    config: {
+      maxStalenessSeconds: 129600,
+      warningStalenessSeconds: 100800,
+      maxConsecutiveFailures: 1,
+      alertOnSchedulePaused: true,
+    },
+  });
+
+  // 2. Compiled Worker tick #1 (healthy 200)
+  assert.equal(await compiledWorker.runOne('pipeline-sync'), true);
+  const evalHealthy = await sdk.service<{ status: string; reasonCode: string }>('evaluate_data_health_check', {
+    checkId: dhCheck.id,
+  });
+  assert.equal(evalHealthy.status, 'healthy');
+  assert.equal(evalHealthy.reasonCode, 'OK');
+
+  // 3. Flip agent to Forge PR #59 fail-closed HTTP 423 -> compiled Worker tick #2 pauses atomically & emits SCHEDULE_PAUSED!
+  failClosedMode = true;
+  await adminDb.query(
+    `UPDATE ${adminDb.schema}.pipeline_sync_schedules SET next_run_at = now() - interval '1 second' WHERE id = $1`,
+    [sched.id],
+  );
+  const hitsBeforeFailClosed = agentHits;
+  assert.equal(await compiledWorker.runOne('pipeline-sync'), true);
+  assert.equal(agentHits, hitsBeforeFailClosed + 1);
+
+  // Subsequent compiled Worker tick MUST perform 0 retries!
+  assert.equal(await compiledWorker.runOne('pipeline-sync'), false);
+  assert.equal(agentHits, hitsBeforeFailClosed + 1);
+
+  const schedList = await sdk.listPipelineSyncSchedules<{ id: string; enabled: boolean; lastError: string | null }>();
+  assert.equal(schedList.items[0]!.enabled, false);
+  assert.equal(schedList.items[0]!.lastError, 'FAIL_CLOSED(423:captcha_required): 需要安全验证');
+
+  const alerts = await sdk.service<{
+    items: { status: string; reasonCode: string; details: { failClosed?: boolean; scheduleLastError?: string }; recoveredAt: string | null }[];
+  }>('list_data_health_alerts', { checkId: dhCheck.id });
+  assert.equal(alerts.items.length, 1);
+  assert.equal(alerts.items[0]!.status, 'critical');
+  assert.equal(alerts.items[0]!.reasonCode, 'SCHEDULE_PAUSED');
+  assert.equal(alerts.items[0]!.details.failClosed, true);
+  assert.equal(alerts.items[0]!.details.scheduleLastError, 'FAIL_CLOSED(423:captcha_required): 需要安全验证');
+
+  // 4. Operator re-enables schedule over Gateway HTTP -> health check cleanly recovers to healthy!
+  failClosedMode = false;
+  const resumed = await sdk.setPipelineSyncScheduleEnabled<{ enabled: boolean; nextRunAt: string }>({
+    pipelineId: pipe.id,
+    enabled: true,
+  });
+  assert.equal(resumed.enabled, true);
+  assert.ok(Date.parse(resumed.nextRunAt) > Date.now());
+
+  const evalResumed = await sdk.service<{ status: string; reasonCode: string; recovered: boolean }>('evaluate_data_health_check', {
+    checkId: dhCheck.id,
+  });
+  assert.equal(evalResumed.status, 'healthy');
+  assert.equal(evalResumed.reasonCode, 'OK');
+  assert.equal(evalResumed.recovered, true);
+});

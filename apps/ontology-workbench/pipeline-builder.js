@@ -742,8 +742,11 @@ export function buildPipelineDagModel(draft, options = {}) {
   const matchedSources = dataSources.filter((ds) => ds.apiName === draft.targetDatasource);
   const mappedObjectTypes = [...new Set(matchedSources.map((ds) => ds.objectType).filter(Boolean))];
   const syncModeLabel = def.fullSyncBehavior === 'replace_datasource' ? 'replace_datasource' : 'upsert';
+  const schedTiming = schedule
+    ? (schedule.dailyAt ? `每日 ${schedule.dailyAt} (${schedule.timezone ?? 'UTC'})` : `${schedule.intervalSeconds}s`)
+    : '';
   const schedSummary = schedule
-    ? `${schedule.enabled ? '自动同步' : '排程已暂停'} ${schedule.intervalSeconds}s${schedule.skipUnchanged ? ' · skipUnchanged' : ''}`
+    ? `${schedule.enabled ? '自动同步' : '排程已暂停'} ${schedTiming}${schedule.skipUnchanged ? ' · skipUnchanged' : ''}`
     : '手动触发';
 
   let targetMetric = null;
@@ -754,7 +757,7 @@ export function buildPipelineDagModel(draft, options = {}) {
       : `输出 ${preview.emittedRows} 行 · 合并 ${preview.mergedRows} · 隔离 ${preview.quarantinedRows}`;
     targetMetricTone = preview.aborted ? 'danger' : preview.quarantinedRows > 0 ? 'warning' : 'success';
   } else if (schedule) {
-    targetMetric = `${schedule.enabled ? '启用中' : '已暂停'} · 每 ${schedule.intervalSeconds}s (${schedule.mode})`;
+    targetMetric = `${schedule.enabled ? '启用中' : '已暂停'} · ${schedule.dailyAt ? `每日 ${schedule.dailyAt} (${schedule.timezone ?? 'UTC'})` : `每 ${schedule.intervalSeconds}s`} (${schedule.mode})`;
     targetMetricTone = schedule.enabled ? 'success' : 'neutral';
   }
 
@@ -2563,7 +2566,7 @@ export async function renderPipelineBuilder(container, ctx, options = {}) {
           'div',
           { class: 'pb-schedule-card' },
           element('div', { class: 'pb-rule-head' }, element('strong', {}, '自动同步排程'), renderStatusPill(element, schedule.enabled ? '启用中' : '已暂停', schedule.enabled ? 'success' : 'warning')),
-          element('div', { class: 'subtle' }, `间隔：每 ${schedule.intervalSeconds}s · 模式：${schedule.mode}${schedule.skipUnchanged ? ' · skipUnchanged' : ''}`),
+          element('div', { class: 'subtle' }, `${schedule.dailyAt ? `每日：${schedule.dailyAt} (${schedule.timezone ?? 'UTC'})` : `间隔：每 ${schedule.intervalSeconds}s`} · 模式：${schedule.mode}${schedule.skipUnchanged ? ' · skipUnchanged' : ''}`),
           element('div', { class: 'subtle' }, '最近可查时间：', syncTime(element, schedule.visibility?.visibleAsOf)),
         ),
       element('label', { class: 'pb-check-row' }, erCheck, '启用实体解析 (EntityResolution)'),
