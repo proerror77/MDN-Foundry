@@ -566,13 +566,20 @@ export function ontologyServices(
     organizations = new Organizations(db),
     governance = new Governance(db, metadata, bindings),
     lineage = new Lineage(db);
-  const connOpts = serviceOptions?.dataConnections;
+  const rawConnOpts = serviceOptions?.dataConnections;
+  const resolvedAllowLocalHttp = rawConnOpts?.allowLocalHttp ?? serviceOptions?.allowLocalHttp;
+  const connOpts: DataConnectionOptions | undefined = rawConnOpts
+    ? {
+        ...rawConnOpts,
+        ...(resolvedAllowLocalHttp !== undefined ? { allowLocalHttp: resolvedAllowLocalHttp } : {}),
+      }
+    : undefined;
   const dataConnections = new DataConnections(db, {
     allowedInputRoots: connOpts?.allowedInputRoots ?? [],
     snapshotStorageRoot: connOpts?.snapshotStorageRoot,
     maxUploadBytes: connOpts?.maxUploadBytes,
     secrets: connOpts?.secrets,
-    allowLocalHttp: connOpts?.allowLocalHttp ?? serviceOptions?.allowLocalHttp,
+    allowLocalHttp: resolvedAllowLocalHttp,
     httpFetch: connOpts?.httpFetch,
     dnsLookup: connOpts?.dnsLookup,
   });
@@ -586,7 +593,7 @@ export function ontologyServices(
   const activeModelEgress = serviceOptions?.modelEgress ?? configuredModelEgress(db, { resilience: functions.providerResilience });
   const computeRegistry = serviceOptions?.computeRegistry ?? new ComputeRegistry(db, {
     secrets: connOpts?.secrets,
-    allowLocalHttp: connOpts?.allowLocalHttp,
+    allowLocalHttp: resolvedAllowLocalHttp,
     dnsLookup: connOpts?.dnsLookup,
     resilience: functions.providerResilience,
     modelEgress: activeModelEgress,

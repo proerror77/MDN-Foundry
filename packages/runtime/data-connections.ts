@@ -1269,6 +1269,8 @@ async function pinnedHttpGet(
         : {}),
     };
 
+    let activeUpstreamError: (() => HttpJsonUpstreamError) | undefined;
+
     const req = transport.request(reqOptions, res => {
       const statusCode = res.statusCode ?? 0;
       if (statusCode >= 300 && statusCode < 400) {
@@ -1284,7 +1286,7 @@ async function pinnedHttpGet(
         let errTotal = 0;
         const errEncRaw = res.headers['content-encoding'];
         const errEnc = (Array.isArray(errEncRaw) ? errEncRaw.join(',') : (errEncRaw ?? '')).trim().toLowerCase();
-        const rejectUpstream = () => {
+        const buildUpstreamError = () => {
           let rawBuf = Buffer.concat(errChunks);
           if (rawBuf.byteLength > 0 && errEnc && errEnc !== 'identity') {
             try {
@@ -1300,15 +1302,17 @@ async function pinnedHttpGet(
             }
           }
           const parsed = parseFailClosedBodyText(rawBuf.toString('utf8'));
-          finish(
-            new HttpJsonUpstreamError(`http_json upstream returned HTTP ${statusCode}`, {
-              httpStatus: statusCode,
-              failClosedHeader,
-              failClosedBody: parsed.failClosedBody,
-              upstreamCode: parsed.upstreamCode,
-              upstreamMessage: parsed.upstreamMessage,
-            }),
-          );
+          return new HttpJsonUpstreamError(`http_json upstream returned HTTP ${statusCode}`, {
+            httpStatus: statusCode,
+            failClosedHeader,
+            failClosedBody: parsed.failClosedBody,
+            upstreamCode: parsed.upstreamCode,
+            upstreamMessage: parsed.upstreamMessage,
+          });
+        };
+        activeUpstreamError = buildUpstreamError;
+        const rejectUpstream = () => {
+          finish(buildUpstreamError());
         };
         res.on('data', (chunk: Buffer | string) => {
           if (settled) return;
@@ -1335,13 +1339,31 @@ async function pinnedHttpGet(
         });
         return;
       }
+      const chunks: Buffer[] = [];
+      if (failClosedHeader) {
+        activeUpstreamError = () => {
+          const parsed = parseFailClosedBodyText(Buffer.concat(chunks).toString('utf8'));
+          return new HttpJsonUpstreamError(
+            parsed.upstreamMessage
+              ? `http_json upstream signaled fail-closed (HTTP ${statusCode}): ${parsed.upstreamMessage}`
+              : `http_json upstream signaled fail-closed (HTTP ${statusCode})`,
+            {
+              httpStatus: statusCode,
+              failClosedHeader: true,
+              failClosedBody: parsed.failClosedBody,
+              upstreamCode: parsed.upstreamCode,
+              upstreamMessage: parsed.upstreamMessage,
+            },
+          );
+        };
+      }
       const rawEncoding = res.headers['content-encoding'];
       const encodings = (Array.isArray(rawEncoding) ? rawEncoding.join(',') : (rawEncoding ?? ''))
         .split(',')
         .map(v => v.trim().toLowerCase())
         .filter(v => v.length > 0 && v !== 'identity');
       if (encodings.length > 3) {
-        finish(new Conflict('http_json response has too many Content-Encoding layers'));
+        finish(activeUpstreamError ? activeUpstreamError() : new Conflict('http_json response has too many Content-Encoding layers'));
         res.destroy();
         req.destroy();
         return;
@@ -1365,13 +1387,13 @@ async function pinnedHttpGet(
         } else if (enc === 'br') {
           decoder = createBrotliDecompress();
         } else {
-          finish(new Conflict(`Unsupported http_json Content-Encoding "${enc}"`));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`Unsupported http_json Content-Encoding "${enc}"`));
           destroyAll();
           return;
         }
         activeStreams.push(decoder);
         decoder.on('error', err => {
-          finish(new Conflict(`Failed to decompress http_json response: ${err.message}`));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`Failed to decompress http_json response: ${err.message}`));
           destroyAll();
         });
         outputStream = outputStream.pipe(decoder);
@@ -1383,20 +1405,19 @@ async function pinnedHttpGet(
           if (settled) return;
           wireTotal += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
           if (wireTotal > options.maxBytes) {
-            finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
+            finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
             destroyAll();
           }
         });
       }
 
-      const chunks: Buffer[] = [];
       let total = 0;
       outputStream.on('data', (chunk: Buffer | string) => {
         if (settled) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.byteLength;
         if (total > options.maxBytes) {
-          finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
           destroyAll();
           return;
         }
@@ -1404,7 +1425,7 @@ async function pinnedHttpGet(
       });
       outputStream.on('end', () => {
         if (!res.complete) {
-          finish(new Conflict('http_json upstream terminated response prematurely'));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict('http_json upstream terminated response prematurely'));
           return;
         }
         const rawCt = res.headers['content-type'];
@@ -1418,24 +1439,38 @@ async function pinnedHttpGet(
         });
       });
       res.on('aborted', () => {
-        finish(new Conflict('http_json upstream aborted response'));
+        finish(activeUpstreamError ? activeUpstreamError() : new Conflict('http_json upstream aborted response'));
         destroyAll();
       });
       res.on('error', err => {
-        finish(err instanceof InvalidInput || err instanceof Conflict ? err : new Conflict(`http_json upstream error: ${err.message}`));
+        finish(
+          activeUpstreamError
+            ? activeUpstreamError()
+            : err instanceof InvalidInput || err instanceof Conflict
+              ? err
+              : new Conflict(`http_json upstream error: ${err.message}`),
+        );
         destroyAll();
       });
     });
 
     const timer = setTimeout(() => {
-      const err = new Conflict(`http_json upstream timed out after ${options.timeoutMs}ms`);
+      const err = activeUpstreamError
+        ? activeUpstreamError()
+        : new Conflict(`http_json upstream timed out after ${options.timeoutMs}ms`);
       finish(err);
       req.destroy(err);
     }, options.timeoutMs);
     timer.unref();
 
     req.on('error', err => {
-      finish(err instanceof InvalidInput || err instanceof Conflict ? err : new Conflict(`http_json upstream request failed: ${err.message}`));
+      finish(
+        activeUpstreamError
+          ? activeUpstreamError()
+          : err instanceof InvalidInput || err instanceof Conflict
+            ? err
+            : new Conflict(`http_json upstream request failed: ${err.message}`),
+      );
     });
     req.end();
   });
@@ -1495,25 +1530,44 @@ async function fetchWithCustomClient(
     reader = response.body?.getReader();
     const chunks: Buffer[] = [];
     let total = 0;
-    if (reader) {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > config.maxBytes) {
+    try {
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > config.maxBytes) {
+            controller.abort();
+            await reader.cancel().catch(() => {});
+            throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } else {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.byteLength > config.maxBytes) {
           controller.abort();
-          await reader.cancel().catch(() => {});
           throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
         }
-        chunks.push(Buffer.from(value));
+        chunks.push(buf);
       }
-    } else {
-      const buf = Buffer.from(await response.arrayBuffer());
-      if (buf.byteLength > config.maxBytes) {
-        controller.abort();
-        throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
+    } catch (err) {
+      if (failClosedHeader) {
+        const parsed = parseFailClosedBodyText(Buffer.concat(chunks).toString('utf8'));
+        throw new HttpJsonUpstreamError(
+          parsed.upstreamMessage
+            ? `http_json upstream signaled fail-closed (HTTP ${response.status}): ${parsed.upstreamMessage}`
+            : `http_json upstream signaled fail-closed (HTTP ${response.status})`,
+          {
+            httpStatus: response.status,
+            failClosedHeader: true,
+            failClosedBody: parsed.failClosedBody,
+            upstreamCode: parsed.upstreamCode,
+            upstreamMessage: parsed.upstreamMessage,
+          },
+        );
       }
-      chunks.push(buf);
+      throw err;
     }
     completed = true;
     return {
@@ -1580,29 +1634,39 @@ async function fetchHttpJsonRows(
         dnsLookup,
       });
   const rawText = body.toString('utf8').trim();
-  if (!rawText) {
-    if (failClosedHeader) {
-      throw new HttpJsonUpstreamError(`http_json upstream signaled fail-closed (HTTP ${statusCode})`, {
+  // Treat X-Foundry-Fail-Closed as an independent fail-closed signal BEFORE requiring valid JSON,
+  // parsing any optional diagnostic JSON body best-effort so HTML / malformed bodies still pause cleanly.
+  if (failClosedHeader) {
+    const signal = parseFailClosedBodyText(rawText);
+    throw new HttpJsonUpstreamError(
+      signal.upstreamMessage
+        ? `http_json upstream signaled fail-closed (HTTP ${statusCode}): ${signal.upstreamMessage}`
+        : `http_json upstream signaled fail-closed (HTTP ${statusCode})`,
+      {
         httpStatus: statusCode,
         failClosedHeader: true,
-        failClosedBody: false,
-      });
-    }
+        failClosedBody: signal.failClosedBody,
+        upstreamCode: signal.upstreamCode,
+        upstreamMessage: signal.upstreamMessage,
+      },
+    );
+  }
+  if (!rawText) {
     return { rows: [], schema: { format: 'json', columns: [] } };
   }
   let rows: Record<string, unknown>[];
   let envelope: unknown;
   const checkEnvelopeFailClosed = (parsed: unknown) => {
     const signal = extractFailClosedFromJson(parsed);
-    if (failClosedHeader || signal.failClosedBody) {
+    if (signal.failClosedBody) {
       throw new HttpJsonUpstreamError(
         signal.upstreamMessage
           ? `http_json upstream signaled fail-closed (HTTP ${statusCode}): ${signal.upstreamMessage}`
           : `http_json upstream signaled fail-closed (HTTP ${statusCode})`,
         {
           httpStatus: statusCode,
-          failClosedHeader,
-          failClosedBody: signal.failClosedBody,
+          failClosedHeader: false,
+          failClosedBody: true,
           upstreamCode: signal.upstreamCode,
           upstreamMessage: signal.upstreamMessage,
         },
@@ -1622,13 +1686,6 @@ async function fetchHttpJsonRows(
       checkEnvelopeFailClosed(parsedSingle);
       rows = extractItemsAtPath(parsedSingle, config.itemsPath);
     } else {
-      if (failClosedHeader) {
-        throw new HttpJsonUpstreamError(`http_json upstream signaled fail-closed (HTTP ${statusCode})`, {
-          httpStatus: statusCode,
-          failClosedHeader: true,
-          failClosedBody: false,
-        });
-      }
       rows = rawText.split(/\r?\n/).filter(Boolean).map(line => {
         const item = JSON.parse(line);
         if (!item || typeof item !== 'object' || Array.isArray(item)) {

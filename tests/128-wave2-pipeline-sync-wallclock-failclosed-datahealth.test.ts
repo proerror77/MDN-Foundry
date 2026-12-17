@@ -491,6 +491,52 @@ test('Gap A: allowLocalHttp env precedence, loopback-only SSRF boundary, and Gat
   const sched = schedules.items.find(s => s.pipelineId === pipe.id);
   assert.ok(sched?.lastBuildId, 'Worker scheduled build must succeed via loopback connection');
   assert.equal(sched?.lastError, null);
+
+  // 5c. Gateway with explicit options.dataConnections omitting allowLocalHttp MUST still propagate env allowLocalHttp
+  // to InputSnapshots, Pipelines, and PipelineSyncScheduler (not just DataConnections!)
+  const cfgWithEnvAllow = readConfig({
+    DATABASE_URL: f.roleUrl,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: devToken,
+    FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1',
+  });
+  const hostMergedOpts = createHostApp(
+    cfgWithEnvAllow,
+    f.rlsDb,
+    f.capabilities,
+    xhsLeadOntology.id,
+    async token => {
+      if (token === devToken) return f.principalA;
+      throw new Error('Unauthorized');
+    },
+    undefined,
+    {
+      licenseGate: false,
+      dataConnections: {
+        allowedInputRoots: [f.inputDir],
+        snapshotStorageRoot: f.snapshotDir,
+      },
+    },
+  );
+  const srvMerged = hostMergedOpts.app.listen(0, '127.0.0.1');
+  await once(srvMerged, 'listening');
+  t.after(() => new Promise<void>(r => srvMerged.close(() => r())));
+  const mergedSdk = new OntologyClient({
+    baseUrl: `http://127.0.0.1:${(srvMerged.address() as AddressInfo).port}`,
+    token: devToken,
+    ontology: xhsLeadOntology.id,
+  });
+  await mergedSdk.registerDataConnection({
+    name: 'gw-merged-allow-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    syncMode: 'snapshot',
+    config: { url: loopbackUrl, itemsPath: 'items' },
+  });
+  const capturedMerged = await mergedSdk.captureInputSnapshot<{ id: string; rowCount: number }>({
+    connectionName: 'gw-merged-allow-conn',
+  });
+  assert.equal(capturedMerged.rowCount, 1, 'InputSnapshots must inherit resolved allowLocalHttp when options.dataConnections omits it');
 });
 
 test('Gap B: http_json timeoutMs <= 600_000 validation, Forge PR #59 contract, and lease renewal across slow capture', async t => {
@@ -927,11 +973,14 @@ test('Gap C2 & Gap D: FAIL_CLOSED zero-retry auto-pause, 2xx failClosed safety, 
     | 'fail_423_forge'
     | 'fail_451_status_only'
     | 'fail_200_body'
+    | 'fail_200_html_header'
+    | 'fail_423_stalled_body'
     | 'transient_503'
     | 'transient_503_with_header';
   let mode: Mode = 'ok_batch1';
   let requestCount = 0;
 
+  const openStalledResponses = new Set<import('node:http').ServerResponse>();
   const server = createServer((_req, res) => {
     requestCount++;
     if (mode === 'ok_batch1') {
@@ -1015,6 +1064,25 @@ test('Gap C2 & Gap D: FAIL_CLOSED zero-retry auto-pause, 2xx failClosed safety, 
       );
       return;
     }
+    if (mode === 'fail_200_html_header') {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'x-foundry-fail-closed': 'true',
+      });
+      res.end('<html><body>Captcha Challenge</body></html>');
+      return;
+    }
+    if (mode === 'fail_423_stalled_body') {
+      res.writeHead(423, {
+        'content-type': 'application/json',
+        'x-foundry-fail-closed': 'true',
+      });
+      res.flushHeaders();
+      openStalledResponses.add(res);
+      res.on('close', () => openStalledResponses.delete(res));
+      // Intentionally stall without calling res.end() to trigger client timeout!
+      return;
+    }
     if (mode === 'transient_503') {
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'temporarily_unavailable' }));
@@ -1028,7 +1096,10 @@ test('Gap C2 & Gap D: FAIL_CLOSED zero-retry auto-pause, 2xx failClosed safety, 
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise<void>(r => server.close(() => r())));
+  t.after(() => {
+    for (const r of openStalledResponses) r.destroy();
+    return new Promise<void>(r => server.close(() => r()));
+  });
   const upstreamUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/xhs/leads`;
 
   const connOpts = {
@@ -1295,6 +1366,44 @@ test('Gap C2 & Gap D: FAIL_CLOSED zero-retry auto-pause, 2xx failClosed safety, 
   assert.equal(tickIgnoredHeader?.paused, undefined);
   const [afterIgnored] = await scheduler.list(f.accessA, f.model);
   assert.equal(afterIgnored!.enabled, true, 'pauseOnFailClosedHeader=false must not auto-pause on header-only 503');
+
+  // --- Scenario (vi): HTTP 200 + X-Foundry-Fail-Closed: true + HTML/non-JSON body with itemsPath MUST pause (no SyntaxError retry!) ---
+  await scheduler.configure(f.accessA, f.model, {
+    pipelineId: pipe.id,
+    dailyAt: '09:20',
+    timezone: 'Asia/Shanghai',
+    mode: 'incremental',
+    enabled: true,
+    pauseOnFatalHttpStatuses: [423, 451],
+    pauseOnFailClosedHeader: true,
+  });
+  mode = 'fail_200_html_header';
+  const t6 = new Date('2026-12-19T01:20:00.000Z');
+  await f.adminDb.query(`UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at=$2 WHERE id=$1`, [sched.id, t6]);
+  const tick200Html = await scheduler.tickOne(f.metadata, t6);
+  assert.equal(tick200Html?.paused, true, '2xx with X-Foundry-Fail-Closed: true and non-JSON HTML body must auto-pause');
+  assert.equal(tick200Html?.failClosed, true);
+  assert.match(tick200Html?.error ?? '', /^FAIL_CLOSED\(200\):/);
+
+  // --- Scenario (vii): HTTP 423 whose error body stalls until client timeout MUST preserve status/header and auto-pause! ---
+  await conns.register(f.accessA, f.model, {
+    name: 'xhs-fc-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    syncMode: 'incremental',
+    watermarkColumn: 'capturedAt',
+    config: { url: upstreamUrl, itemsPath: 'items', timeoutMs: 500 },
+  });
+  await scheduler.setEnabled(f.accessA, f.model, { pipelineId: pipe.id, enabled: true });
+  mode = 'fail_423_stalled_body';
+  const t7 = new Date('2026-12-20T01:20:00.000Z');
+  await f.adminDb.query(`UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET next_run_at=$2 WHERE id=$1`, [sched.id, t7]);
+  const tickStalled423 = await scheduler.tickOne(f.metadata, t7);
+  assert.equal(tickStalled423?.paused, true, 'Stalled 423 error body timeout must preserve HttpJsonUpstreamError and auto-pause');
+  assert.equal(tickStalled423?.failClosed, true);
+  assert.match(tickStalled423?.error ?? '', /^FAIL_CLOSED\(423\):/);
+  const [afterStalled] = await scheduler.list(f.accessA, f.model);
+  assert.equal(afterStalled!.enabled, false);
 });
 
 test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulated Forge PR #59 /v1/xhs/leads', async t => {

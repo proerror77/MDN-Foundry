@@ -327,11 +327,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     MDN_COMPUTE_ALLOW_LOCAL_HTTP:
       config.MDN_COMPUTE_ALLOW_LOCAL_HTTP ?? process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP,
   };
-  const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
+  const rawConfiguredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
     ?? configuredDataConnectionOptions(dataConnectionEnv);
   const resolvedAllowLocalHttp = options?.dataConnections?.allowLocalHttp
-    ?? configuredDataConnections?.allowLocalHttp
+    ?? rawConfiguredDataConnections?.allowLocalHttp
     ?? configuredAllowLocalHttp(dataConnectionEnv);
+  const configuredDataConnections: DataConnectionOptions | undefined = rawConfiguredDataConnections
+    ? { ...rawConfiguredDataConnections, allowLocalHttp: resolvedAllowLocalHttp }
+    : undefined;
   const listenerSecrets = configuredDataConnections?.secrets ?? configuredComponentSourceSecrets();
   const inboundListeners = new InboundListeners(db, metadata, capabilities.functions, listenerSecrets);
   // External webhook delivery endpoint: authenticates via listener HMAC-SHA256 (±5m replay window) or listener Bearer token.
