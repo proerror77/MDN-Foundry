@@ -23,6 +23,7 @@ import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { ObservationInterests } from '../packages/runtime/observation-interests.js';
+import { Organizations, orgScopeOwner } from '../packages/runtime/organizations.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { Scenarios } from '../packages/runtime/scenarios.js';
 import { ontologyServices } from '../packages/runtime/services.js';
@@ -1026,6 +1027,133 @@ test('P3.1: Declarative DecisionPolicy closes the 4-step feedback loop with P1 w
       decisionMemory?: GenericDecisionMemory;
     };
     assert.deepEqual(review3.decisionMemory?.prior, []);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Org-scoped InboundListeners deliver with verified creator actorOwner and revoke immediately on membership loss', async () => {
+  process.env.EIGOS_LISTENER_SECRET_KEY = 'a'.repeat(64);
+  const f = await wave2Fixture();
+  const orgs = new Organizations(f.db);
+  const listeners = new InboundListeners(f.db, f.metadata, f.capabilities.functions);
+  const creator = { owner: 'org-listener-creator', scopes: ['ontology:read', 'ontology:write'] };
+  const admin = { owner: 'org-listener-admin', scopes: ['ontology:read', 'ontology:write'] };
+
+  try {
+    await orgs.create(await Access.load(f.db, admin), {
+      id: 'desk-alpha',
+      displayName: 'Desk Alpha',
+      members: [{ memberOwner: creator.owner, role: 'editor' }],
+    });
+    const orgPrincipal = {
+      owner: orgScopeOwner('desk-alpha'),
+      actorOwner: creator.owner,
+      scopes: ['ontology:read', 'ontology:write'],
+    };
+    await setGrants(f.db, creator.owner, [
+      ...businessGrants(f.model, true),
+      { resource: 'WaveTwo/datasource/RouteObservationFeed', permission: 'ingest_source' },
+      { resource: 'WaveTwo/listener/RouteObservationFeed', permission: 'ingest_listener' },
+    ]);
+
+    const created = await listeners.create(await Access.load(f.db, orgPrincipal), f.model, {
+      datasource: 'RouteObservationFeed',
+      stream: 'org-webhook-stream',
+      authKind: 'hmac_sha256',
+      rateLimit: { perMinute: 60, burst: 10 },
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    assert.ok(created.secret);
+
+    const payload = JSON.stringify({
+      observedAt: '2026-12-18T00:00:00Z',
+      rows: [{
+        id: 'obs-org-1',
+        decisionId: 'dec-org-1',
+        observedAt: '2026-12-18T00:00:00Z',
+        evidence: 'provider_webhook',
+        actualMinutes: 29,
+      }],
+    });
+    const ts = new Date().toISOString();
+    const okDelivery = await listeners.deliver(
+      created.id,
+      {
+        'x-foundry-delivery-id': 'org-deliv-1',
+        'x-foundry-timestamp': ts,
+        'x-foundry-signature': signHmac(created.secret, ts, payload),
+      },
+      Buffer.from(payload, 'utf8'),
+    );
+    assert.equal(okDelivery.status, 202);
+    assert.equal(okDelivery.body.state, 'enqueued');
+    assert.ok(okDelivery.body.indexTransactionId);
+
+    // Revoking creator membership immediately blocks subsequent org deliveries.
+    await orgs.removeMember(await Access.load(f.db, admin), {
+      organizationId: 'desk-alpha',
+      memberOwner: creator.owner,
+    });
+    await assert.rejects(
+      listeners.deliver(
+        created.id,
+        {
+          'x-foundry-delivery-id': 'org-deliv-2',
+          'x-foundry-timestamp': ts,
+          'x-foundry-signature': signHmac(created.secret, ts, payload),
+        },
+        Buffer.from(payload, 'utf8'),
+      ),
+      /Organization|denied|Permission|member/i,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('Scenarios.discard allows authorized writer to discard an open Scenario from a superseded release while view stays fail-closed', async () => {
+  const f = await wave2Fixture();
+  const scenarios = new Scenarios(f.db, f.capabilities.scenarioDecisions);
+  const outsider = { owner: 'scenario-outsider', scopes: ['ontology:read', 'ontology:write'] };
+
+  try {
+    await setGrants(f.db, principal.owner, businessGrants(f.model, true));
+    await setGrants(f.db, outsider.owner, businessGrants(f.model, true));
+
+    const sc = await scenarios.create(await Access.load(f.db, principal), f.model, {
+      requestId: 'stale-discard-sc-1',
+      name: 'Superseded release scenario',
+    });
+
+    // Publish a successor release of the same ontology.
+    const nextDoc = structuredClone(wave2Document());
+    nextDoc.version = '1.0.1';
+    const nextModel = await f.metadata.publish(nextDoc, f.capabilities, f.publisher);
+    assert.notEqual(nextModel.release, f.model.release);
+
+    // Reading/viewing the superseded scenario still fails closed.
+    await assert.rejects(
+      scenarios.view(await Access.load(f.db, principal), nextModel, sc.id),
+      /another publication/i,
+    );
+
+    // Unauthorized caller still cannot discard it.
+    await assert.rejects(
+      scenarios.discard(await Access.load(f.db, outsider), nextModel, sc.id, sc.revision),
+      /unavailable/i,
+    );
+
+    // Authorized owner cleanly discards the superseded open scenario.
+    const discarded = await scenarios.discard(await Access.load(f.db, principal), nextModel, sc.id, sc.revision);
+    assert.equal(discarded.state, 'discarded');
+    assert.equal(discarded.revision, sc.revision + 1);
+
+    // Discarding an already discarded scenario fails closed.
+    await assert.rejects(
+      scenarios.discard(await Access.load(f.db, principal), nextModel, sc.id, discarded.revision),
+      /closed, expired or belongs to another publication/i,
+    );
   } finally {
     await f.close();
   }

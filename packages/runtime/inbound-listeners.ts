@@ -5,6 +5,7 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, diges
 import { foundryEnv, foundryHeader } from '../core/env-compat.js';
 import { ontologyName } from '../ontology/schema.js';
 import { Access, type Permission } from './access.js';
+import { isSharedScopeOwner } from './organizations.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
 import { Indexing, indexingStreamInputSchema } from './indexing.js';
@@ -77,6 +78,7 @@ export interface ListenerSecretResolver {
 interface ListenerRow {
   id: string;
   owner: string;
+  created_by: string | null;
   ontology: string;
   datasource: string;
   stream: string;
@@ -109,6 +111,7 @@ export async function initializeInboundListeners(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.inbound_listeners (
       id uuid PRIMARY KEY,
       owner text NOT NULL,
+      created_by text,
       ontology text NOT NULL,
       datasource text NOT NULL,
       stream text NOT NULL,
@@ -123,6 +126,7 @@ export async function initializeInboundListeners(db: Database) {
       expires_at timestamptz NOT NULL,
       created_at timestamptz NOT NULL DEFAULT now(),
       revoked_at timestamptz);
+    ALTER TABLE ${db.schema}.inbound_listeners ADD COLUMN IF NOT EXISTS created_by text;
     CREATE INDEX IF NOT EXISTS inbound_listeners_owner ON ${db.schema}.inbound_listeners(owner,ontology,datasource);
     CREATE TABLE IF NOT EXISTS ${db.schema}.inbound_listener_buckets (
       listener_id uuid PRIMARY KEY REFERENCES ${db.schema}.inbound_listeners(id) ON DELETE CASCADE,
@@ -237,6 +241,14 @@ function validateNormalizer(access: Access, model: PublishedOntology, name: stri
   return fn;
 }
 
+function listenerPrincipal(listener: ListenerRow) {
+  return {
+    owner: listener.owner,
+    ...(isSharedScopeOwner(listener.owner) && listener.created_by ? { actorOwner: listener.created_by } : {}),
+    scopes: listener.scopes,
+  };
+}
+
 function publicListener(row: ListenerRow) {
   return {
     id: String(row.id),
@@ -312,11 +324,12 @@ export class InboundListeners {
     const id = randomUUID();
     const row = (await this.db.query<ListenerRow>(
       `INSERT INTO ${this.db.schema}.inbound_listeners(
-          id,owner,ontology,datasource,stream,scopes,auth_kind,secret_ref,secret_hash,secret_material,normalizer_function,rate_limit,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+          id,owner,created_by,ontology,datasource,stream,scopes,auth_kind,secret_ref,secret_hash,secret_material,normalizer_function,rate_limit,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
       [
         id,
         access.principal.owner,
+        access.actorOwner,
         model.document.id,
         input.datasource,
         input.stream,
@@ -432,7 +445,7 @@ export class InboundListeners {
 
   private async resolveSecret(listener: ListenerRow): Promise<{ secret?: string; hash?: string }> {
     if (listener.secret_ref) {
-      const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
+      const access = await Access.load(this.db, listenerPrincipal(listener), undefined, [listener.ontology]);
       authorizeListener(access, await this.metadata.active(listener.ontology), listener.datasource);
       const resolved = await this.externalCredential(
         access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref, 'deliver',
@@ -509,7 +522,7 @@ export class InboundListeners {
 
     return this.db.withOwner(listener.owner, async () => {
       const model = await this.metadata.active(listener.ontology);
-      const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
+      const access = await Access.load(this.db, listenerPrincipal(listener), undefined, [listener.ontology]);
       authorizeListener(access, model, listener.datasource);
       // Retain the binding on the Access refreshed by Indexing before enqueueing.
       if (listener.secret_ref) requireListenerSecret(access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref);

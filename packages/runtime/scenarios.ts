@@ -175,6 +175,7 @@ export class Scenarios<Memory = unknown> {
     id: string,
     client: Sql,
     requireWrite = false,
+    allowSupersededRelease = false,
   ) {
     z.uuid().parse(id);
     const actor = access.actorOwner;
@@ -198,11 +199,14 @@ export class Scenarios<Memory = unknown> {
         review_status: 'approved' | 'rejected' | null;
         reviewed_revision: string | null;
         current: boolean;
+        release_ontology: string | null;
       }>(
         `SELECT s.*,
-                s.expires_at>now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now())) AS current
+                s.expires_at>now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now())) AS current,
+                rel.body->>'id' AS release_ontology
            FROM ${this.db.schema}.scenarios s
            LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=s.session_id
+           LEFT JOIN ${this.db.schema}.releases rel ON rel.digest=s.release
           WHERE s.id=$1 AND (s.owner=$2 OR s.owner=ANY($3::text[]) OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($3::text[]))))${requireWrite ? ' FOR UPDATE OF s' : ''}`,
         [id, actor, scopes],
         client,
@@ -210,7 +214,8 @@ export class Scenarios<Memory = unknown> {
     ).rows[0];
     if (!row) throw new NotFound('Scenario is unavailable');
     if (requireWrite) access.requireWriteScope(row.owner);
-    if (row.release !== model.release || row.state !== 'open' || !row.current) {
+    const releaseMatches = row.release === model.release || (allowSupersededRelease && row.release_ontology === model.document.id);
+    if (!releaseMatches || row.state !== 'open' || !row.current) {
       throw new Conflict('Scenario is closed, expired or belongs to another publication');
     }
     return row;
@@ -1417,18 +1422,20 @@ export class Scenarios<Memory = unknown> {
     return false;
   }
   async discard(access: Access, model: PublishedOntology, id: string, revision: number, beforeCommit?: (client: Sql) => Promise<void>) {
-    await this.view(access, model, id);
+    z.uuid().parse(id);
+    await access.refresh();
     return this.db.transaction(async client => {
       await beforeCommit?.(client);
-      const found = await this.resolveAccessibleScenario(access, model, id, client, false);
+      const found = await this.resolveAccessibleScenario(access, model, id, client, false, true);
+      if (!access.canReadScope(found.owner)) throw new NotFound('Scenario is unavailable');
       const owner = found.owner;
       access.requireWriteScope(owner);
       await lockEdits(this.db, model, owner, client);
-      await this.resolveAccessibleScenario(access, model, id, client, true);
+      await this.resolveAccessibleScenario(access, model, id, client, true, true);
       const result = await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='discarded',revision=revision+1 WHERE id=$1 AND owner=$2 AND revision=$3 RETURNING id,state,revision`, [id, owner, z.number().int().positive().parse(revision)], client);
       if (!result.rowCount) throw new OptimisticLockConflict('Scenario revision changed');
       this.db.recordTouchedScope(client, owner);
-      await syncScenarioMetadata(this.db,model,id,client);
+      if (found.release === model.release) await syncScenarioMetadata(this.db,model,id,client);
       await access.refresh(client); await beforeCommit?.(client);
       const row=result.rows[0]!;return {id:String(row.id),state:String(row.state),revision:Number(row.revision)};
     });
