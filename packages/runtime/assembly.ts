@@ -4,6 +4,7 @@ import { Actions, type CommittedEffects } from './actions.js';
 import { ComponentFunctions } from './component-functions.js';
 import { configuredComponentModels } from './component-models.js';
 import { ComputeRegistry } from './compute-registry.js';
+import { configuredAllowLocalHttp } from './data-connections.js';
 import { ActionSourceWebhooks, effectHandlerName } from './action-webhooks.js';
 import { configuredComponentSources } from './component-source-egress.js';
 import { configuredComponentSourceSecrets } from './component-source-secrets.js';
@@ -36,6 +37,7 @@ export function assembleRuntime(
   const components = new ComponentFunctions(db, undefined, componentSources, componentModels);
   const computeRegistry = extensions.computeRegistry ?? new ComputeRegistry(db, {
     secrets: componentSources?.secrets ?? configuredComponentSourceSecrets(),
+    allowLocalHttp: configuredAllowLocalHttp(),
     resilience,
     modelEgress,
   });

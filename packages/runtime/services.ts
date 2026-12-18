@@ -125,7 +125,7 @@ import {
 } from './pipelines.js';
 import {
   PipelineSyncScheduler,
-  configurePipelineSyncScheduleSchema,
+  configurePipelineSyncScheduleBaseSchema,
   setPipelineSyncScheduleEnabledSchema,
 } from './pipeline-sync.js';
 import {
@@ -246,6 +246,7 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
 export interface OntologyServicesOptions {
   listenerSecrets?: ListenerSecretResolver;
   dataConnections?: DataConnectionOptions;
+  allowLocalHttp?: boolean;
   computeRegistry?: ComputeRegistry;
   workflowLlmDriver?: WorkflowLlmDriver;
   modelEgress?: ModelEgressGateway;
@@ -565,13 +566,20 @@ export function ontologyServices(
     organizations = new Organizations(db),
     governance = new Governance(db, metadata, bindings),
     lineage = new Lineage(db);
-  const connOpts = serviceOptions?.dataConnections;
+  const rawConnOpts = serviceOptions?.dataConnections;
+  const resolvedAllowLocalHttp = rawConnOpts?.allowLocalHttp ?? serviceOptions?.allowLocalHttp;
+  const connOpts: DataConnectionOptions | undefined = rawConnOpts
+    ? {
+        ...rawConnOpts,
+        ...(resolvedAllowLocalHttp !== undefined ? { allowLocalHttp: resolvedAllowLocalHttp } : {}),
+      }
+    : undefined;
   const dataConnections = new DataConnections(db, {
     allowedInputRoots: connOpts?.allowedInputRoots ?? [],
     snapshotStorageRoot: connOpts?.snapshotStorageRoot,
     maxUploadBytes: connOpts?.maxUploadBytes,
     secrets: connOpts?.secrets,
-    allowLocalHttp: connOpts?.allowLocalHttp,
+    allowLocalHttp: resolvedAllowLocalHttp,
     httpFetch: connOpts?.httpFetch,
     dnsLookup: connOpts?.dnsLookup,
   });
@@ -585,7 +593,7 @@ export function ontologyServices(
   const activeModelEgress = serviceOptions?.modelEgress ?? configuredModelEgress(db, { resilience: functions.providerResilience });
   const computeRegistry = serviceOptions?.computeRegistry ?? new ComputeRegistry(db, {
     secrets: connOpts?.secrets,
-    allowLocalHttp: connOpts?.allowLocalHttp,
+    allowLocalHttp: resolvedAllowLocalHttp,
     dnsLookup: connOpts?.dnsLookup,
     resilience: functions.providerResilience,
     modelEgress: activeModelEgress,
@@ -1839,8 +1847,8 @@ export function ontologyServices(
   );
   register(
     'configure_pipeline_sync_schedule',
-    'Configure or update a periodic automated snapshot & pipeline sync schedule.',
-    configurePipelineSyncScheduleSchema,
+    'Configure or update a periodic interval or wall-clock dailyAt+timezone automated snapshot & pipeline sync schedule with optional fail-closed zero-retry auto-pause.',
+    configurePipelineSyncScheduleBaseSchema,
     true,
     async (a, input) => requirePipelineSync().configure(a, await active(), input),
   );

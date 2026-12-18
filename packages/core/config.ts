@@ -88,6 +88,8 @@ export const configSchema = z.object({
   EIGOS_AGENT_SANDBOX_ENABLED: z.enum(['true', 'false']).optional(),
   EIGOS_PIPELINE_INPUT_ROOTS: z.string().optional(),
   EIGOS_PIPELINE_SNAPSHOT_DIR: z.string().optional(),
+  EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: z.string().optional(),
+  MDN_COMPUTE_ALLOW_LOCAL_HTTP: z.string().optional(),
   EIGOS_AGENTS_BUDGET_URL: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TOKEN: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TENANT_ID: z.uuid().optional(),

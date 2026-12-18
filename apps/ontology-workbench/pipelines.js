@@ -461,7 +461,7 @@ export async function renderPipelines(container, ctx, viewState = {}) {
                   s
                     ? renderStatusPill(
                         element,
-                        `${s.enabled ? '启用' : '暂停'} · 每 ${s.intervalSeconds}s (${s.mode})`,
+                        `${s.enabled ? '启用' : '暂停'} · ${s.dailyAt ? `每日 ${s.dailyAt} (${s.timezone ?? 'UTC'})` : `每 ${s.intervalSeconds}s`} (${s.mode})`,
                         s.enabled ? 'success' : 'warning',
                       )
                     : renderStatusPill(element, '手动', 'neutral'),

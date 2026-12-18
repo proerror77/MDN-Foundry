@@ -2967,20 +2967,14 @@ export class ComputeRegistry {
     assertValidSchemaDefinition(input.outputSchema, '$.outputSchema');
 
     const parsedUrl = validateHttpJsonUrlBase(input.endpointUrl, this.allowLocalHttp);
-    if (!this.allowLocalHttp) {
-      await resolveValidatedAddresses(parsedUrl.hostname, this.allowLocalHttp, this.dnsLookup);
-    }
+    await resolveValidatedAddresses(parsedUrl.hostname, this.allowLocalHttp, this.dnsLookup);
     if (input.reloadUrl) {
       const parsedReloadUrl = validateHttpJsonUrlBase(input.reloadUrl, this.allowLocalHttp);
-      if (!this.allowLocalHttp) {
-        await resolveValidatedAddresses(parsedReloadUrl.hostname, this.allowLocalHttp, this.dnsLookup);
-      }
+      await resolveValidatedAddresses(parsedReloadUrl.hostname, this.allowLocalHttp, this.dnsLookup);
     }
     if (input.healthUrl) {
       const parsedHealthUrl = validateHttpJsonUrlBase(input.healthUrl, this.allowLocalHttp);
-      if (!this.allowLocalHttp) {
-        await resolveValidatedAddresses(parsedHealthUrl.hostname, this.allowLocalHttp, this.dnsLookup);
-      }
+      await resolveValidatedAddresses(parsedHealthUrl.hostname, this.allowLocalHttp, this.dnsLookup);
     }
 
     const appliedFunctionNames = await listAppliedFunctionNames(this.db, model.document.id, client);
