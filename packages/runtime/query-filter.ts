@@ -15,6 +15,46 @@ import { propertyPathSchema } from '../ontology/property-path.js';
 export { propertyPathSchema } from '../ontology/property-path.js';
 
 const scalar = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
+
+/** Shared Wave 2 full-text tokenizer: NFKC -> lowercase -> contiguous Unicode alphanumeric runs. */
+export function tokenizeFullText(text: string): string[] {
+  const normalized = text.normalize('NFKC').toLowerCase();
+  const matches = normalized.match(/[\p{L}\p{N}]+/gu);
+  return matches ?? [];
+}
+
+export function matchesFullTextQuery(text: string, query: string, match: 'all' | 'any' = 'all'): boolean {
+  const qTokens = tokenizeFullText(query);
+  if (!qTokens.length) return false;
+  const docTokens = new Set(tokenizeFullText(text));
+  if (!docTokens.size) return false;
+  return match === 'any'
+    ? qTokens.some(token => docTokens.has(token))
+    : qTokens.every(token => docTokens.has(token));
+}
+
+export function matchesPhraseQuery(text: string, query: string): boolean {
+  const qTokens = tokenizeFullText(query);
+  if (!qTokens.length) return false;
+  const docTokens = tokenizeFullText(text);
+  if (docTokens.length < qTokens.length) return false;
+  outer: for (let i = 0; i <= docTokens.length - qTokens.length; i++) {
+    for (let j = 0; j < qTokens.length; j++) {
+      if (docTokens[i + j] !== qTokens[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function matchesPrefixQuery(text: string, query: string): boolean {
+  const qTokens = tokenizeFullText(query);
+  if (!qTokens.length) return false;
+  const docTokens = tokenizeFullText(text);
+  if (!docTokens.length) return false;
+  return qTokens.every(q => docTokens.some(d => d.startsWith(q)));
+}
+
 export type Predicate =
   | { op: 'all'; predicates: Predicate[] }
   | { op: 'any'; predicates: Predicate[] }
@@ -24,6 +64,8 @@ export type Predicate =
       property: string;
       value: string | number | boolean | null;
     }
+  | { op: 'fullText'; property: string; value: string; match?: 'all' | 'any' }
+  | { op: 'phrase' | 'prefix'; property: string; value: string }
   | { op: 'in'; property: string; values: (string | number | boolean | null)[] }
   | {
       op: 'withinBBox';
@@ -62,6 +104,22 @@ const recursivePredicate: z.ZodType<Predicate> = z.lazy(() =>
       op: z.literal('text'),
       property: propertyPathSchema,
       value: z.string().min(1).max(32000),
+    }),
+    z.strictObject({
+      op: z.literal('fullText'),
+      property: propertyPathSchema,
+      value: z.string().min(1).max(32000),
+      match: z.enum(['all', 'any']).optional(),
+    }),
+    z.strictObject({
+      op: z.literal('phrase'),
+      property: propertyPathSchema,
+      value: z.string().min(1).max(32000),
+    }),
+    z.strictObject({
+      op: z.literal('prefix'),
+      property: propertyPathSchema,
+      value: z.string().min(1).max(1024),
     }),
     z.strictObject({ op: z.literal('regex'), property: propertyPathSchema, value: z.string().max(256) }),
     z.strictObject({ op: z.literal('in'), property: propertyPathSchema, values: z.array(scalar).max(100) }),
@@ -354,6 +412,12 @@ export function matchesPredicate(
         .filter(Boolean)
         .every((term) => value.normalize('NFKC').toLowerCase().includes(term))
     );
+  if (predicate.op === 'fullText')
+    return typeof value === 'string' && typeof expected === 'string' && matchesFullTextQuery(value, expected, predicate.match ?? 'all');
+  if (predicate.op === 'phrase')
+    return typeof value === 'string' && typeof expected === 'string' && matchesPhraseQuery(value, expected);
+  if (predicate.op === 'prefix')
+    return typeof value === 'string' && typeof expected === 'string' && matchesPrefixQuery(value, expected);
   if (predicate.op === 'regex')
     return (
       typeof value === 'string' &&

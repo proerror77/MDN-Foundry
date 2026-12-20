@@ -6,6 +6,8 @@ import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
 import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
+import { FULL_TEXT_SEARCH_INDEXES, FULL_TEXT_SEARCH_TABLES, fullTextSearchFunctionDdl, fullTextSearchTableDdl } from './full-text-search.js';
+import { MEDIA_SET_INDEXES, MEDIA_SET_TABLES, mediaSetTableDdl } from './media-sets.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { queryUsageOwnerPredicate } from './owner-isolation.js';
@@ -1474,6 +1476,39 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }, opts);
     },
   },
+  {
+    id: 'osv2-full-text-search-v1',
+    phase: 'expand',
+    description: 'Create owner-RLS-protected object_search_index table, GIN tsvector index, and JSONB search text helper',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, fullTextSearchTableDdl(db.schema), opts);
+      for (const index of FULL_TEXT_SEARCH_INDEXES) {
+        await createIndexConcurrently(db, index, opts);
+      }
+      await runLockSafeDdl(db, fullTextSearchFunctionDdl(db.schema), opts);
+      for (const table of FULL_TEXT_SEARCH_TABLES) {
+        await propagateOwnerRlsOnline(db, table, ['objects'], opts);
+        await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+    },
+  },
+  {
+    id: 'osv2-media-sets-v1',
+    phase: 'expand',
+    description: 'Create owner-RLS-protected MediaSet tables (media_sets, media_blobs, media_items) and propagate RLS and runtime privileges',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, mediaSetTableDdl(db.schema), opts);
+      for (const index of MEDIA_SET_INDEXES) {
+        await createIndexConcurrently(db, index, opts);
+      }
+      for (const table of MEDIA_SET_TABLES) {
+        await propagateOwnerRlsOnline(db, table, ['objects'], opts);
+        await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+    },
+  },
   residentAlignmentStep,
 ];
 
@@ -1728,6 +1763,10 @@ export async function upgradePublicationStorage(
   await configureQueryUsageAccess(db, maintenanceOpts);
   await configureWorkflowMonitorAccess(db, maintenanceOpts);
   await configureGraphTrialAccess(db, maintenanceOpts);
+  for (const table of [...FULL_TEXT_SEARCH_TABLES, ...MEDIA_SET_TABLES]) {
+    await propagateOwnerRlsOnline(db, table, ['objects'], maintenanceOpts);
+    await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], maintenanceOpts);
+  }
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;

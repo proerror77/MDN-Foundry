@@ -6,7 +6,7 @@ import { HotEdits, type PriorEdits } from './hot-edits.js';
 import { ResourceReservations } from './resource-reservations.js';
 import { z } from 'zod';
 import { requireMachineryTransition } from './machinery-execution.js';
-import { digest, Conflict, InvalidInput, PermissionDenied, NotFound, requireScope, type ExecutionActor } from '../core/identity.js';
+import { canonical, digest, Conflict, InvalidInput, LimitExceededError, PermissionDenied, NotFound, requireScope, type ExecutionActor } from '../core/identity.js';
 import { isSharedScopeOwner } from './organizations.js';
 import { timeOperation } from '../core/operation-timing.js';
 import { validator } from '../ontology/model.js';
@@ -38,6 +38,30 @@ const mergeReceipt = (model: PublishedOntology, id: string, revision: number) =>
 const reviewTarget = (rule: ScenarioReviewRule, input: Record<string, unknown>) => ({
   id: String(evaluate(rule.scenario, input)), revision: Number(evaluate(rule.expectedRevision, input)),
 });
+
+const MAX_OBJECT_LIST_PARAMETER_LENGTH = 500;
+
+function parseObjectListParameter(raw: unknown, parameter: string): ObjectRef[] {
+  if (!Array.isArray(raw)) {
+    throw new InvalidInput(`Action objectListParameter ${parameter} must be an array of object references`);
+  }
+  if (raw.length > MAX_OBJECT_LIST_PARAMETER_LENGTH) {
+    throw new LimitExceededError(
+      `Action objectListParameter ${parameter} exceeds maximum length (${MAX_OBJECT_LIST_PARAMETER_LENGTH})`,
+      { details: { parameter, limit: MAX_OBJECT_LIST_PARAMETER_LENGTH } },
+    );
+  }
+  const seen = new Set<string>();
+  const deduped: ObjectRef[] = [];
+  for (const item of raw) {
+    const parsed = objectRefSchema.parse(item);
+    const key = canonical(parsed);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(parsed);
+  }
+  return deduped;
+}
 
 export type CommittedEffects = (model: PublishedOntology, owner: string, changes: readonly ObjectChange[]) => Promise<ActionEffect[]>;
 export class Actions {
@@ -71,6 +95,15 @@ export class Actions {
       const ref = objectRefSchema.parse(input[parameter]);
       if (!model.implements(ref.type, type)) throw new InvalidInput('Action input type does not satisfy its contract');
       await objects.read(ref);
+    }
+    for (const [parameter, type] of Object.entries(model.action(name).objectListParameters ?? {})) {
+      if (input[parameter] === undefined || input[parameter] === null) continue;
+      const refs = parseObjectListParameter(input[parameter], parameter);
+      for (const ref of refs) {
+        if (!model.implements(ref.type, type)) throw new InvalidInput('Action list input type does not satisfy its contract');
+        await objects.read(ref);
+      }
+      input[parameter] = refs;
     }
     for (const rule of model.action(name).rules ?? []) {
       if (rule.op !== 'reviewScenario') continue;
@@ -228,7 +261,8 @@ export class Actions {
       const action = model.actions.get(actionName);
       const rule = action?.rules?.length === 1 ? action.rules[0] : undefined;
       if (!action || rule?.op !== 'editObject' || model.scenario || model.evaluation ||
-          scenarioEvaluation || capturingDecisionReads() || action.reservation || action.function || action.effects?.length || action.submissionCriteria.length) return run();
+          scenarioEvaluation || capturingDecisionReads() || action.reservation || action.function || action.effects?.length || action.submissionCriteria.length
+          || (action.objectListParameters && Object.keys(action.objectListParameters).length > 0)) return run();
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return run();
       const target = objectRefSchema.safeParse(evaluate(rule.object, raw));
       if (!target.success || !model.objects.has(target.data.type)) return run();
@@ -406,7 +440,12 @@ export class Actions {
       }
       const verifyMachineryOutcome = await this.checkInput(objects, actionName, input, signal, scenarioEvaluation);
       if (action.reservation) await new ResourceReservations(this.db).forAction(objects,actionName,input,requestId,'commit');
-      const ref = (value: { type: string; id: Value }): ObjectRef => objectRefSchema.parse({ type: value.type, id: evaluate(value.id, input) });
+      const ref = (value: { type: string; id: Value }, env: Record<string, unknown> = input): ObjectRef =>
+        objectRefSchema.parse({ type: value.type, id: evaluate(value.id, env) });
+      const endpointRef = (
+        value: { type: string; id: Value } | { parameter: string; path?: string[] },
+        env: Record<string, unknown> = input,
+      ): ObjectRef => ('type' in value ? ref(value, env) : objectRefSchema.parse(evaluate(value, env)));
       for (const rule of action.rules ?? []) {
         if (rule.op === 'addLink') {
           const properties = rule.properties
@@ -437,6 +476,55 @@ export class Actions {
             } else await scenarios.rejectReview(access, model, id, revision, snapshot, client);
           }
         }
+        else if (rule.op === 'forEachObject') {
+          const rawList = input[rule.list];
+          const items = rawList === undefined || rawList === null ? [] : parseObjectListParameter(rawList, rule.list);
+          for (const itemRef of items) {
+            const itemEnv: Record<string, unknown> = { ...input, [rule.itemParameter]: itemRef };
+            for (const sub of rule.rules) {
+              if (sub.op === 'addLink') {
+                const properties = sub.properties
+                  ? Object.fromEntries(Object.entries(sub.properties).map(([name, value]) => [name, evaluate(value, itemEnv)]))
+                  : undefined;
+                await objects.link({
+                  type: sub.link,
+                  from: endpointRef(sub.from, itemEnv),
+                  to: endpointRef(sub.to, itemEnv),
+                  ...(properties ? { properties } : {}),
+                });
+              } else if (sub.op === 'removeLink') {
+                await objects.unlink({
+                  type: sub.link,
+                  from: endpointRef(sub.from, itemEnv),
+                  to: endpointRef(sub.to, itemEnv),
+                });
+              } else if (sub.op === 'deleteObject') {
+                const target = objectRefSchema.parse(evaluate(sub.object, itemEnv));
+                const rev = sub.expectedRevision !== undefined
+                  ? Number(evaluate(sub.expectedRevision, itemEnv))
+                  : (await objects.read(target)).revision;
+                await objects.remove(target, rev);
+              } else if (sub.op === 'editStruct') {
+                const target = objectRefSchema.parse(evaluate(sub.object, itemEnv));
+                const current = await objects.read(target);
+                const before = current.properties[sub.property];
+                if (!before || typeof before !== 'object' || Array.isArray(before)) throw new Conflict('Struct property is unavailable');
+                const fields = Object.fromEntries(Object.entries(sub.fields).map(([name, value]) => [name, evaluate(value, itemEnv)]));
+                const rev = sub.expectedRevision !== undefined ? Number(evaluate(sub.expectedRevision, itemEnv)) : current.revision;
+                await objects.edit(target, rev, { [sub.property]: { ...before, ...fields } });
+              } else if (sub.op === 'editObject') {
+                const target = objectRefSchema.parse(evaluate(sub.object, itemEnv));
+                const fields = Object.fromEntries(Object.entries(sub.properties).map(([name, value]) => [name, evaluate(value, itemEnv)]));
+                const expected = sub.expectedProperties && Object.fromEntries(Object.entries(sub.expectedProperties)
+                  .map(([name, value]) => [name, evaluate(value, itemEnv)]));
+                const rev = sub.expectedRevision !== undefined
+                  ? Number(evaluate(sub.expectedRevision, itemEnv))
+                  : (await objects.read(target)).revision;
+                await objects.edit(target, rev, fields, expected);
+              }
+            }
+          }
+        }
         else if(rule.op==='editStruct'){
           const target=objectRefSchema.parse(evaluate(rule.object,input)),current=await objects.read(target),before=current.properties[rule.property];
           if(!before||typeof before!=='object'||Array.isArray(before))throw new Conflict('Struct property is unavailable');
@@ -453,7 +541,9 @@ export class Actions {
           }
         }
       }
-      const result = write ? objectRefSchema.parse(await write(objects)) : ref(action.result!);
+      const result = write
+        ? objectRefSchema.parse(await write(objects))
+        : endpointRef(action.result!);
       await verifyMachineryOutcome();
       const buffer=HotEditBuffer.for(client,model,principal.owner);
       const pendingEffects = [...declaredEffects];
