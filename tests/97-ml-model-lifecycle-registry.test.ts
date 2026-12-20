@@ -1314,23 +1314,36 @@ test('Item #98.5 — CandidateBundle model_artifact/model_change gate enforcemen
   });
   assert.equal(signoff.bundleState, 'approved');
 
-  // Gate passes and exposes Apollo candidate_digest & evolve_provenance cleanly!
+  // Gate passes and exposes strict Apollo evolve_provenance + Foundry bundle_provenance cleanly!
   const passedGate = await bundles.evaluateGate(creator, publishedV1, modelBundleV1.bundleDigest);
   assert.equal(passedGate.passed, true);
+  assert.equal(passedGate.allowed, true);
   assert.equal(passedGate.candidate_digest, modelBundleV1.bundleDigest);
   assert.equal(passedGate.evolve_provenance.candidate_digest, modelBundleV1.bundleDigest);
-  assert.equal(passedGate.evolve_provenance.gate_passed, true);
-  assert.deepEqual(passedGate.evolve_provenance.model_artifact_digests, [digestV1]);
-  assert.equal(passedGate.evolve_provenance.model_artifacts[0]?.modelName, 'gate-fwa-model');
-  assert.equal(passedGate.evolve_provenance.model_artifacts[0]?.modelVersion, '1.0.0');
-  assert.equal(passedGate.evolve_provenance.model_artifacts[0]?.rid, foundryModelArtifactRid(digestV1));
-  assert.deepEqual(passedGate.evolve_provenance.verified_policies, ['ml_offline_eval', 'ml_release_signoff']);
+  assert.equal(passedGate.evolve_provenance.delivery_mode, 'artifact_backed');
+  assert.ok(passedGate.evolve_provenance.proposal_id.length > 0);
+  assert.ok(passedGate.evolve_provenance.eval_run_id.length > 0);
+  assert.deepEqual(
+    Object.keys(passedGate.evolve_provenance).every(k =>
+      ['candidate_digest', 'proposal_id', 'eval_run_id', 'delivery_mode', 'holdout_eval_run_id', 'agent_version_id'].includes(k),
+    ),
+    true,
+    'evolve_provenance must strictly adhere to Apollo closed allowlist',
+  );
+  assert.equal(passedGate.bundle_provenance.gate_passed, true);
+  assert.deepEqual(passedGate.bundle_provenance.model_artifact_digests, [digestV1]);
+  assert.equal(passedGate.bundle_provenance.model_artifacts[0]?.modelName, 'gate-fwa-model');
+  assert.equal(passedGate.bundle_provenance.model_artifacts[0]?.modelVersion, '1.0.0');
+  assert.equal(passedGate.bundle_provenance.model_artifacts[0]?.rid, foundryModelArtifactRid(digestV1));
+  assert.deepEqual(passedGate.bundle_provenance.verified_policies, ['ml_offline_eval', 'ml_release_signoff']);
 
   const apolloProvenance = await bundles.getDeliveryProvenance(creator, publishedV1, modelBundleV1.bundleDigest);
   assert.equal(apolloProvenance.candidate_digest, modelBundleV1.bundleDigest);
   assert.equal(apolloProvenance.bundle_digest, modelBundleV1.bundleDigest);
-  assert.deepEqual(apolloProvenance.evolve_provenance.model_artifact_digests, [digestV1]);
-  assert.equal(apolloProvenance.evolve_provenance.evaluations?.length, 2);
+  assert.equal(apolloProvenance.evolve_provenance.candidate_digest, modelBundleV1.bundleDigest);
+  assert.deepEqual(apolloProvenance.model_artifact_digests, [digestV1]);
+  assert.deepEqual(apolloProvenance.bundle_provenance.model_artifact_digests, [digestV1]);
+  assert.equal(apolloProvenance.bundle_provenance.evaluations?.length, 2);
 
   // Synchronous Metadata.activate succeeds cleanly now!
   const activatedV2 = await metadata.activate(preparedV2.release, capabilities, creator, undefined, {

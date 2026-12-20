@@ -13,13 +13,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::types::{internal, Failure};
+use crate::types::{internal, kernel_env, Failure};
 
 const DEFAULT_POOL_MAX: usize = 8;
 
 fn pool_max() -> usize {
-  std::env::var("EIGOS_KERNEL_PG_POOL_MAX")
-    .ok()
+  kernel_env("PG_POOL_MAX")
     .and_then(|v| v.parse::<usize>().ok())
     .filter(|&v| v > 0)
     .unwrap_or(DEFAULT_POOL_MAX)

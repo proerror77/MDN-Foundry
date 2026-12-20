@@ -32,7 +32,7 @@ export async function ingestMachineryHistory(db:Database, access:Access, model:P
   const target=processLogTarget(model,input.type);
   if(!target)throw new Conflict('Select a published concrete ProcessLog type');
   const states=new Set(model.object(target.objectType).properties[target.property]!.schema.enum as string[]);
-  return db.withOwner(owner,()=>db.transaction(async client=>{
+  return db.withOwner(access.actorOwner,()=>db.transaction(async client=>{
     await lockEdits(db,model,owner,client);
     await access.refresh(client);
     access.require(model.document.id,'ingest_source',`${model.document.id}/source/${input.source}`);

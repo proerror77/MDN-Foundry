@@ -20,10 +20,12 @@ export type FunctionError =
 /** How a call ended, with the fuel it used, its duration including instantiation, and the end of its stderr. */
 export type FunctionOutcome = ({ output: string; error?: undefined } | { output?: undefined; error: FunctionError })
   & { fuelUsed: number; ms: number; stderr?: string };
+export type FunctionCallback = { url: string; token: string };
 export type FunctionHostHealth = {
   status: 'ok'; protocol: number; world: string; components: number; capacity: number; slots: number; persistent: boolean;
   allocator?: 'pooling' | 'ondemand';
   batch?: boolean;
+  batchCallbacks?: boolean;
   maxima: { fuel: number; memoryMb: number; deadlineMs: number; inputBytes: number; outputBytes: number; componentBytes: number };
   activeCalls?: number;
   inFlightCallbacks?: number;
@@ -105,7 +107,7 @@ export class FunctionHostClient {
    * outcome. `callback` is where the call reads the Ontology, on a host of protocol 2.
    */
   async invoke(sha256: string, input: string, limits: FunctionLimits, signal?: AbortSignal,
-    callback?: { url: string; token: string }): Promise<FunctionOutcome> {
+    callback?: FunctionCallback): Promise<FunctionOutcome> {
     return await this.request('/invoke', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sha256, input, limits, ...(callback ? { callback } : {}) }), signal,
@@ -117,12 +119,21 @@ export class FunctionHostClient {
    * supports `/invoke-batch`, falling back to individual `/invoke` calls on older hosts.
    */
   async invokeBatch(sha256: string, inputs: readonly string[], limits: FunctionLimits, signal?: AbortSignal,
-    callback?: { url: string; token: string }): Promise<FunctionOutcome[]> {
+    callback?: FunctionCallback | readonly (FunctionCallback | undefined)[]): Promise<FunctionOutcome[]> {
     if (inputs.length === 0) return [];
+    const perItemCallbacks = Array.isArray(callback)
+      ? (callback as readonly (FunctionCallback | undefined)[])
+      : undefined;
+    const sharedCallback = Array.isArray(callback)
+      ? undefined
+      : (callback as FunctionCallback | undefined);
+    if (perItemCallbacks && perItemCallbacks.length !== inputs.length) {
+      throw new FunctionHostError(400, 'Per-item callbacks length must match inputs length');
+    }
     if (!await this.supportsBatch()) {
       const outcomes: FunctionOutcome[] = [];
-      for (const input of inputs) {
-        outcomes.push(await this.invoke(sha256, input, limits, signal, callback));
+      for (let i = 0; i < inputs.length; i++) {
+        outcomes.push(await this.invoke(sha256, inputs[i]!, limits, signal, perItemCallbacks ? perItemCallbacks[i] : sharedCallback));
       }
       return outcomes;
     }
@@ -134,11 +145,12 @@ export class FunctionHostClient {
     while (start < inputs.length) {
       let end = start;
       // Account for JSON string re-escaping (`\"`, `\\`) + envelope slack so HTTP body stays well under 17 MiB DefaultBodyLimit.
-      let wireBytes = 512;
+      let wireBytes = 512 + (sharedCallback ? Buffer.byteLength(JSON.stringify(sharedCallback)) : 0);
       let rawBytes = 0;
       while (end < inputs.length && end - start < maxChunkCount) {
         const item = inputs[end]!;
-        const nextWire = Buffer.byteLength(JSON.stringify(item)) + 1;
+        const cbWire = perItemCallbacks ? Buffer.byteLength(JSON.stringify(perItemCallbacks[end] ?? null)) + 1 : 0;
+        const nextWire = Buffer.byteLength(JSON.stringify(item)) + 1 + cbWire;
         const nextRaw = Buffer.byteLength(item);
         if (end > start && (wireBytes + nextWire > maxWireBytes || rawBytes + nextRaw > maxRawBytes)) break;
         wireBytes += nextWire;
@@ -146,30 +158,56 @@ export class FunctionHostClient {
         end++;
       }
       const slice = inputs.slice(start, end);
-      const response = await this.request('/invoke-batch', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sha256, inputs: slice, limits, ...(callback ? { callback } : {}) }),
-        signal,
-      }) as { outcomes: FunctionOutcome[] };
-      outcomes.push(...response.outcomes);
+      const callbackSlice = perItemCallbacks ? perItemCallbacks.slice(start, end).map(item => item ?? null) : undefined;
+      try {
+        const response = await this.request('/invoke-batch', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sha256,
+            inputs: slice,
+            limits,
+            ...(sharedCallback ? { callback: sharedCallback } : {}),
+            ...(callbackSlice ? { callbacks: callbackSlice } : {}),
+          }),
+          signal,
+        }) as { outcomes: FunctionOutcome[] };
+        outcomes.push(...response.outcomes);
+      } catch (error) {
+        // Older protocol-5 hosts reject unknown `callbacks` field with 422; preserve per-item isolation via `/invoke`.
+        if (callbackSlice && error instanceof FunctionHostError && error.status === 422 && /callbacks/i.test(error.message)) {
+          for (let i = 0; i < slice.length; i++) {
+            outcomes.push(await this.invoke(sha256, slice[i]!, limits, signal, callbackSlice[i] ?? undefined));
+          }
+        } else {
+          throw error;
+        }
+      }
       start = end;
     }
     return outcomes;
   }
 
-  private protocol?: Promise<number>;
-  private batchSupported?: Promise<boolean>;
+  private cachedHealth?: Promise<FunctionHostHealth>;
+  private async probeHealth(): Promise<FunctionHostHealth | undefined> {
+    const pending = this.cachedHealth ??= this.health();
+    try {
+      return await pending;
+    } catch {
+      if (this.cachedHealth === pending) this.cachedHealth = undefined;
+      return undefined;
+    }
+  }
   /** Whether the host answers protocol `level`: 2 adds the Ontology callback. A restarted host is reached by a new client. */
   async supports(level: number) {
-    this.protocol ??= this.health().then(health => health.protocol, () => 0);
-    return await this.protocol >= level;
+    const health = await this.probeHealth();
+    return (health?.protocol ?? 0) >= level;
   }
 
   /** Whether the host supports `POST /invoke-batch`. */
   async supportsBatch() {
-    this.batchSupported ??= this.health().then(health => Boolean(health.batch), () => false);
-    return await this.batchSupported;
+    const health = await this.probeHealth();
+    return Boolean(health?.batch);
   }
 
   /** Stops a host this client started, escalating to SIGKILL if it does not exit within `graceMs`. */

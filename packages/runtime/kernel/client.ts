@@ -144,8 +144,15 @@ export class KernelClient {
   /** Starts the kernel binary on a free loopback port, with extra environment settings and loopback bearer auth. */
   static async start(binary: string, env: Record<string, string> = {}): Promise<KernelClient> {
     const authToken = foundryEnv('KERNEL_AUTH_TOKEN', env) ?? foundryEnv('KERNEL_AUTH_TOKEN') ?? randomBytes(32).toString('hex');
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
+    delete childEnv.MDN_FOUNDRY_KERNEL_PORT;
+    delete childEnv.MDN_FOUNDRY_KERNEL_AUTH_TOKEN;
+    childEnv.FOUNDRY_KERNEL_PORT = '0';
+    childEnv.EIGOS_KERNEL_PORT = '0';
+    childEnv.FOUNDRY_KERNEL_AUTH_TOKEN = authToken;
+    childEnv.EIGOS_KERNEL_AUTH_TOKEN = authToken;
     const child = spawn(binary, [], {
-      env: { ...process.env, ...env, EIGOS_KERNEL_PORT: '0', EIGOS_KERNEL_AUTH_TOKEN: authToken },
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     running.add(child);
@@ -268,6 +275,8 @@ export class KernelClient {
     }) : [];
     const loaded = await this.post<{ objects: number; edges: number; bytes: number; owners?: number; restored: boolean; elapsedMs: number }>('/load', {
       database, schema: db.schema.replaceAll('"', ''), projection: model.projection,
+      release: model.release,
+      definitionDigest: model.digest,
       types: [...model.objects.keys()].map(name => {
         const object = model.object(name);
         const classifiedFields = v3 ? Object.entries(object.properties).filter(([, p]) => !p.derived && Boolean(p.classification)).map(([k]) => k).sort() : [];
@@ -344,6 +353,7 @@ export class KernelClient {
     if (!response.ok) throw new KernelFailed(`Kernel /health failed with ${response.status}`, response.status === 503);
     return await response.json() as {
       status?: string; loaded: boolean; protocol?: number; hydrate?: boolean; sql?: boolean; loads?: number; projection?: string;
+      release?: string | null; definitionDigest?: string | null;
       objects?: number; edges?: number; changed?: number;
       owners?: number; bytes?: number; overlayBytes?: number; maxBytes?: number | null; overBudget?: boolean;
       queries?: number; fallbacks?: number; stale?: number; overlays?: number; poolIdle?: number;
@@ -363,6 +373,12 @@ export class KernelClient {
   }
 }
 
+function canSeeClassification(access: Access, label?: Classification): boolean {
+  if (!label) return true;
+  if (label.compartments.some(tag => !access.securityMarkings.includes(tag))) return false;
+  return access.canSeeModelData(label);
+}
+
 /**
  * The checks the reference makes on a view before it evaluates a set: true when the principal may see the view, false
  * when the view's label is beyond the clearance (the reference then shows nothing), and undefined when the reference
@@ -378,7 +394,7 @@ function viewShown(access: Access, model: PublishedOntology, view: string, proto
   }
   if (protocol < 3 && contract && Object.values(contract.properties).some(property => property.classification)) return undefined;
   const label = (contract ?? model.objects.get(view))?.classification;
-  if (!access.canSeeModelData(label)) return false;
+  if (!canSeeClassification(access, combineClassification(model.document.classification, label))) return false;
   access.observeClassification(label);
   return true;
 }
@@ -388,7 +404,7 @@ function observeInterfaceView(access: Access, model: PublishedOntology, view: st
   const contract = view ? model.interfaces.get(view) : undefined;
   if (!contract) return;
   for (const property of Object.values(contract.properties)) {
-    if (access.canSeeModelData(property.classification)) access.observeClassification(property.classification);
+    if (canSeeClassification(access, property.classification)) access.observeClassification(property.classification);
   }
 }
 
@@ -771,7 +787,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
       for (const field of Object.keys(contract.properties)) {
         if (!model.propertyName(read.type, query.type, field)) continue;
         const label = contract.properties[field]?.classification;
-        if (access.canSeeModelData(label)) access.observeClassification(label);
+        if (canSeeClassification(access, label)) access.observeClassification(label);
       }
     }
   }
@@ -786,7 +802,7 @@ export async function queryWithKernel(kernel: KernelClient, model: PublishedOnto
     const projected = { ...object, properties: Object.fromEntries(Object.keys(definitions).map(field => {
       const local = model.propertyName(object.ref.type, query.type, field);
       const label = contract?.properties[field]?.classification;
-      const visible = Boolean(local) && access.canSeeModelData(label);
+      const visible = Boolean(local) && canSeeClassification(access, label);
       if (visible) access.observeClassification(label);
       return [field, visible ? object.properties[local!] ?? null : null];
     })) };

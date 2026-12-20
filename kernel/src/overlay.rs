@@ -13,7 +13,7 @@ use tokio_postgres::IsolationLevel;
 use crate::arrow_util::ObjectBuilder;
 use crate::pg::PgOpError;
 use crate::server::Shared;
-use crate::store::{max_bytes, Snapshot};
+use crate::store::{max_bytes, table_has_column, Snapshot};
 use crate::types::{
   fallback, internal, object_schema, quote, scenario_link_schema, stale, strings_schema, Failure, ScenarioRequest,
   OVERLAYS,
@@ -155,29 +155,58 @@ pub async fn load_overlay(
         }
 
         let mut links = HashMap::new();
-        let rows = tx
-          .query(
-            &format!(
-              "SELECT type, from_id, to_id, removed FROM {schema}.scenario_links
-               WHERE scenario_id=($1::text)::uuid AND owner=$2 AND (NOT removed) IS DISTINCT FROM base_present ORDER BY type"
-            ),
-            &[&id, &owner_ref],
+        let has_scope_cols = table_has_column(&tx, &schema, "scenario_links", "from_scope").await?
+          && table_has_column(&tx, &schema, "scenario_links", "to_scope").await?;
+        // Include ALL staged scenario_links rows for (scenario_id, owner) so add-then-remove (removed=true)
+        // and remove-then-readd (removed=false) unconditionally override live links just like scenario_objects.
+        let link_sql = if has_scope_cols {
+          format!(
+            "SELECT type, from_id, to_id, COALESCE(from_scope, owner), COALESCE(to_scope, owner), removed
+             FROM {schema}.scenario_links
+             WHERE scenario_id=($1::text)::uuid AND owner=$2 ORDER BY type"
           )
-          .await?;
-        let mut by_link: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
-        for row in &rows { by_link.entry(row.get(0)).or_default().push((row.get(1), row.get(2), row.get(3))); }
+        } else {
+          format!(
+            "SELECT type, from_id, to_id, owner, owner, removed
+             FROM {schema}.scenario_links
+             WHERE scenario_id=($1::text)::uuid AND owner=$2 ORDER BY type"
+          )
+        };
+        let rows = tx.query(&link_sql, &[&id, &owner_ref]).await?;
+        type StagedLinkRow = (String, String, String, String, bool);
+        let mut by_link: BTreeMap<String, Vec<StagedLinkRow>> = BTreeMap::new();
+        for row in &rows {
+          by_link
+            .entry(row.get(0))
+            .or_default()
+            .push((row.get(1), row.get(2), row.get(3), row.get(4), row.get(5)));
+        }
         let link_schema = scenario_link_schema();
         for (link, staged) in by_link {
           if !links_list.contains(&link) { continue; }
-          let (mut from, mut to, mut removed) = (StringBuilder::new(), StringBuilder::new(), BooleanBuilder::new());
-          for (f, t, r) in &staged {
+          let (mut from, mut to, mut from_scope, mut to_scope, mut removed) = (
+            StringBuilder::new(),
+            StringBuilder::new(),
+            StringBuilder::new(),
+            StringBuilder::new(),
+            BooleanBuilder::new(),
+          );
+          for (f, t, fs, ts, r) in &staged {
             from.append_value(f);
             to.append_value(t);
+            from_scope.append_value(fs);
+            to_scope.append_value(ts);
             removed.append_value(*r);
           }
           let batch = RecordBatch::try_new(
             link_schema.clone(),
-            vec![Arc::new(from.finish()), Arc::new(to.finish()), Arc::new(removed.finish())],
+            vec![
+              Arc::new(from.finish()),
+              Arc::new(to.finish()),
+              Arc::new(from_scope.finish()),
+              Arc::new(to_scope.finish()),
+              Arc::new(removed.finish()),
+            ],
           )
           .map_err(internal)?;
           overlay_bytes = overlay_bytes.saturating_add(batch.get_array_memory_size());

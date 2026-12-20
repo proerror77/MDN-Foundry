@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../../core/identity.js';
+import { combineClassification, type Classification } from '../../ontology/classification.js';
 import { documentChunkType, documentType } from '../../ontology/documents.js';
 import type { Ontology } from '../../ontology/model.js';
 import { geopointFormat, type Crs, type GeoPolygonInput } from '../../ontology/geospatial.js';
@@ -153,6 +154,12 @@ export const showsType = (model: Ontology, view: string, type: string) => type =
 /** Errors the reference reports itself; the planner then leaves the set to it. */
 const referenceError = (error: unknown) => error instanceof PermissionDenied || error instanceof NotFound || error instanceof InvalidInput || error instanceof Conflict;
 
+function canSeeClassification(access: Access, label?: Classification): boolean {
+  if (!label) return true;
+  if (label.compartments.some(tag => !access.securityMarkings.includes(tag))) return false;
+  return access.canSeeModelData(label);
+}
+
 /** Effective readable scopes for one concrete ObjectType; mirrors `Objects.scopesForType`. */
 function scopesForType(model: Ontology, baseScopes: readonly string[], type: string): string[] {
   const objectScope = model.objects.get(type)?.scope;
@@ -199,11 +206,16 @@ class Scope {
   private shouldHydrateClassified(type: string) {
     return this.protocol >= 3 && (this.hydrateClassified === true || this.hydrateClassified instanceof Set && this.hydrateClassified.has(type));
   }
+  private isCellVisible(type: string, field: string, record = false): { visible: false } | { visible: true; policy?: ObjectPolicy['read'] } {
+    const label = this.model.object(type).properties[field]?.classification;
+    if (!canSeeClassification(this.access, label)) return { visible: false };
+    return record ? this.access.cellRule(this.model, type, field) : this.access.cellVisibility(this.model, type, field);
+  }
   private classifiedFieldsFor(type: string, rule: Extract<RowRule, { kind: 'rows' }>): KernelClassifiedField[] | undefined {
     const fields: KernelClassifiedField[] = [];
     for (const [name, property] of Object.entries(this.model.object(type).properties)) {
       if (property.derived || !property.classification) continue;
-      const cell = this.access.cellVisibility(this.model, type, name);
+      const cell = this.isCellVisible(type, name, false);
       if (!cell.visible) continue;
       if (cell.policy) {
         const policy = this.expression(type, cell.policy, rule);
@@ -229,6 +241,12 @@ class Scope {
     }
     let rule = this.rules.get(type);
     if (!rule) {
+      const combinedTypeLabel = combineClassification(model.document.classification, model.object(type).classification);
+      if (!canSeeClassification(access, combinedTypeLabel)) {
+        const deny: RowRule = { kind: 'deny' };
+        this.rules.set(type, deny);
+        return deny;
+      }
       if (this.protocol >= 3 && type === documentChunkType) {
         const own = access.ownRowRule(model, type);
         if (own.kind === 'deny') { this.rules.set(type, own); return own; }
@@ -332,7 +350,7 @@ class Scope {
     this.enriched.set(type, names);
     for (const [name, property] of Object.entries(this.model.object(type).properties)) {
       if (!property.derived) continue;
-      const cell = this.access.cellVisibility(this.model, type, name);
+      const cell = this.isCellVisible(type, name, false);
       if (this.protocol < 3 && (!cell.visible || cell.policy)) return false;
       if (!this.derivedColumn(type, name)) return false;
       names.push(name);
@@ -350,6 +368,13 @@ class Scope {
     if (rule.markingsProperty) {
       if (columnKind(this.model, type, rule.markingsProperty) !== 'strings') return undefined;
       parts.push({ op: 'subset', column: rule.markingsProperty, values: rule.markings });
+    }
+    const classificationProperty =
+      (rule as { classificationProperty?: string }).classificationProperty
+      ?? rule.clearance?.classificationProperty
+      ?? this.model.object(type).classificationProperty;
+    if (classificationProperty) {
+      parts.push({ op: 'subset', column: '$compartments', values: rule.markings });
     }
     if (rule.clearance) {
       if (rule.clearance.classificationProperty)
@@ -401,7 +426,7 @@ class Scope {
     const kind = kinds.length === 1 && ['string', 'integer', 'boolean'].includes(kinds[0]!) ? kinds[0] as 'string' | 'integer' | 'boolean'
       : kinds.every(kind => kind === 'integer' || kind === 'number') && kinds.length ? 'number' : undefined;
     if (!kind) return undefined;
-    const cell = this.access.cellVisibility(this.model, type, field);
+    const cell = this.isCellVisible(type, field, false);
     if (!cell.visible) {
       if (this.protocol < 3) return undefined;
       (this.derived[type] ??= []).push({ column: field, kind, hidden: true, expr: { op: 'literal', value: 0 } });
@@ -460,7 +485,7 @@ class Scope {
           this.access.read(this.model, navigation.target);
           this.access.definition(this.model, 'link', navigation.link);
           const label = this.model.links.get(navigation.link)?.classification;
-          visible = this.access.canSeeModelData(label);
+          visible = canSeeClassification(this.access, combineClassification(this.model.document.classification, label));
           if (visible) {
             this.access.observeClassification(label);
             const readable = this.access.canRead(this.model, navigation.target) ? this.readable(navigation.target) : false;
@@ -498,7 +523,7 @@ class Scope {
     if (!definition) return undefined;
     if (definition.derived) {
       // The reference applies the derived property's own visibility.
-      const cell = this.access.cellVisibility(this.model, type, path);
+      const cell = this.isCellVisible(type, path, false);
       if (this.protocol < 3 && (!cell.visible || cell.policy)) return undefined;
       if (this.protocol >= 3 && cell.visible && cell.policy && definition.classification && !this.enriched.has(type)) return undefined;
       const kind = this.derivedColumn(type, path);
@@ -520,7 +545,7 @@ class Scope {
   cell(type: string, field: string, record = true): { hidden: true } | { hidden: false; policy?: KernelPredicate } | undefined {
     const kind = this.kind(type, field);
     if (!kind || kind === 'strings') return undefined;
-    const cell = record ? this.access.cellRule(this.model, type, field) : this.access.cellVisibility(this.model, type, field);
+    const cell = this.isCellVisible(type, field, record);
     if (!cell.visible) return { hidden: true };
     if (!cell.policy) return { hidden: false };
     const rule = this.rules.get(type);
@@ -543,7 +568,7 @@ function onNull(atom: KernelPredicate): boolean {
 /** Whether a view's field is visible under the Interface's property classification, optionally recording its observation. */
 function viewFieldVisible(scope: Scope, view: string, field: string, record: boolean): boolean {
   const label = scope.model.interfaces.get(view)?.properties[field]?.classification;
-  if (!scope.access.canSeeModelData(label)) return false;
+  if (!canSeeClassification(scope.access, label)) return false;
   if (record) scope.access.observeClassification(label);
   return true;
 }
@@ -632,7 +657,8 @@ function prepareQuery(scope: Scope, input: Extract<SetExpression, { op: 'query' 
   if (contract) {
     // Protocol < 3 leaves Interfaces with labelled properties to the reference.
     if (scope.protocol < 3 && Object.values(contract.properties).some(property => property.classification)) return undefined;
-    if (!access.canSeeModelData(contract.classification)) return { q, view, types: [] as string[], candidates: false };
+    if (!canSeeClassification(access, combineClassification(model.document.classification, contract.classification)))
+      return { q, view, types: [] as string[], candidates: false };
     access.observeClassification(contract.classification);
   }
   for (const field of queryFields(q)) model.propertyPath(view, field);
@@ -689,14 +715,14 @@ export function storedPushdown(model: Ontology, access: Access, set: SetExpressi
       || !supportsStoredPredicate(args.filter)) return undefined;
     if (args.from) {
       const nav = model.navigation(args.from.object.type, args.from.link, args.from.as);
-      if (!access.canSeeModelData(model.links.get(nav.link)?.classification) || nav.target !== start) return undefined;
+      if (!canSeeClassification(access, combineClassification(model.document.classification, model.links.get(nav.link)?.classification)) || nav.target !== start) return undefined;
     }
     let targetType = start;
     for (const step of path) {
       const nav = model.navigation(targetType, step.link, step.as);
       if (!eligible(nav.target) || !scopesForType(model, baseScopes, nav.target).length
         || !access.canDefine(model, 'link', nav.link)
-        || !access.canSeeModelData(model.links.get(nav.link)?.classification)
+        || !canSeeClassification(access, combineClassification(model.document.classification, model.links.get(nav.link)?.classification))
         || step.as && !access.canDefine(model, 'interface', step.as)) return undefined;
       targetType = nav.target;
     }
@@ -763,7 +789,7 @@ export async function compileFollow(model: Ontology, access: Access, graph: Obje
     access.definition(model, 'link', navigation.link);
     const label = model.links.get(navigation.link)?.classification;
     let compiled: Compiled = empty();
-    if (access.canSeeModelData(label)) {
+    if (canSeeClassification(access, combineClassification(model.document.classification, label))) {
       access.observeClassification(label);
       const target = navigation.target;
       const readable = scope.readable(target, true);
@@ -825,7 +851,7 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
       access.read(model, navigation.target);
       access.definition(model, 'link', navigation.link);
       const label = model.links.get(navigation.link)?.classification;
-      if (!access.canSeeModelData(label)) return empty();
+      if (!canSeeClassification(access, combineClassification(model.document.classification, label))) return empty();
       access.observeClassification(label);
       const target = navigation.target;
       if (!types.includes(target) || !access.canRead(model, target)) return empty();
@@ -886,7 +912,7 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
           access.read(model, navigation.target);
           access.definition(model, 'link', navigation.link);
           const label = model.links.get(navigation.link)?.classification;
-          if (!access.canSeeModelData(label)) continue;
+          if (!canSeeClassification(access, combineClassification(model.document.classification, label))) continue;
           access.observeClassification(label);
           const readable = scope.readable(navigation.target);
           if (readable === undefined) return undefined;

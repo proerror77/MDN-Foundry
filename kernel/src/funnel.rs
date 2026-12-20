@@ -12,7 +12,10 @@ use tokio_postgres::IsolationLevel;
 
 use crate::pg::{connect_listener, PgOpError, PgPool};
 use crate::server::{AppState, Shared};
-use crate::store::{compact_link_owner, compact_type_owner, max_bytes, ChangedRow, OwnerLinkStore, OwnerTypeStore, Snapshot};
+use crate::store::{
+  compact_link_owner, compact_type_owner, max_bytes, table_has_column, ChangedRow, OwnerLinkStore, OwnerTypeStore,
+  Snapshot,
+};
 use crate::types::{internal, quote, stale, Failure};
 
 pub struct ProcessLogEdit {
@@ -35,10 +38,19 @@ pub struct ProcessLogEdit {
 /// (none when deleted), each link change, and any ProcessLog source edits.
 pub type CommitEdit = (String, String, Option<(i64, String)>);
 
+pub struct LinkCommitEdit {
+  pub link: String,
+  pub from_id: String,
+  pub to_id: String,
+  pub from_scope: String,
+  pub to_scope: String,
+  pub operation: String,
+}
+
 pub struct Commits {
   pub latest: i64,
   pub edits: Vec<CommitEdit>,
-  pub links: Vec<(String, String, String, String)>,
+  pub links: Vec<LinkCommitEdit>,
   pub pl_edits: Vec<ProcessLogEdit>,
 }
 
@@ -132,20 +144,69 @@ pub async fn read_commits(
             (row.get(0), row.get(1), after.map(|s| (rev, s)))
           })
           .collect();
+        let has_lh_scopes = table_has_column(&tx, &schema, "link_history", "from_scope").await?
+          && table_has_column(&tx, &schema, "link_history", "to_scope").await?;
+        let has_lk_scopes = table_has_column(&tx, &schema, "links", "from_scope").await?
+          && table_has_column(&tx, &schema, "links", "to_scope").await?;
+        let links_sql = match (has_lh_scopes, has_lk_scopes) {
+          (true, true) => format!(
+            "SELECT l.type, l.from_id, l.to_id,
+                    COALESCE(l.from_scope, lk.from_scope, l.owner),
+                    COALESCE(l.to_scope, lk.to_scope, l.owner),
+                    l.operation
+             FROM {schema}.change_commits c
+             JOIN {schema}.link_history l ON l.xact=c.xact AND l.owner=c.owner
+             LEFT JOIN {schema}.links lk
+               ON lk.projection=l.projection AND lk.owner=l.owner AND lk.type=l.type
+              AND lk.from_type=l.from_type AND lk.from_id=l.from_id
+              AND lk.to_type=l.to_type AND lk.to_id=l.to_id
+             WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND l.projection::text=$4
+             ORDER BY c.commit_seq, l.sequence"
+          ),
+          (false, true) => format!(
+            "SELECT l.type, l.from_id, l.to_id,
+                    COALESCE(lk.from_scope, l.owner),
+                    COALESCE(lk.to_scope, l.owner),
+                    l.operation
+             FROM {schema}.change_commits c
+             JOIN {schema}.link_history l ON l.xact=c.xact AND l.owner=c.owner
+             LEFT JOIN {schema}.links lk
+               ON lk.projection=l.projection AND lk.owner=l.owner AND lk.type=l.type
+              AND lk.from_type=l.from_type AND lk.from_id=l.from_id
+              AND lk.to_type=l.to_type AND lk.to_id=l.to_id
+             WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND l.projection::text=$4
+             ORDER BY c.commit_seq, l.sequence"
+          ),
+          (true, false) => format!(
+            "SELECT l.type, l.from_id, l.to_id,
+                    COALESCE(l.from_scope, l.owner),
+                    COALESCE(l.to_scope, l.owner),
+                    l.operation
+             FROM {schema}.change_commits c
+             JOIN {schema}.link_history l ON l.xact=c.xact AND l.owner=c.owner
+             WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND l.projection::text=$4
+             ORDER BY c.commit_seq, l.sequence"
+          ),
+          (false, false) => format!(
+            "SELECT l.type, l.from_id, l.to_id, l.owner, l.owner, l.operation
+             FROM {schema}.change_commits c
+             JOIN {schema}.link_history l ON l.xact=c.xact AND l.owner=c.owner
+             WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND l.projection::text=$4
+             ORDER BY c.commit_seq, l.sequence"
+          ),
+        };
         let links = tx
-          .query(
-            format!(
-              "SELECT l.type, l.from_id, l.to_id, l.operation FROM {schema}.change_commits c
-               JOIN {schema}.link_history l ON l.xact=c.xact AND l.owner=c.owner
-               WHERE c.owner=$1 AND c.commit_seq>$2 AND c.commit_seq<=$3 AND l.projection::text=$4
-               ORDER BY c.commit_seq, l.sequence"
-            )
-            .as_str(),
-            &[&owner_ref, &applied, &latest, projection],
-          )
+          .query(links_sql.as_str(), &[&owner_ref, &applied, &latest, projection])
           .await?
           .into_iter()
-          .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+          .map(|row| LinkCommitEdit {
+            link: row.get(0),
+            from_id: row.get(1),
+            to_id: row.get(2),
+            from_scope: row.get(3),
+            to_scope: row.get(4),
+            operation: row.get(5),
+          })
           .collect();
         let pl_edits = if pl_source_types.is_empty() {
           Vec::new()
@@ -222,13 +283,18 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
     touched_types.insert(kind);
   }
 
-  for (link, from, to, operation) in commits.links {
-    let Some(store_arc) = next.edges.get_mut(&link) else { continue };
+  for edit in commits.links {
+    let Some(store_arc) = next.edges.get_mut(&edit.link) else { continue };
     let store = Arc::make_mut(store_arc);
     let empty = store.empty.clone();
     let owner_store = store.owners.entry(owner.to_string()).or_insert_with(|| OwnerLinkStore::empty(empty));
-    Arc::make_mut(&mut owner_store.changed).insert((from, to), operation == "link");
-    touched_links.insert(link);
+    let val = if edit.operation == "link" {
+      Some((edit.from_scope, edit.to_scope))
+    } else {
+      None
+    };
+    Arc::make_mut(&mut owner_store.changed).insert((edit.from_id, edit.to_id), val);
+    touched_links.insert(edit.link);
   }
 
   for edit in &commits.pl_edits {
@@ -267,7 +333,10 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
         let store = Arc::make_mut(edge_arc);
         let empty = store.empty.clone();
         let owner_store = store.owners.entry(owner.to_string()).or_insert_with(|| OwnerLinkStore::empty(empty));
-        Arc::make_mut(&mut owner_store.changed).insert((row_id, edit.id.clone()), true);
+        Arc::make_mut(&mut owner_store.changed).insert(
+          (row_id, edit.id.clone()),
+          Some((owner.to_string(), owner.to_string())),
+        );
         touched_links.insert(pl.link.clone());
       }
     }
@@ -327,8 +396,45 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
 }
 
 /// The latest commit of every owner that committed after `floor`.
+/// When PostgreSQL RLS is active (`snapshot.rls_restricted == true`), queries `change_commits` per loaded scope
+/// inside a read-only transaction with transaction-local `eigos.owner` configured and reset afterward.
 pub async fn latest_commits(pool: &Arc<PgPool>, snapshot: &Snapshot, floor: i64) -> Result<Vec<(String, i64)>, Failure> {
   let req = snapshot.request.clone();
+  if snapshot.rls_restricted {
+    let mut scopes: Vec<String> = snapshot.loaded_scopes.iter().cloned().collect();
+    if scopes.is_empty() {
+      return Ok(Vec::new());
+    }
+    scopes.sort();
+    return pool
+      .run(&snapshot.request.database, move |client| {
+        let req = req.clone();
+        let scopes = scopes.clone();
+        Box::pin(async move {
+          let schema = quote(&req.schema);
+          let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+          let mut found = Vec::new();
+          let sql = format!("SELECT max(commit_seq) FROM {schema}.change_commits WHERE owner=$1 AND commit_seq>$2");
+          for scope in &scopes {
+            let scope_ref = scope.as_str();
+            tx.execute("SELECT set_config('eigos.owner', $1, true)", &[&scope_ref]).await?;
+            let latest: Option<i64> = tx.query_one(sql.as_str(), &[&scope_ref, &floor]).await?.get(0);
+            if let Some(seq) = latest {
+              found.push((scope.clone(), seq));
+            }
+          }
+          tx.execute("SELECT set_config('eigos.owner', '', true)", &[]).await?;
+          tx.commit().await?;
+          Ok::<_, PgOpError>(found)
+        })
+      })
+      .await;
+  }
   pool
     .run(&snapshot.request.database, move |client| {
       let req = req.clone();
@@ -449,7 +555,11 @@ pub async fn follow(state: Shared, every: Duration) {
     }
 
     if need_sweep {
-      let from = floor.unwrap_or_else(|| (snapshot.applied.values().copied().max().unwrap_or(0) - 1000).max(0));
+      let from = if snapshot.rls_restricted {
+        0
+      } else {
+        floor.unwrap_or_else(|| (snapshot.applied.values().copied().max().unwrap_or(0) - 1000).max(0))
+      };
       let Ok(found) = latest_commits(&state.pool, &snapshot, from).await else { continue };
       let mut highest = from;
       for (owner, latest) in found {
@@ -458,7 +568,9 @@ pub async fn follow(state: Shared, every: Duration) {
           let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
         }
       }
-      floor = Some((highest - 1000).max(0));
+      if !snapshot.rls_restricted {
+        floor = Some((highest - 1000).max(0));
+      }
     }
   }
 }

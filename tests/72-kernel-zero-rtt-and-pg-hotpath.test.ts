@@ -376,7 +376,7 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
       [f.model.document.id],
     );
     await f.db.query(
-      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'MK-A'), ($1, 'group', 'ops')`,
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'MK-A'), ($1, 'marking', 'SEC'), ($1, 'group', 'ops')`,
       [owner],
     );
     await f.db.query(

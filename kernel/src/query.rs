@@ -122,23 +122,43 @@ fn refs_schema() -> SchemaRef {
     Field::new("$type", DataType::Utf8, false),
     Field::new("$id", DataType::Utf8, false),
     Field::new("$key", DataType::Utf8, false),
+    Field::new("$scope", DataType::Utf8, false),
   ]))
 }
 
-fn refs_frame(ctx: &SessionContext, refs: &[(String, String)]) -> Result<DataFrame, Failure> {
+fn refs_frame(ctx: &SessionContext, refs: &[(String, String, String)]) -> Result<DataFrame, Failure> {
   let schema = refs_schema();
-  let (mut t, mut i, mut k) = (StringBuilder::new(), StringBuilder::new(), StringBuilder::new());
-  for (kind, id) in refs {
+  let (mut t, mut i, mut k, mut s) = (
+    StringBuilder::new(),
+    StringBuilder::new(),
+    StringBuilder::new(),
+    StringBuilder::new(),
+  );
+  for (kind, id, scope) in refs {
     t.append_value(kind);
     i.append_value(id);
     k.append_value(ref_key(kind, id));
+    s.append_value(scope);
   }
-  let batch = RecordBatch::try_new(schema, vec![Arc::new(t.finish()) as ArrayRef, Arc::new(i.finish()), Arc::new(k.finish())])
-    .map_err(internal)?;
+  let batch = RecordBatch::try_new(
+    schema,
+    vec![
+      Arc::new(t.finish()) as ArrayRef,
+      Arc::new(i.finish()),
+      Arc::new(k.finish()),
+      Arc::new(s.finish()),
+    ],
+  )
+  .map_err(internal)?;
   ctx.read_batch(batch).map_err(internal)
 }
 
-fn refs_frame_from_batches(ctx: &SessionContext, kind: &str, batches: &[RecordBatch]) -> Result<DataFrame, Failure> {
+fn refs_frame_from_batches(
+  ctx: &SessionContext,
+  kind: &str,
+  batches: &[RecordBatch],
+  default_scope: Option<&str>,
+) -> Result<DataFrame, Failure> {
   let schema = refs_schema();
   let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
   if total == 0 {
@@ -147,46 +167,97 @@ fn refs_frame_from_batches(ctx: &SessionContext, kind: &str, batches: &[RecordBa
   let mut t_b = StringBuilder::with_capacity(total, total * kind.len());
   let mut id_b = StringBuilder::with_capacity(total, total * 16);
   let mut key_b = StringBuilder::with_capacity(total, total * (kind.len() + 20));
+  let mut scope_b = StringBuilder::with_capacity(total, total * 16);
   for batch in batches {
     let n = batch.num_rows();
     if n == 0 { continue; }
     let bs = batch.schema();
     let id_col = batch.column(bs.index_of("$id").map_err(internal)?).as_ref();
     let key_col = batch.column(bs.index_of("$key").map_err(internal)?).as_ref();
+    let scope_col = bs.index_of("$scope").ok().map(|idx| batch.column(idx).as_ref());
     for row in 0..n {
+      let scope_val = match scope_col {
+        Some(col) => req_str_at(col, row)?,
+        None => default_scope.ok_or_else(|| internal("Missing $scope column in materialized batch"))?,
+      };
       t_b.append_value(kind);
       id_b.append_value(req_str_at(id_col, row)?);
       key_b.append_value(req_str_at(key_col, row)?);
+      scope_b.append_value(scope_val);
     }
   }
   let batch = RecordBatch::try_new(
     schema,
-    vec![Arc::new(t_b.finish()) as ArrayRef, Arc::new(id_b.finish()), Arc::new(key_b.finish())],
+    vec![
+      Arc::new(t_b.finish()) as ArrayRef,
+      Arc::new(id_b.finish()),
+      Arc::new(key_b.finish()),
+      Arc::new(scope_b.finish()),
+    ],
   )
   .map_err(internal)?;
   ctx.read_batch(batch).map_err(internal)
 }
 
 /// The rows of a type the query may read: scoped to the authorized partitions in precedence order,
-/// overlaid with Scenario edits if any, under the type's row predicate and optional parent-object semi-join, without derived columns.
+/// with Scenario overlays applied ONLY to the Scenario's own scope BEFORE merging multi-scope precedence
+/// (matching PostgreSQL `scopedViewTables`), carrying `$scope`, under the type's row predicate and optional parent-object semi-join.
 pub fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> BoxFuture<'a, Result<DataFrame, Failure>> {
   Box::pin(async move {
     let kinds = snapshot.kinds.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
-    let mut frame = snapshot.object_rows_for_scopes(kind, owner.scopes_for(kind))?;
-    // In a Scenario, as its view: the live rows it does not stage, then its staged rows that exist,
-    // gated on whether `overlay.owner` is an authorized scope for this caller and ObjectType!
-    if let Some((changed, staged)) = owner
+    let store = snapshot.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+    let scenario_overlay = owner
       .scenario
       .as_ref()
-      .filter(|(overlay, _)| owner.scopes_for(kind).iter().any(|s| s == &overlay.owner))
-      .and_then(|(overlay, _)| overlay.objects.get(kind))
-    {
-      frame = frame
-        .join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None)
-        .map_err(internal)?
-        .union(snapshot.ctx.read_table(staged.clone()).map_err(internal)?)
-        .map_err(internal)?;
+      .and_then(|(overlay, _)| overlay.objects.get(kind).map(|pair| (overlay.owner.as_str(), pair)));
+
+    let mut visited_scopes: HashSet<&str> = HashSet::new();
+    let mut scope_frames: Vec<DataFrame> = Vec::new();
+    for scope in owner.scopes_for(kind) {
+      if !visited_scopes.insert(scope.as_str()) {
+        continue;
+      }
+      let has_live = store.owners.contains_key(scope);
+      let is_scenario_scope = scenario_overlay.is_some_and(|(so, _)| so == scope);
+      if !has_live && !is_scenario_scope {
+        continue;
+      }
+      let mut scope_frame = snapshot.object_rows_for(kind, scope)?;
+      // In a Scenario, apply LeftAnti delete + staged union ONLY to the Scenario's own scope BEFORE merging precedence!
+      if let Some((so, (changed, staged))) = scenario_overlay
+        && so == scope
+      {
+        scope_frame = scope_frame
+          .join(snapshot.ctx.read_table(changed.clone()).map_err(internal)?, JoinType::LeftAnti, &["$id"], &["$sid"], None)
+          .map_err(internal)?
+          .union(snapshot.ctx.read_table(staged.clone()).map_err(internal)?)
+          .map_err(internal)?;
+      }
+      scope_frame = scope_frame.with_column("$scope", lit(scope.clone())).map_err(internal)?;
+      scope_frames.push(scope_frame);
     }
+
+    let mut iter = scope_frames.into_iter();
+    let mut frame = match iter.next() {
+      None => snapshot
+        .ctx
+        .read_table(store.empty.clone())
+        .map_err(internal)?
+        .with_column("$scope", lit(""))
+        .map_err(internal)?,
+      Some(first) => {
+        let mut acc = first;
+        for next in iter {
+          let seen = acc.clone().select(vec![column("$id").alias("$seen_id")]).map_err(internal)?;
+          let deduped = next
+            .join(seen, JoinType::LeftAnti, &["$id"], &["$seen_id"], None)
+            .map_err(internal)?;
+          acc = acc.union(deduped).map_err(internal)?;
+        }
+        acc
+      }
+    };
+
     if let Some(rows) = owner.rows.get(kind) { frame = frame.filter(predicate(rows, kinds)?).map_err(internal)?; }
     if let Some(pf) = owner.parent_filters.get(kind) {
       let mut parents = base(snapshot, owner, &pf.parent_type).await?;
@@ -203,53 +274,92 @@ pub fn base<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &'a str) -> BoxFut
   })
 }
 
-/// A link's edges scoped to the authorized partitions.
-/// In a Scenario, applies staged edge overrides and single-valued end replacements.
+/// A link's edges scoped to the authorized partitions, preserving `(from_id, to_id, from_scope, to_scope)`.
+/// In a Scenario, applies staged edge overrides and single-valued end replacements ONLY to the Scenario's own scope
+/// BEFORE unioning with other authorized scopes (matching PostgreSQL `scopedViewTables`).
 pub fn edges(snapshot: &Snapshot, owner: &Ctx, link: &str) -> Result<DataFrame, Failure> {
-  let mut frame = snapshot.edge_rows_for_scopes(link, &owner.scopes)?;
-  let Some((overlay, single)) = owner
+  let store = snapshot.edges.get(link).ok_or_else(|| invalid(format!("Link {link} is not loaded")))?;
+  let scenario_overlay = owner
     .scenario
     .as_ref()
-    .filter(|(overlay, _)| owner.scopes.iter().any(|s| s == &overlay.owner))
-  else {
-    return Ok(frame);
+    .and_then(|(overlay, single)| {
+      overlay.links.get(link).map(|staged| (overlay.owner.as_str(), staged, single))
+    });
+
+  let mut visited_scopes: HashSet<&str> = HashSet::new();
+  let mut scope_frames: Vec<DataFrame> = Vec::new();
+  for scope in &owner.scopes {
+    if !visited_scopes.insert(scope.as_str()) {
+      continue;
+    }
+    let has_live = store.owners.contains_key(scope);
+    let is_scenario_scope = scenario_overlay.is_some_and(|(so, _, _)| so == scope);
+    if !has_live && !is_scenario_scope {
+      continue;
+    }
+    let mut frame = snapshot.edge_rows_for(link, scope)?;
+    if let Some((so, staged_tbl, single)) = scenario_overlay
+      && so == scope
+    {
+      let staged = snapshot.ctx.read_table(staged_tbl.clone()).map_err(internal)?;
+      let added = staged.clone().filter(!column("$sremoved")).map_err(internal)?;
+      frame = frame
+        .join(
+          staged.clone().select(vec![column("from_id").alias("$sfrom"), column("to_id").alias("$sto")]).map_err(internal)?,
+          JoinType::LeftAnti,
+          &["from_id", "to_id"],
+          &["$sfrom", "$sto"],
+          None,
+        )
+        .map_err(internal)?;
+      let (single_from, single_to) = single.get(link).copied().unwrap_or((false, false));
+      if single_from {
+        frame = frame
+          .join(
+            added.clone().select(vec![column("from_id").alias("$sfrom")]).map_err(internal)?,
+            JoinType::LeftAnti,
+            &["from_id"],
+            &["$sfrom"],
+            None,
+          )
+          .map_err(internal)?;
+      }
+      if single_to {
+        frame = frame
+          .join(
+            added.clone().select(vec![column("to_id").alias("$sto")]).map_err(internal)?,
+            JoinType::LeftAnti,
+            &["to_id"],
+            &["$sto"],
+            None,
+          )
+          .map_err(internal)?;
+      }
+      frame = frame
+        .union(
+          added
+            .select(vec![column("from_id"), column("to_id"), column("from_scope"), column("to_scope")])
+            .map_err(internal)?,
+        )
+        .map_err(internal)?;
+    }
+    scope_frames.push(frame);
+  }
+  let mut iter = scope_frames.into_iter();
+  let Some(first) = iter.next() else {
+    return snapshot.ctx.read_table(store.empty.clone()).map_err(internal);
   };
-  let Some(staged) = overlay.links.get(link) else { return Ok(frame) };
-  let staged = snapshot.ctx.read_table(staged.clone()).map_err(internal)?;
-  let added = staged.clone().filter(!column("$sremoved")).map_err(internal)?;
-  frame = frame
-    .join(
-      staged.clone().select(vec![column("from_id").alias("$sfrom"), column("to_id").alias("$sto")]).map_err(internal)?,
-      JoinType::LeftAnti,
-      &["from_id", "to_id"],
-      &["$sfrom", "$sto"],
-      None,
-    )
-    .map_err(internal)?;
-  let (single_from, single_to) = single.get(link).copied().unwrap_or((false, false));
-  if single_from {
-    frame = frame
-      .join(
-        added.clone().select(vec![column("from_id").alias("$sfrom")]).map_err(internal)?,
-        JoinType::LeftAnti,
-        &["from_id"],
-        &["$sfrom"],
-        None,
-      )
-      .map_err(internal)?;
+  let mut acc = first;
+  let mut multi = false;
+  for next in iter {
+    multi = true;
+    acc = acc.union(next).map_err(internal)?;
   }
-  if single_to {
-    frame = frame
-      .join(
-        added.clone().select(vec![column("to_id").alias("$sto")]).map_err(internal)?,
-        JoinType::LeftAnti,
-        &["to_id"],
-        &["$sto"],
-        None,
-      )
-      .map_err(internal)?;
+  if multi {
+    acc.distinct().map_err(internal)
+  } else {
+    Ok(acc)
   }
-  frame.union(added.select(vec![column("from_id"), column("to_id")]).map_err(internal)?).map_err(internal)
 }
 
 /// The column kinds a type's reads carry: its stored columns and the derived columns the query asked for.
@@ -259,17 +369,20 @@ pub fn kinds_of(snapshot: &Snapshot, owner: &Ctx, kind: &str) -> Result<HashMap<
   Ok(kinds)
 }
 
-/// Returns the single active `OwnerTypeStore` if at most one authorized scope holds rows of `kind`.
-/// Returns `Ok(None)` if 0 scopes hold rows, `Ok(Some(store))` if 1 scope holds rows, or `Err(())` if >=2 scopes hold rows.
-fn single_active_owner_store<'a>(snapshot: &'a Snapshot, owner: &Ctx, kind: &str) -> Result<Option<&'a OwnerTypeStore>, ()> {
+/// Returns the single active `(scope, OwnerTypeStore)` if at most one authorized scope holds rows of `kind`.
+/// Returns `Ok(None)` if 0 scopes hold rows, `Ok(Some((scope, store)))` if 1 scope holds rows, or `Err(())` if >=2 scopes hold rows.
+fn single_active_owner_store<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, kind: &str) -> Result<Option<(&'a str, &'a OwnerTypeStore)>, ()> {
   let Some(type_store) = snapshot.types.get(kind) else { return Ok(None) };
-  let mut active = None;
+  let mut active: Option<(&'a str, &'a OwnerTypeStore)> = None;
   for scope in owner.scopes_for(kind) {
     if let Some(s) = type_store.owners.get(scope) {
-      if active.is_some() {
+      if let Some((prev_scope, _)) = active {
+        if prev_scope == scope.as_str() {
+          continue;
+        }
         return Err(());
       }
-      active = Some(s);
+      active = Some((scope.as_str(), s));
     }
   }
   Ok(active)
@@ -280,7 +393,7 @@ fn single_active_owner_store<'a>(snapshot: &'a Snapshot, owner: &Ctx, kind: &str
 /// `(batch_idx, row_idx)` direct Arrow `take_record_batch`, including on-the-fly merging of uncompacted delta rows.
 ///
 /// Returns:
-/// - `Ok(Some(batches))` when accelerated directly (exact spatial matches only, zero DataFusion scan!),
+/// - `Ok(Some((scope, batches)))` when accelerated directly (exact spatial matches only, zero DataFusion scan!),
 /// - `Ok(None)` when falling back to DataFusion UDF evaluation (multi-scope, scenario overlay, mixed CRS with pre-filter, etc.),
 /// - `Err(Failure)` on invalid column kind or exact cross-CRS error (409 Conflict).
 fn try_direct_spatial_take(
@@ -290,7 +403,7 @@ fn try_direct_spatial_take(
   sp: &Predicate,
   all_kinds: &HashMap<String, Kind>,
   has_pre_filter: bool,
-) -> Result<Option<Vec<RecordBatch>>, Failure> {
+) -> Result<Option<(String, Vec<RecordBatch>)>, Failure> {
   let (col_name, q_crs) = match sp {
     Predicate::WithinBBox { column, crs, .. }
     | Predicate::WithinDistanceMeters { column, crs, .. }
@@ -303,16 +416,16 @@ fn try_direct_spatial_take(
   if owner.scenario_overlays_type(kind) {
     return Ok(None);
   }
-  let owner_store = match single_active_owner_store(snapshot, owner, kind) {
-    Ok(Some(store)) => store,
-    Ok(None) => return Ok(Some(Vec::new())),
+  let (scope_name, owner_store) = match single_active_owner_store(snapshot, owner, kind) {
+    Ok(Some(pair)) => pair,
+    Ok(None) => return Ok(Some((String::new(), Vec::new()))),
     Err(()) => return Ok(None),
   };
 
   let Some(tree) = owner_store.spatial.get(col_name) else {
     // Owner store has no spatial tree (e.g. empty or column absent).
     if owner_store.base_rows == 0 && owner_store.changed.is_empty() {
-      return Ok(Some(Vec::new()));
+      return Ok(Some((scope_name.to_string(), Vec::new())));
     }
     return Ok(None);
   };
@@ -401,7 +514,7 @@ fn try_direct_spatial_take(
   {
     batches.push(db);
   }
-  Ok(Some(batches))
+  Ok(Some((scope_name.to_string(), batches)))
 }
 
 /// Applies `owner.rows`, `owner.parent_filters`, `owner.derived`, and any remaining non-spatial / spatial filters
@@ -467,7 +580,7 @@ pub async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Optio
     if !spatial.is_empty() {
       let has_pre_filter =
         !non_spatial.is_empty() || owner.rows.contains_key(kind) || owner.parent_filters.contains_key(kind);
-      if let Some((sp_idx, batches)) = find_direct_spatial_take(snapshot, owner, kind, &spatial, &all_kinds, has_pre_filter)? {
+      if let Some((sp_idx, scope_name, batches)) = find_direct_spatial_take(snapshot, owner, kind, &spatial, &all_kinds, has_pre_filter)? {
         let type_store = snapshot.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
         let remaining_spatial: Vec<&Predicate> = spatial
           .iter()
@@ -475,7 +588,12 @@ pub async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Optio
           .filter_map(|(i, &sp)| (i != sp_idx).then_some(sp))
           .collect();
         let table = table_of(type_store.schema.clone(), batches)?;
-        let frame = snapshot.ctx.read_table(table).map_err(internal)?;
+        let frame = snapshot
+          .ctx
+          .read_table(table)
+          .map_err(internal)?
+          .with_column("$scope", lit(scope_name))
+          .map_err(internal)?;
         return apply_post_spatial_pipeline(snapshot, owner, kind, frame, &non_spatial, &remaining_spatial, &all_kinds)
           .await;
       }
@@ -486,6 +604,7 @@ pub async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Optio
 
 /// Materializes the readable rows of `kind` under `filter` into non-empty `RecordBatch`es ONCE,
 /// optionally pushing down `projected_cols` into DataFusion so wide unused columns (like `__raw_json`) are never copied.
+/// Returns `(batches, default_scope)` where `default_scope` is populated on zero-copy single-owner fast paths whose batches omit `$scope`.
 async fn objects_batches(
   snapshot: &Snapshot,
   owner: &Ctx,
@@ -493,14 +612,14 @@ async fn objects_batches(
   filter: Option<&Predicate>,
   projected_cols: Option<&[String]>,
   maximum: Option<usize>,
-) -> Result<Arc<Vec<RecordBatch>>, Failure> {
+) -> Result<(Arc<Vec<RecordBatch>>, Option<String>), Failure> {
   if let Some(p) = filter {
     let all_kinds = kinds_of(snapshot, owner, kind)?;
     let (non_spatial, spatial) = split_spatial_conjuncts(p);
     if !spatial.is_empty() {
       let has_pre_filter =
         !non_spatial.is_empty() || owner.rows.contains_key(kind) || owner.parent_filters.contains_key(kind);
-      if let Some((sp_idx, batches)) = find_direct_spatial_take(snapshot, owner, kind, &spatial, &all_kinds, has_pre_filter)? {
+      if let Some((sp_idx, scope_name, batches)) = find_direct_spatial_take(snapshot, owner, kind, &spatial, &all_kinds, has_pre_filter)? {
         let remaining_spatial: Vec<&Predicate> = spatial
           .iter()
           .enumerate()
@@ -514,11 +633,16 @@ async fn objects_batches(
         {
           // Pure R-tree direct materialization: zero DataFusion planning or execution!
           check_batch_size(&batches, maximum, COMPLETE_SET_OVERFLOW)?;
-          return Ok(Arc::new(batches));
+          return Ok((Arc::new(batches), Some(scope_name)));
         }
         let type_store = snapshot.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
         let table = table_of(type_store.schema.clone(), batches)?;
-        let frame = snapshot.ctx.read_table(table).map_err(internal)?;
+        let frame = snapshot
+          .ctx
+          .read_table(table)
+          .map_err(internal)?
+          .with_column("$scope", lit(scope_name.clone()))
+          .map_err(internal)?;
         let mut finished = apply_post_spatial_pipeline(
           snapshot,
           owner,
@@ -534,7 +658,7 @@ async fn objects_batches(
           finished = finished.select(exprs).map_err(internal)?;
         }
         let collected = collect_bounded(finished, maximum, COMPLETE_SET_OVERFLOW).await?;
-        return Ok(Arc::new(collected));
+        return Ok((Arc::new(collected), Some(scope_name)));
       }
     }
   } else if !owner.rows.contains_key(kind)
@@ -544,11 +668,11 @@ async fn objects_batches(
     && let Ok(opt_store) = single_active_owner_store(snapshot, owner, kind)
   {
     match opt_store {
-      None => return Ok(Arc::new(Vec::new())),
-      Some(store) if store.changed.is_empty() => {
+      None => return Ok((Arc::new(Vec::new()), Some(String::new()))),
+      Some((scope_name, store)) if store.changed.is_empty() => {
         // Unfiltered clean single-scope scan: zero-copy Arc clone of base batches!
         check_batch_size(&store.base_batches, maximum, COMPLETE_SET_OVERFLOW)?;
-        return Ok(store.base_batches.clone());
+        return Ok((store.base_batches.clone(), Some(scope_name.to_string())));
       }
       _ => {}
     }
@@ -559,7 +683,7 @@ async fn objects_batches(
     frame = frame.select(exprs).map_err(internal)?;
   }
   let collected = collect_bounded(frame, maximum, COMPLETE_SET_OVERFLOW).await?;
-  Ok(Arc::new(collected))
+  Ok((Arc::new(collected), None))
 }
 
 fn check_batch_size(batches: &[RecordBatch], maximum: Option<usize>, reason: &str) -> Result<(), Failure> {
@@ -594,10 +718,10 @@ fn find_direct_spatial_take(
   spatial: &[&Predicate],
   all_kinds: &HashMap<String, Kind>,
   has_pre_filter: bool,
-) -> Result<Option<(usize, Vec<RecordBatch>)>, Failure> {
+) -> Result<Option<(usize, String, Vec<RecordBatch>)>, Failure> {
   for (i, sp) in spatial.iter().enumerate() {
-    if let Some(batches) = try_direct_spatial_take(snapshot, owner, kind, sp, all_kinds, has_pre_filter)? {
-      return Ok(Some((i, batches)));
+    if let Some((scope_name, batches)) = try_direct_spatial_take(snapshot, owner, kind, sp, all_kinds, has_pre_filter)? {
+      return Ok(Some((i, scope_name, batches)));
     }
   }
   Ok(None)
@@ -643,7 +767,14 @@ async fn objects_fallback(
 }
 
 fn as_refs(frame: DataFrame, kind: &str) -> Result<DataFrame, Failure> {
-  frame.select(vec![lit(kind.to_string()).alias("$type"), column("$id"), column("$key")]).map_err(internal)
+  frame
+    .select(vec![
+      lit(kind.to_string()).alias("$type"),
+      column("$id"),
+      column("$key"),
+      column("$scope"),
+    ])
+    .map_err(internal)
 }
 
 fn distinct_union(ctx: &SessionContext, frames: Vec<DataFrame>) -> Result<DataFrame, Failure> {
@@ -701,20 +832,29 @@ fn estimated_rows(snapshot: &Snapshot, ctx: &Ctx, node: &SetNode) -> usize {
 
 /// Consume visible target batches only up to the first excess distinct identity. Never return a truncated complete set.
 async fn bounded_frontier(ctx: &SessionContext, frames: Vec<DataFrame>, limit: usize, reason: &str) -> Result<DataFrame, Failure> {
-  let mut seen = HashSet::new();
+  let mut seen: HashMap<(String, String), String> = HashMap::new();
   for frame in frames {
-    let frame = frame.select(vec![cast(column("$type"), DataType::Utf8), cast(column("$id"), DataType::Utf8)]).map_err(internal)?;
+    let frame = frame
+      .select(vec![
+        cast(column("$type"), DataType::Utf8),
+        cast(column("$id"), DataType::Utf8),
+        cast(column("$scope"), DataType::Utf8),
+      ])
+      .map_err(internal)?;
     let mut stream = frame.execute_stream().await.map_err(internal)?;
     while let Some(batch) = stream.try_next().await.map_err(internal)? {
       let types = batch.column(0).as_ref();
       let ids = batch.column(1).as_ref();
+      let scopes = batch.column(2).as_ref();
       for row in 0..batch.num_rows() {
-        seen.insert((req_str_at(types, row)?.to_owned(), req_str_at(ids, row)?.to_owned()));
+        let key = (req_str_at(types, row)?.to_owned(), req_str_at(ids, row)?.to_owned());
+        seen.entry(key).or_insert_with(|| req_str_at(scopes, row).unwrap_or("").to_owned());
         if seen.len() > limit { return Err(fallback(reason)); }
       }
     }
   }
-  refs_frame(ctx, &seen.into_iter().collect::<Vec<_>>())
+  let items: Vec<(String, String, String)> = seen.into_iter().map(|((t, id), s)| (t, id, s)).collect();
+  refs_frame(ctx, &items)
 }
 
 /// Evaluates a set node and records the rows the reference reads for it.
@@ -728,25 +868,28 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode, boun
       SetNode::Empty => refs_frame(ctx, &[]),
       SetNode::Scan { r#type, filter, candidates } => {
         if complete && *candidates { check_scan_candidates(snapshot, owner, r#type).await?; }
-        let matched = objects_batches(snapshot, owner, r#type, filter.as_ref(), None, maximum).await?;
+        let (matched, default_scope) = objects_batches(snapshot, owner, r#type, filter.as_ref(), None, maximum).await?;
         if *candidates {
           owner.read_full_base(r#type, true);
         } else {
           owner.read_materialized(r#type, matched.clone(), true);
         }
-        refs_frame_from_batches(ctx, r#type, &matched)
+        refs_frame_from_batches(ctx, r#type, &matched, default_scope.as_deref())
       }
       SetNode::Refs { refs, enrich } => {
         // Only references to existing objects of loaded types remain.
-        let mut by_type: HashMap<&str, Vec<(String, String)>> = HashMap::new();
+        let mut by_type: HashMap<&str, Vec<String>> = HashMap::new();
         for r in refs {
           if snapshot.kinds.contains_key(&r.r#type) {
-            by_type.entry(&r.r#type).or_default().push((r.r#type.clone(), r.id.clone()));
+            by_type.entry(&r.r#type).or_default().push(r.id.clone());
           }
         }
         let mut frames = Vec::new();
         for (kind, items) in by_type {
-          let wanted = refs_frame(ctx, &items)?.select(vec![column("$id").alias("wanted")]).map_err(internal)?;
+          let mut id_b = StringBuilder::with_capacity(items.len(), items.iter().map(String::len).sum());
+          for id in &items { id_b.append_value(id); }
+          let (wanted_tbl, _) = strings_table(strings_schema(&["wanted"]), vec![id_b])?;
+          let wanted = ctx.read_table(wanted_tbl).map_err(internal)?;
           let existing = objects(snapshot, owner, kind, None)
             .await?
             .join(wanted, JoinType::LeftSemi, &["$id"], &["wanted"], None)
@@ -761,7 +904,7 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode, boun
               .collect(),
           );
           owner.read_materialized(kind, existing_batches.clone(), *enrich);
-          frames.push(refs_frame_from_batches(ctx, kind, &existing_batches)?);
+          frames.push(refs_frame_from_batches(ctx, kind, &existing_batches, None)?);
         }
         distinct_union(ctx, frames)
       }
@@ -818,17 +961,27 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode, boun
               .clone()
               .filter(column("$type").eq(lit(m.source.clone())))
               .map_err(internal)?
-              .select(vec![column("$id").alias("source")])
+              .select(vec![
+                column("$id").alias("source"),
+                column("$scope").alias("source_scope"),
+              ])
               .map_err(internal)?;
-            let (from, to) = if m.forward { ("from_id", "to_id") } else { ("to_id", "from_id") };
+            let (from, from_scope, to, to_scope) = if m.forward {
+              ("from_id", "from_scope", "to_id", "to_scope")
+            } else {
+              ("to_id", "to_scope", "from_id", "from_scope")
+            };
             let link_edges = edges(snapshot, owner, &m.link)?
-              .join(sources, JoinType::LeftSemi, &[from], &["source"], None)
+              .join(sources, JoinType::LeftSemi, &[from, from_scope], &["source", "source_scope"], None)
               .map_err(internal)?
-              .select(vec![column(to).alias("target")])
+              .select(vec![
+                column(to).alias("target"),
+                column(to_scope).alias("target_scope"),
+              ])
               .map_err(internal)?;
             let reached = objects(snapshot, owner, &m.target, None)
               .await?
-              .join(link_edges, JoinType::LeftSemi, &["$id"], &["target"], None)
+              .join(link_edges, JoinType::LeftSemi, &["$id", "$scope"], &["target", "target_scope"], None)
               .map_err(internal)?;
             if m.candidates {
               let reached_batches = Arc::new(collect_bounded(reached, maximum, CANDIDATE_OVERFLOW).await?);
@@ -847,7 +1000,7 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode, boun
                   as_refs(filtered, &m.target)?
                 }
               } else {
-                refs_frame_from_batches(ctx, &m.target, &reached_batches)?
+                refs_frame_from_batches(ctx, &m.target, &reached_batches, None)?
               };
               frames.push(targets_frame);
             } else {
@@ -859,7 +1012,7 @@ fn set_frame<'a>(snapshot: &'a Snapshot, owner: &'a Ctx, node: &'a SetNode, boun
               let (max, reason) = frontier.map_or((None, COMPLETE_SET_OVERFLOW), |(limit, reason)| (Some(limit), reason));
               let target_batches = Arc::new(collect_bounded(targets, max, reason).await?);
               owner.read_materialized(&m.target, target_batches.clone(), true);
-              frames.push(refs_frame_from_batches(ctx, &m.target, &target_batches)?);
+              frames.push(refs_frame_from_batches(ctx, &m.target, &target_batches, None)?);
             }
           }
           current = match frontier {
@@ -1042,7 +1195,7 @@ pub(crate) async fn read_stats(snapshot: &Snapshot, owner: &Ctx, specs: &[Member
     {
       match opt_store {
         None => continue,
-        Some(store) if store.changed.is_empty() => {
+        Some((_, store)) if store.changed.is_empty() => {
           let total = store.base_rows;
           if total == 0 { continue; }
           if markings_valid == Some(false) {
@@ -2108,7 +2261,7 @@ pub async fn query(snapshot: &Snapshot, request: QueryRequest, overlay: Option<A
     if matches!(set_bounds, Some(SetBounds::Complete)) && *candidates {
       check_scan_candidates(snapshot, &owner, scan_type).await?;
     }
-    let matched_batches = objects_batches(snapshot, &owner, scan_type, filter.as_ref(), projected_cols.as_deref(), maximum).await?;
+    let (matched_batches, _) = objects_batches(snapshot, &owner, scan_type, filter.as_ref(), projected_cols.as_deref(), maximum).await?;
     if *candidates {
       owner.read_full_base(scan_type, true);
     } else {
@@ -2447,7 +2600,7 @@ async fn execute_scan_output(
           hydrate_from_batches(scan_type, matched_batches, &page_locs, &derived_cols)?
         } else if !owner.scenario_overlays_type(scan_type)
           && derived_cols.is_empty()
-          && let Ok(Some(store)) = single_active_owner_store(snapshot, owner, scan_type)
+          && let Ok(Some((_, store))) = single_active_owner_store(snapshot, owner, scan_type)
         {
           hydrate_from_single_owner(store, scan_type, &page_ids)?
         } else {
@@ -2617,7 +2770,7 @@ async fn execute_scan_output(
               hydrate_from_batches(scan_type, matched_batches, &top_locs, &derived_cols)?
             } else if !owner.scenario_overlays_type(scan_type)
               && derived_cols.is_empty()
-              && let Ok(Some(store)) = single_active_owner_store(snapshot, owner, scan_type)
+              && let Ok(Some((_, store))) = single_active_owner_store(snapshot, owner, scan_type)
             {
               hydrate_from_single_owner(store, scan_type, &page_ids)?
             } else {

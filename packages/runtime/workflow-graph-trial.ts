@@ -170,7 +170,7 @@ export async function getWorkflowGraphReceipt(db: Database, metadata: Metadata, 
   const { receiptId } = graphReceiptSchema.parse(raw);
   const owner = access.principal.owner, ontology = live.document.id;
   authorize(access, ontology);
-  return db.withOwner(owner, () => db.transaction(async client => {
+  return db.withOwner(access.actorOwner, () => db.transaction(async client => {
     const trial = await readGraphReceipt(db, client, owner, ontology, receiptId);
     if (trial.actorOwner !== access.actorOwner || trial.release !== live.release)
       throw new NotFound('Graph trial receipt is unavailable');
@@ -280,7 +280,7 @@ export async function trialWorkflowGraph(db: Database, metadata: Metadata, actio
   };
   permit();
   const signal = AbortSignal.timeout(15_000);
-  return db.withOwner(owner, () => db.transaction(async client => {
+  return db.withOwner(access.actorOwner, () => db.transaction(async client => {
     const active = await metadata.active(ontology, client, true);
     const identity = { id: workflowId, ontology, owner };
     const head = await lockWorkflowHead(db, client, identity, owner);

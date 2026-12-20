@@ -1149,19 +1149,24 @@ test('9. [P1 #5] Stale multi-indexer losers fail CAS on error UPDATE and do NOT 
       }) as typeof loserDb.query;
 
       const machLoserPromise = loserMachinery.scanOne();
-      await machPhase1Entered;
+      try {
+        await machPhase1Entered;
 
-      // Reviewer A succeeds cleanly and commits checkpoint + last_scan + attemptedRelease.
-      assert.equal(await f.machinery.scanOne(), true);
-      const reviewAfterA = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
-        `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
-        [review.id],
-      )).rows[0]!;
-      assert.equal(reviewAfterA.error, null);
-      assert.equal(reviewAfterA.body.checkpoint?.release, f.model.release);
+        // Per-review advisory lock prevents a second background scanOne() from running duplicate analysis!
+        assert.equal(await f.machinery.scanOne(), false, 'Locked review must be skipped by concurrent scanOne()');
 
-      // Release stale machinery loser B; its failure UPDATE must match 0 rows and preserve A's clean state!
-      releaseMachLoser();
+        // Interactive run A succeeds cleanly and commits checkpoint + last_scan + attemptedRelease.
+        await f.machinery.read(f.access, f.model, review.id, true);
+        const reviewAfterA = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
+          `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
+          [review.id],
+        )).rows[0]!;
+        assert.equal(reviewAfterA.error, null);
+        assert.equal(reviewAfterA.body.checkpoint?.release, f.model.release);
+      } finally {
+        releaseMachLoser();
+      }
+      // Stale machinery loser B's failure UPDATE must match 0 rows and preserve A's clean state!
       assert.equal(await machLoserPromise, false, 'Stale machinery loser whose error CAS updated 0 rows must return false');
       loserDb.query = origLoserQuery;
 

@@ -12,6 +12,7 @@ import {
   foundryTrainingRunRid,
 } from '../core/rid.js';
 import {
+  allowsClassification,
   classificationSchema,
   combineClassification,
   internalClassification,
@@ -32,6 +33,8 @@ import { appendTrace } from './execution-trace.js';
 import type { FunctionInvocationMetrics } from './function-invocations.js';
 import type { PublishedOntology } from './metadata.js';
 import {
+  ModelEgress,
+  ModelEgressDenied,
   ModelEgressGateway,
   OutcomeUnknownError,
   configuredModelEgress,
@@ -3777,6 +3780,8 @@ export class ComputeRegistry {
     const input = invokeComputeEndpointSchema.parse(raw);
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
+    // Snapshot caller's read-taint BEFORE resolveEndpoint observes destination endpoint/artifact metadata.
+    const callerExportedClassification = access.exportedClassification();
 
     const ep = await this.resolveEndpoint(
       access,
@@ -3856,6 +3861,30 @@ export class ComputeRegistry {
     const previewModel = ep.activeModelBinding
       ? `${ep.activeModelBinding.modelName}@${ep.activeModelBinding.modelVersion}`
       : `${ep.name}@${ep.version}`;
+    const clearanceModelId = (name: string, version: string) => `${name}:${version}`;
+    const previewClearanceModel = ep.activeModelBinding
+      ? clearanceModelId(ep.activeModelBinding.modelName, ep.activeModelBinding.modelVersion)
+      : clearanceModelId(ep.name, ep.version);
+    if (!allowsClassification(ep.classification, callerExportedClassification)) {
+      throw new ModelEgressDenied();
+    }
+    if (ep.kind === 'llm_model') {
+      const llmDecision = await new ModelEgress(
+        this.db,
+        scopeOwner,
+        previewClearanceModel,
+        ep.name,
+        this.modelEgress,
+      ).decide(combineClassification(ep.classification, callerExportedClassification), true);
+      if (!llmDecision.allowed) {
+        throw new ModelEgressDenied();
+      }
+    }
+    await access.refresh(client);
+    if (!(await access.canDisclose(access.requirements()))) {
+      throw new PermissionDenied('Result permissions changed');
+    }
+
     const estimatedInputTokens = estimateTokensFromUnknown(input.input);
     const budgetIdempotencyKey = input.idempotencyKey
       ? `foundry:compute_registry:${scopeOwner}:${model.document.id}:${ep.id}:${input.idempotencyKey}`
@@ -3915,6 +3944,23 @@ export class ComputeRegistry {
               modelVersion: String(activeBindingRow.model_version),
             }
           : null;
+        if (ep.kind === 'llm_model') {
+          const effectiveClearanceModel = boundModel
+            ? clearanceModelId(boundModel.modelName, boundModel.modelVersion)
+            : clearanceModelId(ep.name, ep.version);
+          if (effectiveClearanceModel !== previewClearanceModel || activeBindingRow) {
+            const boundDecision = await new ModelEgress(
+              this.db,
+              scopeOwner,
+              effectiveClearanceModel,
+              ep.name,
+              this.modelEgress,
+            ).decide(combineClassification(effectiveInvocationClassification, callerExportedClassification), true);
+            if (!boundDecision.allowed) {
+              throw new ModelEgressDenied();
+            }
+          }
+        }
         const requestPayload: Record<string, unknown> = {
           invocationId,
           ontology: model.document.id,
@@ -4210,9 +4256,13 @@ export class ComputeRegistry {
       let actualInputForTrace: number | undefined;
       let actualOutputForTrace: number | undefined;
       let actualCostForTrace: number | undefined;
-      if (status === 'succeeded' || status === 'queued' || status === 'running') {
-        const usageRec = parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult)
-          ? (parsedResult as Record<string, unknown>).usage
+      const extractActualUsageFromResult = (
+        resultPayload: unknown,
+        fallbackInputTokens: number,
+        fallbackProviderReqId: string | null,
+      ) => {
+        const usageRec = resultPayload && typeof resultPayload === 'object' && !Array.isArray(resultPayload)
+          ? (resultPayload as Record<string, unknown>).usage
           : undefined;
         const usageObj = usageRec && typeof usageRec === 'object' && !Array.isArray(usageRec)
           ? (usageRec as Record<string, unknown>)
@@ -4226,27 +4276,51 @@ export class ComputeRegistry {
         const reportedCost = typeof usageObj?.actual_cost_microusd === 'number'
           ? usageObj.actual_cost_microusd
           : (typeof usageObj?.cost_microusd === 'number' ? usageObj.cost_microusd : undefined);
-        const actualInputTokens = reportedIn !== undefined ? Math.max(0, Math.trunc(reportedIn)) : estimatedInputTokens;
+        const actualInputTokens = reportedIn !== undefined ? Math.max(0, Math.trunc(reportedIn)) : fallbackInputTokens;
         const actualOutputTokens = reportedOut !== undefined
           ? Math.max(0, Math.trunc(reportedOut))
-          : estimateTokensFromUnknown(parsedResult);
+          : estimateTokensFromUnknown(resultPayload);
         const actualCostMicrousd = reportedCost !== undefined
           ? Math.max(0, Math.trunc(reportedCost))
           : estimateCostMicrousd(actualInputTokens, actualOutputTokens);
-        actualInputForTrace = actualInputTokens;
-        actualOutputForTrace = actualOutputTokens;
-        actualCostForTrace = actualCostMicrousd;
-        const actualUsage: Partial<BudgetReconcileActual> & { providerRequestId?: string | null } = {
-          input_tokens: actualInputTokens,
-          output_tokens: actualOutputTokens,
-          actual_cost_microusd: actualCostMicrousd,
-          providerRequestId: providerRequestId
-            ?? (parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult) && typeof (parsedResult as Record<string, unknown>).id === 'string'
-              ? String((parsedResult as Record<string, unknown>).id)
-              : null),
+        const resolvedProviderRequestId = fallbackProviderReqId
+          ?? (resultPayload && typeof resultPayload === 'object' && !Array.isArray(resultPayload)
+            && typeof (resultPayload as Record<string, unknown>).id === 'string'
+            ? String((resultPayload as Record<string, unknown>).id)
+            : null);
+        return {
+          actualInputTokens,
+          actualOutputTokens,
+          actualCostMicrousd,
+          actualUsage: {
+            input_tokens: actualInputTokens,
+            output_tokens: actualOutputTokens,
+            actual_cost_microusd: actualCostMicrousd,
+            providerRequestId: resolvedProviderRequestId,
+          } satisfies Partial<BudgetReconcileActual> & { providerRequestId?: string | null },
         };
+      };
+
+      // Check whether an early async_callback already settled this invocation while the HTTP call was in flight.
+      let earlyCallbackRow: Record<string, unknown> | undefined;
+      if (status === 'queued' || status === 'running') {
+        earlyCallbackRow = await this.db.withOwner(access.actorOwner, async () =>
+          (await this.db.query<Record<string, unknown>>(
+            `SELECT status, result, error, ledger_entry_id FROM ${this.db.schema}.compute_invocations
+             WHERE id=$1 AND owner=$2 AND ontology=$3`,
+            [invocationId, scopeOwner, model.document.id],
+            client,
+          )).rows[0],
+        );
+      }
+
+      if (status === 'succeeded') {
+        const extracted = extractActualUsageFromResult(parsedResult, estimatedInputTokens, providerRequestId);
+        actualInputForTrace = extracted.actualInputTokens;
+        actualOutputForTrace = extracted.actualOutputTokens;
+        actualCostForTrace = extracted.actualCostMicrousd;
         try {
-          const settlement = await egressSession.succeed(actualUsage);
+          const settlement = await egressSession.succeed(extracted.actualUsage);
           budgetReservationId = settlement.reservationId ?? budgetReservationId;
           ledgerEntryId = settlement.ledgerEntryId;
           egressOutcome = settlement.outcome;
@@ -4271,6 +4345,57 @@ export class ComputeRegistry {
           } else {
             throw reconcileErr;
           }
+        }
+      } else if (status === 'queued' || status === 'running') {
+        const earlyStatus = earlyCallbackRow ? String(earlyCallbackRow.status) : undefined;
+        if (earlyStatus === 'succeeded') {
+          const extracted = extractActualUsageFromResult(
+            earlyCallbackRow?.result ?? null,
+            estimatedInputTokens,
+            providerRequestId,
+          );
+          actualInputForTrace = extracted.actualInputTokens;
+          actualOutputForTrace = extracted.actualOutputTokens;
+          actualCostForTrace = extracted.actualCostMicrousd;
+          try {
+            const settlement = await egressSession.succeed(extracted.actualUsage);
+            budgetReservationId = settlement.reservationId ?? budgetReservationId;
+            ledgerEntryId = settlement.ledgerEntryId;
+            egressOutcome = settlement.outcome;
+            egressLedgerStatus = settlement.ledgerStatus;
+            egressReconcilePending = settlement.reconcilePending;
+          } catch (reconcileErr) {
+            if (reconcileErr instanceof OutcomeUnknownError) {
+              egressOutcome = 'outcome_unknown';
+              egressLedgerStatus = (reconcileErr.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched';
+              egressReconcilePending = true;
+            } else {
+              throw reconcileErr;
+            }
+          }
+        } else if (earlyStatus === 'failed') {
+          const settlement = await egressSession.fail(
+            new Error(String(earlyCallbackRow?.error ?? 'Async compute job failed')),
+            {
+              errorCode: 'async_callback_failed',
+              recordProviderError: false,
+              requestSent: true,
+              providerRequestId,
+            },
+          );
+          budgetReservationId = settlement.reservationId ?? budgetReservationId;
+          ledgerEntryId = settlement.ledgerEntryId;
+          egressOutcome = settlement.outcome;
+          egressLedgerStatus = settlement.ledgerStatus;
+          egressReconcilePending = settlement.reconcilePending;
+        } else {
+          // Hold budget reservation conservatively until terminal async_callback / reconcileInvocation supplies final usage!
+          const settlement = await egressSession.cancel('async_callback_pending');
+          budgetReservationId = settlement.reservationId ?? budgetReservationId;
+          ledgerEntryId = settlement.ledgerEntryId;
+          egressOutcome = settlement.outcome;
+          egressLedgerStatus = settlement.ledgerStatus;
+          egressReconcilePending = settlement.reconcilePending ?? true;
         }
       } else {
         if (providerStatusCode !== undefined) {
@@ -6361,7 +6486,12 @@ export class ComputeRegistry {
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
 
-    const runTransition = async (tx: Sql): Promise<ComputeInvocationRecord> => {
+    const runTransition = async (
+      tx: Sql,
+    ): Promise<
+      | ComputeInvocationRecord
+      | { record: ComputeInvocationRecord; priorStatus: ComputeInvocationStatus; requestPayload: unknown }
+    > => {
       const existingRow = (await this.db.query<Record<string, unknown>>(
         `SELECT * FROM ${this.db.schema}.compute_invocations
          WHERE id=$1 AND owner=$2 AND ontology=$3
@@ -6509,8 +6639,90 @@ export class ComputeRegistry {
         ],
         tx,
       );
-      return mapInvocationRow(updated!);
+      return {
+        record: mapInvocationRow(updated!),
+        priorStatus: existing.status,
+        requestPayload: existingRow.request_payload,
+      };
     };
-    return this.db.withOwner(access.actorOwner, () => (client ? runTransition(client) : this.db.transaction(runTransition)));
+
+    const outcome = await this.db.withOwner(access.actorOwner, () =>
+      client ? runTransition(client) : this.db.transaction(runTransition),
+    );
+    const updatedRecord = 'record' in outcome ? outcome.record : outcome;
+    const priorStatus = 'priorStatus' in outcome ? outcome.priorStatus : undefined;
+    const requestPayload = 'requestPayload' in outcome ? outcome.requestPayload : undefined;
+
+    // Reconcile held async_callback budget reservation with final terminal token usage / failure outcome.
+    if (
+      priorStatus
+      && priorStatus !== 'pending'
+      && (updatedRecord.status === 'succeeded' || updatedRecord.status === 'failed')
+      && updatedRecord.budgetReservationId
+      && !updatedRecord.ledgerEntryId
+    ) {
+      const usageRec = updatedRecord.result && typeof updatedRecord.result === 'object' && !Array.isArray(updatedRecord.result)
+        ? (updatedRecord.result as Record<string, unknown>).usage
+        : undefined;
+      const usageObj = usageRec && typeof usageRec === 'object' && !Array.isArray(usageRec)
+        ? (usageRec as Record<string, unknown>)
+        : undefined;
+      const reportedIn = typeof usageObj?.input_tokens === 'number'
+        ? usageObj.input_tokens
+        : (typeof usageObj?.prompt_tokens === 'number' ? usageObj.prompt_tokens : undefined);
+      const reportedOut = typeof usageObj?.output_tokens === 'number'
+        ? usageObj.output_tokens
+        : (typeof usageObj?.completion_tokens === 'number' ? usageObj.completion_tokens : undefined);
+      const reportedCost = typeof usageObj?.actual_cost_microusd === 'number'
+        ? usageObj.actual_cost_microusd
+        : (typeof usageObj?.cost_microusd === 'number' ? usageObj.cost_microusd : undefined);
+      const reqInput = requestPayload && typeof requestPayload === 'object' && !Array.isArray(requestPayload)
+        ? (requestPayload as Record<string, unknown>).input
+        : requestPayload;
+      const finalInputTokens = reportedIn !== undefined ? Math.max(0, Math.trunc(reportedIn)) : estimateTokensFromUnknown(reqInput);
+      const finalOutputTokens = reportedOut !== undefined
+        ? Math.max(0, Math.trunc(reportedOut))
+        : estimateTokensFromUnknown(updatedRecord.result);
+      const finalCostMicrousd = reportedCost !== undefined
+        ? Math.max(0, Math.trunc(reportedCost))
+        : estimateCostMicrousd(finalInputTokens, finalOutputTokens);
+      try {
+        const settlement = await this.modelEgress.reconcileReservation({
+          ontologyId: model.document.id,
+          reservationId: updatedRecord.budgetReservationId,
+          owner: scopeOwner,
+          route: 'compute_registry',
+          outcome: updatedRecord.status === 'succeeded' ? 'succeeded' : 'failed',
+          actual: updatedRecord.status === 'succeeded'
+            ? {
+                input_tokens: finalInputTokens,
+                output_tokens: finalOutputTokens,
+                actual_cost_microusd: finalCostMicrousd,
+              }
+            : { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+          errorCode: updatedRecord.status === 'failed' ? 'async_callback_failed' : null,
+          authorizedOverride: true,
+        });
+        if (settlement.ledgerEntryId) {
+          const { rows: [patched] } = await this.db.withOwner(access.actorOwner, () =>
+            this.db.query<Record<string, unknown>>(
+              `UPDATE ${this.db.schema}.compute_invocations
+               SET ledger_entry_id = COALESCE(ledger_entry_id, $4)
+               WHERE id=$1 AND owner=$2 AND ontology=$3
+               RETURNING *`,
+              [updatedRecord.id, scopeOwner, model.document.id, settlement.ledgerEntryId],
+              client,
+            ),
+          );
+          if (patched) return mapInvocationRow(patched);
+        }
+      } catch (err) {
+        const reason = (err as { details?: { reason?: string } } | null)?.details?.reason;
+        if (!(err instanceof NotFound || reason === 'ledger_unconfigured')) {
+          throw err;
+        }
+      }
+    }
+    return updatedRecord;
   }
 }

@@ -1872,7 +1872,8 @@ test('Item #109.4 — Round-2 adversarial remediation regressions (F1 global pol
     artifactUri: 's3://models/r2/v2.tar.gz',
     evalSummary: { mae: 0.03 },
   });
-  await registry.registerModelArtifact(creator, model, {
+  const secretCreator = (await Access.load(f.db, creatorP, undefined, [doc.id])).forOrganization(orgId);
+  await registry.registerModelArtifact(secretCreator, model, {
     artifactDigest: dSecret,
     modelName: 'r2-secret',
     modelVersion: '1.0.0',
@@ -1892,7 +1893,7 @@ test('Item #109.4 — Round-2 adversarial remediation regressions (F1 global pol
     (err: unknown) => err instanceof NotFound,
   );
   // High-clearance creator WITH 'secret' marking CAN create a bundle referencing dSecret
-  const secretBundle = await bundles.create(creator, model, {
+  const secretBundle = await bundles.create(secretCreator, model, {
     name: 'authorized-secret-bundle',
     ontologyRelease: model.release,
     artifactRefs: [{ kind: 'model_artifact', modelArtifactDigest: dSecret, modelName: 'r2-secret', modelVersion: '1.0.0' }],
@@ -2428,7 +2429,8 @@ test('Item #109.5 — Real NOSUPERUSER NOBYPASSRLS Owner Isolation (F11), SQL-pu
   // --- F7 (P1 #7): INTERNAL endpoint bound to CONFIDENTIAL ModelArtifact MUST NOT leak model/invocations/outcomes ---
   const dSecretModel = sha256('rls-secret-artifact-v1');
   const dPublicModel = sha256('rls-public-artifact-v1');
-  await isoRegistry.registerModelArtifact(alice, model, {
+  const aliceSecret = (await loadIso(aliceP)).forOrganization(orgId);
+  await isoRegistry.registerModelArtifact(aliceSecret, model, {
     artifactDigest: dSecretModel,
     modelName: 'rls-secret-m',
     modelVersion: '1.0.0',
@@ -2443,7 +2445,7 @@ test('Item #109.5 — Real NOSUPERUSER NOBYPASSRLS Owner Isolation (F11), SQL-pu
     artifactKind: 'weights_bundle',
     artifactUri: 's3://models/rls/public-v1.tar.gz',
   });
-  const internalEpWithSecretModel = await isoRegistry.register(alice, model, {
+  const internalEpWithSecretModel = await isoRegistry.register(aliceSecret, model, {
     name: 'internal-ep-secret-model',
     version: '1.0.0',
     kind: 'ml_model',
@@ -2454,12 +2456,13 @@ test('Item #109.5 — Real NOSUPERUSER NOBYPASSRLS Owner Isolation (F11), SQL-pu
     classification: { sensitivity: 'INTERNAL', compartments: [] },
     modelArtifactDigest: dSecretModel,
   });
-  const secretModelInv = await isoRegistry.invoke(alice, model, {
+  const aliceInvoke = (await loadIso(aliceP)).forOrganization(orgId);
+  const secretModelInv = await isoRegistry.invoke(aliceInvoke, model, {
     endpointId: internalEpWithSecretModel.id,
     input: { claimId: 'F7-SECRET-1' },
   });
   assert.deepEqual(secretModelInv.classification, { sensitivity: 'CONFIDENTIAL', compartments: ['secret'] });
-  const secretModelOutcome = await isoRegistry.recordComputeOutcome(alice, model, {
+  const secretModelOutcome = await isoRegistry.recordComputeOutcome(aliceSecret, model, {
     invocationId: secretModelInv.invocationId,
     outcomeLabel: 'classified_hit',
     errorMetrics: { mae: 0.01 },

@@ -323,6 +323,39 @@ export interface ModelArtifactProvenanceEntry {
   artifactUri: string | null;
 }
 
+const SAFE_EVOLVE_ID_REGEX = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+
+export const apolloEvolveProvenanceSchema = z.strictObject({
+  candidate_digest: z.string().regex(/^[0-9a-f]{64}$/),
+  proposal_id: z.string().regex(SAFE_EVOLVE_ID_REGEX),
+  eval_run_id: z.string().regex(SAFE_EVOLVE_ID_REGEX),
+  delivery_mode: z.enum(['artifact_backed', 'behavior_config_only']),
+  holdout_eval_run_id: z.string().regex(SAFE_EVOLVE_ID_REGEX).optional(),
+  agent_version_id: z.string().regex(SAFE_EVOLVE_ID_REGEX).optional(),
+});
+
+export type ApolloEvolveProvenance = z.infer<typeof apolloEvolveProvenanceSchema>;
+
+export interface FoundryBundleProvenance {
+  candidate_digest: string;
+  base_bundle_digest: string | null;
+  ontology_release: string;
+  model_artifact_digests: string[];
+  model_artifacts: ModelArtifactProvenanceEntry[];
+  created_by: string;
+  created_at: string;
+  gate_passed?: boolean;
+  verified_policies?: string[];
+  evaluations?: {
+    policy: string;
+    evaluatorKind: EvaluatorKind;
+    passed: boolean;
+    recordedBy: string;
+    recordedAt: string;
+    evalSuiteDigest: string | null;
+  }[];
+}
+
 export interface ApolloDeliveryProvenance {
   candidate_digest: string;
   bundle_digest: string;
@@ -332,26 +365,13 @@ export interface ApolloDeliveryProvenance {
   state: CandidateBundleRecord['state'];
   artifact_kinds: BundleArtifactKind[];
   change_classes: BundleChangeClass[];
+  model_artifact_digests: string[];
   model_artifacts: ModelArtifactProvenanceEntry[];
-  evolve_provenance: {
-    candidate_digest: string;
-    base_bundle_digest: string | null;
-    ontology_release: string;
-    model_artifact_digests: string[];
-    model_artifacts: ModelArtifactProvenanceEntry[];
-    created_by: string;
-    created_at: string;
-    gate_passed?: boolean;
-    verified_policies?: string[];
-    evaluations?: {
-      policy: string;
-      evaluatorKind: EvaluatorKind;
-      passed: boolean;
-      recordedBy: string;
-      recordedAt: string;
-      evalSuiteDigest: string | null;
-    }[];
-  };
+  gate_passed?: boolean;
+  verified_policies?: string[];
+  evaluations?: FoundryBundleProvenance['evaluations'];
+  evolve_provenance: ApolloEvolveProvenance;
+  bundle_provenance: FoundryBundleProvenance;
 }
 
 export interface CandidateBundleDiff {
@@ -784,6 +804,26 @@ export function extractModelArtifactProvenance(manifest: CandidateBundleManifest
   );
 }
 
+function sanitizeSafeEvolveId(raw: unknown, fallback: string): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (SAFE_EVOLVE_ID_REGEX.test(trimmed)) return trimmed;
+    const cleaned = trimmed
+      .replace(/[^a-z0-9_.:-]+/gi, '-')
+      .replace(/^[^a-z0-9]+/i, '')
+      .slice(0, 128);
+    if (SAFE_EVOLVE_ID_REGEX.test(cleaned)) return cleaned;
+  }
+  return fallback;
+}
+
+function optionalSafeEvolveId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (SAFE_EVOLVE_ID_REGEX.test(trimmed)) return trimmed;
+  return undefined;
+}
+
 export function buildApolloDeliveryProvenance(
   bundle: CandidateBundleRecord,
   options: {
@@ -797,6 +837,63 @@ export function buildApolloDeliveryProvenance(
   const changeClasses = [...deriveBundleChangeClasses(bundle, options.baseBundle)].sort();
   const modelArtifacts = extractModelArtifactProvenance(bundle.manifest);
   const modelArtifactDigests = [...new Set(modelArtifacts.map(m => m.modelArtifactDigest))].sort();
+  const mappedEvaluations = options.evaluations?.map(ev => ({
+    policy: ev.policy,
+    evaluatorKind: ev.evaluatorKind,
+    passed: ev.passed,
+    recordedBy: ev.recordedBy,
+    recordedAt: ev.recordedAt,
+    evalSuiteDigest: ev.evalSuiteDigest,
+  }));
+
+  const meta = (((bundle.manifest as unknown as Record<string, unknown>).metadata) ?? {}) as Record<string, unknown>;
+  const sortedEvals = [...(options.evaluations ?? [])].sort((a, b) => {
+    if (a.passed !== b.passed) return a.passed ? -1 : 1;
+    return b.sequence - a.sequence;
+  });
+  const primaryEval = sortedEvals[0];
+  const holdoutEval = sortedEvals.find(ev => /holdout/i.test(ev.policy));
+
+  const proposalId = sanitizeSafeEvolveId(
+    meta.proposal_id ?? meta.proposalId ?? bundle.name,
+    `bundle-${bundle.bundleDigest.slice(0, 16)}`,
+  );
+  const evalRunId = sanitizeSafeEvolveId(
+    meta.eval_run_id ?? meta.evalRunId ?? primaryEval?.id,
+    `eval-${bundle.bundleDigest.slice(0, 16)}`,
+  );
+  const holdoutEvalRunId = optionalSafeEvolveId(
+    meta.holdout_eval_run_id ?? meta.holdoutEvalRunId ?? holdoutEval?.id,
+  );
+  const agentVersionId = optionalSafeEvolveId(
+    meta.agent_version_id ?? meta.agentVersionId ?? bundle.manifest.agentConfigDigest,
+  );
+  const rawMode = meta.delivery_mode ?? meta.deliveryMode;
+  const deliveryMode: 'artifact_backed' | 'behavior_config_only' =
+    rawMode === 'behavior_config_only' ? 'behavior_config_only' : 'artifact_backed';
+
+  const evolveProvenance: ApolloEvolveProvenance = apolloEvolveProvenanceSchema.parse({
+    candidate_digest: bundle.bundleDigest,
+    proposal_id: proposalId,
+    eval_run_id: evalRunId,
+    delivery_mode: deliveryMode,
+    ...(holdoutEvalRunId ? { holdout_eval_run_id: holdoutEvalRunId } : {}),
+    ...(agentVersionId ? { agent_version_id: agentVersionId } : {}),
+  });
+
+  const bundleProvenance: FoundryBundleProvenance = {
+    candidate_digest: bundle.bundleDigest,
+    base_bundle_digest: bundle.baseBundleDigest,
+    ontology_release: bundle.ontologyRelease,
+    model_artifact_digests: modelArtifactDigests,
+    model_artifacts: modelArtifacts,
+    created_by: bundle.createdBy,
+    created_at: bundle.createdAt,
+    ...(options.gatePassed !== undefined ? { gate_passed: options.gatePassed } : {}),
+    ...(options.verifiedPolicies !== undefined ? { verified_policies: options.verifiedPolicies } : {}),
+    ...(mappedEvaluations !== undefined ? { evaluations: mappedEvaluations } : {}),
+  };
+
   return {
     candidate_digest: bundle.bundleDigest,
     bundle_digest: bundle.bundleDigest,
@@ -806,30 +903,13 @@ export function buildApolloDeliveryProvenance(
     state: bundle.state,
     artifact_kinds: artifactKinds,
     change_classes: changeClasses,
+    model_artifact_digests: modelArtifactDigests,
     model_artifacts: modelArtifacts,
-    evolve_provenance: {
-      candidate_digest: bundle.bundleDigest,
-      base_bundle_digest: bundle.baseBundleDigest,
-      ontology_release: bundle.ontologyRelease,
-      model_artifact_digests: modelArtifactDigests,
-      model_artifacts: modelArtifacts,
-      created_by: bundle.createdBy,
-      created_at: bundle.createdAt,
-      ...(options.gatePassed !== undefined ? { gate_passed: options.gatePassed } : {}),
-      ...(options.verifiedPolicies !== undefined ? { verified_policies: options.verifiedPolicies } : {}),
-      ...(options.evaluations !== undefined
-        ? {
-            evaluations: options.evaluations.map(ev => ({
-              policy: ev.policy,
-              evaluatorKind: ev.evaluatorKind,
-              passed: ev.passed,
-              recordedBy: ev.recordedBy,
-              recordedAt: ev.recordedAt,
-              evalSuiteDigest: ev.evalSuiteDigest,
-            })),
-          }
-        : {}),
-    },
+    ...(options.gatePassed !== undefined ? { gate_passed: options.gatePassed } : {}),
+    ...(options.verifiedPolicies !== undefined ? { verified_policies: options.verifiedPolicies } : {}),
+    ...(mappedEvaluations !== undefined ? { evaluations: mappedEvaluations } : {}),
+    evolve_provenance: evolveProvenance,
+    bundle_provenance: bundleProvenance,
   };
 }
 
@@ -1240,6 +1320,7 @@ export interface RequiredComponentBinding {
 export interface RequireBundleEvaluationOptions {
   expectedBundleDigest?: string;
   requiredComponent?: RequiredComponentBinding;
+  owner?: string;
 }
 
 /**
@@ -1264,6 +1345,9 @@ export async function requireBundleEvaluation(
   const requiredComponent = typeof expectedBundleDigestOrOptions === 'object' && expectedBundleDigestOrOptions !== null
     ? expectedBundleDigestOrOptions.requiredComponent
     : undefined;
+  const explicitOwner = typeof expectedBundleDigestOrOptions === 'object' && expectedBundleDigestOrOptions !== null
+    ? expectedBundleDigestOrOptions.owner
+    : undefined;
 
   const { rows: [policyRow] } = await db.query<{ required_policies: unknown; policy_config?: unknown }>(
     `SELECT required_policies, policy_config FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
@@ -1276,22 +1360,67 @@ export async function requireBundleEvaluation(
     return undefined;
   }
 
-  const { rows: [bRow] } = expectedBundleDigest
-    ? await db.query<Record<string, unknown>>(
-        `SELECT * FROM ${db.schema}.candidate_bundles
-         WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND bundle_digest=$4 AND state <> 'superseded'
-         LIMIT 1`,
-        [model.document.id, model.release, projectionFingerprint, expectedBundleDigest],
-        client,
-      )
-    : await db.query<Record<string, unknown>>(
+  let bRow: Record<string, unknown> | undefined;
+  if (expectedBundleDigest) {
+    const params: unknown[] = [model.document.id, model.release, projectionFingerprint, expectedBundleDigest];
+    const ownerClause = explicitOwner ? ` AND owner=$${params.push(explicitOwner)}` : '';
+    bRow = (await db.query<Record<string, unknown>>(
+      `SELECT * FROM ${db.schema}.candidate_bundles
+       WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND bundle_digest=$4 AND state <> 'superseded'${ownerClause}
+       LIMIT 1`,
+      params,
+      client,
+    )).rows[0];
+  } else if (explicitOwner) {
+    bRow = (await db.query<Record<string, unknown>>(
+      `SELECT * FROM ${db.schema}.candidate_bundles
+       WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND owner=$4 AND state <> 'superseded'
+       ORDER BY sequence DESC
+       LIMIT 1`,
+      [model.document.id, model.release, projectionFingerprint, explicitOwner],
+      client,
+    )).rows[0];
+  } else {
+    const sessionActor = (await db.query<{ actor: string | null }>(
+      `SELECT NULLIF(pg_catalog.current_setting('eigos.owner', true), '') AS actor`,
+      [],
+      client,
+    )).rows[0]?.actor ?? null;
+    if (sessionActor) {
+      bRow = (await db.query<Record<string, unknown>>(
         `SELECT * FROM ${db.schema}.candidate_bundles
          WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND state <> 'superseded'
-         ORDER BY sequence DESC
+           AND (
+             owner=$4
+             OR owner IN (
+               SELECT 'org:' || o.id
+               FROM ${db.schema}.organizations o
+               JOIN ${db.schema}.organization_members m ON m.organization_id = o.id
+               WHERE m.member_owner=$4 AND o.status='active'
+             )
+           )
+         ORDER BY (CASE WHEN owner=$4 THEN 0 ELSE 1 END) ASC, sequence DESC
          LIMIT 1`,
+        [model.document.id, model.release, projectionFingerprint, sessionActor],
+        client,
+      )).rows[0];
+    } else {
+      const { rows } = await db.query<Record<string, unknown>>(
+        `SELECT * FROM ${db.schema}.candidate_bundles
+         WHERE ontology=$1 AND ontology_release=$2 AND projection_fingerprint=$3 AND state <> 'superseded'
+         ORDER BY sequence DESC`,
         [model.document.id, model.release, projectionFingerprint],
         client,
       );
+      const owners = new Set(rows.map(r => String(r.owner)));
+      if (owners.size > 1) {
+        throw new Conflict(
+          `Bundle evaluation gate blocked activation: multiple owners have candidate bundles for release ${model.release}; specify expectedBundleDigest or owner`,
+        );
+      }
+      bRow = rows[0];
+    }
+  }
   if (!bRow) {
     throw new Conflict(
       expectedBundleDigest
@@ -2095,6 +2224,7 @@ export class CandidateBundles {
     bundleDigest: string;
     candidate_digest: string;
     passed: boolean;
+    allowed: boolean;
     artifactKinds: BundleArtifactKind[];
     changeClasses: BundleChangeClass[];
     policies: {
@@ -2102,7 +2232,8 @@ export class CandidateBundles {
       status: PolicyGateStatus;
       evaluation?: BundleEvaluationRecord;
     }[];
-    evolve_provenance: ApolloDeliveryProvenance['evolve_provenance'];
+    evolve_provenance: ApolloEvolveProvenance;
+    bundle_provenance: FoundryBundleProvenance;
   }> {
     const bundle = await this.get(access, model, bundleDigest, client);
     const { requiredPolicies, policyConfig } = await this.candidatePoliciesWithConfig(
@@ -2128,10 +2259,12 @@ export class CandidateBundles {
       bundleDigest: bundle.bundleDigest,
       candidate_digest: apollo.candidate_digest,
       passed: result.passed,
+      allowed: result.passed,
       artifactKinds: result.artifactKinds,
       changeClasses: result.changeClasses,
       policies: result.policies,
       evolve_provenance: apollo.evolve_provenance,
+      bundle_provenance: apollo.bundle_provenance,
     };
   }
 
