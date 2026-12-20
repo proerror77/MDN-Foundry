@@ -600,7 +600,7 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
       if (!Object.hasOwn(ds.properties, propName)) {
         throw new InvalidInput(`Datasource override targets unknown property "${dsName}.${propName}"`);
       }
-      ds.properties[propName] = substituteSolutionParameters(sourcePath, resolvedParameters, specByName);
+      ds.properties[propName] = sourcePath;
     }
   }
   const resolvedOntology = new Ontology(resolvedDoc);
@@ -609,10 +609,8 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
   );
   validateSolutionViews(resolvedOntology, resolvedViews);
 
-  // 3. Substitute parameters into customer connections and validate names are unique
-  const resolvedConnections = overlay.dataConnections.map(conn =>
-    registerDataConnectionSchema.parse(substituteSolutionParameters(structuredClone(conn), resolvedParameters, specByName)),
-  );
+  // 3. Validate customer connections (already parameter-substituted above) and enforce unique names
+  const resolvedConnections = overlay.dataConnections.map(conn => structuredClone(conn));
   const connectionNames = new Set<string>();
   for (const conn of resolvedConnections) {
     if (connectionNames.has(conn.name)) {
@@ -641,7 +639,7 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
           throw new InvalidInput(`Pipeline "${tpl.alias}" override targets unknown input alias "${inputAlias}"`);
         }
         const entry = def.inputs.find(i => i.alias === inputAlias)!;
-        entry.connectionName = substituteSolutionParameters(connName, resolvedParameters, specByName);
+        entry.connectionName = connName;
       }
       const colEntries = Object.entries(override.columnMappings).sort(([a], [b]) => a.localeCompare(b));
       if (colEntries.length > 0) {

@@ -980,6 +980,36 @@ test('P2.7 SolutionPackages parameter substitution, non-mutating prepareUpgrade,
   assert.equal(resolved.pipelines[0]!.definition.inputs[0]!.connectionName, 'eu-csv');
   assert.equal(resolved.views[0]!.title, 'Accounts in EU-West');
 
+  // Single-pass substitution: parameter values containing literal `{{...}}` must NOT be double-expanded or rejected!
+  const literalPlaceholderOverlay = {
+    ...overlayV1,
+    parameters: {
+      region: 'EU-{{minScore}}',
+      minScore: 10,
+      csvFile: 'literal-{{region}}-{{undeclared}}.csv',
+      primaryConn: 'eu-csv',
+    },
+    datasourcePropertyOverrides: {
+      AccountFeed: { name: '{{csvFile}}' },
+    },
+    pipelineInputOverrides: {
+      accounts: { connectionNames: { raw: '{{primaryConn}}' }, columnMappings: {} },
+    },
+  };
+  const resolvedLiteral = resolveSolutionForCustomer(pkgV1, literalPlaceholderOverlay);
+  assert.equal(resolvedLiteral.resolvedDocument.objectTypes[0]!.displayName, 'Account (EU-{{minScore}})');
+  assert.equal(
+    (resolvedLiteral.dataConnections[0]!.config as { path: string }).path,
+    'literal-{{region}}-{{undeclared}}.csv',
+    'Parameter values containing {{...}} must be preserved literally without double-expansion',
+  );
+  assert.equal(
+    resolvedLiteral.resolvedDocument.dataSources[0]!.properties.name,
+    'literal-{{region}}-{{undeclared}}.csv',
+    'datasourcePropertyOverrides must not double-expand substituted parameter values',
+  );
+  assert.equal(resolvedLiteral.pipelines[0]!.definition.inputs[0]!.connectionName, 'eu-csv');
+
   // Undeclared parameter reference fails closed!
   const badOverlay = {
     ...overlayV1,
