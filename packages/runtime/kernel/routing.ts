@@ -146,13 +146,14 @@ export async function compareWithKernel(db: Database, registry: KernelSource, ac
     const expected = await isolated(access, reference);
     const viaKernel = () => isolated(access, fork => kernel(client, fork));
     let actual = await viaKernel();
-    if (actual.result === undefined) return finish('declined');
     if (await versionStamp(db, model, access) !== before) return finish('skipped');
+    if (actual.result === undefined) return finish('declined');
     let mismatch = shadowMismatch(expected, actual);
     if (mismatch && registry.reload) {
       // Writes outside the commit log are invisible to the kernel until it loads the projection again.
       await registry.reload(db, model);
       actual = await viaKernel();
+      if (await versionStamp(db, model, access) !== before) return finish('skipped');
       if (actual.result === undefined) return finish('declined');
       mismatch = shadowMismatch(expected, actual);
       if (!mismatch) return finish('stale');

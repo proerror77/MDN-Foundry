@@ -115,6 +115,17 @@ test('shadow comparisons are separate from foreground requests, including strict
   await shadow(async () => undefined);
   await shadow(async () => 1, async () => undefined);
   await shadow(async () => { stamp++; return 1; });
+  await shadow(async () => { stamp++; return undefined; });
+  // Strict mode must not reject a request or report stale/declined across commits.
+  for (const second of [0, 1, undefined]) {
+    let calls = 0;
+    await shadow(async () => {
+      if (++calls === 1) return 0;
+      stamp++;
+      return second;
+    });
+    assert.equal(calls, 2);
+  }
   let first = true;
   await shadow(async () => { if (first) { first = false; return 0; } return 1; });
   await assert.rejects(shadow(async () => 0), /^Error: Query kernel shadow mismatch \(result\)$/);
@@ -126,8 +137,8 @@ test('shadow comparisons are separate from foreground requests, including strict
   await shadow(async () => 1);
   await setImmediate();
   for (const outcome of ['compared','declined','unavailable','skipped','stale','mismatch','aborted'])
-    assert.equal(shadows.get({operation:'query', outcome}), outcome === 'aborted' ? 2 : 1, outcome);
-  assert.equal(duration.get({operation:'query', route:'shadow', outcome:'returned'})?.count, 6);
+    assert.equal(shadows.get({operation:'query', outcome}), outcome === 'skipped' ? 5 : outcome === 'aborted' ? 2 : 1, outcome);
+  assert.equal(duration.get({operation:'query', route:'shadow', outcome:'returned'})?.count, 10);
   assert.equal(duration.get({operation:'query', route:'shadow', outcome:'error'})?.count, 2);
   assert.doesNotMatch(metrics.renderPrometheus(), /private-owner|private-id/);
 });

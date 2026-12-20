@@ -1,17 +1,19 @@
 // Run from either checkout with the same external driver: node --import tsx /path/to/bench-kernel-routing.mjs
-// --mode route --path available --objects 100000 --concurrency 1 --warmup 120 --seconds 600 --requests 10000
-// A closed-loop runtime probe, not an HTTP or whole-system capacity measurement. Collect PG and
+// --mode route --path available --objects 100000 --concurrency 1 --warmup 120 --seconds 600 --requests 12000 --rate 20 --revision head
+// Omit --rate for a separate closed-loop throughput probe. Collect PG and
 // process-tree resources separately. stdout is NDJSON, including the ordered per-request samples.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const { values } = parseArgs({ options: Object.fromEntries(
-  ['mode', 'path', 'objects', 'concurrency', 'warmup', 'seconds', 'requests'].map(name => [name, { type: 'string' }])) });
-const { mode = 'route', path = 'available' } = values;
+  ['mode', 'path', 'objects', 'concurrency', 'warmup', 'seconds', 'requests', 'rate', 'revision'].map(name => [name, { type: 'string' }])) });
+const { mode = 'route', path = 'available', revision = 'head' } = values;
+assert(['base', 'head'].includes(revision));
 assert(['route', 'shadow', 'off'].includes(mode));
 assert(['available', 'unavailable'].includes(path));
 function count(key, fallback, min) {
@@ -21,6 +23,11 @@ function count(key, fallback, min) {
 }
 const objects = count('objects', 100, 2), concurrency = count('concurrency', 1, 1);
 const warmup = count('warmup', 1, 0), seconds = count('seconds', 0, 0), requests = count('requests', 100, 20);
+const rate = count('rate', 0, 0);
+if (rate) {
+  assert.equal(concurrency, 1, 'fixed arrivals require a single serial consumer');
+  assert.equal(requests, rate * seconds, 'rate and duration must specify exactly the requested sequence');
+}
 const url = process.env.EIGOS_TEST_DATABASE_URL;
 const endpoint = new URL(url);
 if (!['postgres:', 'postgresql:'].includes(endpoint.protocol) || endpoint.hostname !== '127.0.0.1' ||
@@ -35,6 +42,12 @@ const { Metadata } = await load('runtime/metadata');
 const { ObjectSets } = await load('runtime/object-sets');
 const { Objects } = await load('runtime/objects');
 const { metrics, runtimeMetrics } = await load('core/metrics');
+
+const metric = runtimeMetrics.kernelRouteDurationMs;
+if (revision === 'head') {
+  assert.equal(process.env.FOUNDRY_KERNEL_ROUTE_METRICS, 'true');
+  assert(metric, 'candidate is missing kernelRouteDurationMs');
+}
 
 const db = new Database(url, 'foundry_f01_' + randomUUID().replaceAll('-', ''));
 let kernel;
@@ -81,12 +94,11 @@ try {
   const sets = new ObjectSets(db, 10000, routing);
   const operations = [...Array(14).fill('query'), 'follow', 'follow', 'follow', 'evaluate', 'evaluate', 'aggregate'];
   const ref = n => ({ type: 'TestRecord', id: String(n) });
-  async function request(i) {
-    const n = i % (objects - 1) + 1;
+  async function request(operation, n) {
     const access = await Access.load(db, principal);
     const graph = new Objects(db, model, access);
     const set = { op: 'refs', objects: [ref(n)] };
-    switch (operations[i % 20]) {
+    switch (operation) {
       case 'query': {
         const page = await graph.query({ type: 'TestRecord', where: {id: String(n)}, orderBy: [{property: 'id'}], limit: 2 });
         assert.equal(page.cursor, undefined);
@@ -112,63 +124,94 @@ try {
       }
     }
   }
+  async function waitUntil(due) {
+    for (;;) {
+      const remaining = due - performance.now();
+      if (remaining <= 0) return;
+      await sleep(remaining);
+    }
+  }
   async function run(minimum, duration, measured) {
+    const sequence = createHash('sha256');
     const started = performance.now();
     const cpu = process.cpuUsage();
-    const raw = [], routes = [], failures = [];
+    const raw = [], service = [], queue = [], routes = [], failures = [];
     let next = 0;
     await Promise.all(Array.from({length: concurrency}, async () => {
-      while (next < minimum || performance.now() - started < duration * 1000) {
-        const i = next++, begin = performance.now();
+      while (next < minimum || (!rate && performance.now() - started < duration * 1000)) {
+        const i = next++;
+        const operation = operations[i % operations.length], n = i % (objects - 1) + 1;
+        const offset = rate ? i * 1000 / rate : null;
+        sequence.update(JSON.stringify([i, operation, n, offset]) + '\n');
+        // Deadlines stay anchored to the first scheduled arrival even under overload.
+        const due = offset === null ? null : started + offset;
+        if (due !== null) await waitUntil(due);
+        const begin = performance.now();
         const record = {route: 'reference'};
-        try { await sample.run(record, () => request(i)); }
+        try { await sample.run(record, () => request(operation, n)); }
         catch (err) {
           if (!failures.length) console.error(err);
           failures.push(i);
         }
         if (measured) {
-          raw[i] = Math.round((performance.now() - begin) * 1000);
+          service[i] = Math.round((performance.now() - begin) * 1000);
+          queue[i] = due === null ? 0 : Math.round((begin - due) * 1000);
+          raw[i] = queue[i] + service[i];
           routes[i] = record.route;
         }
       }
     }));
+    if (rate) {
+      assert.equal(next, duration * rate);
+      await waitUntil(started + duration * 1000);
+    }
     return { elapsedMs: performance.now() - started, nodeCpuUs: process.cpuUsage(cpu),
-      nodeMaxRssKiB: process.resourceUsage().maxRSS, errors: failures, requests: next, raw, routes };
+      nodeMaxRssKiB: process.resourceUsage().maxRSS, errors: failures, requests: next,
+      sequenceSha256: sequence.digest('hex'), raw, routes, service, queue };
   }
 
-  console.log(JSON.stringify({event:'fixture', mode, path, objects, concurrency, warmup, seconds, requests, operations,
+  console.log(JSON.stringify({event:'fixture', revision, mode, path, objects, concurrency, warmup, seconds, requests, rate, operations,
     nodePid: process.pid, kernelPid: kernel?.child?.pid}));
-  if (warmup) assert.deepEqual((await run(20, warmup, false)).errors, []);
+  if (warmup) {
+    const {requests, errors, sequenceSha256, elapsedMs} = await run(rate ? warmup * rate : 20, warmup, false);
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({event:'warmup', requests, sequenceSha256, elapsedMs}));
+  }
   const before = await kernel?.health();
   metrics.reset();
   attempts = 0;
-  const { raw, routes, ...result } = await run(requests, seconds, true);
+  const { raw, routes, service, queue, ...result } = await run(requests, seconds, true);
   const after = await kernel?.health();
   const fellBack = ['declined', 'lost', 'failed'].reduce((sum, reason) => sum + runtimeMetrics.kernelFallbacksTotal.get({reason}), 0);
   for (let i = 0; i < raw.length; i += 10000)
-    console.log(JSON.stringify({event:'latency', offset:i, routes:routes.slice(i, i+10000), microseconds:raw.slice(i, i+10000)}));
+    console.log(JSON.stringify({event:'latency', offset:i, routes:routes.slice(i, i+10000),
+      microseconds:raw.slice(i, i+10000), serviceUs:service.slice(i, i+10000), queueUs:queue.slice(i, i+10000)}));
+  const expected = new Map();
+  routes.forEach((route, i) => {
+    const key = operations[i % operations.length] + '/' + route;
+    expected.set(key, (expected.get(key) ?? 0) + 1);
+  });
   const sorted = raw.sort((a,b) => a-b);
   const percentile = p => sorted[Math.ceil(p * raw.length)-1] / 1000;
   const fallback = path === 'unavailable' ? attempts : fellBack;
   console.log(JSON.stringify({ event: 'measured', ...result, p95Ms: percentile(.95), p99Ms: percentile(.99),
+    load: rate ? 'fixed' : 'closed', rate, routeCounts: Object.fromEntries(expected),
     attempts, kernelQueries: kernel ? after.queries - before.queries : 0,
     served: mode === 'route' ? attempts - fallback : 0, fallback: mode === 'route' ? fallback : 0,
     metrics: metrics.renderPrometheus().split('\n').filter(line => /^eigos_kernel_(route|shadow)/.test(line)) }));
   assert.equal(result.errors.length, 0);
   assert.equal(attempts, mode === 'off' ? 0 : result.requests, 'unaccounted routes');
   assert.equal(routes.filter(r => r === 'served').length, mode === 'route' ? attempts - fallback : 0);
-  if (runtimeMetrics.kernelRouteDurationMs && process.env.FOUNDRY_KERNEL_ROUTE_METRICS === 'true') {
-    const expected = new Map();
-    routes.forEach((route, i) => {
-      const key = operations[i % 20] + '/' + route;
-      expected.set(key, (expected.get(key) ?? 0) + 1);
-    });
-    const metric = runtimeMetrics.kernelRouteDurationMs;
+  if (revision === 'head') {
     assert.equal(metric.seriesCount, expected.size);
+    let total = 0;
     for (const [key, count] of expected) {
       const [operation, route] = key.split('/');
-      assert.equal(metric.get({operation, route, outcome:'returned'})?.count, count, key);
+      const observed = metric.get({operation, route, outcome:'returned'})?.count;
+      assert.equal(observed, count, key);
+      total += observed;
     }
+    assert.equal(total, result.requests, 'metric denominator');
   }
   if (kernel) assert(after.queries > before.queries, 'expected real kernel traffic');
 } finally {

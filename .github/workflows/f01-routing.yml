@@ -71,6 +71,7 @@ jobs:
           for revision in base head; do
             (cd "$revision" && npm ci --no-audit --no-fund)
           done
+          (cd head && node --import tsx --test tests/kernel-route-metrics.test.ts)
       - name: Build one shared release binary for the available path
         if: matrix.route == 'available'
         timeout-minutes: 110
@@ -94,7 +95,14 @@ jobs:
             df -k .
           }
           measure() {
-            local label=$1 revision=$2 out="$GITHUB_WORKSPACE/evidence/$1"
+            local label=$1 revision=$2 probe=$3 out="$GITHUB_WORKSPACE/evidence/$1"
+            local warmup seconds count rate
+            case "$probe" in
+              smoke) warmup=1; seconds=2; count=40; rate=20 ;;
+              fixed) warmup=120; seconds=600; count=12000; rate=20 ;;
+              closed) warmup=0; seconds=0; count=10000; rate=0 ;;
+              *) return 1 ;;
+            esac
             echo "$label $revision $(date -u +%FT%TZ)" | tee -a evidence/order.txt
             test "$(df -k --output=avail . | tail -1)" -gt 1048576
             createdb -T template0 f01
@@ -106,7 +114,7 @@ jobs:
               exec timeout -k 30s 19m /usr/bin/time -v -o "$out.time" \
                 node --import tsx "$GITHUB_WORKSPACE/head/tests/bench-kernel-routing.mjs" \
                 --mode route --path "$ROUTE" --objects 100000 --concurrency 1 \
-                --warmup 120 --seconds 600 --requests 10000
+                --revision "$revision" --warmup "$warmup" --seconds "$seconds" --requests "$count" --rate "$rate"
             ) > "$out.ndjson" 2> "$out.stderr" &
             local pid=$! tick=0 status=0
             echo 'epoch pid ppid pgid rssKiB command' > "$out.tree"
@@ -125,19 +133,40 @@ jobs:
               tail -30 "$out.stderr"
               return "$status"
             fi
-            grep -q ' node$' "$out.tree"
-            if [[ $ROUTE == available ]]; then grep -q ' eigos-kernel$' "$out.tree"; fi
-            tail -1 "$out.ndjson" | jq -e --arg path "$ROUTE" '
-              .event=="measured" and .elapsedMs>=600000 and .requests>=10000 and
-              .errors==[] and .served+.fallback==.requests and
-              (if $path=="available" then .served>0 and .kernelQueries>0 else .fallback==.requests and .kernelQueries==0 end)'
+            # Verify sampled resources by PID, independent of platform-specific process names.
+            for field in nodePid kernelPid; do
+              if [[ $field == kernelPid && $ROUTE == unavailable ]]; then continue; fi
+              target=$(head -1 "$out.ndjson" | jq -er --arg field "$field" '.[$field]')
+              awk -v p="$target" '$2==p { seen=1 } END { exit !seen }' "$out.tree"
+            done
+            jq -se --arg path "$ROUTE" --argjson rate "$rate" --argjson seconds "$seconds" \
+                --argjson count "$count" --argjson warmup "$warmup" '
+              (map(select(.event=="warmup") | .requests) | add // 0) == $warmup * $rate and
+              (map(select(.event=="latency") | .microseconds | length) | add) == $count and
+              (.[-1] | .event=="measured" and .elapsedMs >= ($seconds*1000) and .requests==$count and
+                .rate==$rate and .errors==[] and .served+.fallback==.requests and
+                (.routeCounts | add) == $count and
+                (if $path=="available" then .served>0 and .kernelQueries>0 else .fallback==.requests and .kernelQueries==0 end))
+            ' "$out.ndjson"
+            jq -r 'select(.event=="warmup" or .event=="measured") | [.event,.requests,.sequenceSha256] | @tsv' \
+              "$out.ndjson" > "$out.sequence"
+            if [[ -e evidence/"$probe".expected ]]; then
+              diff -u "evidence/$probe.expected" "$out.sequence"
+            else
+              cp "$out.sequence" "evidence/$probe.expected"
+            fi
           }
+          for revision in base head; do measure "smoke-$revision" "$revision" smoke; done
           for pair in 1 2 3 4 5; do
             order=(base head)
             if (( pair % 2 == 0 )); then order=(head base); fi
-            for revision in "${order[@]}"; do measure "$pair-$revision" "$revision"; done
+            for revision in "${order[@]}"; do
+              measure "$pair-$revision" "$revision" fixed
+              measure "closed-$pair-$revision" "$revision" closed
+            done
           done
-          measure rollback base
+          measure rollback base fixed
+          measure closed-rollback base closed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
