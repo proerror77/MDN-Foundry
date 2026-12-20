@@ -33,6 +33,7 @@ use serde_json::{json, Map, Number, Value};
 use tokio::sync::Semaphore;
 
 use crate::arrow_util::{array_value_to_json, empty_table};
+use crate::fulltext::{sql_ft_match_udf, sql_ft_score_udf};
 use crate::overlay::Overlay;
 use crate::predicate::predicate;
 use crate::query::{base, edges, kinds_of, objects, read_stats, Ctx};
@@ -550,6 +551,9 @@ pub(crate) fn build_sandboxed_sql_context(limits: &SqlLimits) -> Result<SessionC
   // Unregister unbounded row-generator UDTFs (`range`, `generate_series`).
   sql_ctx.deregister_udtf("range");
   sql_ctx.deregister_udtf("generate_series");
+  // Register safe pure-Rust full-text scalar UDFs (`ft_match`, `ft_score`).
+  sql_ctx.register_udf(sql_ft_match_udf());
+  sql_ctx.register_udf(sql_ft_score_udf());
   Ok(sql_ctx)
 }
 

@@ -53,7 +53,11 @@ export type KernelPredicate =
   /** Pure-Rust spatial engine predicates in DataFusion kernel (Protocol >= 4). */
   | { op: 'withinBBox'; column: string; crs: Crs; minLat: number; minLng: number; maxLat: number; maxLng: number }
   | { op: 'withinDistanceMeters'; column: string; crs: Crs; lat: number; lng: number; meters: number }
-  | { op: 'withinPolygon'; column: string; crs: Crs; polygon: GeoPolygonInput };
+  | { op: 'withinPolygon'; column: string; crs: Crs; polygon: GeoPolygonInput }
+  /** Pure-Rust full-text predicates in DataFusion kernel (Protocol >= 4). */
+  | { op: 'fullText'; column: string; value: string; match?: 'all' | 'any' }
+  | { op: 'phrase'; column: string; value: string }
+  | { op: 'prefix'; column: string; value: string };
 /** `candidates`: the filter reads derived values, so the reference reads every candidate before it filters. */
 export type KernelMove = { source: string; link: string; forward: boolean; target: string; filter?: KernelPredicate; candidates?: true };
 export type KernelSet =
@@ -598,41 +602,60 @@ function compilePredicate(scope: Scope, type: string, predicate: Predicate, view
   if (!cell) return undefined;
   const kind = scope.kind(type, column)!;
   let atom: KernelPredicate;
-  switch (predicate.op) {
+  const pred = predicate as
+    | typeof predicate
+    | { op: 'fullText'; property: string; value: unknown; match?: 'all' | 'any' }
+    | { op: 'phrase' | 'prefix'; property: string; value: unknown };
+  switch (pred.op) {
     case 'eq': case 'ne':
       // A value of another kind never equals a stored value: eq is false and ne true on every row, nulls included.
-      atom = matchesKind(kind, predicate.value) ? { op: predicate.op, column, value: predicate.value } : constant(predicate.op === 'ne');
+      atom = matchesKind(kind, pred.value) ? { op: pred.op, column, value: pred.value } : constant(pred.op === 'ne');
       break;
     case 'gt': case 'gte': case 'lt': case 'lte':
       // Numeric bounds compare integer/number columns; string bounds in U+0001..U+D7FF have identical UTF-8 byte order
       // and UTF-16 code-unit order against all Unicode strings (unlocking ISO-8601 timestamps and BMP ranges in DataFusion).
-      if (typeof predicate.value === 'number') {
-        atom = kind === 'integer' || kind === 'number' ? { op: predicate.op, column, value: predicate.value } : constant(false);
-      } else if (typeof predicate.value === 'string' && /^[\u0001-\uD7FF]*$/u.test(predicate.value)) {
-        atom = kind === 'string' ? { op: predicate.op, column, value: predicate.value } : constant(false);
+      if (typeof pred.value === 'number') {
+        atom = kind === 'integer' || kind === 'number' ? { op: pred.op, column, value: pred.value } : constant(false);
+      } else if (typeof pred.value === 'string' && /^[\u0001-\uD7FF]*$/u.test(pred.value)) {
+        atom = kind === 'string' ? { op: pred.op, column, value: pred.value } : constant(false);
       } else {
         return undefined;
       }
       break;
     case 'in':
-      atom = { op: 'in', column, values: predicate.values.filter(value => matchesKind(kind, value)) };
+      atom = { op: 'in', column, values: pred.values.filter(value => matchesKind(kind, value)) };
       break;
     case 'contains':
-      if (kind !== 'string' || typeof predicate.value !== 'string') return undefined;
-      atom = { op: 'contains', column, value: predicate.value };
+      if (kind !== 'string' || typeof pred.value !== 'string') return undefined;
+      atom = { op: 'contains', column, value: pred.value };
       break;
     case 'withinBBox':
       if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
-      atom = { op: 'withinBBox', column, crs: predicate.crs, minLat: predicate.minLat, minLng: predicate.minLng, maxLat: predicate.maxLat, maxLng: predicate.maxLng };
+      atom = { op: 'withinBBox', column, crs: pred.crs, minLat: pred.minLat, minLng: pred.minLng, maxLat: pred.maxLat, maxLng: pred.maxLng };
       break;
     case 'withinDistanceMeters':
       if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
-      atom = { op: 'withinDistanceMeters', column, crs: predicate.crs, lat: predicate.lat, lng: predicate.lng, meters: predicate.meters };
+      atom = { op: 'withinDistanceMeters', column, crs: pred.crs, lat: pred.lat, lng: pred.lng, meters: pred.meters };
       break;
     case 'withinPolygon':
       if (scope.protocol < 4 || kind !== 'geopoint') return undefined;
-      atom = { op: 'withinPolygon', column, crs: predicate.crs, polygon: predicate.polygon };
+      atom = { op: 'withinPolygon', column, crs: pred.crs, polygon: pred.polygon };
       break;
+    case 'fullText':
+      if (scope.protocol < 4 || kind !== 'string' || typeof pred.value !== 'string') return undefined;
+      if (pred.match !== undefined && pred.match !== 'all' && pred.match !== 'any') return undefined;
+      atom = pred.match ? { op: 'fullText', column, value: pred.value, match: pred.match } : { op: 'fullText', column, value: pred.value };
+      break;
+    case 'phrase':
+      if (scope.protocol < 4 || kind !== 'string' || typeof pred.value !== 'string') return undefined;
+      atom = { op: 'phrase', column, value: pred.value };
+      break;
+    case 'prefix':
+      if (scope.protocol < 4 || kind !== 'string' || typeof pred.value !== 'string') return undefined;
+      atom = { op: 'prefix', column, value: pred.value };
+      break;
+    default:
+      return undefined;
   }
   if (atom.op === 'const') return atom;
   if (cell.hidden) return constant(onNull(atom));
@@ -929,6 +952,8 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
     }
     case 'saved':
     case 'machinery':
+    default:
+      // Includes `op === 'sharedProperty'`, which falls back cleanly to `ObjectSets` reference evaluation.
       return undefined;
   }
 }

@@ -151,6 +151,10 @@ pub enum Predicate {
   WithinDistanceMeters { column: String, crs: String, lat: f64, lng: f64, meters: f64 },
   #[serde(rename = "withinPolygon", rename_all = "camelCase")]
   WithinPolygon { column: String, crs: String, polygon: GeoPolygon },
+  /// Pure-Rust full-text predicates (inverted BM25 index + DataFusion scalar UDFs).
+  FullText { column: String, value: String, #[serde(default)] r#match: Option<String> },
+  Phrase { column: String, value: String },
+  Prefix { column: String, value: String },
 }
 
 #[derive(Deserialize, Debug)]
