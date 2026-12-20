@@ -513,6 +513,15 @@ for (const refresh of [false, true]) test(
   await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, fresh.installation.id), /evaluation/i);
   await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, pending.id), /evaluation/i);
   assert.equal((await meta.active()).release, next.release);
+  db.setOntologyRuntimeId(id, digest('new generation after a guarded migration'));
+  const again = await meta.publish(resident, capabilities, access);
+  await assert.rejects(installer.alignResidentSuccessor(access, meta, capabilities, access, {
+    ...original, actor: access.actorOwner, owner: owner.owner, ontology: id, expectedInstallationBundleDigest: anchor.bundleDigest!,
+    expectedAlignmentRelease: next.release, expectedAlignmentBundleDigest: result.alignment.bundleDigest,
+    expectedAlignmentReceiptDigest: digest(result.alignment), expectedReleaseChain: [next.release,again.release],
+    expectedLiveRelease: again.release, expectedLiveRuntimeId: again.runtimeId, expectedExtensions: [],
+    archiveDigest: digest('archive'), planDigest: digest('plan'), changeRequestId: randomUUID(), reason: 'blocked',
+  }, async () => assert.fail('guarded head reached signing')), /guarded prepared migration/);
 });
 
 test('online successor storage gives the separate catalog append rights and refuses tenant inserts even with blanket grants', async t => {
@@ -687,7 +696,7 @@ test('signed resident alignment follows an exact live chain without consuming a 
   const via = await meta.publish(upgraded, capabilities, access);
   db.setOntologyRuntimeId(id, digest('new runtime'));
   const next = await meta.publish(upgraded, capabilities, access);
-  const ext = { installationId: randomUUID(), release: next.release, version: '0.4.2', customerId: 'extension-customer',
+  const ext = { installationId: randomUUID(), release: via.release, version: '0.4.2', customerId: 'extension-customer',
     solutionId: 'search-extension', packageDigest: digest('ext'), solutionConfigDigest: digest('config'), overlayDigest: digest('overlay') };
   await db.query(`INSERT INTO ${s}.solution_installations
     (id,owner,ontology,customer_id,solution_id,solution_version,package_digest,solution_config_digest,overlay_digest,ontology_release,state,installed_by)
@@ -746,6 +755,8 @@ test('signed resident alignment follows an exact live chain without consuming a 
   const rollback = { ...input, expectedAlignmentRelease: next.release, expectedAlignmentBundleDigest: updated.bundleDigest,
     expectedAlignmentReceiptDigest: digest(updated), expectedLiveRelease: reverse.release, expectedLiveRuntimeId: reverse.runtimeId,
     expectedReleaseChain: [next.release,reverse.release], changeRequestId: randomUUID(), planDigest: digest('reverse') };
+  await assert.rejects(apply({ ...rollback, expectedExtensions: [] }), /extension/);
+  await assert.rejects(apply({ ...rollback, expectedExtensions: [{...ext, version: '0.4.3'}] }), /extension/);
   const approval2 = proof(rollback);
   const reverted = await apply(rollback, async () => approval2);
   assert.equal(reverted.alignment.runtimeId, via.runtimeId);

@@ -51,6 +51,13 @@ export async function lockResidentChain(db: Database, tx: Sql, input: ResidentSu
     [['solution_installations','solution_installation_alignments','solution_alignment_successors','releases'].map(t => s+'.'+t)], tx);
   if (!catalog?.unrestricted) throw new Conflict('Resident alignment requires unrestricted catalog visibility');
 
+  // The prepared path pins a future evaluation guard to its exact alignment release.
+  // A resident operation must never replace that guard with unguarded evidence.
+  const prepared = await db.query(
+    `SELECT 1 FROM ${s}.solution_alignment_successors
+     WHERE ontology_release=$1 AND prepared_id IS NOT NULL`, [chain[0]], tx);
+  if (prepared.rowCount) throw new Conflict('Cannot advance a guarded prepared migration through resident alignment');
+
   const { rows } = await db.query(
     `SELECT r.digest,r.prepared_from,r.state,r.runtime_id,r.definition_digest,r.body->>'version' AS version,
        EXISTS (SELECT 1 FROM ${s}.solution_installation_alignments WHERE ontology_release=r.digest)
@@ -69,6 +76,8 @@ export async function lockResidentChain(db: Database, tx: Sql, input: ResidentSu
       || (i > 0 && r.prepared_from !== chain[i-1]))) {
     throw new Conflict('Expected the complete unclaimed published resident release chain');
   }
+  // An installed extension can still refer to a generation older than the predecessor.
+  // Its identity must stay in scope across an arbitrary number of engine round trips.
   const { rows: claims } = await db.query(
     `SELECT id AS "installationId", ontology_release AS release, solution_id AS "solutionId",
             customer_id AS "customerId", solution_version AS version, package_digest AS "packageDigest",
@@ -76,7 +85,8 @@ export async function lockResidentChain(db: Database, tx: Sql, input: ResidentSu
             owner, ontology, state, bundle_digest
        FROM ${s}.solution_installations
       WHERE ontology_release=ANY($1) OR (ontology=$2 AND state='upgrade_prepared')
-      ORDER BY id FOR UPDATE`, [chain,input.ontology],tx);
+         OR (ontology=$2 AND owner=$3 AND state='installed' AND bundle_digest IS NULL)
+      ORDER BY id FOR UPDATE`, [chain,input.ontology,input.owner],tx);
   const installed = [];
   for (const {owner, ontology, state, bundle_digest, ...row} of claims) {
     if (state === 'upgrade_prepared' || owner !== input.owner || ontology !== input.ontology
