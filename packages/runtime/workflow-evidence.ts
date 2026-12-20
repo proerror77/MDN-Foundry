@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { Conflict, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
-import type { Automation } from './automation.js';
+import { executionSteps, type Automation } from './automation.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
@@ -49,12 +49,44 @@ export function requireIndependentReviewer(reviewer:string, executor:string, pub
     throw new PermissionDenied('Independent outcome reviewer required');
 }
 
+type StepReceipt = {
+  requirements:Parameters<Access['canReturn']>[0]; read_markings:unknown; completed_at:Date|null;
+  position:number; action:string; input:unknown; result:unknown; committed:boolean|null; fingerprint:string|null;
+  empty_journal:boolean|null; before_values:Record<string,unknown>|null; after_values:Record<string,unknown>|null;
+};
+
+// A completed run is not a write. Only attest a visible business-property change to a returned
+// object. An unrelated edit, an external effect, or a later run touching the same object is not proof.
+async function resultEffect(graph:Objects, steps:ReturnType<typeof executionSteps>, receipts:StepReceipt[], results:unknown) {
+  if (!Array.isArray(results) || results.length !== receipts.length) return 'unproven';
+  let changed=false;
+  for (const [index,receipt] of receipts.entries()) {
+    const step=steps[receipt.position], result=objectRefSchema.safeParse(receipt.result);
+    if (!step || step.action!==receipt.action || !receipt.committed || !result.success
+      || receipt.fingerprint!==digest({release:graph.model.release,action:step.action,input:receipt.input})
+      || results[index]?.step!==step.name || !results[index]?.object || digest(results[index].object)!==digest(result.data))
+      return 'unproven';
+    const {before_values:before,after_values:after}=receipt;
+    await graph.read(result.data);
+    if (receipt.empty_journal) continue;
+    if (!after) return 'unproven';
+    const visibleAfter=graph.access.maskHistoricalSnapshot(graph.model,result.data.type,after);
+    const visibleBefore=before && graph.access.maskHistoricalSnapshot(graph.model,result.data.type,before);
+    // A masked field can appear as a newly added null. Never count that shape change as an edit.
+    if (!visibleAfter || digest(visibleAfter)!==digest(after)
+      || (before && (!visibleBefore || digest(visibleBefore)!==digest(before)))) return 'unproven';
+    if (!before || digest(before)!==digest(after)) changed=true;
+  }
+  if (steps.some((step,i)=>!step.when && !step.skipIfUnrelated && !receipts.some(r=>r.position===i))) return 'unproven';
+  return changed ? 'verified' : 'no_op';
+}
+
 async function observed(db: Database, client: Sql, graph: Objects, automation: Automation,
-  workflowId:string, publication:Publication, limit:number, runId?:string) {
+  workflowId:string, publication:Publication, limit:number, runId?:string, active=false) {
   const model = graph.model, access = graph.access;
   const { rows } = await db.query(`
     SELECT r.id, r.object_ref, r.actor_owner, r.process_trigger, r.state, r.attempts,
-      r.created_at,r.updated_at,o.accepted,o.reviewer,o.adjudicated_at
+      r.created_at,r.updated_at,r.results,o.accepted,o.reviewer,o.adjudicated_at,o.adjudicated_at>=r.updated_at AS reviewed_after_run
     FROM ${db.schema}.workflow_runs r
     LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=r.owner AND o.ontology=r.ontology
     WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.release=$4
@@ -64,6 +96,7 @@ async function observed(db: Database, client: Sql, graph: Objects, automation: A
   [access.principal.owner,model.document.id,workflowId,model.release,publication.generation,publication.revision,
     publication.body,publication.target,runId,limit],client);
   const body = automation.workflowInputSchema.parse(publication.body);
+  const expanded=executionSteps(body.steps);
   const runs = [];
   for (const r of rows) {
     try {
@@ -77,14 +110,44 @@ async function observed(db: Database, client: Sql, graph: Objects, automation: A
       for (const key of conditions)
         if (!Object.hasOwn(actual.properties,key) || !await graph.propertyVisible(object,key)) visible=false;
       if (!visible) continue;
-      const steps = await db.query(`SELECT position,requirements,read_markings,completed_at
-        FROM ${db.schema}.workflow_steps WHERE run_id=$1 ORDER BY position`,[r.id],client);
+      const steps = await db.query<StepReceipt>(`SELECT s.position,s.requirements,s.read_markings,s.completed_at,
+          s.action,s.input,s.result,a.digest AS fingerprint,
+          (a.result=s.result AND c.result=s.result AND c.undone_by IS NULL
+            AND a.applied_at<=s.completed_at AND s.completed_at<=run.updated_at) AS committed,
+          (c.objects='[]'::jsonb AND c.links='[]'::jsonb) AS empty_journal,
+          edit->'before'->'properties' AS before_values,edit->'after'->'properties' AS after_values
+        FROM ${db.schema}.workflow_steps s
+        JOIN ${db.schema}.workflow_runs run ON run.id=s.run_id AND run.owner=$2 AND run.release=$3
+        LEFT JOIN ${db.schema}.actions a ON a.owner=$2 AND a.release=$3 AND a.action=s.action
+          AND a.request_id=s.request_id AND a.executor_kind='workflow' AND a.executor_id=s.run_id::text
+          AND s.request_id='workflow:'||s.run_id::text||':'||s.position::text
+        LEFT JOIN ${db.schema}.action_changes c ON c.owner=a.owner AND c.request_id=a.request_id
+          AND c.release=a.release AND c.action=a.action
+        LEFT JOIN LATERAL jsonb_array_elements(c.objects) edit ON edit->'ref'=s.result
+        WHERE s.run_id=$1 ORDER BY s.position`,[r.id,access.principal.owner,model.release],client);
       for (const s of steps.rows) {
         if (!Array.isArray(s.read_markings) || !s.read_markings.every((k: string) => access.securityMarkings.includes(k))
           || !await access.canReturn(s.requirements,client)) visible=false;
       }
+      let executionEvidence;
+      if (active && visible) {
+        let effect='unproven',consumption='unproven';
+        try {
+          if (r.state==='completed' && r.attempts>0 && !body.proposal)
+            effect=await resultEffect(graph,expanded,steps.rows,r.results);
+          if (effect==='verified' && r.accepted===true && r.reviewer && r.actor_owner
+            && r.reviewed_after_run) {
+            requireIndependentReviewer(r.reviewer,r.actor_owner,publication.actor,
+              publication.kind==='publish' ? readProvenance(publication) : null);
+            consumption='independent_review';
+          }
+        } catch (e) {
+          if (!(e instanceof PermissionDenied || e instanceof NotFound)) throw e;
+        }
+        executionEvidence={effect,consumption};
+      }
       // Different reviewers cannot inherit the executor's frozen security context. Keep the visible run and suppress all step details.
-      runs.push({ runId:r.id as string, object, revision:actual.revision, workflowRevision:publication.revision,
+      runs.push({ ...(executionEvidence && {executionEvidence}), runId:r.id as string, object, revision:actual.revision, workflowRevision:publication.revision,
         publicationGeneration:publication.generation, state:r.state as string, attempts:r.attempts as number,
         actor:(r.actor_owner ?? access.principal.owner) as string,
         ...(guarded && visible && { skippedSteps:r.state === 'completed' && !steps.rows.length ? [guarded.name] : [] }),
@@ -130,9 +193,9 @@ export async function workflowEvidence(db:Database, client:Sql, access:Access, m
     access.readMetadata(model,head.targetType);
     const bodyDigest=digest(head.body);
     const { current,previous,origin } = await publicationHistory(db,client,owner,model,workflowId,generation);
-    const verified = current && current.revision === baseRevision && current.target === head.targetType
+    const verified = generation!=='0' && current && current.revision === baseRevision && current.target === head.targetType
       && current.bodyDigest === bodyDigest;
-    const runs = verified ? await observed(db,client,graph,automation,workflowId,current,input.runLimit,target?.runId) : [];
+    const runs = verified ? await observed(db,client,graph,automation,workflowId,current,input.runLimit,target?.runId,!target) : [];
     if (target) {
       if (!verified || target.expectedGeneration !== generation || target.baseRevision !== baseRevision)
         throw new Conflict('Stale or unverified workflow publication');

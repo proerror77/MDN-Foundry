@@ -93,11 +93,13 @@ test('published evidence separates completed, independently accepted, legacy and
   const item=await inspect();
   assert.equal(item.attribution.status,'verified');
   assert.equal(item.runs[0].accepted,null);
+  assert.deepEqual(item.runs[0].executionEvidence,{effect:'verified',consumption:'unproven'});
   assert.equal(item.runs[0].steps[0].state,'completed');
   assert.equal(item.runs[0].revision,3);
   await assert.rejects(label(runId,true,1,principal),PermissionDenied);
   await label(runId,true);
   assert.equal((await inspect()).runs[0].accepted,true);
+  assert.deepEqual((await inspect()).runs[0].executionEvidence,{effect:'verified',consumption:'independent_review'});
   await assert.rejects(label(runId,false),Conflict);
   await assert.rejects(invoke('inspect_workflow_evidence',{workflowId:randomUUID()}),NotFound);
   await db.query(`UPDATE ${db.schema}.workflow_runs SET publication_generation=NULL WHERE id=$1`,[runId]);
@@ -105,6 +107,44 @@ test('published evidence separates completed, independently accepted, legacy and
   assert.equal((await inspect()).attribution.unattributed,1);
   await db.query(`UPDATE ${db.schema}.workflows SET publication_generation=0 WHERE id=$1`,[id]);
   assert.equal((await inspect()).attribution.status,'unverified');
+});
+
+test('execution evidence requires the same Action, visible result and independent approval',async t=>{
+  const {db,run,label,inspect}=await setup(t);
+  const runId=await run(1);
+  const evidence=async()=>(await inspect()).runs[0].executionEvidence;
+  const unknown={effect:'unproven',consumption:'unproven'};
+  await label(runId,true);
+  await db.query(`UPDATE ${db.schema}.workflow_runs SET actor_owner=$2 WHERE id=$1`,[runId,reviewer.owner]);
+  assert.deepEqual(await evidence(),{effect:'verified',consumption:'unproven'});
+  await db.query(`UPDATE ${db.schema}.workflow_runs SET actor_owner=$2 WHERE id=$1`,[runId,principal.owner]);
+  await db.query(`UPDATE ${db.schema}.workflow_steps SET read_markings='["hidden"]' WHERE run_id=$1`,[runId]);
+  assert.equal(await evidence(),undefined);
+  await db.query(`UPDATE ${db.schema}.workflow_steps SET read_markings='[]' WHERE run_id=$1`,[runId]);
+  await db.query(`UPDATE ${db.schema}.action_changes SET undone_by='reverted' WHERE request_id=$1`,['workflow:'+runId+':0']);
+  assert.deepEqual(await evidence(),unknown);
+  await db.query(`UPDATE ${db.schema}.action_changes SET undone_by=NULL WHERE request_id=$1`,['workflow:'+runId+':0']);
+  await db.query(`UPDATE ${db.schema}.workflow_steps SET input='{}' WHERE run_id=$1 AND position=0`,[runId]);
+  assert.deepEqual(await evidence(),unknown);
+});
+
+test('a completed skipped workflow stays a no-op even after review and unrelated writes',async t=>{
+  const {automation,access,model,db,invoke}=await setup(t);
+  const {id}=await automation.workflow(access,model,configuredWorkflowSchema.parse({
+    name:'Conditional',steps:[{...step,when:{property:'name',equals:'Not yet'}}],
+  }));
+  await automation.publishWorkflow(access,model,{id,revision:1,targetType});
+  const graph=new Objects(db,model,access), object={type:targetType,id:randomUUID()};
+  await graph.create(object,{id:object.id,name:'Skip'});
+  const {id:runId}=await automation.runPublishedWorkflow(access,model,{workflow:id,revision:1,requestId:randomUUID(),object});
+  assert.equal(await automation.runOne(),true);
+  await graph.edit(object,1,{name:'Later'});
+  await invoke('adjudicate_published_workflow_run',{
+    workflowId:id,baseRevision:1,expectedGeneration:'1',runId,accepted:true,
+  },reviewer);
+  const run=(await invoke('inspect_workflow_evidence',{workflowId:id})).workflows[0].runs[0];
+  assert.equal(run.accepted,true);
+  assert.deepEqual(run.executionEvidence,{effect:'no_op',consumption:'unproven'});
 });
 
 test('only reviewed immutable eligible graphs may publish. Concurrent replay preserves draft and in-flight pins', async t=>{
