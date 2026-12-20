@@ -1317,6 +1317,89 @@ test('Item #109.9 — recheck a stale invalid catalog observation after an exter
   assert.equal(await oid(), original, 'A completed external build must retain its OID');
 });
 
+test('Item #109.9 — concurrent index waiters release their snapshots between bounded lock probes', async t => {
+  const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.password, 'synthetic-only');
+  const schema = 'eigos_index_wait_' + randomUUID().replaceAll('-', '');
+  url.searchParams.set('application_name', schema);
+  const db = new Database(url.toString(), schema);
+  t.after(async () => {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); }
+    finally { await db.close(); }
+  });
+  const spec = { name: 'items_idx', table: 'items', definition: '(id)' };
+  await db.query(`CREATE SCHEMA ${db.schema}; CREATE TABLE ${db.schema}.items (id integer)`);
+  const holder = await db.pool.connect();
+  const key = db.lockKey('concurrent_index', schema, spec.name);
+  try {
+    await holder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [key]);
+    await assert.rejects(createIndexConcurrently(db, spec, {
+      maxLockAttempts: 1, lockTimeoutMs: 75, retryDelayMs: 20,
+    }), /missing after 1 attempts/);
+
+    const pending = createIndexConcurrently(db, spec, {
+      maxLockAttempts: 1, lockTimeoutMs: 3_000, retryDelayMs: 50,
+    });
+    let observed = false;
+    try {
+      const deadline = performance.now() + 2_000;
+      while (performance.now() < deadline) {
+        const rows = (await holder.query(
+          `SELECT state, backend_xmin, wait_event FROM pg_stat_activity
+            WHERE application_name=$1 AND pid<>pg_backend_pid() AND query LIKE '%advisory_lock(%'`,
+          [schema],
+        )).rows;
+        assert.ok(!rows.some(r => r.wait_event === 'advisory'), 'Advisory waits can pin the snapshot needed by the builder');
+        if (rows.some(r => r.state === 'idle' && r.backend_xmin === null)) {
+          observed = true;
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    } finally {
+      await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]);
+      assert.deepEqual(await pending, { created: true, repaired: false });
+    }
+    assert.ok(observed, 'Expected an idle waiter without an open snapshot');
+    assert.equal((await holder.query('SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok', [key])).rows[0].ok, true);
+  } finally {
+    holder.release(true);
+  }
+});
+
+test('Item #109.9 — discard the session when a granted index lock loses its reply', async t => {
+  const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.password, 'synthetic-only');
+  const schema = 'eigos_index_lost_' + randomUUID().replaceAll('-', '');
+  const db = new Database(url.toString(), schema);
+  t.after(() => db.close());
+  const spec = { name: 'items_idx', table: 'items', definition: '(id)' };
+  const client = await db.pool.connect();
+  const query = client.query.bind(client);
+  const pid = (await query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+  t.mock.method(db, 'query', async () => ({ rows: [] }), { times: 1 });
+  t.mock.method(db.pool, 'connect', async () => client, { times: 1 });
+  t.mock.method(client, 'query', async (sql: string, params?: unknown[]) => {
+    const result = await query(sql, params);
+    if (sql.includes('pg_try_advisory_lock')) {
+      assert.equal(result.rows[0].acquired, true);
+      throw new Error('lost lock reply');
+    }
+    return result;
+  });
+  await assert.rejects(createIndexConcurrently(db, spec), /lost lock reply/);
+  const next = await db.pool.connect();
+  try {
+    assert.notEqual((await next.query('SELECT pg_backend_pid() AS pid')).rows[0].pid, pid);
+    await next.query("SET lock_timeout = '1s'");
+    await next.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [db.lockKey('concurrent_index', schema, spec.name)]);
+  } finally {
+    next.release(true);
+  }
+});
+
 test('Item #109.9 — createIndexConcurrently serializes concurrent builders, preserves external active builds, and rejects cross-table collisions', async t => {
   const f = await fixture();
   t.after(() => f.close());
@@ -1376,7 +1459,7 @@ test('Item #109.9 — createIndexConcurrently serializes concurrent builders, pr
     });
     const inFlightB = await waitForInProgress();
 
-    // Session A waits on the advisory lock within its lockTimeoutMs; Session C hits 55P03 and retries.
+    // Session A polls within its lockTimeoutMs. Session C exhausts its first budget and retries.
     const sessionA = createIndexConcurrently(f.db, idxSpec, {
       lockTimeoutMs: 5_000,
       maxLockAttempts: 3,
@@ -1388,7 +1471,7 @@ test('Item #109.9 — createIndexConcurrently serializes concurrent builders, pr
       retryDelayMs: 40,
     });
 
-    // Give Session C time to experience at least one 55P03 lock_timeout retry on the advisory lock
+    // Allow at least one full advisory-lock probe budget for Session C.
     await new Promise(resolve => setTimeout(resolve, 220));
     const stillB = await readIndexMeta();
     assert.equal(stillB?.oid, inFlightB.oid, 'Concurrent waiters must NOT drop or replace Session B OID while building');
