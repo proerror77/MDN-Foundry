@@ -591,7 +591,10 @@ export class Actions {
     if (!action.function) return commit();
     // Function preparation can perform authorized source reads. Check business
     // admission before invoking it, and recheck under the eventual write lock.
-    const checkedSubmission = action.submissionCriteria.length > 0 || Object.keys(action.objectParameters).length > 0;
+    const checkedSubmission =
+      action.submissionCriteria.length > 0
+      || Object.keys(action.objectParameters).length > 0
+      || Object.keys(action.objectListParameters ?? {}).length > 0;
     if (checkedSubmission) {
       if (hints?.modelFresh && !model.evaluation) {
         this.assertCurrentRuntime(model);

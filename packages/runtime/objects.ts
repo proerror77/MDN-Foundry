@@ -1236,7 +1236,7 @@ export class Objects {
         clauses.push(`(EXISTS (
           SELECT 1 FROM ${this.db.schema}.object_search_index osi
           WHERE osi.projection=o.projection AND osi.owner=o.owner AND osi.type=o.type AND osi.id=o.id
-            AND (osi.search_vector @@ to_tsquery('simple', ${bind(combined)}::text) OR pg_catalog.length(osi.search_text) >= 131072)
+            AND (osi.search_vector @@ to_tsquery('simple', ${bind(combined)}::text) OR osi.truncated)
         ) OR NOT EXISTS (
           SELECT 1 FROM ${this.db.schema}.object_search_index osi_row
           WHERE osi_row.projection=o.projection AND osi_row.owner=o.owner AND osi_row.type=o.type AND osi_row.id=o.id

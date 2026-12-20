@@ -646,6 +646,19 @@ export class ObjectSets {
       return result && { items: ontologyValues(result.items), total: result.total };
     });
   }
+  private resolveSharedPropertyRoot(
+    node: SetExpression,
+    savedCache: ReadonlyMap<string, SetExpression>,
+  ): Extract<SetExpression, { op: 'sharedProperty' }> | undefined {
+    let current: SetExpression | undefined = node;
+    const seen = new Set<string>();
+    while (current?.op === 'saved') {
+      if (seen.has(current.id)) return undefined;
+      seen.add(current.id);
+      current = savedCache.get(current.id);
+    }
+    return current?.op === 'sharedProperty' ? current : undefined;
+  }
   private async referenceEvaluate(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>, existing?: Sql) {
     const evaluate = async (client: Sql) => {
       if (input.view) access.definition(model, model.interfaces.has(input.view) ? 'interface' : 'object', input.view);
@@ -662,22 +675,26 @@ export class ObjectSets {
           native = await new Objects(this.db, model, access, client).readStoredSet(plan.query, plan.path, this.maximumObjects);
         }
       }
-      const isSharedPropRoot = input.set.op === 'sharedProperty' && !input.view;
+      const savedCache = new Map<string, SetExpression>();
       let all: ObjectData[];
       if (!allowedView) {
         all = [];
-      } else if (isSharedPropRoot && input.set.op === 'sharedProperty') {
-        const spName = input.set.sharedProperty;
-        const localPropByType = new Map<string, string>();
-        for (const { objectType, property } of model.sharedPropertyImplementations(spName)) {
-          if (!localPropByType.has(objectType)) localPropByType.set(objectType, property);
-        }
-        const resolved = await this.resolve(access, model, input.set, client);
-        const projected = resolved.map(object => projectSharedPropertyObject(model, object, spName, localPropByType));
-        all = input.set.orderBy?.length ? sortByOrderSpecs(projected, input.set.orderBy) : projected;
       } else {
-        all = (native ? sorted(native) : await this.resolve(access, model, input.set, client))
-          .map(object => this.project(access, model, object, input.view));
+        const resolved = native
+          ? sorted(native)
+          : await this.resolve(access, model, input.set, client, undefined, undefined, false, savedCache);
+        const spRoot = !input.view ? this.resolveSharedPropertyRoot(input.set, savedCache) : undefined;
+        if (spRoot) {
+          const spName = spRoot.sharedProperty;
+          const localPropByType = new Map<string, string>();
+          for (const { objectType, property } of model.sharedPropertyImplementations(spName)) {
+            if (!localPropByType.has(objectType)) localPropByType.set(objectType, property);
+          }
+          const projected = resolved.map(object => projectSharedPropertyObject(model, object, spName, localPropByType));
+          all = spRoot.orderBy?.length ? sortByOrderSpecs(projected, spRoot.orderBy) : projected;
+        } else {
+          all = resolved.map(object => this.project(access, model, object, input.view));
+        }
       }
       const identity = digest({ owner: access.principal.owner, scopes: access.readableScopes, release: model.release, scenario: model.scenario ?? null, set: input.set, view: input.view, objects: all });
       observeReadInput({ setMembership: identity });
@@ -794,8 +811,8 @@ export class ObjectSets {
       }
       const savedCache = new Map<string, SetExpression>();
       const resolved = allowedView ? await this.resolve(access, model, input.set, client, undefined, undefined, false, savedCache) : [];
-      const isSharedPropRoot = input.set.op === 'sharedProperty' && !input.view;
-      const spName = isSharedPropRoot && input.set.op === 'sharedProperty' ? input.set.sharedProperty : undefined;
+      const spRoot = !input.view ? this.resolveSharedPropertyRoot(input.set, savedCache) : undefined;
+      const spName = spRoot?.sharedProperty;
       const localPropByType = new Map<string, string>();
       if (spName) {
         for (const { objectType, property } of model.sharedPropertyImplementations(spName)) {
