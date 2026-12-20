@@ -322,14 +322,48 @@ export function validateWorkshopApp(model: PublishedOntology, app: WorkshopApp):
     return undefined;
   };
 
+  // Map each filter/derived variable to the ObjectTypes of every objectSet that consumes it via filterVar (directly or transitively)
+  const filterConsumerTypes = new Map<string, Set<string>>();
+  const recordFilterConsumer = (varName: string, objType: string, seen = new Set<string>()) => {
+    if (seen.has(varName)) return;
+    seen.add(varName);
+    let set = filterConsumerTypes.get(varName);
+    if (!set) {
+      set = new Set<string>();
+      filterConsumerTypes.set(varName, set);
+    }
+    set.add(objType);
+    const v = varsByName.get(varName);
+    if (!v) return;
+    for (const dep of variableDependencies(v)) {
+      recordFilterConsumer(dep, objType, seen);
+    }
+  };
   for (const v of app.variables) {
-    if (v.expression?.source && v.expression.property) {
+    if (v.filterVar && v.objectType) {
+      recordFilterConsumer(v.filterVar, v.objectType);
+    }
+  }
+
+  const expressionTargetTypes = (v: ReactiveVariable): string[] => {
+    const types = new Set<string>();
+    if (v.expression?.source) {
       const srcType = resolveVarObjectType(v.expression.source);
-      if (srcType) {
-        const ot = model.objects.get(srcType);
+      if (srcType) types.add(srcType);
+    }
+    if (v.objectType) types.add(v.objectType);
+    for (const ct of filterConsumerTypes.get(v.name) ?? []) types.add(ct);
+    return [...types];
+  };
+
+  for (const v of app.variables) {
+    if (v.expression?.property) {
+      const targetTypes = expressionTargetTypes(v);
+      for (const targetType of targetTypes) {
+        const ot = model.objects.get(targetType);
         if (ot && !ot.properties[v.expression.property]) {
           throw new InvalidInput(
-            `Variable "${v.name}" expression references unknown property "${srcType}.${v.expression.property}"`,
+            `Variable "${v.name}" expression references unknown property "${targetType}.${v.expression.property}"`,
           );
         }
       }
@@ -383,21 +417,8 @@ export function validateWorkshopApp(model: PublishedOntology, app: WorkshopApp):
     }
     widgetIds.add(w.id);
 
-    if (w.objectType) {
-      const ot = model.objects.get(w.objectType);
-      if (!ot) {
-        throw new InvalidInput(`Widget "${w.id}" references unknown ObjectType "${w.objectType}"`);
-      }
-      for (const col of [
-        ...(w.columns ?? []),
-        ...(w.config?.filterFields ?? []),
-        ...(w.config?.xField ? [w.config.xField] : []),
-        ...(w.config?.yField ? [w.config.yField] : []),
-      ]) {
-        if (!ot.properties[col]) {
-          throw new InvalidInput(`Widget "${w.id}" references unknown property "${w.objectType}.${col}"`);
-        }
-      }
+    if (w.objectType && !model.objects.has(w.objectType)) {
+      throw new InvalidInput(`Widget "${w.id}" references unknown ObjectType "${w.objectType}"`);
     }
     if (w.kind === 'action-button' && !w.action) {
       throw new InvalidInput(`Action button widget "${w.id}" requires an Action`);
@@ -420,6 +441,39 @@ export function validateWorkshopApp(model: PublishedOntology, app: WorkshopApp):
         throw new InvalidInput(`Widget "${w.id}" refreshVars references unknown variable "${rv}"`);
       }
     }
+
+    const widgetPropRefs = [
+      ...(w.columns ?? []),
+      ...(w.config?.filterFields ?? []),
+      ...(w.config?.xField ? [w.config.xField] : []),
+      ...(w.config?.yField ? [w.config.yField] : []),
+    ];
+    const effectiveTypes = new Set<string>();
+    if (w.objectType) {
+      effectiveTypes.add(w.objectType);
+    } else {
+      for (const varName of [...Object.values(w.bindings), ...Object.values(w.outputs ?? {})]) {
+        const vt = resolveVarObjectType(varName);
+        if (vt) effectiveTypes.add(vt);
+        for (const ct of filterConsumerTypes.get(varName) ?? []) effectiveTypes.add(ct);
+      }
+    }
+    if (widgetPropRefs.length > 0 && effectiveTypes.size === 0) {
+      throw new InvalidInput(
+        `Widget "${w.id}" references object properties (${widgetPropRefs.join(', ')}) without an objectType or typed variable binding`,
+      );
+    }
+    for (const otName of effectiveTypes) {
+      const ot = model.objects.get(otName);
+      if (!ot) {
+        throw new InvalidInput(`Widget "${w.id}" references unknown ObjectType "${otName}"`);
+      }
+      for (const col of widgetPropRefs) {
+        if (!ot.properties[col]) {
+          throw new InvalidInput(`Widget "${w.id}" references unknown property "${otName}.${col}"`);
+        }
+      }
+    }
   }
 
   return { variableOrder };
@@ -437,7 +491,11 @@ export async function saveWorkshopApp(
 ) {
   const app = workshopAppSchema.parse(raw);
   const owner = access.principal.owner;
-  access.requireWriteScope(owner);
+  const rlsOpts = {
+    memberAccess: Boolean(access.principal.memberAccess),
+    ontology: model.document.id,
+  };
+  access.requireWriteScope(owner, model.document.id);
   access.require(model.document.id, 'edit_definition', model.document.id);
 
   const { variableOrder } = validateWorkshopApp(model, app);
@@ -495,7 +553,7 @@ export async function saveWorkshopApp(
       ],
       client,
     );
-  }));
+  }), rlsOpts);
 
   return {
     installationId,
@@ -520,6 +578,10 @@ export async function listWorkshopApps(
   client?: Sql,
 ) {
   const owner = access.principal.owner;
+  const rlsOpts = {
+    memberAccess: Boolean(access.principal.memberAccess),
+    ontology: model.document.id,
+  };
   access.requireReadScope(owner);
   const rows = await db.withOwner(access.actorOwner, () => db.query<{
     id: string;
@@ -533,12 +595,12 @@ export async function listWorkshopApps(
      ORDER BY solution_id, id`,
     [owner, model.document.id],
     client,
-  ));
+  ), rlsOpts);
 
   const authorized = access.describe(model, true);
   const actions = new Map(authorized.actionTypes.map(a => [a.apiName, a]));
   const objects = new Map(authorized.objectTypes.map(t => [t.apiName, t]));
-  const canAct = access.principal.scopes.includes('ontology:write') && access.canWriteScope(owner);
+  const canAct = access.principal.scopes.includes('ontology:write') && access.canWriteScope(owner, model.document.id);
 
   const items: {
     installationId: string;
@@ -570,6 +632,28 @@ export async function listWorkshopApps(
       return undefined;
     };
 
+    const rawFilterConsumers = new Map<string, Set<string>>();
+    const recordRawFilterConsumer = (varName: string, objType: string, seen = new Set<string>()) => {
+      if (seen.has(varName)) return;
+      seen.add(varName);
+      let set = rawFilterConsumers.get(varName);
+      if (!set) {
+        set = new Set<string>();
+        rawFilterConsumers.set(varName, set);
+      }
+      set.add(objType);
+      const v = rawVarsByName.get(varName);
+      if (!v) return;
+      for (const dep of variableDependencies(v)) {
+        recordRawFilterConsumer(dep, objType, seen);
+      }
+    };
+    for (const v of rawApp.variables) {
+      if (v.filterVar && v.objectType) {
+        recordRawFilterConsumer(v.filterVar, v.objectType);
+      }
+    }
+
     // Keep variables whose objectType (if any) is readable and whose where/orderBy/expression properties are visible
     const survivingVars = new Set<string>();
     const keptVariables: ReactiveVariable[] = [];
@@ -579,9 +663,15 @@ export async function listWorkshopApps(
         if (!Object.keys(v.where ?? {}).every(p => visibleProp(v.objectType!, p))) continue;
         if (v.orderBy && !visibleProp(v.objectType, v.orderBy.property)) continue;
       }
-      if (v.expression?.source && v.expression.property) {
-        const srcType = resolveRawVarType(v.expression.source);
-        if (srcType && !visibleProp(srcType, v.expression.property)) continue;
+      if (v.expression?.property) {
+        const targetTypes = new Set<string>();
+        if (v.expression.source) {
+          const srcType = resolveRawVarType(v.expression.source);
+          if (srcType) targetTypes.add(srcType);
+        }
+        if (v.objectType) targetTypes.add(v.objectType);
+        for (const ct of rawFilterConsumers.get(v.name) ?? []) targetTypes.add(ct);
+        if ([...targetTypes].some(otName => !visibleProp(otName, v.expression!.property!))) continue;
       }
       survivingVars.add(v.name);
       keptVariables.push(v);
@@ -602,7 +692,6 @@ export async function listWorkshopApps(
 
     const filteredWidgets: WorkshopWidget[] = [];
     for (const w of rawApp.widgets) {
-      if (w.objectType && (!objects.has(w.objectType) || !access.canRead(model, w.objectType))) continue;
       if (!Object.values(w.bindings).every(v => survivingVars.has(v))) continue;
       if (w.outputs && !Object.values(w.outputs).every(v => survivingVars.has(v))) continue;
       if (w.kind === 'action-button') {
@@ -610,19 +699,37 @@ export async function listWorkshopApps(
       } else if (w.action && (!canAct || !actions.has(w.action))) {
         continue;
       }
-      const nextWidget: WorkshopWidget = { ...w };
+      const effectiveTypes = new Set<string>();
       if (w.objectType) {
+        effectiveTypes.add(w.objectType);
+      } else {
+        for (const varName of [...Object.values(w.bindings), ...Object.values(w.outputs ?? {})]) {
+          const vt = resolveRawVarType(varName);
+          if (vt) effectiveTypes.add(vt);
+          for (const ct of rawFilterConsumers.get(varName) ?? []) effectiveTypes.add(ct);
+        }
+      }
+      if ([...effectiveTypes].some(otName => !objects.has(otName) || !access.canRead(model, otName))) continue;
+      const effectiveTypeList = [...effectiveTypes];
+      const propVisibleOnEffective = (prop: string) =>
+        effectiveTypeList.length > 0 && effectiveTypeList.every(otName => visibleProp(otName, prop));
+
+      const nextWidget: WorkshopWidget = { ...w };
+      if (effectiveTypeList.length > 0) {
         if (w.columns) {
-          nextWidget.columns = w.columns.filter(c => visibleProp(w.objectType!, c));
+          nextWidget.columns = w.columns.filter(propVisibleOnEffective);
         }
         if (w.config) {
           const cfg = { ...w.config };
-          if (cfg.filterFields) cfg.filterFields = cfg.filterFields.filter(c => visibleProp(w.objectType!, c));
-          if (cfg.xField && !visibleProp(w.objectType, cfg.xField)) continue;
-          if (cfg.yField && !visibleProp(w.objectType, cfg.yField)) continue;
+          if (cfg.filterFields) cfg.filterFields = cfg.filterFields.filter(propVisibleOnEffective);
+          if (cfg.xField && !propVisibleOnEffective(cfg.xField)) continue;
+          if (cfg.yField && !propVisibleOnEffective(cfg.yField)) continue;
           if (cfg.refreshVars) cfg.refreshVars = cfg.refreshVars.filter(rv => survivingVars.has(rv));
           nextWidget.config = cfg;
         }
+      } else if (w.columns?.length || w.config?.filterFields?.length || w.config?.xField || w.config?.yField) {
+        // Fail closed: widget references properties without any resolvable readable ObjectType
+        continue;
       } else if (w.config?.refreshVars) {
         nextWidget.config = { ...w.config, refreshVars: w.config.refreshVars.filter(rv => survivingVars.has(rv)) };
       }

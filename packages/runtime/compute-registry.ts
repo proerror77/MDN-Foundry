@@ -76,13 +76,33 @@ const ociImagePinnedSchema = z
     'ociImage must be pinned to an immutable @sha256:<64-hex> digest',
   );
 
+export const computeModuleHealthPathSchema = z
+  .string()
+  .regex(
+    /^(?!\/\/)(?!.*(?:^|\/)\.\.(?:\/|$))\/[A-Za-z0-9_./-]{0,200}$/,
+    'healthPath must be a single-slash same-origin path without ".." segments',
+  );
+
+export function resolveComputeModuleHealthUrl(endpointUrl: string, healthPath: string): string {
+  const safePath = computeModuleHealthPathSchema.parse(healthPath);
+  if (safePath.split('/').includes('..')) {
+    throw new InvalidInput(`Compute module healthPath "${healthPath}" must not contain ".." path segments`);
+  }
+  const base = new URL(endpointUrl);
+  const resolved = new URL(safePath, base);
+  if (resolved.origin !== base.origin) {
+    throw new InvalidInput(`Compute module healthPath "${healthPath}" resolves outside endpoint origin ${base.origin}`);
+  }
+  return resolved.toString();
+}
+
 export const computeModuleSpecSchema = z.strictObject({
   ociImage: ociImagePinnedSchema,
   entrypoint: z.array(z.string().min(1).max(256)).max(32).optional(),
   cpuMillis: z.number().int().min(100).max(64_000).default(1000),
   memoryMb: z.number().int().min(64).max(262_144).default(512),
   maxConcurrency: z.number().int().min(1).max(1024).default(16),
-  healthPath: z.string().regex(/^\/[A-Za-z0-9_./-]{0,200}$/).default('/health'),
+  healthPath: computeModuleHealthPathSchema.default('/health'),
   envAllowlist: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/)).max(32).default([]),
 });
 export type ComputeModuleSpec = z.output<typeof computeModuleSpecSchema>;
@@ -2416,7 +2436,7 @@ export class LocalComputeModuleRunner implements ComputeModuleRunner {
         details: { ociImage: spec.ociImage, state: live.state, activeConcurrency: live.activeConcurrency },
       };
     }
-    const healthUrl = endpoint.healthUrl ?? new URL(spec.healthPath, endpoint.endpointUrl).toString();
+    const healthUrl = endpoint.healthUrl ?? resolveComputeModuleHealthUrl(endpoint.endpointUrl, spec.healthPath);
     const parsedHealthUrl = validateHttpJsonUrlBase(healthUrl, this.options.allowLocalHttp);
     try {
       const resp = await pinnedHttpGetJson(
@@ -3352,6 +3372,9 @@ export class ComputeRegistry {
     if (input.kind !== 'compute_module' && input.moduleSpec) {
       throw new InvalidInput('moduleSpec is only supported on compute endpoints of kind "compute_module"');
     }
+    if (input.moduleSpec) {
+      resolveComputeModuleHealthUrl(input.endpointUrl, input.moduleSpec.healthPath);
+    }
 
     if (FORBIDDEN_HEADERS.has(input.authHeader.toLowerCase())) {
       throw new InvalidInput(`Header "${input.authHeader}" cannot be configured as authHeader`);
@@ -3848,6 +3871,7 @@ export class ComputeRegistry {
       && access.allows({ ontology: model.document.id, permission: 'edit_definition', resource: model.document.id });
 
     if (endpoint.kind === 'compute_module' && endpoint.moduleSpec && !endpoint.healthUrl) {
+      const resolvedHealthUrl = resolveComputeModuleHealthUrl(endpoint.endpointUrl, endpoint.moduleSpec.healthPath);
       const startedAt = Date.now();
       const modHealth = await this.moduleRunner.healthCheck(endpoint, endpoint.moduleSpec);
       return {
@@ -3855,7 +3879,7 @@ export class ComputeRegistry {
         endpointRid: endpoint.rid,
         endpointName: endpoint.name,
         endpointVersion: endpoint.version,
-        healthUrl: new URL(endpoint.moduleSpec.healthPath, endpoint.endpointUrl).toString(),
+        healthUrl: resolvedHealthUrl,
         reachable: true,
         healthy: modHealth.healthy,
         statusCode: modHealth.healthy ? 200 : 503,
@@ -7274,7 +7298,15 @@ export class ComputeRegistry {
       baseHeaders,
     } = params;
     const scopeOwner = access.principal.owner;
+    const rlsOpts = {
+      memberAccess: Boolean(access.principal.memberAccess),
+      ontology: model.document.id,
+    };
     if (!allowsClassification(ep.classification, callerExportedClassification)) return;
+
+    await this.db.withOwner(access.actorOwner, () => access.refresh(), rlsOpts);
+    if (!access.canWriteScope(scopeOwner, model.document.id)) return;
+    if (!access.allows({ ontology: model.document.id, permission: 'view_definition', resource: model.document.id })) return;
 
     const artRow = await this.db.withOwner(access.actorOwner, async () =>
       (await this.db.query<Record<string, unknown>>(
@@ -7284,6 +7316,7 @@ export class ComputeRegistry {
          LIMIT 1`,
         [scopeOwner, model.document.id, shadowRoute.artifactId],
       )).rows[0],
+      rlsOpts,
     );
     if (!artRow) return;
 
@@ -7295,6 +7328,7 @@ export class ComputeRegistry {
     } catch {
       return;
     }
+    if (!(await access.canDisclose(access.requirements()))) return;
     if (ep.kind === 'llm_model') {
       const decision = await new ModelEgress(
         this.db,
@@ -7378,6 +7412,8 @@ export class ComputeRegistry {
 
     await this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async tx => {
+        await access.refresh(tx);
+        if (!access.canWriteScope(scopeOwner, model.document.id)) return;
         await this.db.query(
           `INSERT INTO ${this.db.schema}.compute_invocations
             (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
@@ -7459,6 +7495,7 @@ export class ComputeRegistry {
           tx,
         );
       }),
+      rlsOpts,
     );
   }
 
@@ -7475,7 +7512,11 @@ export class ComputeRegistry {
   ): Promise<ComputeEndpointRecord> {
     const input = setEndpointTrafficSplitSchema.parse(raw);
     const scopeOwner = access.principal.owner;
-    access.requireWriteScope(scopeOwner);
+    const rlsOpts = {
+      memberAccess: Boolean(access.principal.memberAccess),
+      ontology: model.document.id,
+    };
+    access.requireWriteScope(scopeOwner, model.document.id);
     access.require(model.document.id, 'edit_definition', model.document.id);
 
     const ep = await this.resolveEndpoint(access, model, { endpointId: input.endpointId }, client);
@@ -7523,6 +7564,7 @@ export class ComputeRegistry {
             [scopeOwner, model.document.id, r.artifactId],
             client,
           )).rows[0],
+          rlsOpts,
         );
         if (!artRow) {
           throw new NotFound(`ModelArtifact ${r.artifactId} not found for traffic split`);
@@ -7573,7 +7615,7 @@ export class ComputeRegistry {
       );
       if (!row) throw new NotFound('Compute endpoint not found');
       return mapEndpointRow(row, ep.activeModelBinding);
-    });
+    }, rlsOpts);
     return updated;
   }
 
@@ -7589,6 +7631,10 @@ export class ComputeRegistry {
   ): Promise<CanaryComparisonReport> {
     const input = compareCanaryOutcomesSchema.parse(raw);
     const scopeOwner = access.principal.owner;
+    const rlsOpts = {
+      memberAccess: Boolean(access.principal.memberAccess),
+      ontology: model.document.id,
+    };
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
 
@@ -7609,33 +7655,53 @@ export class ComputeRegistry {
       throw new InvalidInput('compareCanaryOutcomes requires primary and canary/shadow artifact digests (configured via trafficSplit or passed explicitly)');
     }
 
-    const collectRole = async (artifactDigest: string, role: TrafficSplitRole): Promise<{
+    const collectRole = async (
+      artifactDigest: string,
+      role: TrafficSplitRole,
+      allowUnscopedFallback = false,
+    ): Promise<{
       stats: CanaryRoleStats;
       shadowRows: { metadata: Record<string, unknown>; error_metrics: Record<string, unknown> }[];
     }> => {
-      const invParams: unknown[] = [scopeOwner, model.document.id, ep.id, artifactDigest];
-      let invSql = `SELECT status, duration_ms, classification
-                    FROM ${this.db.schema}.compute_invocations
-                    WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND model_artifact_digest=$4
-                      AND ${access.dataClassificationSql(invParams, 'classification')}`;
-      if (input.sinceObservedAt) {
-        invParams.push(input.sinceObservedAt);
-        invSql += ` AND created_at >= $${invParams.length}::timestamptz`;
-      }
-      if (input.untilObservedAt) {
-        invParams.push(input.untilObservedAt);
-        invSql += ` AND created_at <= $${invParams.length}::timestamptz`;
-      }
-      invParams.push(input.sampleLimit);
-      invSql += ` ORDER BY created_at DESC LIMIT $${invParams.length}`;
+      const queryInvocations = async (scopeByRole: boolean) => {
+        const invParams: unknown[] = [scopeOwner, model.document.id, ep.id, artifactDigest];
+        let invSql = `SELECT status, duration_ms, classification
+                      FROM ${this.db.schema}.compute_invocations
+                      WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND model_artifact_digest=$4
+                        AND ${access.dataClassificationSql(invParams, 'classification')}`;
+        if (scopeByRole) {
+          if (role === 'primary') {
+            invSql += ` AND (traffic_role = 'primary' OR traffic_role IS NULL)`;
+          } else {
+            invParams.push(role);
+            invSql += ` AND traffic_role = $${invParams.length}`;
+          }
+        }
+        if (input.sinceObservedAt) {
+          invParams.push(input.sinceObservedAt);
+          invSql += ` AND created_at >= $${invParams.length}::timestamptz`;
+        }
+        if (input.untilObservedAt) {
+          invParams.push(input.untilObservedAt);
+          invSql += ` AND created_at <= $${invParams.length}::timestamptz`;
+        }
+        invParams.push(input.sampleLimit);
+        invSql += ` ORDER BY created_at DESC LIMIT $${invParams.length}`;
 
-      const rawInv = await this.db.withOwner(access.actorOwner, async () =>
-        (await this.db.query<{ status: ComputeInvocationStatus; duration_ms: number; classification: Classification }>(
-          invSql,
-          invParams,
-          client,
-        )).rows,
-      );
+        return this.db.withOwner(access.actorOwner, async () =>
+          (await this.db.query<{ status: ComputeInvocationStatus; duration_ms: number; classification: Classification }>(
+            invSql,
+            invParams,
+            client,
+          )).rows,
+          rlsOpts,
+        );
+      };
+
+      let rawInv = await queryInvocations(true);
+      if (rawInv.length === 0 && allowUnscopedFallback && role !== 'primary') {
+        rawInv = await queryInvocations(false);
+      }
       const visibleInv = rawInv.filter(r => {
         try {
           access.requireDataClassification(r.classification ?? internalClassification);
@@ -7656,20 +7722,27 @@ export class ComputeRegistry {
       }
 
       const outParams: unknown[] = [scopeOwner, model.document.id, ep.id, artifactDigest];
-      let outSql = `SELECT error_metrics, metadata, classification
-                    FROM ${this.db.schema}.ml_prediction_outcomes
-                    WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND model_artifact_digest=$4
-                      AND ${access.dataClassificationSql(outParams, 'classification')}`;
+      let outSql = `SELECT o.error_metrics, o.metadata, o.classification
+                    FROM ${this.db.schema}.ml_prediction_outcomes o
+                    LEFT JOIN ${this.db.schema}.compute_invocations ci ON ci.id = o.invocation_id AND ci.owner = o.owner AND ci.ontology = o.ontology
+                    WHERE o.owner=$1 AND o.ontology=$2 AND o.endpoint_id=$3 AND o.model_artifact_digest=$4
+                      AND ${access.dataClassificationSql(outParams, 'o.classification')}`;
+      if (role === 'primary') {
+        outSql += ` AND (ci.traffic_role = 'primary' OR ci.traffic_role IS NULL)`;
+      } else if (!allowUnscopedFallback) {
+        outParams.push(role);
+        outSql += ` AND (ci.traffic_role = $${outParams.length} OR o.metadata->>'trafficRole' = $${outParams.length})`;
+      }
       if (input.sinceObservedAt) {
         outParams.push(input.sinceObservedAt);
-        outSql += ` AND observed_at >= $${outParams.length}::timestamptz`;
+        outSql += ` AND o.observed_at >= $${outParams.length}::timestamptz`;
       }
       if (input.untilObservedAt) {
         outParams.push(input.untilObservedAt);
-        outSql += ` AND observed_at <= $${outParams.length}::timestamptz`;
+        outSql += ` AND o.observed_at <= $${outParams.length}::timestamptz`;
       }
       outParams.push(input.sampleLimit);
-      outSql += ` ORDER BY observed_at DESC LIMIT $${outParams.length}`;
+      outSql += ` ORDER BY o.observed_at DESC LIMIT $${outParams.length}`;
 
       const rawOut = await this.db.withOwner(access.actorOwner, async () =>
         (await this.db.query<{
@@ -7677,6 +7750,7 @@ export class ComputeRegistry {
           metadata: Record<string, unknown>;
           classification: Classification;
         }>(outSql, outParams, client)).rows,
+        rlsOpts,
       );
       const visibleOut = rawOut.filter(r => {
         try {
@@ -7723,8 +7797,8 @@ export class ComputeRegistry {
       };
     };
 
-    const primaryRes = await collectRole(primaryDigest, 'primary');
-    const canaryRes = await collectRole(canaryDigest, canaryRole);
+    const primaryRes = await collectRole(primaryDigest, 'primary', false);
+    const canaryRes = await collectRole(canaryDigest, canaryRole, Boolean(input.canaryArtifactDigest));
     const primary = primaryRes.stats;
     const canary = canaryRes.stats;
 
@@ -7845,7 +7919,7 @@ export class ComputeRegistry {
       typeof endpointIdOrRaw === 'string' ? { endpointId: endpointIdOrRaw } : endpointIdOrRaw,
     );
     const scopeOwner = access.principal.owner;
-    access.requireWriteScope(scopeOwner);
+    access.requireWriteScope(scopeOwner, model.document.id);
     access.require(model.document.id, 'edit_definition', model.document.id);
 
     const ep = await this.resolveEndpoint(access, model, { endpointId: input.endpointId }, client);

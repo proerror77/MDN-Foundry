@@ -5,7 +5,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
-import { InvalidInput, LimitExceededError, PermissionDenied, type Principal } from '../packages/core/identity.js';
+import { InvalidInput, LimitExceededError, PermissionDenied, Conflict, type Principal } from '../packages/core/identity.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
@@ -16,6 +16,7 @@ import {
   ComputeRegistry,
   LocalComputeModuleRunner,
   initializeComputeRegistry,
+  resolveComputeModuleHealthUrl,
 } from '../packages/runtime/compute-registry.js';
 import { Database } from '../packages/runtime/database.js';
 import { Effects } from '../packages/runtime/effects.js';
@@ -34,6 +35,7 @@ import { Objects } from '../packages/runtime/objects.js';
 import { executeOntologySql } from '../packages/runtime/ontology-sql.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { Scenarios } from '../packages/runtime/scenarios.js';
+import { objectPolicySchema } from '../packages/runtime/security.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { initializeSolutionPackages } from '../packages/runtime/solution-packages.js';
 import { installedSolutionViews, listWorkshopApps, saveWorkshopApp } from '../packages/runtime/solution-views.js';
@@ -1343,4 +1345,399 @@ test('4. Reactive WorkshopApp DAG validation/cycle detection/CBAC redaction & Wa
     'ftsSearch',
     'ftsReindex',
   ]);
+});
+
+// ============================================================================
+// 5. Verifier Security & Correctness Regression Suite (Findings 1–4)
+// ============================================================================
+
+test('5. Verifier regressions: OCPM parent row/cell/property/scenario/doc-CBAC auth, healthPath SSRF guard, traffic_role isolation, and WorkshopApp inherited objectType & filterEquals CBAC', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  await initializeComputeRegistry(f.db);
+  await initializeSolutionPackages(f.db);
+
+  // --- 5.1 Finding 1: OCPM property denial, doc classification, Scenario rejection, parent row/dynamic-CBAC/cell filtering ---
+  const ocpmSecDoc: OntologyDocument = {
+    id: 'OcpmSecOnt',
+    version: '1.0.0',
+    interfaceTypes: [scenarioInterface],
+    dataSources: [],
+    functionTypes: [],
+    linkTypes: [],
+    actionTypes: [...scenarioReviewDefinitions],
+    objectTypes: [
+      {
+        apiName: 'Ticket',
+        displayName: 'Ticket',
+        description: 'Governed ticket with row policy, dynamic classification, and cell-guarded status',
+        primaryKey: 'id',
+        titleProperty: 'id',
+        classificationProperty: 'rowClass',
+        interfaces: {},
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          region: { description: 'Region', schema: { type: 'string' }, required: true },
+          tier: { description: 'Tier', schema: { type: 'string' }, required: true },
+          rowClass: { description: 'Dynamic row classification', schema: { type: 'object' }, required: false },
+          status: {
+            description: 'Ticket status',
+            schema: { type: 'string', enum: ['Open', 'Triaged', 'Closed'] },
+            required: true,
+          },
+        },
+      },
+      scenarioObjectType,
+    ],
+  };
+  addProcessLogs(ocpmSecDoc, [{ type: 'Ticket', property: 'status' }]);
+
+  const ocpmMeta = new Metadata(f.db, ocpmSecDoc.id);
+  const ocpmCaps = assembleRuntime(f.db, [], new Map(), new Map());
+  await setGrants(f.db, 'publisher', [{ resource: ocpmSecDoc.id, permission: 'manage_definition' }]);
+  const ocpmPub = await Access.load(f.db, { owner: 'publisher', scopes: [] });
+  const ocpmModel = await ocpmMeta.publish(ocpmSecDoc, ocpmCaps, ocpmPub);
+
+  await setGrants(f.db, principal.owner, businessGrants(ocpmModel));
+  await grantMarkings(f.db, principal.owner, ['SECRET_ROW']);
+  const seedAccess = await Access.load(f.db, principal, undefined, [ocpmSecDoc.id]);
+  const seedGraph = new Objects(f.db, ocpmModel, seedAccess);
+
+  const winFrom = new Date(Date.now() - 60_000).toISOString();
+  // Ticket 1: visible US standard row with public classification
+  await seedGraph.create({ type: 'Ticket', id: 'tk-visible' }, {
+    id: 'tk-visible', region: 'US', tier: 'standard',
+    rowClass: { sensitivity: 'INTERNAL', compartments: [] }, status: 'Open',
+  });
+  await seedGraph.edit({ type: 'Ticket', id: 'tk-visible' }, 1, { status: 'Triaged' });
+  // Ticket 2: row-policy denied (region = 'EU')
+  await seedGraph.create({ type: 'Ticket', id: 'tk-denied-row' }, {
+    id: 'tk-denied-row', region: 'EU', tier: 'standard',
+    rowClass: { sensitivity: 'INTERNAL', compartments: [] }, status: 'Open',
+  });
+  await seedGraph.edit({ type: 'Ticket', id: 'tk-denied-row' }, 1, { status: 'Closed' });
+  // Ticket 3: dynamic classificationProperty requires SECRET_ROW compartment
+  await seedGraph.create({ type: 'Ticket', id: 'tk-denied-cbac' }, {
+    id: 'tk-denied-cbac', region: 'US', tier: 'standard',
+    rowClass: { sensitivity: 'RESTRICTED', compartments: ['SECRET_ROW'] }, status: 'Open',
+  });
+  await seedGraph.edit({ type: 'Ticket', id: 'tk-denied-cbac' }, 1, { status: 'Closed' });
+  // Ticket 4: cell-policy denied on status (tier = 'vip' fails cell policy tier === 'standard')
+  await seedGraph.create({ type: 'Ticket', id: 'tk-denied-cell' }, {
+    id: 'tk-denied-cell', region: 'US', tier: 'vip',
+    rowClass: { sensitivity: 'INTERNAL', compartments: [] }, status: 'Open',
+  });
+  await seedGraph.edit({ type: 'Ticket', id: 'tk-denied-cell' }, 1, { status: 'Closed' });
+  const winTo = new Date(Date.now() + 60_000).toISOString();
+
+  // Install parent ObjectPolicy: row read requires region === 'US', cell read on status requires tier === 'standard'
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.object_policies(ontology, type, policy) VALUES ($1, 'Ticket', $2)`,
+    [
+      ocpmSecDoc.id,
+      objectPolicySchema.parse({
+        read: { all: [{ property: 'region', op: 'equals', value: 'US' }] },
+        properties: {
+          status: { all: [{ property: 'tier', op: 'equals', value: 'standard' }] },
+        },
+      }),
+    ],
+  );
+  // Revoke SECRET_ROW marking so tk-denied-cbac must be filtered out
+  await grantMarkings(f.db, principal.owner, []);
+  const filteredAccess = await Access.load(f.db, principal, undefined, [ocpmSecDoc.id]);
+
+  // Scenario model MUST be rejected with Conflict
+  const scenarios = new Scenarios(f.db);
+  const sc = await scenarios.create(filteredAccess, ocpmModel, { name: 'OCPM Scenario Reject', requestId: randomUUID() });
+  const scModel = await scenarios.view(filteredAccess, ocpmModel, sc.id);
+  await assert.rejects(
+    () => mineOcpm(f.db, filteredAccess, scModel, { objectTypes: ['Ticket'], linkPaths: [], from: winFrom, to: winTo }),
+    Conflict,
+    'mineOcpm must reject Scenario views with Conflict',
+  );
+
+  // Only tk-visible may appear in OCPM cases; tk-denied-row, tk-denied-cbac, tk-denied-cell MUST be excluded!
+  const parentFiltered = await mineOcpm(f.db, filteredAccess, ocpmModel, {
+    objectTypes: ['Ticket'],
+    linkPaths: [],
+    from: winFrom,
+    to: winTo,
+  });
+  assert.equal(parentFiltered.totalCases, 1, 'Parent row policy, dynamic classificationProperty, and cell policy must filter unreadable tickets');
+  assert.deepEqual(parentFiltered.cases.map(c => c.caseId), ['Ticket:tk-visible']);
+
+  // Property-security denial on Ticket.status MUST throw PermissionDenied (never silently ignored!)
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.property_security(ontology, type, property) VALUES ($1, 'Ticket', 'status')`,
+    [ocpmSecDoc.id],
+  );
+  // Grant everything EXCEPT view_property on Ticket/status
+  const grantsWithoutStatus = businessGrants(ocpmModel).filter(
+    g => !(g.permission === 'view_property' && g.resource === `${ocpmSecDoc.id}/property/Ticket/status`),
+  );
+  await setGrants(f.db, principal.owner, grantsWithoutStatus);
+  const noPropAccess = await Access.load(f.db, principal, undefined, [ocpmSecDoc.id]);
+  await assert.rejects(
+    () => mineOcpm(f.db, noPropAccess, ocpmModel, { objectTypes: ['Ticket'], linkPaths: [], from: winFrom, to: winTo }),
+    PermissionDenied,
+    'mineOcpm must fail closed with PermissionDenied when state property view_property is denied',
+  );
+
+  // Ontology-level document.classification compartment denial MUST throw PermissionDenied
+  const docClassOnt: OntologyDocument = {
+    id: 'OcpmDocClassOnt',
+    version: '1.0.0',
+    classification: { sensitivity: 'CONFIDENTIAL', compartments: ['ONT_SECRET'] },
+    interfaceTypes: [],
+    dataSources: [],
+    functionTypes: [],
+    linkTypes: [],
+    actionTypes: [],
+    objectTypes: [{
+      apiName: 'CaseObj',
+      displayName: 'CaseObj',
+      description: 'Case',
+      primaryKey: 'id',
+      titleProperty: 'id',
+      interfaces: {},
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        status: { description: 'Status', schema: { type: 'string', enum: ['A', 'B'] }, required: true },
+      },
+    }],
+  };
+  addProcessLogs(docClassOnt, [{ type: 'CaseObj', property: 'status' }]);
+  const dcMeta = new Metadata(f.db, docClassOnt.id);
+  await setGrants(f.db, 'publisher', [{ resource: docClassOnt.id, permission: 'manage_definition' }]);
+  const dcPub = await Access.load(f.db, { owner: 'publisher', scopes: [] });
+  const dcModel = await dcMeta.publish(docClassOnt, ocpmCaps, dcPub);
+  await setGrants(f.db, principal.owner, businessGrants(dcModel));
+  const unmarkedDocAccess = await Access.load(f.db, principal, undefined, [docClassOnt.id]);
+  await assert.rejects(
+    () => mineOcpm(f.db, unmarkedDocAccess, dcModel, { objectTypes: ['CaseObj'], linkPaths: [], from: winFrom, to: winTo }),
+    PermissionDenied,
+    'mineOcpm must enforce ontology-level document.classification CBAC',
+  );
+
+  // --- 5.2 Finding 2: computeModuleSpecSchema.healthPath protocol-relative SSRF / origin hijack ---
+  await setGrants(f.db, principal.owner, [
+    ...businessGrants(f.model),
+    { resource: f.model.document.id, permission: 'edit_definition' },
+  ]);
+  const compAccess = await Access.load(f.db, principal, undefined, [f.model.document.id]);
+  const compute = new ComputeRegistry(f.db, {
+    allowLocalHttp: true,
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+  t.after(() => compute.close());
+  const validImage = `registry.example.com/team/mod@sha256:${sha256('mod-ssrf-test')}`;
+
+  for (const badPath of ['//evil.com/health', '/../admin', '/v1/../secret', '/v1/..']) {
+    await assert.rejects(
+      () => compute.register(compAccess, f.model, {
+        name: 'ssrf-mod',
+        kind: 'compute_module',
+        endpointUrl: 'http://127.0.0.1:9999/run',
+        moduleSpec: { ociImage: validImage, healthPath: badPath },
+      }),
+      /healthPath|single-slash|origin/i,
+      `Expected malicious healthPath "${badPath}" to be rejected`,
+    );
+    assert.throws(() => resolveComputeModuleHealthUrl('https://api.internal.example/v1/run', badPath));
+  }
+  assert.equal(
+    resolveComputeModuleHealthUrl('https://api.internal.example/v1/run', '/health'),
+    'https://api.internal.example/health',
+  );
+
+  // --- 5.3 Finding 3: compareCanaryOutcomes strict traffic_role separation (reused/promoted artifact never mixes roles) ---
+  let hitCount = 0;
+  const splitServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      hitCount++;
+      const role = req.headers['x-mdn-traffic-role'];
+      const digestHdr = req.headers['x-mdn-model-artifact-digest'] as string | undefined;
+      if (role === 'canary') {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'canary role failure' }));
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        ...(digestHdr ? { 'x-mdn-served-model-digest': digestHdr } : {}),
+      });
+      res.end(JSON.stringify({ ok: true, hitCount }));
+    });
+  });
+  await new Promise<void>(r => splitServer.listen(0, '127.0.0.1', r));
+  const splitPort = (splitServer.address() as AddressInfo).port;
+  t.after(() => new Promise<void>(r => splitServer.close(() => r())));
+
+  const roleEp = await compute.register(compAccess, f.model, {
+    name: 'role-isolation-ep',
+    kind: 'ml_model',
+    endpointUrl: `http://127.0.0.1:${splitPort}/infer`,
+  });
+  const sharedArt = await compute.registerModelArtifact(compAccess, f.model, {
+    modelName: 'shared-model',
+    modelVersion: '1.0.0',
+    artifactDigest: sha256('shared-model-v1'),
+    artifactUri: 'oci://registry.example.com/shared@sha256:' + sha256('shared-model-v1'),
+    artifactKind: 'onnx_model',
+  });
+  const otherArt = await compute.registerModelArtifact(compAccess, f.model, {
+    modelName: 'shared-model',
+    modelVersion: '2.0.0',
+    artifactDigest: sha256('shared-model-v2'),
+    artifactUri: 'oci://registry.example.com/shared@sha256:' + sha256('shared-model-v2'),
+    artifactKind: 'onnx_model',
+  });
+  // First invoke sharedArt as a normal primary (traffic_role IS NULL) -> succeeds
+  await compute.bindEndpointModel(compAccess, f.model, { endpointId: roleEp.id, artifactId: sharedArt.id });
+  const preSplit1 = await compute.invoke(compAccess, f.model, { endpointId: roleEp.id, input: { v: 1 } });
+  const preSplit2 = await compute.invoke(compAccess, f.model, { endpointId: roleEp.id, input: { v: 2 } });
+  assert.equal(preSplit1.status, 'succeeded');
+  assert.equal(preSplit2.status, 'succeeded');
+
+  // Now put sharedArt in the CANARY slot (0% primary / 100% canary) where canary fails with 500
+  await compute.setEndpointTrafficSplit(compAccess, f.model, {
+    endpointId: roleEp.id,
+    routes: [
+      { artifactId: otherArt.id, weight: 0, role: 'primary' },
+      { artifactId: sharedArt.id, weight: 100, role: 'canary' },
+    ],
+  });
+  const canaryFail = await compute.invoke(compAccess, f.model, { endpointId: roleEp.id, input: { v: 3 } });
+  assert.equal(canaryFail.status, 'failed');
+
+  // compareCanaryOutcomes MUST count ONLY canary-role invocations for canary (1 failed, 0 succeeded — NOT the 2 prior NULL/primary rows!)
+  const roleReport = await compute.compareCanaryOutcomes(compAccess, f.model, { endpointId: roleEp.id });
+  assert.equal(roleReport.canary.invocationCount, 1, 'Canary stats must filter by traffic_role="canary" and not mix prior primary/NULL invocations');
+  assert.equal(roleReport.canary.failed, 1);
+  assert.equal(roleReport.canary.errorRate, 1);
+
+  // --- 5.4 Finding 4: WorkshopApp inherited widget objectType & filterEquals validation + CBAC redaction ---
+  const wsDoc: OntologyDocument = {
+    id: 'WorkshopFinding4Ont',
+    version: '1.0.0',
+    interfaceTypes: [],
+    dataSources: [],
+    functionTypes: [],
+    linkTypes: [],
+    actionTypes: [],
+    objectTypes: [{
+      apiName: 'Deal',
+      displayName: 'Deal',
+      description: 'Commercial deal',
+      primaryKey: 'id',
+      titleProperty: 'title',
+      interfaces: {},
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        title: { description: 'Title', schema: { type: 'string' }, required: true },
+        secretCommission: {
+          description: 'Classified commission',
+          schema: { type: 'number' },
+          required: false,
+          classification: { sensitivity: 'CONFIDENTIAL', compartments: ['FINANCE'] },
+        },
+      },
+    }],
+  };
+  const wsMeta = new Metadata(f.db, wsDoc.id);
+  await setGrants(f.db, 'publisher', [{ resource: wsDoc.id, permission: 'manage_definition' }]);
+  const wsPub = await Access.load(f.db, { owner: 'publisher', scopes: [] });
+  const wsModel = await wsMeta.publish(wsDoc, ocpmCaps, wsPub);
+  await setGrants(f.db, principal.owner, [
+    ...businessGrants(wsModel),
+    { resource: wsDoc.id, permission: 'edit_definition' },
+  ]);
+  await grantMarkings(f.db, principal.owner, ['FINANCE']);
+  const wsAdmin = await Access.load(f.db, principal, undefined, [wsDoc.id]);
+
+  // Reject widget with OMITTED objectType referencing unknown column via bound objectSet variable!
+  await assert.rejects(
+    () => saveWorkshopApp(f.db, wsAdmin, wsModel, {
+      id: 'bad-untyped-table',
+      title: 'Bad Untyped Table',
+      variables: [{ name: 'deals', kind: 'objectSet', objectType: 'Deal' }],
+      widgets: [{
+        id: 't1',
+        title: 'Deals',
+        kind: 'table',
+        columns: ['id', 'nonExistentField'],
+        bindings: { input: 'deals' },
+      }],
+    }),
+    InvalidInput,
+    'Widget omitting objectType must still validate columns against bound objectSet variable objectType',
+  );
+
+  // Reject filterEquals variable referencing unknown property consumed via filterVar!
+  await assert.rejects(
+    () => saveWorkshopApp(f.db, wsAdmin, wsModel, {
+      id: 'bad-filter-equals',
+      title: 'Bad FilterEquals',
+      variables: [
+        { name: 'badFilter', kind: 'derived', expression: { op: 'filterEquals', property: 'ghostProp', value: 'x' } },
+        { name: 'deals', kind: 'objectSet', objectType: 'Deal', filterVar: 'badFilter' },
+      ],
+      widgets: [{ id: 't1', title: 'Deals', kind: 'table', columns: ['id'], bindings: { input: 'deals' } }],
+    }),
+    InvalidInput,
+    'filterEquals variable consumed via filterVar must validate property against consumer objectSet objectType',
+  );
+
+  // Save valid app with: (a) untyped table referencing classified secretCommission,
+  // (b) untyped chart referencing yField: secretCommission, and (c) filterEquals on secretCommission
+  await saveWorkshopApp(f.db, wsAdmin, wsModel, {
+    id: 'inherited-cbac-app',
+    title: 'Inherited CBAC App',
+    variables: [
+      { name: 'allDeals', kind: 'objectSet', objectType: 'Deal' },
+      { name: 'secretFilter', kind: 'derived', expression: { op: 'filterEquals', property: 'secretCommission', value: 100 } },
+      { name: 'secretFilteredDeals', kind: 'objectSet', objectType: 'Deal', filterVar: 'secretFilter' },
+    ],
+    widgets: [
+      {
+        id: 'untyped-table',
+        title: 'Deals Table (No Explicit Widget objectType)',
+        kind: 'table',
+        columns: ['id', 'title', 'secretCommission'],
+        bindings: { input: 'allDeals' },
+      },
+      {
+        id: 'untyped-chart',
+        title: 'Secret Commission Chart (No Explicit Widget objectType)',
+        kind: 'chart',
+        bindings: { input: 'allDeals' },
+        config: { chartType: 'bar', xField: 'title', yField: 'secretCommission', aggOp: 'sum' },
+      },
+      {
+        id: 'filtered-table',
+        title: 'Secret-Filtered Deals',
+        kind: 'table',
+        columns: ['id', 'title'],
+        bindings: { input: 'secretFilteredDeals' },
+      },
+    ],
+  });
+
+  // Unmarked analyst MUST see: secretCommission stripped from untyped-table, untyped-chart dropped,
+  // and secretFilter + secretFilteredDeals + filtered-table pruned!
+  await grantMarkings(f.db, principal.owner, []);
+  const wsUnmarked = await Access.load(f.db, { owner: principal.owner, scopes: ['ontology:read'] }, undefined, [wsDoc.id]);
+  const redacted = await listWorkshopApps(f.db, wsUnmarked, wsModel);
+  assert.equal(redacted.items.length, 1);
+  const app = redacted.items[0]!.app;
+  assert.equal(app.variables.some(v => v.name === 'secretFilter'), false, 'filterEquals on classified prop must be pruned');
+  assert.equal(app.variables.some(v => v.name === 'secretFilteredDeals'), false, 'objectSet depending on pruned filterVar must be pruned');
+  assert.equal(app.widgets.some(w => w.id === 'filtered-table'), false, 'Widget bound to pruned secretFilteredDeals must be removed');
+  assert.equal(app.widgets.some(w => w.id === 'untyped-chart'), false, 'Untyped chart referencing classified yField must be removed');
+  const untypedTable = app.widgets.find(w => w.id === 'untyped-table');
+  assert.ok(untypedTable, 'Untyped table with remaining readable columns should survive');
+  assert.deepEqual(untypedTable.columns, ['id', 'title'], 'Classified column must be stripped even when widget omits objectType');
 });

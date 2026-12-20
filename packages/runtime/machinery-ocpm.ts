@@ -975,6 +975,9 @@ export async function mineOcpm(
   model: PublishedOntology,
   raw: unknown,
 ): Promise<OcpmMineResult> {
+  if (model.scenario) {
+    throw new Conflict('OCPM mining operates on committed process history and is unavailable inside a Scenario');
+  }
   const input = ocpmMineSchema.parse(raw);
   const fromMs = Date.parse(input.from);
   const toMs = Date.parse(input.to);
@@ -1038,10 +1041,15 @@ export async function mineOcpm(
     }
   }
 
-  return db.transaction(async client => {
-    await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY', [], client);
-    await db.setOwner(client, access.actorOwner);
-    await access.refresh(client);
+  const rlsOpts = {
+    memberAccess: Boolean(access.principal.memberAccess),
+    ontology: model.document.id,
+  };
+  return db.withOwner(access.actorOwner, async () => {
+    const report = await db.transaction(async client => {
+      await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY', [], client);
+      await db.setOwner(client, access.actorOwner, rlsOpts);
+      await access.refresh(client);
 
     const head = await db.query(
       `SELECT 1 FROM ${db.schema}.ontology WHERE id=$1 AND release=$2`,
@@ -1052,6 +1060,10 @@ export async function mineOcpm(
       throw new Conflict('The process publication changed. Refresh and retry.');
     }
 
+    if (model.document.classification) {
+      access.requireDataClassification(model.document.classification);
+    }
+
     // Authorize all ObjectTypes, ProcessLog types, properties, classifications, and LinkTypes up front
     for (const [objType, target] of targetsByObjectType.entries()) {
       access.read(model, target.type);
@@ -1060,7 +1072,9 @@ export async function mineOcpm(
       const objDef = model.object(objType);
       if (logDef.classification) access.requireDataClassification(logDef.classification);
       if (objDef.classification) access.requireDataClassification(objDef.classification);
-      access.property(model, objType, target.property);
+      if (!access.property(model, objType, target.property)) {
+        throw new PermissionDenied(`Process state property "${objType}.${target.property}" is not readable`);
+      }
       const propClass = objDef.properties[target.property]?.classification;
       if (propClass) access.requireDataClassification(propClass);
     }
@@ -1113,8 +1127,40 @@ export async function mineOcpm(
       }
       totalLoaded += result.rows.length;
 
+      // Enforce parent ObjectType row policy, dynamic classificationProperty, and state property cell policy
+      const candidateIds = [...new Set(result.rows.map(r => r.caseId))];
+      const objDef = model.object(objType);
+      const cellVis = access.cellVisibility(model, objType, target.property);
+      const requiresParentSnapshotCheck =
+        access.hasObjectPolicy(model, objType)
+        || Boolean(objDef.classificationProperty)
+        || !cellVis.visible
+        || Boolean(cellVis.policy);
+      const allowedParentIds = new Set<string>();
+      const foundParentIds = new Set<string>();
+      if (candidateIds.length > 0) {
+        const snapshots = await db.query<{ id: string; properties: Record<string, unknown> }>(
+          `SELECT id, properties FROM ${db.schema}.objects
+           WHERE owner=$1 AND projection=$2 AND type=$3 AND id=ANY($4::text[])`,
+          [access.principal.owner, model.projection, objType, candidateIds],
+          client,
+        );
+        for (const { id, properties } of snapshots.rows) {
+          foundParentIds.add(id);
+          if (!access.rowAllowed(model, objType, properties)) continue;
+          if (!access.cell(model, objType, target.property, properties)) continue;
+          access.readRow(model, objType, properties, true);
+          allowedParentIds.add(id);
+        }
+      }
+
       for (const row of result.rows) {
         if (!row.to) continue;
+        if (foundParentIds.has(row.caseId)) {
+          if (!allowedParentIds.has(row.caseId)) continue;
+        } else if (requiresParentSnapshotCheck) {
+          continue;
+        }
         const clockStr = input.durationClock === 'observedAt' ? (row.timestamp ?? row.recordedAt) : row.recordedAt;
         const ts = Date.parse(clockStr);
         if (!Number.isFinite(ts)) continue;
@@ -1246,23 +1292,24 @@ export async function mineOcpm(
       });
     }
 
-    const report = discoverOcpmFromCases({
-      ontology: model.document.id,
-      release: model.release,
-      from: input.from,
-      to: input.to,
-      objectTypes: resolvedObjectTypes,
-      processTypes,
-      cases: correlatedCases,
-      linkEdgesByCase,
-      minSupport: input.minSupport,
-      parallelThreshold: input.parallelThreshold,
-      caseLimit: input.caseLimit,
-      reference: input.reference,
+      return discoverOcpmFromCases({
+        ontology: model.document.id,
+        release: model.release,
+        from: input.from,
+        to: input.to,
+        objectTypes: resolvedObjectTypes,
+        processTypes,
+        cases: correlatedCases,
+        linkEdgesByCase,
+        minSupport: input.minSupport,
+        parallelThreshold: input.parallelThreshold,
+        caseLimit: input.caseLimit,
+        reference: input.reference,
+      });
     });
     if (!(await access.canReturn(access.dataRequirements()))) {
       throw new PermissionDenied('OCPM process permissions changed');
     }
     return report;
-  });
+  }, rlsOpts);
 }
