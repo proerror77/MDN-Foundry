@@ -166,14 +166,57 @@ export class Indexing {
     };
     return options.client ? run(options.client) : this.db.transaction(run);
   }
-  async inspect(access: Access, model: PublishedOntology, id: string) {
+  async inspect(access: Access, model: PublishedOntology, id: string, includeStream = false) {
     z.uuid().parse(id); await access.refresh();
-    const row = (await this.db.query(`SELECT t.id,t.source,t.stream,t.offset_value::text AS offset,t.mode,t.state,t.attempts,t.error,t.submitted_at,t.applied_at,t.release,t.digest,s.applied_offset::text
+    // Keep ordinary receipt polling point-only. A diagnostic read uses one snapshot, even while
+    // workers advance the cursor. Only the unacknowledged suffix contributes to age and depth.
+    const fields = includeStream ? `,
+      (s.applied_offset+1)::text AS next_offset, backlog.*,
+      h.id AS head_id,h.state AS head_state,h.attempts AS head_attempts,h.retry_at,
+      h.retry_at > statement_timestamp() AS waiting,
+      h.release=$4 AND h.release=live.release AS current_release,
+      CASE WHEN c.state='applied' AND c.applied_to_projection AND c.release=$4 AND c.release=live.release
+        THEN c.input->>'observedAt' END AS projected_observation` : '';
+    const joins = includeStream ? `
+      LEFT JOIN ${this.db.schema}.ontology live ON live.id=t.ontology
+      LEFT JOIN ${this.db.schema}.index_transactions h ON
+        (h.owner,h.ontology,h.source,h.stream,h.offset_value)=(t.owner,t.ontology,t.source,t.stream,s.applied_offset+1)
+      LEFT JOIN ${this.db.schema}.index_transactions c ON
+        (c.owner,c.ontology,c.source,c.stream,c.offset_value)=(t.owner,t.ontology,t.source,t.stream,s.applied_offset)
+      CROSS JOIN LATERAL (
+        SELECT count(*) AS outstanding, max(q.offset_value)::text AS highest,
+          floor(extract(epoch FROM statement_timestamp()-min(q.submitted_at))*1000) AS oldest_ms
+        FROM ${this.db.schema}.index_transactions q
+        WHERE (q.owner,q.ontology,q.source,q.stream)=(t.owner,t.ontology,t.source,t.stream)
+          AND q.offset_value>s.applied_offset
+      ) backlog` : '';
+    const params = [access.principal.owner, model.document.id, id];
+    if (includeStream) params.push(model.release);
+    const row = (await this.db.query(`SELECT t.id,t.source,t.stream,t.offset_value::text AS offset,t.mode,t.state,t.attempts,t.error,t.submitted_at,t.applied_at,t.release,t.digest,s.applied_offset::text${fields}
       FROM ${this.db.schema}.index_transactions t JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
-      WHERE t.owner=$1 AND t.ontology=$2 AND t.id=$3`,[access.principal.owner,model.document.id,id])).rows[0];
+      ${joins}
+      WHERE t.owner=$1 AND t.ontology=$2 AND t.id=$3`,params)).rows[0];
     if (!row) throw new NotFound('Index transaction is unavailable');
     authorize(access,model,row.source); await access.refresh();
-    return {id:String(row.id),source:String(row.source),stream:String(row.stream),offset:String(row.offset),mode:String(row.mode),state:String(row.state),attempts:Number(row.attempts),error:row.error as string|null,submittedAt:row.submitted_at as Date,appliedAt:row.applied_at as Date|null,release:String(row.release),digest:String(row.digest),applied_offset:String(row.applied_offset),provenance:'authenticated_producer'};
+    const streamStatus = includeStream ? {
+      status: !row.head_id ? (row.highest == null ? 'idle' : 'gap')
+        : row.head_state !== 'pending' ? row.head_state : row.waiting ? 'backoff' : 'ready',
+      nextOffset: String(row.next_offset),
+      highestSubmittedOffset: String(row.highest ?? row.applied_offset),
+      outstanding: Number(row.outstanding),
+      oldestOutstandingAgeMs: row.oldest_ms == null ? null : Math.max(0, Number(row.oldest_ms)),
+      head: row.head_id ? {
+        id: String(row.head_id), attempts: Number(row.head_attempts), retryAt: row.retry_at as Date | null,
+        // Eligibility is advisory. retry() rechecks the pinned release, permissions and original input.
+        retryEligible: row.head_state === 'failed' && row.current_release === true &&
+          access.principal.scopes.includes('ontology:write') && access.canWriteScope(access.principal.owner),
+      } : null,
+      // Canceled offsets, superseded data and pre-proof receipts do not certify a projection.
+      projectedAtCursor: row.projected_observation == null ? null : {
+        offset: String(row.applied_offset), observedAt: String(row.projected_observation),
+      },
+    } : undefined;
+    return { ...(streamStatus && { streamStatus }), id:String(row.id),source:String(row.source),stream:String(row.stream),offset:String(row.offset),mode:String(row.mode),state:String(row.state),attempts:Number(row.attempts),error:row.error as string|null,submittedAt:row.submitted_at as Date,appliedAt:row.applied_at as Date|null,release:String(row.release),digest:String(row.digest),applied_offset:String(row.applied_offset),provenance:'authenticated_producer'};
   }
   async retry(access: Access, model: PublishedOntology, id: string) {
     await this.inspect(access,model,id);
