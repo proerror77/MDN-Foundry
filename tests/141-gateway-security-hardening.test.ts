@@ -179,9 +179,28 @@ test('P0 #1 — Sandbox tokenizer defeats comment/template/unicode smuggling and
   const braceUnicodeSmuggle = 'function f(x) { return \\u{65}val("1+1"); }';
   assert.ok(checkFunctionSourceSafety(braceUnicodeSmuggle).length > 0);
 
-  // Legitimate comments mentioning forbidden words are cleanly stripped.
-  const legitComment = 'function f(x) { // process input safely\n/* require no external fetch */\nreturn { ok: true, v: x.v * 2 }; }';
+  // Regex-after-control-paren and regex-after-statement-block smuggling MUST be caught!
+  for (const [label, payload] of [
+    ['if-paren-regex', 'function f(){ if (true) /[/*]/; process.exit(1); const b = /[*/]/; return 1; }'],
+    ['block-brace-regex', 'function f(){ {} /[/*]/; process.exit(1); const b = /[*/]/; return 1; }'],
+    ['while-paren-regex', 'function f(){ while (false) /[/*]/; process.exit(1); const b = /[*/]/; return 1; }'],
+    ['for-paren-regex', 'function f(){ for (;;) /[/*]/; process.exit(1); const b = /[*/]/; return 1; }'],
+    ['label-block-regex', 'function f(){ L: {} /[/*]/; process.exit(1); const b = /[*/]/; return 1; }'],
+    ['arrow-block-regex', 'function f(){ const g = () => {}\n/[/*]/; process.exit(1); const b = /[*/]/; return 1; }'],
+  ] as const) {
+    assert.ok(
+      checkFunctionSourceSafety(payload).length > 0,
+      `Regex comment-smuggling (${label}) must be rejected by checkFunctionSourceSafety`,
+    );
+  }
+
+  // Legitimate comments (including after expr-paren and expr-brace division) are cleanly stripped.
+  const legitComment = 'function f(x) { // process input safely\n/* require no external fetch */\nreturn { ok: true, v: (x.v + 1) / 2 }; }';
   assert.equal(checkFunctionSourceSafety(legitComment).length, 0);
+  assert.equal(
+    checkFunctionSourceSafety('function f(){ return ({ a: 1 } / 2); /* process.exit(1) */ }').length,
+    0,
+  );
 
   // 2. Infinite loop runs inside worker_threads QuickJS and times out without starving main thread event loop.
   let mainThreadTicks = 0;
@@ -526,6 +545,13 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
   const runId = randomUUID();
   const artifact = { kind: 'workshop_view', ontology: f.model.document.id };
   const artifactDigest = computeCanonicalArtifactDigest(artifact);
+  const recordedBodies: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
+  const readBodyJson = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const raw = Buffer.concat(chunks).toString('utf8');
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+  };
   const mockUpstream = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const json = (status: number, body: unknown) => {
@@ -533,7 +559,16 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
       res.end(JSON.stringify(body));
     };
     if (req.method === 'POST' && url.pathname === '/api/sessions') {
-      return json(201, { id: 'sess-alice', created_by: 'user:alice', mode: 'exploration' });
+      const body = await readBodyJson(req);
+      recordedBodies.push({ method: 'POST', path: url.pathname, body });
+      const createdBy = typeof (body.metadata as Record<string, unknown> | undefined)?.created_by === 'string'
+        ? String((body.metadata as Record<string, unknown>).created_by)
+        : 'user:alice';
+      const id = createdBy === 'user:bob' ? 'sess-bob' : 'sess-alice';
+      return json(201, { id, created_by: createdBy, mode: 'exploration' });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      return json(200, { items: [{ id: 'sess-alice', created_by: 'user:alice', mode: 'exploration' }] });
     }
     if (req.method === 'GET' && url.pathname === '/api/sessions/sess-alice') {
       return json(200, { id: 'sess-alice', created_by: 'user:alice', mode: 'exploration' });
@@ -543,6 +578,11 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
     }
     if (req.method === 'POST' && url.pathname === '/api/sessions/sess-alice/messages') {
       return json(200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/fde/proposals') {
+      const body = await readBodyJson(req);
+      recordedBodies.push({ method: 'POST', path: url.pathname, body });
+      return json(200, { id: 'prop-bob', status: 'draft', created_by: 'user:bob' });
     }
     if (req.method === 'GET' && url.pathname === '/api/fde/proposals/prop-alice') {
       return json(200, {
@@ -559,6 +599,11 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
     }
     if (req.method === 'POST' && url.pathname === '/api/fde/proposals/prop-alice/verify-apply') {
       return json(200, { ok: true });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/evolve/runs') {
+      return json(200, {
+        runs: [{ id: runId, created_by: 'user:alice', target: { target_ontology: f.model.document.id } }],
+      });
     }
     if (req.method === 'GET' && url.pathname === `/api/evolve/runs/${runId}`) {
       return json(200, {
@@ -700,6 +745,83 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
     });
     assert.equal(aliceRes.status, 200, `Alice must receive 200 on ${method} ${path}`);
   }
+
+  // Unverified fake X-Reviewer-Authorization MUST NEVER bypass IDOR on operator-token routes!
+  for (const [method, path, body] of [
+    ['GET', '/workbench/aifde/sessions/sess-alice', undefined],
+    ['GET', '/workbench/aifde/sessions/sess-alice/events', undefined],
+    ['POST', '/workbench/aifde/sessions/sess-alice/messages', { message: 'fake-reviewer-hijack' }],
+    ['POST', '/workbench/aifde/proposals/prop-alice/verify-apply', {}],
+    ['POST', '/workbench/aifde/proposals/prop-alice/apply', { expectedArtifactDigest: artifactDigest }],
+    ['POST', '/workbench/aifde/proposals/prop-outbox-alice/apply', { expectedArtifactDigest: artifactDigest }],
+    ['GET', `/workbench/aifde/evolve/runs/${runId}`, undefined],
+    ['GET', `/workbench/aifde/evolve/runs/${runId}/graph`, undefined],
+    ['POST', `/workbench/aifde/evolve/runs/${runId}/execute`, {}],
+  ] as const) {
+    const fakeReviewerRes = await fetch(`${srv.baseUrl}${path}`, {
+      method,
+      headers: {
+        Authorization: 'Bearer bob',
+        'X-Reviewer-Authorization': 'Bearer totally-fake-unverified-reviewer-token',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    assert.equal(
+      fakeReviewerRes.status,
+      403,
+      `Fake X-Reviewer-Authorization must receive 403 on ${method} ${path}`,
+    );
+  }
+
+  // List routes with fake X-Reviewer-Authorization MUST still filter out Alice's resources!
+  const fakeSessList = await fetch(`${srv.baseUrl}/workbench/aifde/sessions`, {
+    headers: {
+      Authorization: 'Bearer bob',
+      'X-Reviewer-Authorization': 'Bearer totally-fake-unverified-reviewer-token',
+    },
+  });
+  assert.equal(fakeSessList.status, 200);
+  assert.equal(((await fakeSessList.json()) as { items: unknown[] }).items.length, 0);
+
+  const fakeRunsList = await fetch(`${srv.baseUrl}/workbench/aifde/evolve/runs`, {
+    headers: {
+      Authorization: 'Bearer bob',
+      'X-Reviewer-Authorization': 'Bearer totally-fake-unverified-reviewer-token',
+    },
+  });
+  assert.equal(fakeRunsList.status, 200);
+  assert.equal(((await fakeRunsList.json()) as { runs: unknown[] }).runs.length, 0);
+
+  // Spoofed metadata.created_by / owner / foundry_actor on POST /sessions & POST /proposals MUST be overwritten!
+  const spoofSessRes = await fetch(`${srv.baseUrl}/workbench/aifde/sessions`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer bob', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'exploration',
+      metadata: { created_by: 'user:alice', owner: 'user:alice', foundry_actor: 'user:alice' },
+    }),
+  });
+  assert.equal(spoofSessRes.status, 201);
+  const forwardedSess = recordedBodies.filter(r => r.path === '/api/sessions').at(-1)?.body;
+  assert.equal((forwardedSess?.metadata as Record<string, unknown>)?.created_by, 'user:bob');
+  assert.equal((forwardedSess?.metadata as Record<string, unknown>)?.owner, undefined);
+  assert.equal((forwardedSess?.metadata as Record<string, unknown>)?.foundry_actor, undefined);
+
+  const spoofPropRes = await fetch(`${srv.baseUrl}/workbench/aifde/proposals`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer bob', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: 'spoof attempt',
+      goal: 'test',
+      metadata: { created_by: 'user:alice', owner: 'user:alice', foundry_actor: 'user:alice' },
+    }),
+  });
+  assert.equal(spoofPropRes.status, 200);
+  const forwardedProp = recordedBodies.filter(r => r.path === '/api/fde/proposals').at(-1)?.body;
+  assert.equal((forwardedProp?.metadata as Record<string, unknown>)?.created_by, 'user:bob');
+  assert.equal((forwardedProp?.metadata as Record<string, unknown>)?.owner, undefined);
+  assert.equal((forwardedProp?.metadata as Record<string, unknown>)?.foundry_actor, undefined);
 });
 
 test('P1 #6 — A2A ontology:read on memberAction read.function, ontology-agnostic MCP, /health provenance, and upgrade --online', async t => {
@@ -782,11 +904,21 @@ test('P1 #6 — A2A ontology:read on memberAction read.function, ontology-agnost
   await new Promise<void>(resolve => probe.close(() => resolve()));
 
   const publicUrl = `http://127.0.0.1:${port}`;
+  const snapDir = await mkdtemp(join(tmpdir(), 'foundry-gw-allowlist-'));
+  t.after(() => rm(snapDir, { recursive: true, force: true }));
+  const prevSecretAllowlist = process.env.FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST;
+  process.env.FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST = 'CustomOps:env-allow-secret';
+  t.after(() => {
+    if (prevSecretAllowlist === undefined) delete process.env.FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST;
+    else process.env.FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST = prevSecretAllowlist;
+  });
+
   const config = readConfig({
     DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
     EIGOS_PG_SCHEMA: f.schema,
     EIGOS_AUTH_MODE: 'development',
     EIGOS_DEV_TOKEN: 'dev-custom-token-0123456789abcdef',
+    EIGOS_PIPELINE_SNAPSHOT_DIR: snapDir,
     HOST: '127.0.0.1',
     PORT: String(port),
     PUBLIC_URL: publicUrl,
@@ -864,6 +996,7 @@ test('P1 #6 — A2A ontology:read on memberAction read.function, ontology-agnost
   await setGrants(f.db, customAdmin.owner, [
     ...businessGrants(model),
     ...businessGrants(f.model),
+    { resource: doc.id, permission: 'edit_definition' },
     { resource: doc.id, permission: 'manage_definition' },
   ]);
   const crossTask = await host.tasks.submit(
@@ -913,6 +1046,33 @@ test('P1 #6 — A2A ontology:read on memberAction read.function, ontology-agnost
   const mcpDescribeBody = (await mcpDescribe.json()) as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
   assert.notEqual(mcpDescribeBody.result?.isError, true);
   assert.match(mcpDescribeBody.result?.content?.[0]?.text ?? '', /CustomOps|Note/);
+
+  // 7. Gateway createHostApp forwards FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST into configuredDataConnectionOptions
+  const allowedConnRes = await fetch(`${publicUrl}/ontology/services/register_data_connection`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer admin', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      _ontology: 'CustomOps',
+      name: 'env-allowlisted-http',
+      kind: 'http_json',
+      secretRef: 'env-allow-secret',
+      config: { url: 'https://93.184.216.34/items' },
+    }),
+  });
+  assert.equal(allowedConnRes.status, 200);
+
+  const deniedConnRes = await fetch(`${publicUrl}/ontology/services/register_data_connection`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer admin', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      _ontology: 'CustomOps',
+      name: 'env-denied-http',
+      kind: 'http_json',
+      secretRef: 'unlisted-secret',
+      config: { url: 'https://93.184.216.34/items' },
+    }),
+  });
+  assert.equal(deniedConnRes.status, 403);
 });
 
 test('P2 #10 — Gateway sealed commercial solution (.mdn-sealed) loads strictly in memory and fails closed without keys', async t => {

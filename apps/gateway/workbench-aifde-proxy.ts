@@ -1805,25 +1805,27 @@ export function mountWorkbenchAiFdeProxy(
     };
   };
 
-  const hasExplicitReviewerHeader = (req: Request, config: ResolvedAiFdeConfig): boolean => {
-    const explicitReviewerRaw = readSingleHeader(req, 'x-reviewer-authorization');
-    if (explicitReviewerRaw === undefined) return false;
-    const reviewerAuth = normalizeBearerHeader(explicitReviewerRaw);
-    const reviewerToken = extractBearerToken(reviewerAuth);
-    if (!reviewerToken) return false;
-    const operatorToken = extractBearerToken(resolveOperatorAuthHeader(req, config));
-    const callerToken = extractBearerToken(readSingleHeader(req, 'authorization'));
-    return !constantTimeEqualStrings(reviewerToken, operatorToken) && !constantTimeEqualStrings(reviewerToken, callerToken);
-  };
-
   const hasExplicitReviewerRole = async (
     req: Request,
     config: ResolvedAiFdeConfig,
     ontology?: string,
   ): Promise<boolean> => {
-    if (hasExplicitReviewerHeader(req, config)) return true;
     const rbac = await checkWorkbenchRbac(req, config, ontology);
     return rbac.ok && (rbac.role === 'admin' || rbac.canPublishWorkflows);
+  };
+
+  const sanitizeSpoofableCreatorFields = (payload: Record<string, unknown>): void => {
+    for (const key of ['created_by', 'creator_id', 'owner', 'user_id', 'actor'] as const) {
+      delete payload[key];
+    }
+  };
+
+  const sanitizeSpoofableCreatorMetadata = (rawMeta: unknown): Record<string, unknown> => {
+    const meta = isPlainObject(rawMeta) ? { ...rawMeta } : {};
+    for (const key of ['created_by', 'creator_id', 'owner', 'user_id', 'actor', 'foundry_actor'] as const) {
+      delete meta[key];
+    }
+    return meta;
   };
 
   const filterOwnedItems = (
@@ -2444,7 +2446,12 @@ export function mountWorkbenchAiFdeProxy(
       return;
     }
     const actor = principal(req);
-    const isReviewer = config.operatorToken ? await hasExplicitReviewerRole(req, config, scope.ontology) : true;
+    // Only skip local ownership filtering when upstream authenticates a caller-supplied
+    // X-Reviewer-Authorization token (never forwarding config.operatorToken) or when
+    // authenticated Foundry Workbench RBAC grants reviewer/admin permissions.
+    const isReviewer = config.operatorToken
+      ? (reviewerHeader !== undefined || (await hasExplicitReviewerRole(req, config, scope.ontology)))
+      : true;
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: '/api/fde/proposals',
@@ -2534,8 +2541,14 @@ export function mountWorkbenchAiFdeProxy(
       if (!payload.target_ontology) payload.target_ontology = resolvedOntology;
       if (!payload.ontology) payload.ontology = resolvedOntology;
     }
-    if (resolvedOntology || payload.mcp_server_id) {
-      const existingMeta = isPlainObject(payload.metadata) ? payload.metadata : {};
+    const actor = principal(req);
+    if (config.operatorToken) {
+      sanitizeSpoofableCreatorFields(payload);
+    }
+    if (resolvedOntology || payload.mcp_server_id || config.operatorToken) {
+      const existingMeta = config.operatorToken
+        ? sanitizeSpoofableCreatorMetadata(payload.metadata)
+        : (isPlainObject(payload.metadata) ? payload.metadata : {});
       payload.metadata = {
         ...existingMeta,
         ...(resolvedOntology && !existingMeta.target_ontology ? { target_ontology: resolvedOntology } : {}),
@@ -2543,9 +2556,9 @@ export function mountWorkbenchAiFdeProxy(
         ...(typeof payload.mcp_server_id === 'string' && !existingMeta.mcp_server_id
           ? { mcp_server_id: payload.mcp_server_id }
           : {}),
+        ...(config.operatorToken ? { created_by: actor.owner } : {}),
       };
     }
-    const actor = principal(req);
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: '/api/fde/proposals',
@@ -4505,8 +4518,13 @@ export function mountWorkbenchAiFdeProxy(
       if (!payload.ontology) payload.ontology = resolvedOntology;
     }
     const actor = principal(req);
+    if (config.operatorToken) {
+      sanitizeSpoofableCreatorFields(payload);
+    }
     if (resolvedOntology || payload.mcp_server_id || config.operatorToken) {
-      const existingMeta = isPlainObject(payload.metadata) ? payload.metadata : {};
+      const existingMeta = config.operatorToken
+        ? sanitizeSpoofableCreatorMetadata(payload.metadata)
+        : (isPlainObject(payload.metadata) ? payload.metadata : {});
       payload.metadata = {
         ...existingMeta,
         ...(resolvedOntology && !existingMeta.target_ontology ? { target_ontology: resolvedOntology } : {}),
@@ -4514,7 +4532,7 @@ export function mountWorkbenchAiFdeProxy(
         ...(typeof payload.mcp_server_id === 'string' && !existingMeta.mcp_server_id
           ? { mcp_server_id: payload.mcp_server_id }
           : {}),
-        ...(config.operatorToken && !existingMeta.created_by ? { created_by: actor.owner } : {}),
+        ...(config.operatorToken ? { created_by: actor.owner } : {}),
       };
     }
     await forwardUpstream(req, res, config, {

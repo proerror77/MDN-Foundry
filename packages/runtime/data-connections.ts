@@ -291,6 +291,16 @@ function authorizeConnectionSecretRef(
   access.require(ontology, 'ingest_source', target);
 }
 
+export function configuredDataConnectionSecretAllowlist(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] | undefined {
+  const rawSecretAllowlist = foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST', env);
+  const allowedSecretRefs = rawSecretAllowlist
+    ? rawSecretAllowlist.split(',').map(s => s.trim()).filter(Boolean)
+    : undefined;
+  return allowedSecretRefs?.length ? allowedSecretRefs : undefined;
+}
+
 export function configuredDataConnectionOptions(
   env: NodeJS.ProcessEnv = process.env,
 ): DataConnectionOptions | undefined {
@@ -300,10 +310,7 @@ export function configuredDataConnectionOptions(
   const allowedInputRoots = rawInputRoots
     ? rawInputRoots.split(',').map(s => s.trim()).filter(Boolean)
     : [];
-  const rawSecretAllowlist = foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST', env);
-  const allowedSecretRefs = rawSecretAllowlist
-    ? rawSecretAllowlist.split(',').map(s => s.trim()).filter(Boolean)
-    : undefined;
+  const allowedSecretRefs = configuredDataConnectionSecretAllowlist(env);
   const secrets = configuredComponentSourceSecrets(env);
   return {
     snapshotStorageRoot,
@@ -2037,7 +2044,7 @@ export class DataConnections {
     this.snapshotStorageRoot = options.snapshotStorageRoot ? resolve(options.snapshotStorageRoot) : undefined;
     this.maxUploadBytes = options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
     this.secrets = options.secrets;
-    this.allowedSecretRefs = options.allowedSecretRefs;
+    this.allowedSecretRefs = options.allowedSecretRefs ?? configuredDataConnectionSecretAllowlist();
     this.allowLocalHttp = options.allowLocalHttp ?? false;
     this.httpFetch = options.httpFetch;
     this.dnsLookup = options.dnsLookup;
@@ -2554,7 +2561,7 @@ export class InputSnapshots {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
     this.snapshotStorageRoot = resolve(options.snapshotStorageRoot);
     this.secrets = options.secrets;
-    this.allowedSecretRefs = options.allowedSecretRefs;
+    this.allowedSecretRefs = options.allowedSecretRefs ?? configuredDataConnectionSecretAllowlist();
     this.allowLocalHttp = options.allowLocalHttp ?? false;
     this.httpFetch = options.httpFetch;
     this.dnsLookup = options.dnsLookup;

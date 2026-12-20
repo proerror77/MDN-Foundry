@@ -110,7 +110,29 @@ const REGEX_PREFIX_KEYWORDS = new Set([
   'yield',
   'do',
   'else',
+  'break',
+  'continue',
+  'debugger',
+  'default',
+  'export',
 ]);
+
+const EXPR_BRACE_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'yield',
+  'await',
+  'typeof',
+  'void',
+  'delete',
+  'in',
+  'instanceof',
+  'of',
+  'new',
+  'default',
+]);
+
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 function isIdentifierStart(ch: string): boolean {
   const code = ch.charCodeAt(0);
@@ -167,10 +189,38 @@ function tryReadUnicodeEscape(source: string, index: number): { char: string; ne
 export function stripCommentsPreserveLines(source: string): string {
   const out: string[] = [];
   const len = source.length;
-  // Stack tracks brace nesting depth inside active template-literal `${ ... }` interpolations.
-  const templateBraceDepths: number[] = [];
+  // Stacks track JS/TS syntactic context so regex literals after control-header `)`
+  // (if/while/for/with) and statement-block `}` are never mis-tokenized as division + fake comments.
+  const parenStack: Array<'control' | 'expr'> = [];
+  const braceStack: Array<'block' | 'expr' | 'template'> = [];
+  const ternaryStack: number[] = [0];
   let inTemplateText = false;
   let prevTokenAllowsRegex = true;
+  type PrevTokenKind =
+    | 'start'
+    | 'ident'
+    | 'keyword'
+    | 'dot'
+    | 'literal'
+    | 'regex'
+    | 'expr_op'
+    | 'stmt_punct'
+    | 'colon_expr'
+    | 'colon_stmt'
+    | 'arrow'
+    | 'open_paren'
+    | 'close_paren_control'
+    | 'close_paren_expr'
+    | 'open_bracket'
+    | 'close_bracket'
+    | 'open_brace_block'
+    | 'open_brace_expr'
+    | 'close_brace_block'
+    | 'close_brace_expr'
+    | 'template_expr_start';
+  let prevKind: PrevTokenKind = 'start';
+  let prevWord = '';
+  let prevPrevWord = '';
   let i = 0;
 
   while (i < len) {
@@ -190,14 +240,21 @@ export function stripCommentsPreserveLines(source: string): string {
         out.push(ch);
         inTemplateText = false;
         prevTokenAllowsRegex = false;
+        prevKind = 'literal';
+        prevPrevWord = '';
+        prevWord = '';
         i += 1;
         continue;
       }
       if (ch === '$' && source[i + 1] === '{') {
         out.push('${');
-        templateBraceDepths.push(0);
+        braceStack.push('template');
+        ternaryStack.push(0);
         inTemplateText = false;
         prevTokenAllowsRegex = true;
+        prevKind = 'template_expr_start';
+        prevPrevWord = '';
+        prevWord = '';
         i += 2;
         continue;
       }
@@ -209,7 +266,7 @@ export function stripCommentsPreserveLines(source: string): string {
     const ch = source[i]!;
     const next = source[i + 1];
 
-    // Whitespace preserves previous token regex eligibility.
+    // Whitespace preserves previous token context.
     if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
       out.push(ch);
       i += 1;
@@ -262,6 +319,9 @@ export function stripCommentsPreserveLines(source: string): string {
         if (c === quote || c === '\n') break;
       }
       prevTokenAllowsRegex = false;
+      prevKind = 'literal';
+      prevPrevWord = '';
+      prevWord = '';
       continue;
     }
 
@@ -303,33 +363,50 @@ export function stripCommentsPreserveLines(source: string): string {
         }
       }
       prevTokenAllowsRegex = false;
+      prevKind = 'regex';
+      prevPrevWord = '';
+      prevWord = '';
       continue;
     }
 
-    // Template interpolation brace balancing
+    // Braces `{` and `}` (statement block vs expression object literal vs template interpolation)
     if (ch === '{') {
-      if (templateBraceDepths.length > 0) {
-        templateBraceDepths[templateBraceDepths.length - 1]! += 1;
-      }
+      const isExprBrace: boolean =
+        prevKind === 'expr_op'
+        || prevKind === 'open_paren'
+        || prevKind === 'open_bracket'
+        || prevKind === 'template_expr_start'
+        || prevKind === 'colon_expr'
+        || (prevKind === 'keyword' && EXPR_BRACE_KEYWORDS.has(prevWord));
+      const braceKind: 'block' | 'expr' = isExprBrace ? 'expr' : 'block';
+      braceStack.push(braceKind);
+      ternaryStack.push(0);
       out.push(ch);
       prevTokenAllowsRegex = true;
+      prevKind = isExprBrace ? 'open_brace_expr' : 'open_brace_block';
+      prevPrevWord = '';
+      prevWord = '';
       i += 1;
       continue;
     }
     if (ch === '}') {
-      if (templateBraceDepths.length > 0) {
-        const depth = templateBraceDepths[templateBraceDepths.length - 1]!;
-        if (depth === 0) {
-          templateBraceDepths.pop();
-          out.push(ch);
-          inTemplateText = true;
-          i += 1;
-          continue;
-        }
-        templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
-      }
+      const closedKind = braceStack.pop() ?? 'block';
+      if (ternaryStack.length > 1) ternaryStack.pop();
       out.push(ch);
-      prevTokenAllowsRegex = false;
+      if (closedKind === 'template') {
+        inTemplateText = true;
+        i += 1;
+        continue;
+      }
+      if (closedKind === 'block') {
+        prevTokenAllowsRegex = true;
+        prevKind = 'close_brace_block';
+      } else {
+        prevTokenAllowsRegex = false;
+        prevKind = 'close_brace_expr';
+      }
+      prevPrevWord = '';
+      prevWord = '';
       i += 1;
       continue;
     }
@@ -357,7 +434,14 @@ export function stripCommentsPreserveLines(source: string): string {
       }
       if (ident.length > 0) {
         out.push(ident);
-        prevTokenAllowsRegex = REGEX_PREFIX_KEYWORDS.has(ident);
+        const isPropertyAccess: boolean = prevKind === 'dot';
+        const isKeyword: boolean =
+          !isPropertyAccess
+          && (REGEX_PREFIX_KEYWORDS.has(ident) || CONTROL_PAREN_KEYWORDS.has(ident) || EXPR_BRACE_KEYWORDS.has(ident));
+        prevTokenAllowsRegex = !isPropertyAccess && REGEX_PREFIX_KEYWORDS.has(ident);
+        prevPrevWord = prevKind === 'keyword' || prevKind === 'ident' ? prevWord : '';
+        prevWord = ident;
+        prevKind = isKeyword ? 'keyword' : 'ident';
         continue;
       }
     }
@@ -369,28 +453,113 @@ export function stripCommentsPreserveLines(source: string): string {
         i += 1;
       }
       prevTokenAllowsRegex = false;
+      prevKind = 'literal';
+      prevPrevWord = '';
+      prevWord = '';
       continue;
     }
 
-    // Punctuation & operators
+    // Multi-char operators & punctuators
     if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
       out.push(ch, next);
+      // Preserve prevTokenAllowsRegex (prefix vs postfix) and clear word context.
+      prevPrevWord = '';
+      prevWord = '';
       i += 2;
       continue;
     }
     if (ch === '=' && next === '>') {
       out.push('=>');
       prevTokenAllowsRegex = true;
+      prevKind = 'arrow';
+      prevPrevWord = '';
+      prevWord = '';
+      i += 2;
+      continue;
+    }
+    if (ch === '.' && next === '.' && source[i + 2] === '.') {
+      out.push('...');
+      prevTokenAllowsRegex = true;
+      prevKind = 'expr_op';
+      prevPrevWord = '';
+      prevWord = '';
+      i += 3;
+      continue;
+    }
+    if (ch === '?' && next === '?') {
+      out.push('??');
+      prevTokenAllowsRegex = true;
+      prevKind = 'expr_op';
+      prevPrevWord = '';
+      prevWord = '';
+      i += 2;
+      continue;
+    }
+    if (ch === '?' && next === '.' && !(source[i + 2] !== undefined && source[i + 2]! >= '0' && source[i + 2]! <= '9')) {
+      out.push('?.');
+      prevTokenAllowsRegex = false;
+      prevKind = 'dot';
+      prevPrevWord = '';
+      prevWord = '';
       i += 2;
       continue;
     }
 
     out.push(ch);
-    if (ch === ')' || ch === ']') {
-      prevTokenAllowsRegex = false;
-    } else if ('([,;:=!&|^~+-*%<>?/'.includes(ch)) {
+    if (ch === '(') {
+      const isControlParen: boolean =
+        prevKind === 'keyword'
+        && (CONTROL_PAREN_KEYWORDS.has(prevWord) || (prevWord === 'await' && prevPrevWord === 'for'));
+      parenStack.push(isControlParen ? 'control' : 'expr');
+      ternaryStack.push(0);
       prevTokenAllowsRegex = true;
+      prevKind = 'open_paren';
+    } else if (ch === ')') {
+      const closedParen = parenStack.pop() ?? 'expr';
+      if (ternaryStack.length > 1) ternaryStack.pop();
+      if (closedParen === 'control') {
+        prevTokenAllowsRegex = true;
+        prevKind = 'close_paren_control';
+      } else {
+        prevTokenAllowsRegex = false;
+        prevKind = 'close_paren_expr';
+      }
+    } else if (ch === '[') {
+      ternaryStack.push(0);
+      prevTokenAllowsRegex = true;
+      prevKind = 'open_bracket';
+    } else if (ch === ']') {
+      if (ternaryStack.length > 1) ternaryStack.pop();
+      prevTokenAllowsRegex = false;
+      prevKind = 'close_bracket';
+    } else if (ch === '.') {
+      prevTokenAllowsRegex = false;
+      prevKind = 'dot';
+    } else if (ch === ';') {
+      prevTokenAllowsRegex = true;
+      prevKind = 'stmt_punct';
+    } else if (ch === '?') {
+      ternaryStack[ternaryStack.length - 1] = (ternaryStack[ternaryStack.length - 1] ?? 0) + 1;
+      prevTokenAllowsRegex = true;
+      prevKind = 'expr_op';
+    } else if (ch === ':') {
+      const topTernary = ternaryStack[ternaryStack.length - 1] ?? 0;
+      const inExprBrace = braceStack.length > 0 && braceStack[braceStack.length - 1] === 'expr';
+      if (topTernary > 0) {
+        ternaryStack[ternaryStack.length - 1] = topTernary - 1;
+        prevKind = 'colon_expr';
+      } else if (inExprBrace) {
+        prevKind = 'colon_expr';
+      } else {
+        prevKind = 'colon_stmt';
+      }
+      prevTokenAllowsRegex = true;
+    } else if (',=!&|^~+-*%<>/'.includes(ch)) {
+      prevTokenAllowsRegex = true;
+      prevKind = 'expr_op';
     }
+    prevPrevWord = '';
+    prevWord = '';
     i += 1;
   }
 
