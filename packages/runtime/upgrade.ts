@@ -1384,6 +1384,16 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   {
+    id: 'workflow-reviewed-effect-v1',
+    phase: 'expand',
+    description: 'Bind visible result mutations to independent Workflow adjudications',
+    onlineSafe: true,
+    async apply(db, opts) {
+      // Never infer the historical reviewer's visibility from a current reader.
+      await ensureColumnOnline(db, { table: 'workflow_outcomes', column: 'review_evidence_digest', definition: 'text' }, opts);
+    },
+  },
+  {
     // Separate id: upgraded sites may already have graph receipts but no revision metadata.
     id: 'workflow-revision-provenance-v1',
     phase: 'expand',
@@ -1398,6 +1408,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     onlineSafe: true,
     async apply(db, opts) {
       await ensureColumnOnline(db, { table: 'index_transactions', column: 'retry_at', definition: 'timestamptz' }, opts);
+    },
+  },
+  {
+    id: 'pipeline-input-verification-v1',
+    phase: 'expand',
+    description: 'Pin upstream acquisition receipts on completed unchanged syncs',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'input_verification', definition: 'jsonb' }, opts);
     },
   },
 ];

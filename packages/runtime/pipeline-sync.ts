@@ -11,6 +11,7 @@ import {
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { Pipelines, type PipelineBuildRecord, type PipelinesOptions } from './pipelines.js';
+import { readInputVerification } from './pipeline-input-verification.js';
 import { pipelineVisibility, unknownVisibility, type SyncVisibility } from './pipeline-visibility.js';
 
 export const configurePipelineSyncScheduleSchema = z.strictObject({
@@ -97,6 +98,7 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS claim_token uuid;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS lease_until timestamptz;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS skip_unchanged boolean NOT NULL DEFAULT false;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS input_verification jsonb;
     CREATE INDEX IF NOT EXISTS pipeline_sync_schedules_due
       ON ${s}.pipeline_sync_schedules (enabled, next_run_at ASC);
   `);
@@ -182,6 +184,7 @@ export class PipelineSyncScheduler {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,coalesce($10::boolean, false))
        ON CONFLICT (owner, ontology, pipeline_id) DO UPDATE SET
          interval_seconds = excluded.interval_seconds,
+         input_verification = NULL,
          mode = excluded.mode,
          enabled = excluded.enabled,
          next_run_at = excluded.next_run_at,
@@ -234,7 +237,7 @@ export class PipelineSyncScheduler {
     access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
     const res = await this.db.query(
       `UPDATE ${this.db.schema}.pipeline_sync_schedules
-       SET enabled=$4, updated_at=now()
+       SET enabled=$4, input_verification=NULL, updated_at=now()
        WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
        RETURNING *`,
       [scopeOwner, model.document.id, pipeline.id, input.enabled],
@@ -308,7 +311,8 @@ export class PipelineSyncScheduler {
       const schedule = mapScheduleRow(rows[0]);
       await this.db.query(
         `UPDATE ${s}.pipeline_sync_schedules
-         SET claim_token=$2, lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now()
+         SET claim_token=$2, lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now(),
+             input_verification=CASE WHEN skip_unchanged THEN jsonb_build_object('claim', $2::uuid) END
          WHERE id=$1`,
         [schedule.id, claimToken, leaseDurationMs],
         client,
@@ -389,6 +393,7 @@ export class PipelineSyncScheduler {
 
         if (claimed.skipUnchanged && claimed.lastBuildId
           && await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, Object.values(inputSnapshots))) {
+          const verification = await readInputVerification(claimed.id, claimed.lastBuildId, Object.values(inputSnapshots));
           const skippedRes = await this.db.query(
             `UPDATE ${s}.pipeline_sync_schedules
              SET last_run_at=$3,
@@ -396,11 +401,13 @@ export class PipelineSyncScheduler {
                  consecutive_failures=0,
                  checkpoints=$4,
                  next_run_at=$5,
+                 -- Reconfiguration clears the marker even if the original lease is still active.
+                 input_verification=CASE WHEN input_verification->>'claim'=$2::uuid::text THEN $6::jsonb END,
                  claim_token=NULL,
                  lease_until=NULL,
                  updated_at=now()
              WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
-            [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000)],
+            [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000), verification],
           );
           const fenced = skippedRes.rowCount !== 1;
           return {
@@ -429,6 +436,7 @@ export class PipelineSyncScheduler {
               `UPDATE ${s}.pipeline_sync_schedules
                SET last_run_at=$3,
                    last_build_id=$4,
+                   input_verification=NULL,
                    last_error=$5,
                    consecutive_failures=$6,
                    checkpoints=$7,
@@ -475,6 +483,7 @@ export class PipelineSyncScheduler {
         `UPDATE ${s}.pipeline_sync_schedules
          SET last_run_at=$3,
              last_error=$4,
+             input_verification=NULL,
              consecutive_failures=$5,
              next_run_at=$6,
              claim_token=NULL,

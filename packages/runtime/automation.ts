@@ -209,6 +209,8 @@ const ruleQuerySchema = querySchema.omit({ cursor: true, limit: true, select: tr
 const objectRuleSeconds = 30;
 /** An object-set rule re-reads its whole set at least this often, besides the changes it consumes. */
 const reconcileSeconds = 600;
+const fieldMatchLimit = 100;
+const objectMatchLimit = 10000;
 const onModified = z.strictObject({
   watch: z.array(z.strictObject({
     path: z.array(ontologyName).max(3).default([]),
@@ -396,6 +398,10 @@ export const publishWorkflowSchema = z.strictObject({
 export const rollbackWorkflowSchema = publishWorkflowSchema.extend({
   expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/),
   requestId: z.uuid().transform(id => id.toLowerCase()),
+});
+const rebindPublishedWorkflowSchema = publishWorkflowSchema.extend({
+  expectedGeneration: rollbackWorkflowSchema.shape.expectedGeneration,
+  expectedRelease: z.string().regex(/^[0-9a-f]{64}$/),
 });
 export const withdrawWorkflowSchema = z.strictObject({id:z.uuid(), revision:z.number().int().positive()});
 export const runPublishedWorkflowSchema = runWorkflowSchema.extend({revision:z.number().int().positive()});
@@ -1158,6 +1164,84 @@ export class Automation {
       });
       return {id:input.id,revision:input.revision,release:model.release,targetType:input.targetType};
     });
+  }
+
+  /** Internal to an engine activation. Never publish the working draft as a side effect of moving the runtime. */
+  async rebindPublishedWorkflow(access: Access, model: PublishedOntology,
+    raw: z.input<typeof rebindPublishedWorkflowSchema>, client: Sql) {
+    requireScope(access.principal, 'ontology:write');
+    const input = rebindPublishedWorkflowSchema.parse(raw);
+    const ontology = model.document.id;
+    const identity = { id: input.id, owner: access.principal.owner, ontology };
+    if (!this.db.transactionSecuritySnapshot(client) || model.scenario)
+      throw new Conflict('Workflow rebind requires the live activation transaction');
+    const live = await this.metadata.active(ontology, client, true);
+    if (live.release !== model.release || live.runtimeId !== this.db.runtimeIdForOntology(ontology))
+      throw new Conflict('Workflow rebind requires the active runtime');
+    // Enabling monitoring takes the publication lock and shares the workflow head.
+    // Read committed sees any enable that finished before activation acquired those locks.
+    // The active and retired rows must both have been written by this activation.
+    // A compatible ancestor, or even a committed upgrade, is not a new authorization.
+    const successor = await this.db.query(
+      `SELECT 1 FROM ${this.db.schema}.releases c JOIN ${this.db.schema}.releases p ON p.digest=c.prepared_from
+       WHERE c.digest=$1 AND c.state='active' AND p.digest=$2 AND p.state='retired'
+         AND current_setting('transaction_isolation')='read committed'
+         AND c.xmin=pg_current_xact_id()::xid AND p.xmin=c.xmin
+         AND p.runtime_id<>c.runtime_id AND p.definition_digest=c.definition_digest AND p.body=c.body
+         AND p.projection=c.projection AND p.bindings=c.bindings`,
+      [live.release, input.expectedRelease], client);
+    if (!successor.rowCount) throw new Conflict('Workflow rebind requires an engine-only activation');
+    live.object(input.targetType);
+    const head = await lockWorkflowHead(this.db, client, identity, identity.owner);
+    const authorize = async () => {
+      await access.refresh(client);
+      access.require(ontology, 'manage_definition', ontology);
+      access.requireWriteScope(identity.owner);
+    };
+    await authorize();
+    if (!head) throw new NotFound('Workflow is unavailable');
+    if (head.publication_generation !== input.expectedGeneration || head.published_release !== input.expectedRelease ||
+        head.published_revision !== input.revision || head.published_target !== input.targetType)
+      throw new Conflict('Workflow publication changed or is unavailable');
+    const snapshot = await readWorkflowRevision(this.db, identity, input.revision, client);
+    if (!snapshot || digest(snapshot.body) !== snapshot.body_digest || digest(head.published_body) !== snapshot.body_digest)
+      throw new Conflict('Workflow publication does not match its immutable revision');
+    const definition = this.workflowInputSchema.parse(snapshot.body);
+    await this.checkWorkflowRelease(live, input.expectedRelease, input.targetType, definition, client);
+    await this.admitWorkflowPublication(access, live, client, identity.owner, input.targetType, definition);
+    await authorize();
+    const { rows: [publication] } = await this.db.query<{ generation: string }>(
+      `UPDATE ${this.db.schema}.workflows w SET published_release=$8
+       FROM ${this.db.schema}.workflow_publications p
+       JOIN ${this.db.schema}.workflow_revisions r USING (workflow_id, owner, ontology, revision)
+       WHERE w.id=$1 AND w.owner=$2 AND w.ontology=$3 AND w.publication_generation=$4
+         AND w.published_release=$5 AND w.published_target=$6 AND w.published_revision=$7
+         AND p.workflow_id=w.id AND p.owner=w.owner AND p.ontology=w.ontology
+         AND p.generation=w.publication_generation AND p.release=w.published_release
+         AND p.target_type=w.published_target AND p.revision=w.published_revision
+         AND p.body_digest=$9 AND r.body_digest=p.body_digest AND r.body=w.published_body
+         AND NOT EXISTS (
+           SELECT 1 FROM ${this.db.schema}.workflow_monitor_schedule m
+           WHERE m.owner=w.owner AND m.ontology=w.ontology AND m.workflow_id=w.id
+             AND m.generation=w.publication_generation AND m.enabled)
+         AND ((p.kind='publish' AND p.request_id IS NULL AND p.request_digest IS NULL)
+           OR (p.kind='rollback' AND EXISTS (
+           SELECT 1 FROM ${this.db.schema}.workflow_publications src
+           WHERE src.workflow_id=p.workflow_id AND src.owner=p.owner AND src.ontology=p.ontology
+             AND src.kind='publish' AND src.generation=p.source_generation AND src.generation<p.generation
+             AND src.request_id IS NULL AND src.request_digest IS NULL
+             AND src.revision=p.revision AND src.target_type=p.target_type AND src.body_digest=p.body_digest)))
+       RETURNING w.publication_generation::text AS generation`,
+      [identity.id, identity.owner, ontology, input.expectedGeneration, input.expectedRelease,
+        input.targetType, input.revision, live.release, snapshot.body_digest], client);
+    if (!publication) throw new Conflict('Workflow rebind requires matching publication history without promotion receipts or active monitoring');
+    await recordWorkflowPublication(this.db, client, identity, {
+      kind: 'publish', actor: access.actorOwner, generation: publication.generation,
+      previousRevision: input.revision, revision: input.revision, release: live.release,
+      targetType: input.targetType, bodyDigest: snapshot.body_digest,
+    });
+    return { id: input.id, release: live.release, revision: input.revision,
+      targetType: input.targetType, generation: publication.generation };
   }
 
   async withdrawWorkflow(access: Access, model: PublishedOntology, raw: unknown) {
@@ -2447,12 +2531,62 @@ export class Automation {
       moreBacklog: !drained,
     };
   }
+  /** Internal recovery diagnostic. Never returns a plan that the dispatcher can commit. */
+  async previewFrozenRule(caller: Access, expected: PublishedOntology, { id, revision }: { id: string; revision: number }) {
+    const owner = caller.principal.owner;
+    requireScope(caller.principal, 'ontology:read');
+    requireScope(caller.principal, 'ontology:write');
+    return this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
+      await this.db.setOwner(client, caller.actorOwner);
+      const model = await this.metadata.active(expected.document.id, client, false);
+      if (expected.scenario || model.release !== expected.release) throw new Conflict('Stale rule preview release');
+      await caller.refresh(client);
+      caller.requireWriteScope(owner);
+      caller.require(model.document.id, 'view_definition', model.document.id);
+      const rule = (await this.db.query(
+        `SELECT body,scopes FROM ${this.db.schema}.object_rules
+         WHERE id=$1 AND revision=$2 AND owner=$3 AND ontology=$4 AND NOT enabled
+           AND coalesce(actor_owner,owner)=$5`,
+        [id, revision, owner, model.document.id, caller.actorOwner], client)).rows[0];
+      if (!rule) throw new NotFound('Frozen rule unavailable');
+      const input = objectRule.parse(rule.body);
+      if (!input.onModified || input.onModified.watch.some(watch => watch.path.length))
+        throw new Conflict('Preview requires a root field watch');
+      const principal = decodePrincipal(owner, rule.scopes, caller.actorOwner);
+      requireScope(principal, 'ontology:write');
+      const access = await Access.load(this.db, principal, client);
+      access.requireWriteScope(owner);
+      if (access.visibilityDigest !== caller.visibilityDigest) throw new PermissionDenied('Rule visibility mismatch');
+      const graph = new Objects(this.db, model, access, client);
+      const { definition } = await this.ruleDefinition(input, graph);
+      this.authorize(access, model, definition.steps);
+      if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
+      for (const type of model.concreteTypes(input.query.type)) {
+        access.readMetadata(model, type);
+        validateFieldWatch(graph, type, input.onModified.watch);
+      }
+      const { matchedCount, plan } = await this.#evaluateMatches(graph, id, revision, input, definition, objectMatchLimit);
+      await access.refresh(client);
+      if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Rule visibility changed');
+      return {
+        id, revision, release: model.release, commit: await latestCommit(this.db, owner, client),
+        matched: matchedCount, plannedRuns: plan.runsToInsert.length, upserts: plan.matchesToUpsert.length,
+        removals: plan.matchesToUnmatch.length, dispatchLimit: fieldMatchLimit, overLimit: matchedCount > fieldMatchLimit,
+        canDispatch: false as const,
+      };
+    });
+  }
   /** Evaluates a rule's matches in read-only Phase 1, returning pure write intents for Phase 2 commit. */
   private async planEvaluateMatches(graph: Objects, ruleId: string, revision: number,
     input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, candidates?: readonly ObjectRef[]) {
+    const limit = input.onModified ? fieldMatchLimit : objectMatchLimit;
+    return (await this.#evaluateMatches(graph, ruleId, revision, input, body, limit, candidates)).plan;
+  }
+  async #evaluateMatches(graph: Objects, ruleId: string, revision: number,
+    input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, limit: number, candidates?: readonly ObjectRef[]) {
     const { access, client, model, owner } = graph;
     const matched = new Map<string, ObjectData>();
-    const limit = input.onModified ? 100 : 10000;
     if (candidates) {
       const keys = new Set(candidates.map(ref => digest(ref)));
       for (let i = 0; i < candidates.length; i += 100)
@@ -2569,13 +2703,14 @@ export class Automation {
         throw new LimitExceededError('Rule matches more than ' + limit + ' objects', { details: { limit } });
       }
     }
-    return {
+    const plan = {
       matchesToUpsert,
       matchesToUnmatch,
       runsToInsert,
       notificationsToInsert: [] as QueuedNotification[],
       ...(candidates ? { checkMatchLimit: limit } : {}),
     };
+    return { matchedCount: matched.size, plan };
   }
   private async visibleProcessRun(graph: Objects, object: ObjectRef, trigger: ProcessTrigger) {
     const log = await matchingTransition(graph, trigger.process, trigger.sequence);

@@ -6,6 +6,7 @@ import type { TimeSeriesRef } from '../ontology/time-series.js';
 import type { Access } from './access.js';
 import { consumerLag, latestCommit, type ConsumerLagEntry } from './change-feed.js';
 import type { Database, Sql } from './database.js';
+import { verifiedInputTimes } from './pipeline-input-verification.js';
 import type { PublishedOntology } from './metadata.js';
 import {
   timeSeriesWindowSchema,
@@ -2917,10 +2918,15 @@ export class DataHealthEngine {
 
       let stalenessSeconds: number | null = null;
       let lastSuccessAtIso: string | null = null;
+      let verification = null;
       if (latestSucceeded) {
         const lastSuccessAt = toDate(latestSucceeded.finished_at ?? latestSucceeded.started_at);
         lastSuccessAtIso = lastSuccessAt.toISOString();
-        stalenessSeconds = round3(Math.max(0, (now.getTime() - lastSuccessAt.getTime()) / 1000));
+        if (latestBuild?.id === latestSucceeded.id && !oldestRunning && consecutiveFailures === 0) {
+          verification = await verifiedInputTimes(this.db, client, access, model, pipeline.id, latestSucceeded.id, lastSuccessAt, now);
+        }
+        const effectiveAt = verification ? Date.parse(verification.upstreamCollectedAt) : lastSuccessAt.getTime();
+        stalenessSeconds = round3(Math.max(0, (now.getTime() - effectiveAt) / 1000));
         extraMetrics.push({ metric: 'staleness_seconds', value: stalenessSeconds });
       }
 
@@ -2940,6 +2946,7 @@ export class DataHealthEngine {
         latestBuildState: latestBuild?.state ?? null,
         latestSucceededBuildId: latestSucceeded?.id ?? null,
         lastSuccessAt: lastSuccessAtIso,
+        ...(verification ?? {}),
         stalenessSeconds,
         consecutiveFailures,
         runningBuildId: oldestRunning?.id ?? null,
