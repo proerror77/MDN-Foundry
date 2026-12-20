@@ -23,7 +23,7 @@ import { Objects } from '../packages/runtime/objects.js';
 import { SolutionInstaller, packageSolution, type SolutionInstallationRecord } from '../packages/runtime/solution-packages.js';
 import { OntologyClient, OntologyHttpError } from '../packages/sdk/client.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
-import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { upgradePublicationStorage, upgradeResidentAlignmentStorage } from '../packages/runtime/upgrade.js';
 import { fixture } from './platform-fixture.js';
 
 const id = 'RecoveryFixture';
@@ -513,6 +513,15 @@ for (const refresh of [false, true]) test(
   await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, fresh.installation.id), /evaluation/i);
   await assert.rejects(installer.activateUpgrade(access, meta, capabilities, access, pending.id), /evaluation/i);
   assert.equal((await meta.active()).release, next.release);
+  db.setOntologyRuntimeId(id, digest('new generation after a guarded migration'));
+  const again = await meta.publish(resident, capabilities, access);
+  await assert.rejects(installer.alignResidentSuccessor(access, meta, capabilities, access, {
+    ...original, actor: access.actorOwner, owner: owner.owner, ontology: id, expectedInstallationBundleDigest: anchor.bundleDigest!,
+    expectedAlignmentRelease: next.release, expectedAlignmentBundleDigest: result.alignment.bundleDigest,
+    expectedAlignmentReceiptDigest: digest(result.alignment), expectedReleaseChain: [next.release,again.release],
+    expectedLiveRelease: again.release, expectedLiveRuntimeId: again.runtimeId, expectedExtensions: [],
+    archiveDigest: digest('archive'), planDigest: digest('plan'), changeRequestId: randomUUID(), reason: 'blocked',
+  }, async () => assert.fail('guarded head reached signing')), /guarded prepared migration/);
 });
 
 test('online successor storage gives the separate catalog append rights and refuses tenant inserts even with blanket grants', async t => {
@@ -653,4 +662,107 @@ test('guarded Solution advances only the reviewed, untouched single-object dwell
   assert.equal(result.installation.state, 'installed');
   assert.equal((await meta.active()).release, target.release);
   assert.deepEqual(await queue(), before.map(row => row.state === 'pending' ? { ...row, release: target.release } : row));
+});
+
+test('signed resident alignment follows an exact live chain without consuming a prepared migration', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const { db, schema: s, capabilities } = f;
+  const table = s + '.solution_alignment_successors';
+  await db.query(`ALTER TABLE ${table} DROP CONSTRAINT alignment_successor_kind,
+    ALTER COLUMN prepared_id SET NOT NULL;
+    DELETE FROM ${s}.schema_migrations WHERE id IN ('solution-resident-alignment-v1','pipeline-input-verification-v1')`);
+  assert.deepEqual((await upgradeResidentAlignmentStorage(db)).applied, ['solution-resident-alignment-v1']);
+  assert.deepEqual((await upgradeResidentAlignmentStorage(db)).skipped, ['solution-resident-alignment-v1']);
+  assert.equal((await db.query(`SELECT 1 FROM ${s}.schema_migrations WHERE id='pipeline-input-verification-v1'`)).rowCount, 0);
+  const meta = new Metadata(db, id);
+  const storage = await mkdtemp(join(tmpdir(), 'resident-successor-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const installer = new SolutionInstaller(db, { dataConnections: { allowedInputRoots: [], snapshotStorageRoot: storage } });
+  const resident = definition('0.8.1');
+  await setGrants(db, owner.owner, [
+    ...businessGrants(new Ontology(resident)), { resource: id, permission: 'edit_definition' },
+    { resource: id, permission: 'manage_definition' },
+  ]);
+  const access = await Access.load(db, owner);
+  const { installation: anchor } = await installer.install(access, meta, capabilities, access, sealed(definition('0.7.2')), overlay);
+  const live = await meta.publish(resident, capabilities, access);
+  const original = {
+    installationId: anchor.id, expectedInstallationRelease: anchor.ontologyRelease, expectedLiveRelease: live.release,
+    expectedLiveRuntimeId: live.runtimeId, package: sealed(resident), overlay,
+  };
+  const aligned = await installer.alignInstallation(access, meta, capabilities, access, original);
+  const upgraded = definition('0.8.3');
+  const via = await meta.publish(upgraded, capabilities, access);
+  db.setOntologyRuntimeId(id, digest('new runtime'));
+  const next = await meta.publish(upgraded, capabilities, access);
+  const ext = { installationId: randomUUID(), release: via.release, version: '0.4.2', customerId: 'extension-customer',
+    solutionId: 'search-extension', packageDigest: digest('ext'), solutionConfigDigest: digest('config'), overlayDigest: digest('overlay') };
+  await db.query(`INSERT INTO ${s}.solution_installations
+    (id,owner,ontology,customer_id,solution_id,solution_version,package_digest,solution_config_digest,overlay_digest,ontology_release,state,installed_by)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'installed',$2)`,
+    [ext.installationId,owner.owner,id,ext.customerId,ext.solutionId,ext.version,ext.packageDigest,ext.solutionConfigDigest,ext.overlayDigest,ext.release]);
+  const input = {
+    ...original, actor: access.actorOwner, owner: owner.owner, ontology: id, package: sealed(upgraded),
+    expectedInstallationBundleDigest: anchor.bundleDigest!, expectedLiveRelease: next.release, expectedLiveRuntimeId: next.runtimeId,
+    expectedAlignmentRelease: aligned.ontologyRelease, expectedAlignmentBundleDigest: aligned.bundleDigest,
+    expectedAlignmentReceiptDigest: digest(aligned), expectedReleaseChain: [live.release, via.release, next.release],
+    expectedExtensions: [ext], archiveDigest: digest('signed release'), changeRequestId: randomUUID(), planDigest: digest('signed plan'),
+    reason: 'verify exact resident alignment',
+  };
+  const proof = (raw: typeof input) => ({ changeRequestId: raw.changeRequestId, planDigest: raw.planDigest,
+    inputDigest: digest(raw), requestedBy: 'local-operator', approvedBy: 'local-operator',
+    expiresAt: new Date(Date.now() + 60_000).toISOString() });
+  const approval = proof(input);
+  const apply = (raw = input, verify = async () => approval) =>
+    installer.alignResidentSuccessor(access, meta, capabilities, access, raw, verify);
+  await assert.rejects(apply({ ...input, actor: other.owner }), /identity/);
+  await assert.rejects(apply({ ...input, ontology: 'Other' }), /identity/);
+  await assert.rejects(apply({ ...input, expectedInstallationBundleDigest: digest('wrong') }), /anchor/);
+  await assert.rejects(apply({ ...input, expectedAlignmentReceiptDigest: digest('wrong') }), /previous/);
+  await assert.rejects(apply({ ...input, expectedLiveRuntimeId: digest('wrong') }), /runtime/);
+  await assert.rejects(apply({ ...input, expectedReleaseChain: [live.release,next.release] }), /chain/);
+  await assert.rejects(apply({ ...input, expectedExtensions: [] }), /extension/);
+  await assert.rejects(apply({ ...input, package: sealed(resident) }), /definition/);
+  await assert.rejects(apply({ ...input, archiveDigest: digest('other') }), /authorization/);
+  await assert.rejects(apply(input, async () => ({ ...approval, expiresAt: new Date(0).toISOString() })), /authorization/);
+  await db.query(`UPDATE ${s}.solution_installations SET state='upgrade_prepared' WHERE id=$1`, [ext.installationId]);
+  await assert.rejects(apply(), /Pending/);
+  await db.query(`UPDATE ${s}.solution_installations SET state='installed', bundle_digest=$2 WHERE id=$1`,
+    [ext.installationId,anchor.bundleDigest]);
+  await assert.rejects(apply(), /claim/);
+  await db.query(`UPDATE ${s}.solution_installations SET bundle_digest=NULL WHERE id=$1`, [ext.installationId]);
+  let checks = 0;
+  const bundles = () => db.query(`SELECT bundle_digest FROM ${s}.candidate_bundles ORDER BY 1`).then(r => r.rows);
+  const before = await bundles();
+  await assert.rejects(apply(input, async () => ++checks === 1 ? approval : { ...approval, approvedBy: 'different' }), /changed/);
+  assert.deepEqual(await bundles(), before);
+  assert.deepEqual(await installer.getAlignment(access, meta, anchor.id), aligned);
+  checks = 0;
+  const run = () => apply(input, async () => { checks++; return approval; });
+  const results = await Promise.all([run(),run()]);
+  assert.deepEqual(results.map(r => r.idempotent).sort(), [false,true]);
+  assert.equal(checks, 2);
+  const updated = results[0]!.alignment;
+  assert.deepEqual(await installer.getAlignment(access, meta, anchor.id), updated);
+  assert.equal(updated.version, '0.8.3');
+  assert.equal(updated.ontologyRelease, next.release);
+  assert.equal(updated.originalRelease, anchor.ontologyRelease);
+  await assert.rejects(apply({ ...input, reason: 'different' }), /consumed/);
+  db.setOntologyRuntimeId(id, via.runtimeId);
+  const reverse = await meta.publish(upgraded, capabilities, access);
+  assert.notEqual(reverse.release, via.release);
+  const rollback = { ...input, expectedAlignmentRelease: next.release, expectedAlignmentBundleDigest: updated.bundleDigest,
+    expectedAlignmentReceiptDigest: digest(updated), expectedLiveRelease: reverse.release, expectedLiveRuntimeId: reverse.runtimeId,
+    expectedReleaseChain: [next.release,reverse.release], changeRequestId: randomUUID(), planDigest: digest('reverse') };
+  await assert.rejects(apply({ ...rollback, expectedExtensions: [] }), /extension/);
+  await assert.rejects(apply({ ...rollback, expectedExtensions: [{...ext, version: '0.4.3'}] }), /extension/);
+  const approval2 = proof(rollback);
+  const reverted = await apply(rollback, async () => approval2);
+  assert.equal(reverted.alignment.runtimeId, via.runtimeId);
+  assert.deepEqual(await installer.getAlignment(access, meta, anchor.id), reverted.alignment);
+  assert.deepEqual(await installer.getInstallation(access, anchor.id), anchor);
+  assert.deepEqual((await db.query(`SELECT receipt FROM ${s}.solution_installation_alignments`)).rows, [{ receipt: aligned }]);
+  assert.equal((await db.query(`SELECT 1 FROM ${table} WHERE prepared_id IS NULL`)).rowCount, 2);
+  await assert.rejects(db.query(`DELETE FROM ${table}`), /append-only/);
 });
