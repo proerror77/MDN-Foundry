@@ -41,6 +41,7 @@ import {
 import { lockEdits, stageObject, stageLink, type ScenarioMutation } from './scenario-store.js';
 import { isNumeric, storedPredicate, supportsStoredOrder, supportsStoredPredicate, type Metric } from './stored-query.js';
 import { followWithKernel, queryWithKernel, type KernelClient } from './kernel/client.js';
+import { markReadRoute, measureReadRoute } from './query-usage.js';
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, referenceOffset, type KernelCursor,
   type KernelUse } from './kernel/routing.js';
 
@@ -879,6 +880,9 @@ export class Objects {
     return new DerivedProperties(this).enrich(await this.readStored(input));
   }
   async query(input: Query): Promise<{ items: ObjectData[]; cursor?: string }> {
+    return measureReadRoute('query', () => this.readQuery(input));
+  }
+  private async readQuery(input: Query) {
     this.requireExclusive('set query');
     const args = querySchema.parse(input);
     if (args.asOf) {
@@ -924,7 +928,7 @@ export class Objects {
   }
   private async routedQuery(kernels: KernelUse, args: z.output<typeof querySchema>, cursor?: KernelCursor) {
     const kernel = await kernels.registry.kernelFor(this.db, this.model, false);
-    if (!kernel) return undefined;
+    if (!kernel) { markReadRoute('unavailable'); return undefined; }
     const identity = digest({
       owner: this.owner,
       scopes: this.effectiveReadScopes,
@@ -1496,6 +1500,9 @@ export class Objects {
     return records.map(record => this.visible(record));
   }
   async follow(ref: ObjectRef, link: string, view = ref.type, maximum?: number, asOf?: AsOf): Promise<ObjectData[]> {
+    return measureReadRoute('follow', () => this.readFollow(ref, link, view, maximum, asOf));
+  }
+  private async readFollow(ref: ObjectRef, link: string, view: string, maximum?: number, asOf?: AsOf) {
     if (asOf) return followLinksAsOf(this, ref, link, view, asOf);
     if (maximum !== undefined && (!Number.isInteger(maximum) || maximum < 1 || maximum > maxCompleteRelationships))
       throw new InvalidInput('Relationship read limit is out of range');
@@ -1582,6 +1589,7 @@ export class Objects {
     const allowed = kernels.mode !== 'off' && this.client === this.db.pool && !capturingDecisionReads() && this.kernelContextAllowed();
     if (allowed && kernels.mode === 'route') {
       const kernel = await kernels.registry.kernelFor(this.db, this.model, false);
+      if (!kernel) markReadRoute('unavailable');
       const routed = kernel && await kernelAnswer(this.db, kernels.registry, this.model, () => this.kernelFollow(kernel, ref, link, view, maximum));
       if (routed) return routed;
     }

@@ -1,12 +1,13 @@
 import { unprofiled } from '../../core/database-profile.js';
 import { canonical } from '../../core/identity.js';
 import { foundryEnv } from '../../core/env-compat.js';
+import { runtimeMetrics } from '../../core/metrics.js';
 import { recordOperationEvent } from '../../core/operation-timing.js';
 import type { ObjectData } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
-import { recordQueryUsageRoute } from '../query-usage.js';
+import { markReadRoute, recordQueryUsageRoute } from '../query-usage.js';
 import { KernelFailed, type KernelClient } from './client.js';
 import { defaultKernels, kernelMode, type KernelMode, type KernelRegistry } from './registry.js';
 
@@ -64,8 +65,8 @@ function shadowMismatch(expected: Recorded, actual: Recorded): string | undefine
   if ([...typeLevel(expected)].some(item => !recorded.has(item))) return 'type-level dependencies';
   return undefined;
 }
-function reportShadow(mismatch: string, input: unknown) {
-  const message = `Query kernel shadow mismatch (${mismatch}): ${JSON.stringify(input).slice(0, 2000)}`;
+function reportShadow(mismatch: string) {
+  const message = `Query kernel shadow mismatch (${mismatch})`;
   if (foundryEnv('KERNEL_SHADOW_STRICT') === 'true') throw new Error(message);
   console.warn(message);
 }
@@ -128,34 +129,45 @@ async function versionStamp(db: Database, model: PublishedOntology, access: Acce
  * profile. With EIGOS_KERNEL_SHADOW_STRICT=true the comparison finishes before the request answers, so a mismatch
  * fails it; otherwise it runs after the request answers, adding no latency.
  */
-export async function compareWithKernel(db: Database, registry: KernelSource, access: Access, model: PublishedOntology, operation: KernelOperation, input: unknown,
+export async function compareWithKernel(db: Database, registry: KernelSource, access: Access, model: PublishedOntology, operation: KernelOperation, _input: unknown,
   reference: (fork: Access) => Promise<unknown>, kernel: (client: KernelClient, fork: Access) => Promise<unknown | undefined>) {
+  markReadRoute('shadow');
+  let reported = false;
+  function finish(outcome: keyof typeof shadowCounts | 'mismatch') {
+    reported = true;
+    if (foundryEnv('KERNEL_ROUTE_METRICS') === 'true') runtimeMetrics.kernelShadowTotal.inc({ operation, outcome });
+    // Keep legacy shadow report totals stable: mismatches were completed comparisons.
+    countShadow(outcome === 'mismatch' ? 'compared' : outcome, operation);
+  }
   const compare = async () => {
     const client = await registry.kernelFor(db, model, true);
-    if (!client) return countShadow('unavailable', operation);
+    if (!client) return finish('unavailable');
     const before = await versionStamp(db, model, access);
     const expected = await isolated(access, reference);
     const viaKernel = () => isolated(access, fork => kernel(client, fork));
     let actual = await viaKernel();
-    if (actual.result === undefined) return countShadow('declined', operation);
-    if (await versionStamp(db, model, access) !== before) return countShadow('skipped', operation);
+    if (actual.result === undefined) return finish('declined');
+    if (await versionStamp(db, model, access) !== before) return finish('skipped');
     let mismatch = shadowMismatch(expected, actual);
     if (mismatch && registry.reload) {
       // Writes outside the commit log are invisible to the kernel until it loads the projection again.
       await registry.reload(db, model);
       actual = await viaKernel();
-      if (actual.result !== undefined && !shadowMismatch(expected, actual)) return countShadow('stale', operation);
-      mismatch = actual.result === undefined ? undefined : shadowMismatch(expected, actual);
+      if (actual.result === undefined) return finish('declined');
+      mismatch = shadowMismatch(expected, actual);
+      if (!mismatch) return finish('stale');
     }
-    countShadow('compared', operation);
-    if (mismatch) reportShadow(mismatch, input);
+    finish(mismatch ? 'mismatch' : 'compared');
+    if (mismatch) reportShadow(mismatch);
   };
   if (foundryEnv('KERNEL_SHADOW_STRICT') === 'true') {
     const counted = db.queries;
-    try { await unprofiled(compare); } finally { db.queries = counted; }
+    try { await unprofiled(compare); }
+    catch (error) { if (!reported) finish('aborted'); throw error; }
+    finally { db.queries = counted; }
     return;
   }
-  void unprofiled(compare).catch(() => countShadow('aborted', operation));
+  void unprofiled(compare).catch(() => { if (!reported) finish('aborted'); });
 }
 
 /**
@@ -165,14 +177,17 @@ export async function compareWithKernel(db: Database, registry: KernelSource, ac
 export async function kernelAnswer<T>(db: Database, registry: KernelSource, model: PublishedOntology, answer: () => Promise<T | undefined>): Promise<T | undefined> {
   try {
     const result = await answer();
+    markReadRoute(result === undefined ? 'declined' : 'served');
     recordQueryUsageRoute(result === undefined ? 'fallback' : 'served');
     if (result === undefined) recordOperationEvent('kernel_fallback', { reason: 'declined' }, { log: false });
     return result;
   } catch (error) {
     if (!(error instanceof KernelFailed)) {
+      markReadRoute('error');
       recordQueryUsageRoute('error');
       throw error;
     }
+    markReadRoute(error.lost ? 'lost' : 'failed');
     recordQueryUsageRoute('fallback');
     console.warn(`Query kernel failed, so the reference answers: ${error.message}`);
     recordOperationEvent('kernel_fallback', { reason: error.lost ? 'lost' : 'failed' });

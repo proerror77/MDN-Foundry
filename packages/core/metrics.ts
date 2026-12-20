@@ -714,6 +714,18 @@ export const runtimeMetrics = {
     labelNames: ['reason'],
     maxSeries: 16,
   }),
+  kernelRouteDurationMs: metrics.histogram({
+    name: 'eigos_kernel_route_duration_ms',
+    help: 'Top-level runtime read duration through return or error, including reference fallback, in milliseconds',
+    labelNames: ['operation', 'route', 'outcome'],
+    maxSeries: 96,
+  }),
+  kernelShadowTotal: metrics.counter({
+    name: 'eigos_kernel_shadow_total',
+    help: 'Completed kernel shadow comparisons by terminal outcome, separate from request counts',
+    labelNames: ['operation', 'outcome'],
+    maxSeries: 32,
+  }),
   kernelFallbacksTotal: metrics.counter({
     name: 'eigos_kernel_fallbacks_total',
     help: 'Total query kernel evaluations that fell back to the reference engine',

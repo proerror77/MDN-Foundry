@@ -19,6 +19,7 @@ import { nestedValue } from './query-filter.js';
 import { Objects, querySchema } from './objects.js';
 import { projectView } from './object-view.js';
 import { aggregateWithKernel, evaluateWithKernel, type KernelClient } from './kernel/client.js';
+import { markReadRoute, measureReadRoute } from './query-usage.js';
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, ontologyValues, referenceOffset, type KernelCursor,
   type KernelUse } from './kernel/routing.js';
 
@@ -366,6 +367,9 @@ export class ObjectSets {
   }
 
   async evaluate(access: Access, model: PublishedOntology, raw: unknown, client?: Sql) {
+    return measureReadRoute('evaluate', () => this.readEvaluate(access, model, raw, client));
+  }
+  private async readEvaluate(access: Access, model: PublishedOntology, raw: unknown, client?: Sql) {
     const input = evaluateSetSchema.parse(raw);
     return observeDecisionRead({ db: this.db, access, model }, { kind: 'set', input, maximum: this.maximumObjects },
       () => this.evaluateSet(access, model, input, client), observedPage);
@@ -393,7 +397,7 @@ export class ObjectSets {
   /** One page from the kernel, or undefined when the reference evaluates it. */
   private async routedEvaluate(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>, cursor?: KernelCursor) {
     const kernel = await this.kernels.registry.kernelFor(this.db, model, false);
-    if (!kernel) return undefined;
+    if (!kernel) { markReadRoute('unavailable'); return undefined; }
     const identity = this.kernelIdentity(access, model, input);
     if (cursor && cursor.identity !== identity) throw new InvalidInput('Object set cursor belongs to another evaluation');
     await access.refresh();
@@ -444,6 +448,9 @@ export class ObjectSets {
     return existing ? evaluate(existing) : this.snapshot(access, evaluate);
   }
   async aggregate(access: Access, model: PublishedOntology, raw: unknown, client?: Sql) {
+    return measureReadRoute('aggregate', () => this.readAggregate(access, model, raw, client));
+  }
+  private async readAggregate(access: Access, model: PublishedOntology, raw: unknown, client?: Sql) {
     const input = aggregateSetSchema.parse(raw);
     return observeDecisionRead({ db: this.db, access, model }, { kind: 'aggregate', input, maximum: this.maximumObjects },
       () => this.aggregateSet(access, model, input, client));
@@ -452,6 +459,7 @@ export class ObjectSets {
     if (!this.kernelAllowed(access, model, existing)) return this.referenceAggregate(access, model, input, existing);
     if (this.kernels.mode === 'route') {
       const kernel = await this.kernels.registry.kernelFor(this.db, model, false);
+      if (!kernel) markReadRoute('unavailable');
       if (kernel) {
         await access.refresh();
         const result = await this.kernelAnswer(model, () => aggregateWithKernel(kernel, model, access, new Objects(this.db, model, access), input));

@@ -1,5 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { foundryEnv } from '../core/env-compat.js';
+import { runtimeMetrics } from '../core/metrics.js';
+import type { KernelOperation } from './kernel/routing.js';
 import { profileDatabase } from '../core/database-profile.js';
 import { Conflict, digest, PermissionDenied } from '../core/identity.js';
 import type { Access } from './access.js';
@@ -28,6 +31,38 @@ export function queryUsageDdl(schema: string) {
 
 export async function initializeQueryUsage(db: Database) {
   await db.query(queryUsageDdl(db.schema));
+}
+
+// Per-call telemetry is separate from the durable worker receipt below. A top-level
+// read may never attempt the kernel or may fail after a successful kernel answer.
+type ReadRoute = 'reference' | 'shadow' | 'served' | 'declined' | 'unavailable' | 'failed' | 'lost' | 'error';
+const readRoute = new AsyncLocalStorage<{ route: ReadRoute } | null>();
+
+export function markReadRoute(route: ReadRoute) {
+  const state = readRoute.getStore();
+  if (state) state.route = route;
+}
+
+/** Opt in with FOUNDRY_KERNEL_ROUTE_METRICS=true. Histogram counts are the denominator:
+ * one sample per outer query, follow, evaluate or aggregate (one page per call).
+ * Nested reference reads cannot overwrite their caller's outcome or add another sample. */
+export function measureReadRoute<T>(operation: KernelOperation, read: () => Promise<T>): Promise<T> {
+  const parent = readRoute.getStore();
+  if (parent === null) return read();
+  if (parent) return readRoute.run(null, read);
+  if (foundryEnv('KERNEL_ROUTE_METRICS') !== 'true') return read();
+  const state: { route: ReadRoute } = { route: 'reference' };
+  return readRoute.run(state, async () => {
+    const start = performance.now();
+    let outcome = 'error';
+    try {
+      const result = await read();
+      outcome = 'returned';
+      return result;
+    } finally {
+      runtimeMetrics.kernelRouteDurationMs.observe(performance.now() - start, { operation, route: state.route, outcome });
+    }
+  });
 }
 
 type RouteOutcome = 'served' | 'fallback' | 'error';
