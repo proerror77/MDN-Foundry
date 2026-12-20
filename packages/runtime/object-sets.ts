@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { canonical, Conflict, digest, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict } from '../core/identity.js';
+import { combineClassification } from '../ontology/classification.js';
 import { propertyPathSchema } from '../ontology/property-path.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { capturingDecisionReads, observeDecisionRead, observeReadInput, observedPage } from './decision-evidence.js';
@@ -156,7 +157,7 @@ export class ObjectSets {
     return row;
   }
   private metadata(row: SavedRow, access: Access) {
-    const canEdit = row.owner === access.principal.owner || access.canWriteScope(row.owner);
+    const canEdit = row.owner === access.principal.owner || access.canWriteScope(row.owner, row.ontology);
     const orgId = parseOrgScopeOwner(row.owner);
     return {
       id: row.id,
@@ -423,7 +424,10 @@ export class ObjectSets {
   private async referenceEvaluate(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>, existing?: Sql) {
     const evaluate = async (client: Sql) => {
       if (input.view) access.definition(model, model.interfaces.has(input.view) ? 'interface' : 'object', input.view);
-      const viewLabel = input.view ? (model.interfaces.get(input.view) ?? model.objects.get(input.view))?.classification : undefined;
+      const viewLabel = combineClassification(
+        model.document.classification,
+        input.view ? (model.interfaces.get(input.view) ?? model.objects.get(input.view))?.classification : undefined,
+      );
       const allowedView = access.canSeeModelData(viewLabel);
       if (allowedView) access.observeClassification(viewLabel);
       let native: ObjectData[] | undefined;
@@ -527,7 +531,10 @@ export class ObjectSets {
   private async referenceAggregate(access: Access, model: PublishedOntology, input: z.output<typeof aggregateSetSchema>, existing?: Sql) {
     const aggregate = async (client: Sql) => {
       if (input.view) access.definition(model, model.interfaces.has(input.view) ? 'interface' : 'object', input.view);
-      const viewLabel = input.view ? (model.interfaces.get(input.view) ?? model.objects.get(input.view))?.classification : undefined;
+      const viewLabel = combineClassification(
+        model.document.classification,
+        input.view ? (model.interfaces.get(input.view) ?? model.objects.get(input.view))?.classification : undefined,
+      );
       const allowedView = access.canSeeModelData(viewLabel);
       if (allowedView) access.observeClassification(viewLabel);
       if (allowedView && this.maximumObjects === 10000) {
@@ -575,7 +582,11 @@ export class ObjectSets {
         };
         const visibleAggregateRoot = (root: string): boolean => {
           if (!input.view || !model.interfaces.has(input.view)) return true;
-          const label = model.interfaces.get(input.view)?.properties[root]?.classification;
+          const iface = model.interfaces.get(input.view);
+          const label = combineClassification(
+            model.document.classification,
+            combineClassification(iface?.classification, iface?.properties[root]?.classification),
+          );
           if (!access.canSeeModelData(label)) return false;
           access.observeClassification(label);
           return true;
@@ -648,12 +659,12 @@ export class ObjectSets {
         const current = await this.saved(access, model, input.id, client);
         targetOwner = current.owner;
       }
-      access.requireWriteScope(targetOwner);
+      access.requireWriteScope(targetOwner, model.document.id);
       await assertActiveOrganizationMembers(this.db, targetOwner, input.readers, client, 'ObjectSet readers');
       await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('object-set', model.document.id, targetOwner, input.id ?? input.requestId)], client);
       if (input.id) {
         const existing = await this.saved(access, model, input.id, client);
-        if (existing.owner !== targetOwner || !access.canWriteScope(existing.owner)) {
+        if (existing.owner !== targetOwner || !access.canWriteScope(existing.owner, model.document.id)) {
           throw new PermissionDenied('Only an authorized owner or organization editor can edit this object set');
         }
         if (existing.input_digest === fingerprint) return this.metadata(existing, access);
@@ -708,7 +719,7 @@ export class ObjectSets {
     z.number().int().positive().parse(revision);
     return this.snapshot(access, async client => {
       const row = await this.saved(access, model, id, client);
-      if (!access.canWriteScope(row.owner)) throw new PermissionDenied('Only an authorized owner or organization editor can delete this object set');
+      if (!access.canWriteScope(row.owner, model.document.id)) throw new PermissionDenied('Only an authorized owner or organization editor can delete this object set');
       const result = await this.db.query(`DELETE FROM ${this.db.schema}.object_sets WHERE id=$1 AND owner=$2 AND revision=$3`, [row.id, row.owner, revision], client);
       if (!result.rowCount) throw new OptimisticLockConflict('Object set revision changed');
       this.db.recordTouchedScope(client, row.owner);

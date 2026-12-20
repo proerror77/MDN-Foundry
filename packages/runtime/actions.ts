@@ -6,12 +6,13 @@ import { HotEdits, type PriorEdits } from './hot-edits.js';
 import { ResourceReservations } from './resource-reservations.js';
 import { z } from 'zod';
 import { requireMachineryTransition } from './machinery-execution.js';
-import { digest, Conflict, InvalidInput, PermissionDenied, NotFound, requireScope, type ExecutionActor, type Principal } from '../core/identity.js';
+import { digest, Conflict, InvalidInput, PermissionDenied, NotFound, requireScope, type ExecutionActor } from '../core/identity.js';
+import { isSharedScopeOwner } from './organizations.js';
 import { timeOperation } from '../core/operation-timing.js';
 import { validator } from '../ontology/model.js';
 import { actionBatchSchema, type ActionCall, type ActionResultRead } from '../ontology/invocation.js';
 import { PublishedOntology } from './metadata.js';
-import { Access } from './access.js';
+import { Access, type ScopedPrincipal } from './access.js';
 import { objectRefSchema, type ObjectRef, type ScenarioReviewRule, type Value } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
 import { resolveRuntimeId } from './runtime-id.js';
@@ -66,6 +67,7 @@ export class Actions {
     const { model } = objects;
     signal.throwIfAborted();
     for (const [parameter, type] of Object.entries(model.action(name).objectParameters)) {
+      if (input[parameter] === undefined || input[parameter] === null) continue;
       const ref = objectRefSchema.parse(input[parameter]);
       if (!model.implements(ref.type, type)) throw new InvalidInput('Action input type does not satisfy its contract');
       await objects.read(ref);
@@ -119,7 +121,7 @@ export class Actions {
 
   private async applyAuthorizedReviewMerge(reviewer: Access, model: PublishedOntology, id: string, revision: number, client: Sql, signal: AbortSignal) {
     await reviewer.refresh(client);
-    const result = await this.db.query<{owner:string;review_merge_authorization:{ action:string;input:Record<string,unknown>;revision:number;principal:Principal } | null}>(
+    const result = await this.db.query<{owner:string;review_merge_authorization:{ action:string;input:Record<string,unknown>;revision:number;principal:ScopedPrincipal } | null}>(
       `SELECT owner,review_merge_authorization FROM ${this.db.schema}.scenarios WHERE id=$1 AND release=$2 AND revision=$3
         AND state='open' AND kind='persisted' AND workflow_run_id IS NULL AND reviewers ? $4
         AND (owner NOT LIKE 'org:%' OR owner=ANY($5::text[])) FOR UPDATE`,
@@ -128,13 +130,19 @@ export class Actions {
     if (!row || !grant || grant.revision !== revision || grant.principal.owner !== row.owner)
       throw new Conflict('No owner-authorized merge for this Scenario revision');
     const requestId = mergeReceipt(model,id,revision);
-    await this.db.withOwner(row.owner, () => this.db.withTransactionOwner(client,row.owner,async () => {
-      const owner = await Access.load(this.db,grant.principal,client);
-      requireScope(owner.principal,'ontology:write');
-      await this.execute(owner,model,grant.action,grant.input,requestId,undefined,undefined,signal,
-        {kind:'client',id:reviewer.principal.clientId ?? reviewer.principal.owner},undefined,client);
-      await this.db.query(`UPDATE ${this.db.schema}.scenarios SET review_merge_authorization=NULL WHERE id=$1 AND owner=$2`,[id,row.owner],client);
-    }));
+    const rlsOwner = isSharedScopeOwner(row.owner) ? (grant.principal.actorOwner ?? row.owner) : row.owner;
+    const sessionOpts = { memberAccess: Boolean(grant.principal.memberAccess), ontology: model.document.id };
+    await this.db.withOwner(
+      rlsOwner,
+      () => this.db.withTransactionOwner(client, rlsOwner, async () => {
+        const owner = await Access.load(this.db, grant.principal, client);
+        requireScope(owner.principal, 'ontology:write');
+        await this.execute(owner, model, grant.action, grant.input, requestId, undefined, undefined, signal,
+          { kind: 'client', id: reviewer.principal.clientId ?? reviewer.principal.owner }, undefined, client);
+        await this.db.query(`UPDATE ${this.db.schema}.scenarios SET review_merge_authorization=NULL WHERE id=$1 AND owner=$2`, [id, row.owner], client);
+      }, sessionOpts),
+      sessionOpts,
+    );
   }
   private lockRequest(client: Sql, model: PublishedOntology, owner: string, requestId: string) {
     return this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
@@ -230,6 +238,7 @@ export class Actions {
         !processLogTarget(model,ref.type) && !compileMachineryExecution(model).byAction.has(actionName) &&
         !Object.values(model.object(ref.type).properties).some(property=>property.derived) &&
         Object.keys(action.objectParameters).every(parameter=>{
+          if (raw[parameter] === undefined || raw[parameter] === null) return true;
           const argument=objectRefSchema.safeParse(raw[parameter]);
           return argument.success && argument.data.type===ref.type && argument.data.id===ref.id;
         });
@@ -399,7 +408,17 @@ export class Actions {
       if (action.reservation) await new ResourceReservations(this.db).forAction(objects,actionName,input,requestId,'commit');
       const ref = (value: { type: string; id: Value }): ObjectRef => objectRefSchema.parse({ type: value.type, id: evaluate(value.id, input) });
       for (const rule of action.rules ?? []) {
-        if (rule.op === 'addLink') await objects.link({ type: rule.link, from: ref(rule.from), to: ref(rule.to) });
+        if (rule.op === 'addLink') {
+          const properties = rule.properties
+            ? Object.fromEntries(Object.entries(rule.properties).map(([name, value]) => [name, evaluate(value, input)]))
+            : undefined;
+          await objects.link({
+            type: rule.link,
+            from: ref(rule.from),
+            to: ref(rule.to),
+            ...(properties ? { properties } : {}),
+          });
+        }
         else if(rule.op==='removeLink')await objects.unlink({type:rule.link,from:ref(rule.from),to:ref(rule.to)});
         else if(rule.op==='deleteObject')await objects.remove(objectRefSchema.parse(evaluate(rule.object,input)),Number(evaluate(rule.expectedRevision,input)));
         else if(rule.op==='applyScenario')await scenarios.mergeInto(objects,String(evaluate(rule.scenario,input)),Number(evaluate(rule.expectedRevision,input)),{objects:rule.objectTypes,links:rule.linkTypes,validateAction});
@@ -446,7 +465,7 @@ export class Actions {
           changes.objects.map(({ ref, before, after }) => ({ ref, before: before?.properties ?? null, after: after?.properties ?? null })),
           changes.links.map(({ edge, after }) => ({ edge, removed: !after })),
         )) throw new Conflict('The committed changes differ from the reviewed Scenario delta');
-        if (buffer) buffer.receipt(requestId,actionName,fingerprint,result,actor,change.taskId,changes.objects,changes.links);
+        if (buffer) buffer.receipt(requestId,actionName,fingerprint,result,actor,change.taskId,changes.objects,changes.links,access.actorOwner);
         else await this.db.query(`WITH receipt AS (
             INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id,task_id)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -681,6 +700,7 @@ export class Actions {
     if(!originalRequestId||!requestId||originalRequestId===requestId)throw new Conflict('Undo needs a distinct request ID');
     return this.db.transaction(async client=>{
       await access.refresh(client);
+      await this.requireActive(model, client);
       await this.lockRequest(client, model, access.principal.owner, requestId);
       const executor = { kind: 'client' as const, id: access.principal.clientId ?? access.principal.owner };
       const graph=new Objects(this.db,model,access,client,{requestId,executor});await graph.lockWrites();

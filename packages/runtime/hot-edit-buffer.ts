@@ -8,7 +8,7 @@ type Properties = Record<string,unknown>;
 type Version = { revision:number; properties:Properties };
 type Step = {
   before:Properties; after:Properties; fields:Properties;
-  request:string; action:string; fingerprint:string; actor:ExecutionActor; task?:string; result:ObjectRef;
+  request:string; action:string; fingerprint:string; actor:ExecutionActor; actorOwner:string; task?:string; result:ObjectRef;
   objects:ObjectChange[]; links:LinkChange[];
 };
 
@@ -58,9 +58,9 @@ export class HotEditBuffer {
     this.current={revision:revision+1,properties};
   }
   receipt(request:string,action:string,fingerprint:string,result:ObjectRef,actor:ExecutionActor,task:string|undefined,
-    objects:ObjectChange[],links:LinkChange[]) {
+    objects:ObjectChange[],links:LinkChange[],actorOwner = this.owner) {
     if (this.edits.length!==this.steps.length+1) throw new Conflict('Retry with the ordinary Action transaction');
-    this.steps.push({...this.edits[this.steps.length]!,request,action,fingerprint,result,actor,task,objects,links});
+    this.steps.push({...this.edits[this.steps.length]!,request,action,fingerprint,result,actor,actorOwner,task,objects,links});
   }
   async flushChanges() {
     await this.db.withObjectAccess(()=>this.flush());
@@ -94,7 +94,7 @@ export class HotEditBuffer {
       journals AS (INSERT INTO ${s}.action_changes(owner,request_id,release,action,result,objects,links)
         SELECT $2,item->>'request',$5,item->>'action',item->'result',item->'objects',item->'links' FROM rows)
       INSERT INTO ${s}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,actor,action,request_id,task_id,executor_kind,executor_id,valid_from)
-        SELECT $1,$2,$3,$4,$5,'edit',item->'before',item->'after',$2,item->>'action',item->>'request',item->>'task',item#>>'{actor,kind}',item#>>'{actor,id}',
+        SELECT $1,$2,$3,$4,$5,'edit',item->'before',item->'after',coalesce(nullif(item->>'actorOwner',''),$2),item->>'action',item->>'request',item->>'task',item#>>'{actor,kind}',item#>>'{actor,id}',
           CASE WHEN $7::boolean THEN clock_timestamp() ELSE NULL END
         FROM rows ORDER BY ord`,[...base,this.model.release,packed,bitemporal],this.client);
     this.original=this.current;

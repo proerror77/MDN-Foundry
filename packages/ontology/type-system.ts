@@ -10,13 +10,188 @@ const indexed = <T extends { apiName: string }>(values: readonly T[]) => {
   if (map.size !== values.length) throw new Error('Duplicate reusable resource API name');
   return map;
 };
+const isSchemaObject = (value: unknown): value is Schema =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const typeList = (type: unknown): string[] | undefined =>
+  typeof type === 'string'
+    ? [type]
+    : Array.isArray(type)
+      ? type.filter((item): item is string => typeof item === 'string')
+      : undefined;
+
+const intersectTypes = (baseType: unknown, localType: unknown): string | string[] | undefined => {
+  const base = typeList(baseType);
+  const local = typeList(localType);
+  if (!base) return local ? (local.length === 1 ? local[0] : [...new Set(local)]) : undefined;
+  if (!local) return base.length === 1 ? base[0] : [...new Set(base)];
+  const result: string[] = [];
+  const add = (kind: string) => {
+    if (!result.includes(kind)) result.push(kind);
+  };
+  for (const left of base) {
+    for (const right of local) {
+      if (left === right) add(left);
+      else if ((left === 'number' && right === 'integer') || (left === 'integer' && right === 'number')) add('integer');
+    }
+  }
+  const normalized = result.includes('number') ? result.filter((kind) => kind !== 'integer') : result;
+  if (!normalized.length) throw new Error('Reusable type has an incompatible base type');
+  return normalized.length === 1 ? normalized[0] : normalized;
+};
+
+const mergeableKeywords = new Set([
+  'type',
+  'properties',
+  'required',
+  'additionalProperties',
+  'items',
+  'minimum',
+  'exclusiveMinimum',
+  'maximum',
+  'exclusiveMaximum',
+  'minLength',
+  'maxLength',
+  'minItems',
+  'maxItems',
+  'minProperties',
+  'maxProperties',
+  'title',
+  'description',
+  'default',
+  'examples',
+  'readOnly',
+  'writeOnly',
+]);
+
+const complexKeywords = new Set([
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'not',
+  'if',
+  'then',
+  'else',
+  'patternProperties',
+  'prefixItems',
+  'dependentSchemas',
+  'dependentRequired',
+  'contains',
+  'propertyNames',
+  '$ref',
+]);
+
 const intersect = (base: Schema, local: Schema): Schema => {
   if (!Object.keys(local).length) return structuredClone(base);
   if (!Object.keys(base).length) return structuredClone(local);
   if (digest(base) === digest(local)) return structuredClone(base);
-  if (base.type && local.type && base.type !== local.type)
-    throw new Error('Reusable type has an incompatible base type');
-  return { ...base, ...local, allOf: [base, local] };
+
+  const mergedType = intersectTypes(base.type, local.type);
+  const merged: Schema = { ...structuredClone(base), ...structuredClone(local) };
+  if (mergedType !== undefined) merged.type = mergedType;
+
+  const baseProps = isSchemaObject(base.properties) ? base.properties : undefined;
+  const localProps = isSchemaObject(local.properties) ? local.properties : undefined;
+  if (baseProps || localProps) {
+    const props: Record<string, unknown> = {};
+    for (const key of new Set([...Object.keys(baseProps ?? {}), ...Object.keys(localProps ?? {})])) {
+      const hasBase = Boolean(baseProps && Object.hasOwn(baseProps, key));
+      const hasLocal = Boolean(localProps && Object.hasOwn(localProps, key));
+      const bVal = hasBase ? baseProps![key] : undefined;
+      const lVal = hasLocal ? localProps![key] : undefined;
+      if (hasBase && hasLocal) {
+        if (bVal === false || lVal === false) props[key] = false;
+        else if (bVal === true) props[key] = structuredClone(lVal);
+        else if (lVal === true) props[key] = structuredClone(bVal);
+        else if (isSchemaObject(bVal) && isSchemaObject(lVal)) props[key] = intersect(bVal, lVal);
+        else props[key] = structuredClone(lVal);
+      } else if (hasBase) {
+        props[key] = structuredClone(bVal);
+      } else {
+        props[key] = structuredClone(lVal);
+      }
+    }
+    merged.properties = props;
+  }
+
+  const baseReq = Array.isArray(base.required) ? base.required : [];
+  const localReq = Array.isArray(local.required) ? local.required : [];
+  if (baseReq.length || localReq.length) {
+    merged.required = [...new Set([...baseReq, ...localReq])];
+  }
+
+  if (base.additionalProperties !== undefined || local.additionalProperties !== undefined) {
+    const bAdd = base.additionalProperties;
+    const lAdd = local.additionalProperties;
+    if (bAdd === false || lAdd === false) merged.additionalProperties = false;
+    else if (isSchemaObject(bAdd) && isSchemaObject(lAdd)) merged.additionalProperties = intersect(bAdd, lAdd);
+    else if (isSchemaObject(bAdd)) merged.additionalProperties = structuredClone(bAdd);
+    else if (isSchemaObject(lAdd)) merged.additionalProperties = structuredClone(lAdd);
+    else merged.additionalProperties = lAdd ?? bAdd;
+  }
+
+  if (base.items !== undefined || local.items !== undefined) {
+    const bItems = base.items;
+    const lItems = local.items;
+    if (bItems === false || lItems === false) merged.items = false;
+    else if (isSchemaObject(bItems) && isSchemaObject(lItems)) merged.items = intersect(bItems, lItems);
+    else if (isSchemaObject(bItems)) merged.items = structuredClone(bItems);
+    else if (isSchemaObject(lItems)) merged.items = structuredClone(lItems);
+    else merged.items = lItems ?? bItems;
+  }
+
+  for (const key of ['minimum', 'exclusiveMinimum', 'minLength', 'minItems', 'minProperties'] as const) {
+    if (typeof base[key] === 'number' && typeof local[key] === 'number') {
+      merged[key] = Math.max(base[key] as number, local[key] as number);
+    }
+  }
+  for (const key of ['maximum', 'exclusiveMaximum', 'maxLength', 'maxItems', 'maxProperties'] as const) {
+    if (typeof base[key] === 'number' && typeof local[key] === 'number') {
+      merged[key] = Math.min(base[key] as number, local[key] as number);
+    }
+  }
+
+  const baseDigest = digest(base);
+  const localDigest = digest(local);
+  if (Array.isArray(local.allOf) && local.allOf.some((branch) => digest(branch) === baseDigest)) {
+    merged.allOf = structuredClone(local.allOf);
+    return merged;
+  }
+  if (Array.isArray(base.allOf) && base.allOf.some((branch) => digest(branch) === localDigest)) {
+    merged.allOf = structuredClone(base.allOf);
+    return merged;
+  }
+
+  const hasComplex = (s: Schema) => Object.keys(s).some((key) => complexKeywords.has(key));
+  const hasUnmergedOverlap = Object.keys(base).some(
+    (key) =>
+      Object.hasOwn(local, key) &&
+      !mergeableKeywords.has(key) &&
+      digest({ value: base[key] }) !== digest({ value: local[key] }),
+  );
+  const baseRestrictsNewLocalProps =
+    base.additionalProperties !== undefined &&
+    base.additionalProperties !== true &&
+    Boolean(localProps && Object.keys(localProps).some((key) => !baseProps || !Object.hasOwn(baseProps, key)));
+  const localRestrictsNewBaseProps =
+    local.additionalProperties !== undefined &&
+    local.additionalProperties !== true &&
+    Boolean(baseProps && Object.keys(baseProps).some((key) => !localProps || !Object.hasOwn(localProps, key)));
+  const hasEnumConstConflict =
+    (Object.hasOwn(base, 'enum') && Object.hasOwn(local, 'const')) ||
+    (Object.hasOwn(base, 'const') && Object.hasOwn(local, 'enum'));
+
+  if (
+    hasComplex(base) ||
+    hasComplex(local) ||
+    hasUnmergedOverlap ||
+    baseRestrictsNewLocalProps ||
+    localRestrictsNewBaseProps ||
+    hasEnumConstConflict
+  ) {
+    merged.allOf = [structuredClone(base), structuredClone(local)];
+  }
+  return merged;
 };
 
 export function compileTypes(input: OntologyDocument): OntologyDocument {
@@ -68,7 +243,8 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
       if (visiting.includes(raw.sharedProperty)) throw new Error('Shared Property reference cycle');
       const selected = shared.get(raw.sharedProperty);
       if (!selected) throw new Error('Unknown Shared Property ' + raw.sharedProperty);
-      base = compileProperty(selected, [...visiting, raw.sharedProperty]);
+      const { apiName: _apiName, ...selectedProperty } = selected;
+      base = compileProperty(selectedProperty, [...visiting, raw.sharedProperty]);
     }
     const value: Property = {
       ...base,
@@ -138,7 +314,10 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
       required: false,
       struct: { type: struct.apiName },
     });
-  for (const sharedProperty of shared.values()) compileProperty(sharedProperty, [sharedProperty.apiName]);
+  for (const sharedProperty of shared.values()) {
+    const { apiName: _apiName, ...propertyDef } = sharedProperty;
+    compileProperty(propertyDef, [sharedProperty.apiName]);
+  }
   // Link properties compile like object properties, so their Value Type, Shared Property and Struct references resolve.
   for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes])
     if (type.properties)
@@ -200,7 +379,13 @@ export function compileTypes(input: OntologyDocument): OntologyDocument {
   for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes])
     for (const [name, property] of Object.entries(type.properties ?? {})) {
       const source = property.format?.currencyProperty;
-      if (source !== undefined && type.properties?.[source]?.schema.type !== 'string')
+      const sourceType = source === undefined ? undefined : type.properties?.[source]?.schema.type;
+      const isStringCurrency =
+        sourceType === 'string' ||
+        (Array.isArray(sourceType) &&
+          sourceType.includes('string') &&
+          sourceType.every((kind) => kind === 'string' || kind === 'null'));
+      if (source !== undefined && !isStringCurrency)
         throw new Error(`Currency property ${source} of ${type.apiName}.${name} must be a string property of the same type`);
     }
   for (const type of document.objectTypes) {

@@ -9,12 +9,15 @@ import { Access } from './access.js';
 import { latestCommit } from './change-feed.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
-import { Functions } from './functions.js';
-import { Objects, querySchema } from './objects.js';
-import { checkScenario, viewTables } from './scenario-store.js';
+import { Functions, type FunctionComputeBridge } from './functions.js';
+import { Objects, querySchema, scopedViewTables } from './objects.js';
 import { scenarioMetadataType } from './scenario-metadata.js';
 import { pgvectorNamespace } from './semantic-pgvector.js';
-import { semanticIndexBinding, semanticIndexName as indexName } from './semantic-publication.js';
+import {
+  isLocalEmbeddingFunction,
+  semanticIndexBinding,
+  semanticIndexName as indexName,
+} from './semantic-publication.js';
 import { nestedValue, propertyPathSchema } from './query-filter.js';
 export const semanticConfigureSchema = z.strictObject({
   name: indexName,
@@ -85,6 +88,8 @@ type ScoredCandidate = { ordinal: number; score: number };
 export interface SemanticSearchOptions {
   /** Default bounded concurrency for embedding calls during batch indexing (clamped to 1..16, default: 6). */
   embedConcurrency?: number;
+  /** Optional explicit runtime allowlist of local non-egress embedding Function names (still validated free of external egress). */
+  localEmbeddingFunctions?: readonly string[];
 }
 export interface SemanticIndexOptions {
   /** Override bounded embedding concurrency for this indexing batch (clamped to 1..16). */
@@ -182,11 +187,45 @@ function pushTopK<T>(heap: T[], limit: number, item: T, compare: (a: T, b: T) =>
 }
 const compareScoredCandidate = (a: ScoredCandidate, b: ScoredCandidate) =>
   b.score - a.score || a.ordinal - b.ordinal;
-type KeyedScore = { type: string; id: string; score: number };
+type KeyedScore = { owner: string; type: string; id: string; score: number };
 const compareKeyedScore = (a: KeyedScore, b: KeyedScore) =>
   b.score - a.score || (a.type < b.type ? -1 : a.type > b.type ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+const denyLocalEmbedCompute: FunctionComputeBridge = {
+  async invoke(): Promise<never> {
+    throw new Conflict('Local embedding Function cannot invoke external compute endpoints');
+  },
+};
+async function checkSemanticScenario(
+  db: Database,
+  model: PublishedOntology,
+  access: Access,
+  client: Sql = db.pool,
+): Promise<string | undefined> {
+  if (!model.scenario) return undefined;
+  const actor = access.actorOwner;
+  const scopes = [...access.readableScopes];
+  const row = (
+    await db.query<{ owner: string; release: string; state: string; current: boolean }>(
+      `SELECT s.owner, s.release, s.state,
+              s.expires_at > now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at > now())) AS current
+       FROM ${db.schema}.scenarios s
+       LEFT JOIN ${db.schema}.scenario_sessions session ON session.id = s.session_id
+       WHERE s.id = $1
+         AND (s.owner = $2 OR s.owner = ANY($3::text[])
+              OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner = ANY($3::text[]))))`,
+      [model.scenario, actor, scopes],
+      client,
+    )
+  ).rows[0];
+  if (!row) throw new NotFound('Scenario is unavailable');
+  if (row.release !== model.release || row.state !== 'open' || !row.current) {
+    throw new Conflict('Scenario is closed, expired or belongs to another publication');
+  }
+  return row.owner;
+}
 export class SemanticSearch {
   private readonly defaultEmbedConcurrency: number;
+  private readonly localEmbeddingFunctions: ReadonlySet<string>;
   constructor(
     private readonly db: Database,
     private readonly functions: Functions,
@@ -197,6 +236,10 @@ export class SemanticSearch {
       ? Number(rawConcurrency)
       : undefined;
     this.defaultEmbedConcurrency = normalizeConcurrency(options?.embedConcurrency ?? envConcurrency);
+    this.localEmbeddingFunctions = new Set(options?.localEmbeddingFunctions ?? []);
+  }
+  private isLocalEmbedder(model: PublishedOntology, name: string): boolean {
+    return isLocalEmbeddingFunction(model, name, this.localEmbeddingFunctions);
   }
   async configure(access: Access, model: PublishedOntology, raw: unknown) {
     const input = semanticConfigureSchema.parse(raw);
@@ -297,6 +340,7 @@ export class SemanticSearch {
     configuration: Configuration,
     text: string,
     signal?: AbortSignal,
+    denyRemoteCompute = false,
   ) {
     const timeout = AbortSignal.timeout(30000);
     const effectiveSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -308,6 +352,7 @@ export class SemanticSearch {
         principal: access.principal,
         objects: new Objects(this.db, model, access),
         signal: effectiveSignal,
+        ...(denyRemoteCompute ? { compute: denyLocalEmbedCompute } : {}),
       },
     );
     return normalized(result, configuration.dimensions);
@@ -319,40 +364,52 @@ export class SemanticSearch {
     configuration: Configuration,
     refs: readonly ObjectRef[],
     checkEgress: boolean,
-  ): Promise<ObjectData[]> {
+  ): Promise<{ objects: { object: ObjectData; owner: string }[]; hasProtected: boolean }> {
+    let hasProtected = false;
     const enforceEgress = (classification: Parameters<typeof isProtected>[0]) => {
-      if (checkEgress && isProtected(classification) && configuration.embeddingFunction !== 'embedTextLocal')
-        throw new Conflict('Protected embedding input requires the local embedding Function');
+      if (isProtected(classification)) {
+        hasProtected = true;
+        if (checkEgress && !this.isLocalEmbedder(model, configuration.embeddingFunction)) {
+          throw new Conflict('Protected embedding input requires the local embedding Function');
+        }
+      }
     };
+    const scopes = [...graph.readScopesForTypes([configuration.type])];
+    if (!scopes.length) throw new NotFound('Object is unavailable');
     if (configuration.type === scenarioMetadataType || processLogTarget(model, configuration.type)) {
-      const objects: ObjectData[] = [];
+      const objects: { object: ObjectData; owner: string }[] = [];
       for (const ref of refs) {
         if (checkEgress) {
           const scoped = await access.measureEgress(() => graph.readStored(ref));
           enforceEgress(scoped.classification);
-          objects.push(scoped.result);
+          objects.push({ object: scoped.result, owner: graph.lastReadOwnerFor(ref) ?? access.principal.owner });
         } else {
-          objects.push(await graph.readStored(ref));
+          const loaded = await graph.readStored(ref);
+          objects.push({ object: loaded, owner: graph.lastReadOwnerFor(ref) ?? access.principal.owner });
         }
       }
-      return objects;
+      return { objects, hasProtected };
     }
     const ids = refs.map(ref => ref.id);
     if (this.db.objectScoped(graph.client)) {
-      await this.db.lockObjects(
-        graph.client,
-        refs.map(ref => this.db.lockKey('object', model.projection, access.principal.owner, ref.type, ref.id)),
-        'shared',
-      );
+      const lockKeys: string[] = [];
+      for (const scopeOwner of scopes) {
+        for (const ref of refs) {
+          lockKeys.push(this.db.lockKey('object', model.projection, scopeOwner, ref.type, ref.id));
+        }
+      }
+      await this.db.lockObjects(graph.client, lockKeys, 'shared');
     }
     if (configuration.type === documentChunkType) {
       const loadChunks = async () => {
         access.read(model, documentChunkType);
-        const values: unknown[] = [access.principal.owner, documentChunkType, ids, model.projection];
+        const values: unknown[] = [scopes, documentChunkType, ids, model.projection];
         const policy = access.rowSql(model, documentChunkType, values, 'o.properties');
         const runQuery = () => this.db.readQuery<Record<string, unknown>>(
-          `SELECT type,id,revision,properties FROM ${this.db.schema}.objects o
-           WHERE owner=$1 AND type=$2 AND id=ANY($3::text[]) AND projection=$4 AND ${policy}`,
+          `SELECT DISTINCT ON (o.type, o.id) o.owner, o.type, o.id, o.revision, o.properties
+           FROM ${this.db.schema}.objects o
+           WHERE o.owner=ANY($1::text[]) AND o.type=$2 AND o.id=ANY($3::text[]) AND o.projection=$4 AND ${policy}
+           ORDER BY o.type, o.id, array_position($1::text[], o.owner)`,
           values,
           graph.client,
         );
@@ -365,18 +422,23 @@ export class SemanticSearch {
           if (!row) throw new NotFound('Object is unavailable');
           return row;
         });
-        return graph.hydrateStoredRows(orderedRows);
+        const hydrated = await graph.hydrateStoredRows(orderedRows);
+        return hydrated.map((object, index) => ({ object, owner: String(orderedRows[index]!.owner) }));
       };
-      if (!checkEgress) return loadChunks();
+      if (!checkEgress) return { objects: await loadChunks(), hasProtected };
       const scoped = await access.measureEgress(loadChunks);
       enforceEgress(scoped.classification);
-      return scoped.result;
+      return { objects: scoped.result, hasProtected };
     }
     access.read(model, configuration.type);
+    const values: unknown[] = [scopes, configuration.type, ids, model.projection];
+    const policy = access.rowSql(model, configuration.type, values, 'o.properties');
     const runQuery = () => this.db.readQuery<Record<string, unknown>>(
-      `SELECT type,id,revision,properties FROM ${this.db.schema}.objects
-       WHERE owner=$1 AND type=$2 AND id=ANY($3::text[]) AND projection=$4`,
-      [access.principal.owner, configuration.type, ids, model.projection],
+      `SELECT DISTINCT ON (o.type, o.id) o.owner, o.type, o.id, o.revision, o.properties
+       FROM ${this.db.schema}.objects o
+       WHERE o.owner=ANY($1::text[]) AND o.type=$2 AND o.id=ANY($3::text[]) AND o.projection=$4 AND ${policy}
+       ORDER BY o.type, o.id, array_position($1::text[], o.owner)`,
+      values,
       graph.client,
     );
     const { rows } = this.db.objectScoped(graph.client)
@@ -388,14 +450,17 @@ export class SemanticSearch {
       if (!row) throw new NotFound('Object is unavailable');
       return row;
     });
-    if (!checkEgress) return graph.hydrateStoredRows(orderedRows);
-    const objects: ObjectData[] = [];
+    if (!checkEgress) {
+      const hydrated = await graph.hydrateStoredRows(orderedRows);
+      return { objects: hydrated.map((object, index) => ({ object, owner: String(orderedRows[index]!.owner) })), hasProtected };
+    }
+    const objects: { object: ObjectData; owner: string }[] = [];
     for (const row of orderedRows) {
       const scoped = await access.measureEgress(async () => (await graph.hydrateStoredRows([row]))[0]!);
       enforceEgress(scoped.classification);
-      objects.push(scoped.result);
+      objects.push({ object: scoped.result, owner: String(row.owner) });
     }
-    return objects;
+    return { objects, hasProtected };
   }
   async index(access: Access, model: PublishedOntology, raw: unknown, options?: SemanticIndexOptions) {
     const input = semanticIndexSchema.parse(raw),
@@ -406,100 +471,108 @@ export class SemanticSearch {
       if (ref.type !== configuration.type) throw new Conflict('Object type differs from the semantic index');
     }
     options?.signal?.throwIfAborted();
-    // Stage 1: batch read + per-object egress classification and text validation.
-    const graph = new Objects(this.db, model, access);
-    const objects = await this.readIndexObjects(graph, access, model, configuration, refs, true);
-    const prepared = objects.map((object, index) => {
-      const text = nestedValue(object.properties, configuration.property);
-      if (typeof text !== 'string' || !text.length || text.length > 32000)
-        throw new Conflict('Embedding input must be an authorized string of 1 to 32000 characters');
-      return { ref: refs[index]!, revision: object.revision, text, textDigest: digest(text) };
+    return this.db.withOwner(access.actorOwner, async () => {
+      // Stage 1: batch read + per-object egress classification and text validation.
+      const graph = new Objects(this.db, model, access);
+      const { objects, hasProtected } = await this.readIndexObjects(graph, access, model, configuration, refs, true);
+      const prepared = objects.map(({ object, owner }, index) => {
+        const text = nestedValue(object.properties, configuration.property);
+        if (typeof text !== 'string' || !text.length || text.length > 32000)
+          throw new Conflict('Embedding input must be an authorized string of 1 to 32000 characters');
+        const vectorOwner = access.canWriteScope(owner) ? owner : access.principal.owner;
+        access.requireWriteScope(vectorOwner);
+        return { ref: refs[index]!, owner, vectorOwner, revision: object.revision, text, textDigest: digest(text) };
+      });
+      // Stage 2: bounded-concurrency embedding generation with cooperative abort propagation.
+      const concurrency = Math.min(prepared.length, normalizeConcurrency(options?.concurrency ?? this.defaultEmbedConcurrency));
+      const vectors = new Array<number[]>(prepared.length);
+      const batchAbort = new AbortController();
+      const sharedSignal = options?.signal ? AbortSignal.any([options.signal, batchAbort.signal]) : batchAbort.signal;
+      let nextIndex = 0;
+      let failed = false;
+      let firstError: unknown;
+      const worker = async () => {
+        while (!failed) {
+          if (sharedSignal.aborted) {
+            if (!failed) {
+              failed = true;
+              firstError = sharedSignal.reason ?? new Conflict('Semantic indexing aborted');
+            }
+            return;
+          }
+          const index = nextIndex++;
+          if (index >= prepared.length) return;
+          try {
+            vectors[index] = await this.embed(access, model, configuration, prepared[index]!.text, sharedSignal, hasProtected);
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              firstError = error;
+              batchAbort.abort(error);
+            }
+            return;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, worker));
+      if (failed) throw firstError;
+      options?.signal?.throwIfAborted();
+      // Stage 3: single object-scoped transaction for lock, freshness/permission verification, and bulk upsert.
+      await this.db.objectScopedTransaction(async (client) => {
+        const currentGraph = new Objects(this.db, model, access, client);
+        const lockOwners = [...new Set([access.principal.owner, ...prepared.map(item => item.vectorOwner)])].sort();
+        for (const lockOwner of lockOwners) {
+          await currentGraph.lockWrites(lockOwner);
+        }
+        const { objects: currentObjects } = await this.readIndexObjects(currentGraph, access, model, configuration, refs, true);
+        for (let i = 0; i < prepared.length; i++) {
+          const item = prepared[i]!;
+          const current = currentObjects[i]!.object;
+          const currentText = nestedValue(current.properties, configuration.property);
+          if (
+            current.revision !== item.revision ||
+            currentObjects[i]!.owner !== item.owner ||
+            typeof currentText !== 'string' ||
+            digest(currentText) !== item.textDigest
+          )
+            throw new Conflict('Object changed while its embedding was generated; retry indexing');
+        }
+        if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client))))
+          throw new Conflict('Embedding input permissions changed');
+        const payload = prepared.map((item, i) => ({
+          owner: item.vectorOwner,
+          type: item.ref.type,
+          id: item.ref.id,
+          revision: currentObjects[i]!.object.revision,
+          text_digest: item.textDigest,
+          vector: vectors[i]!,
+        }));
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector)
+          SELECT $1,$2,$3,r.owner,r.type,r.id,r.revision,r.text_digest,$4,$5,r.vector
+          FROM jsonb_to_recordset($6::jsonb) AS r(owner text,type text,id text,revision bigint,text_digest text,vector jsonb)
+          ON CONFLICT(ontology,release,name,owner,type,id)
+          DO UPDATE SET revision=excluded.revision,text_digest=excluded.text_digest,binding=excluded.binding,dimensions=excluded.dimensions,vector=excluded.vector,indexed_at=now()`,
+          [
+            model.document.id,
+            model.release,
+            input.name,
+            configuration.binding,
+            configuration.dimensions,
+            JSON.stringify(payload),
+          ],
+          client,
+        );
+      }, 'semantic.index');
+      return {
+        name: input.name,
+        indexed: prepared.length,
+        release: model.release,
+        dimensions: configuration.dimensions,
+        binding: configuration.binding,
+        modelVersion: configuration.modelVersion,
+      };
     });
-    // Stage 2: bounded-concurrency embedding generation with cooperative abort propagation.
-    const concurrency = Math.min(prepared.length, normalizeConcurrency(options?.concurrency ?? this.defaultEmbedConcurrency));
-    const vectors = new Array<number[]>(prepared.length);
-    const batchAbort = new AbortController();
-    const sharedSignal = options?.signal ? AbortSignal.any([options.signal, batchAbort.signal]) : batchAbort.signal;
-    let nextIndex = 0;
-    let failed = false;
-    let firstError: unknown;
-    const worker = async () => {
-      while (!failed) {
-        if (sharedSignal.aborted) {
-          if (!failed) {
-            failed = true;
-            firstError = sharedSignal.reason ?? new Conflict('Semantic indexing aborted');
-          }
-          return;
-        }
-        const index = nextIndex++;
-        if (index >= prepared.length) return;
-        try {
-          vectors[index] = await this.embed(access, model, configuration, prepared[index]!.text, sharedSignal);
-        } catch (error) {
-          if (!failed) {
-            failed = true;
-            firstError = error;
-            batchAbort.abort(error);
-          }
-          return;
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: concurrency }, worker));
-    if (failed) throw firstError;
-    options?.signal?.throwIfAborted();
-    // Stage 3: single object-scoped transaction for lock, freshness/permission verification, and bulk upsert.
-    await this.db.objectScopedTransaction(async (client) => {
-      const currentGraph = new Objects(this.db, model, access, client);
-      await currentGraph.lockWrites();
-      const currentObjects = await this.readIndexObjects(currentGraph, access, model, configuration, refs, true);
-      for (let i = 0; i < prepared.length; i++) {
-        const item = prepared[i]!;
-        const current = currentObjects[i]!;
-        const currentText = nestedValue(current.properties, configuration.property);
-        if (
-          current.revision !== item.revision ||
-          typeof currentText !== 'string' ||
-          digest(currentText) !== item.textDigest
-        )
-          throw new Conflict('Object changed while its embedding was generated; retry indexing');
-      }
-      if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client))))
-        throw new Conflict('Embedding input permissions changed');
-      const payload = prepared.map((item, i) => ({
-        type: item.ref.type,
-        id: item.ref.id,
-        revision: currentObjects[i]!.revision,
-        text_digest: item.textDigest,
-        vector: vectors[i]!,
-      }));
-      await this.db.query(
-        `INSERT INTO ${this.db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector)
-        SELECT $1,$2,$3,$4,r.type,r.id,r.revision,r.text_digest,$5,$6,r.vector
-        FROM jsonb_to_recordset($7::jsonb) AS r(type text,id text,revision bigint,text_digest text,vector jsonb)
-        ON CONFLICT(ontology,release,name,owner,type,id)
-        DO UPDATE SET revision=excluded.revision,text_digest=excluded.text_digest,binding=excluded.binding,dimensions=excluded.dimensions,vector=excluded.vector,indexed_at=now()`,
-        [
-          model.document.id,
-          model.release,
-          input.name,
-          access.principal.owner,
-          configuration.binding,
-          configuration.dimensions,
-          JSON.stringify(payload),
-        ],
-        client,
-      );
-    }, 'semantic.index');
-    return {
-      name: input.name,
-      indexed: prepared.length,
-      release: model.release,
-      dimensions: configuration.dimensions,
-      binding: configuration.binding,
-      modelVersion: configuration.modelVersion,
-    };
   }
   /** Load a validated live semantic index configuration for incremental indexing. */
   configurationFor(access: Access, model: PublishedOntology, name: string): Promise<SemanticConfiguration> {
@@ -572,42 +645,72 @@ export class SemanticSearch {
    */
   async syncObject(access: Access, model: PublishedOntology, configuration: SemanticConfiguration, ref: ObjectRef): Promise<'updated' | 'unchanged' | 'deleted' | 'skipped'> {
     if (ref.type !== configuration.type) return 'skipped';
-    const removeVector = async (client?: Sql) => {
-      const result = await this.db.query(
-        `DELETE FROM ${this.db.schema}.semantic_vectors
-         WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6`,
-        [model.document.id, model.release, configuration.name, access.principal.owner, ref.type, ref.id],
-        client,
-      );
-      return (result.rowCount ?? 0) > 0 ? ('deleted' as const) : ('unchanged' as const);
-    };
-    let object: ObjectData;
-    let protectedInput = false;
-    try {
-      const graph = new Objects(this.db, model, access);
-      const scoped = await access.measureEgress(() => graph.readStored(ref));
-      object = scoped.result;
-      protectedInput = isProtected(scoped.classification);
-    } catch (error) {
-      if (error instanceof NotFound || error instanceof PermissionDenied) return removeVector();
-      throw error;
-    }
-    if (protectedInput && configuration.embeddingFunction !== 'embedTextLocal') return removeVector();
-    const text = nestedValue(object.properties, configuration.property);
-    if (typeof text !== 'string' || !text.length || text.length > 32000) return removeVector();
-    const textDigest = digest(text);
-    const existing = (
-      await this.db.query<{ revision: string; text_digest: string }>(
-        `SELECT revision::text, text_digest FROM ${this.db.schema}.semantic_vectors
-         WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6 AND binding=$7 AND dimensions=$8`,
-        [model.document.id, model.release, configuration.name, access.principal.owner, ref.type, ref.id, configuration.binding, configuration.dimensions],
-      )
-    ).rows[0];
-    if (existing && Number(existing.revision) === object.revision && existing.text_digest === textDigest) return 'unchanged';
-    if (existing && existing.text_digest === textDigest) {
+    return this.db.withOwner(access.actorOwner, async () => {
+      let targetOwner = access.principal.owner;
+      const removeVector = async (client?: Sql) => {
+        const result = await this.db.query(
+          `DELETE FROM ${this.db.schema}.semantic_vectors
+           WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6`,
+          [model.document.id, model.release, configuration.name, targetOwner, ref.type, ref.id],
+          client,
+        );
+        return (result.rowCount ?? 0) > 0 ? ('deleted' as const) : ('unchanged' as const);
+      };
+      let object: ObjectData;
+      let protectedInput = false;
+      try {
+        const graph = new Objects(this.db, model, access);
+        const scoped = await access.measureEgress(() => graph.readStored(ref));
+        object = scoped.result;
+        protectedInput = isProtected(scoped.classification);
+        const readOwner = graph.lastReadOwnerFor(ref);
+        if (readOwner && access.canWriteScope(readOwner)) targetOwner = readOwner;
+      } catch (error) {
+        if (error instanceof NotFound || error instanceof PermissionDenied) return removeVector();
+        throw error;
+      }
+      if (protectedInput && !this.isLocalEmbedder(model, configuration.embeddingFunction)) return removeVector();
+      const text = nestedValue(object.properties, configuration.property);
+      if (typeof text !== 'string' || !text.length || text.length > 32000) return removeVector();
+      const textDigest = digest(text);
+      const existing = (
+        await this.db.query<{ revision: string; text_digest: string }>(
+          `SELECT revision::text, text_digest FROM ${this.db.schema}.semantic_vectors
+           WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6 AND binding=$7 AND dimensions=$8`,
+          [model.document.id, model.release, configuration.name, targetOwner, ref.type, ref.id, configuration.binding, configuration.dimensions],
+        )
+      ).rows[0];
+      if (existing && Number(existing.revision) === object.revision && existing.text_digest === textDigest) return 'unchanged';
+      if (existing && existing.text_digest === textDigest) {
+        return this.db.objectScopedTransaction(async (client) => {
+          const currentGraph = new Objects(this.db, model, access, client);
+          await currentGraph.lockWrites(targetOwner);
+          let current: ObjectData;
+          try {
+            current = await currentGraph.readStored(ref);
+          } catch (error) {
+            if (error instanceof NotFound || error instanceof PermissionDenied) return removeVector(client);
+            throw error;
+          }
+          if (current.revision !== object.revision || digest(nestedValue(current.properties, configuration.property)) !== textDigest) {
+            return 'skipped' as const;
+          }
+          if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client)))) {
+            return removeVector(client);
+          }
+          await this.db.query(
+            `UPDATE ${this.db.schema}.semantic_vectors SET revision=$7, indexed_at=now()
+             WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6 AND text_digest=$8`,
+            [model.document.id, model.release, configuration.name, targetOwner, ref.type, ref.id, current.revision, textDigest],
+            client,
+          );
+          return 'unchanged' as const;
+        }, 'semantic.index');
+      }
+      const vector = await this.embed(access, model, configuration, text, undefined, protectedInput);
       return this.db.objectScopedTransaction(async (client) => {
         const currentGraph = new Objects(this.db, model, access, client);
-        await currentGraph.lockWrites();
+        await currentGraph.lockWrites(targetOwner);
         let current: ObjectData;
         try {
           current = await currentGraph.readStored(ref);
@@ -622,52 +725,27 @@ export class SemanticSearch {
           return removeVector(client);
         }
         await this.db.query(
-          `UPDATE ${this.db.schema}.semantic_vectors SET revision=$7, indexed_at=now()
-           WHERE ontology=$1 AND release=$2 AND name=$3 AND owner=$4 AND type=$5 AND id=$6 AND text_digest=$8`,
-          [model.document.id, model.release, configuration.name, access.principal.owner, ref.type, ref.id, current.revision, textDigest],
+          `INSERT INTO ${this.db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(ontology,release,name,owner,type,id)
+           DO UPDATE SET revision=excluded.revision,text_digest=excluded.text_digest,binding=excluded.binding,dimensions=excluded.dimensions,vector=excluded.vector,indexed_at=now()`,
+          [
+            model.document.id,
+            model.release,
+            configuration.name,
+            targetOwner,
+            ref.type,
+            ref.id,
+            current.revision,
+            textDigest,
+            configuration.binding,
+            configuration.dimensions,
+            JSON.stringify(vector),
+          ],
           client,
         );
-        return 'unchanged' as const;
-      }, 'semantic.index');
-    }
-    const vector = await this.embed(access, model, configuration, text);
-    return this.db.objectScopedTransaction(async (client) => {
-      const currentGraph = new Objects(this.db, model, access, client);
-      await currentGraph.lockWrites();
-      let current: ObjectData;
-      try {
-        current = await currentGraph.readStored(ref);
-      } catch (error) {
-        if (error instanceof NotFound || error instanceof PermissionDenied) return removeVector(client);
-        throw error;
-      }
-      if (current.revision !== object.revision || digest(nestedValue(current.properties, configuration.property)) !== textDigest) {
-        return 'skipped' as const;
-      }
-      if (!(await this.db.withObjectAccess(() => access.canReturn(access.dataRequirements(), client)))) {
-        return removeVector(client);
-      }
-      await this.db.query(
-        `INSERT INTO ${this.db.schema}.semantic_vectors(ontology,release,name,owner,type,id,revision,text_digest,binding,dimensions,vector)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(ontology,release,name,owner,type,id)
-         DO UPDATE SET revision=excluded.revision,text_digest=excluded.text_digest,binding=excluded.binding,dimensions=excluded.dimensions,vector=excluded.vector,indexed_at=now()`,
-        [
-          model.document.id,
-          model.release,
-          configuration.name,
-          access.principal.owner,
-          ref.type,
-          ref.id,
-          current.revision,
-          textDigest,
-          configuration.binding,
-          configuration.dimensions,
-          JSON.stringify(vector),
-        ],
-        client,
-      );
-      return 'updated' as const;
-    }, 'semantic.sync');
+        return 'updated' as const;
+      }, 'semantic.sync');
+    });
   }
   private async documentChunks(graph: Objects, from: DocumentScope) {
     if (graph.model.navigation(from.object.type, from.link, from.as).target !== documentType) {
@@ -689,10 +767,21 @@ export class SemanticSearch {
   }
   private async withCandidates<T>(access: Access, model: PublishedOntology, configuration: Configuration,
     read: (snapshot: CandidateSnapshot) => Promise<T>, from?: DocumentScope) {
-    return this.db.transaction(async (client) => {
+    return this.db.withOwner(access.actorOwner, () => this.db.transaction(async (client) => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
       await access.refresh(client);
+      await checkSemanticScenario(this.db, model, access, client);
       const graph = new Objects(this.db, model, access, client), candidates: Candidate[] = [];
+      const readScopes = [...graph.readScopesForTypes([configuration.type])];
+      if (
+        !readScopes.length ||
+        !access.canSeeModelData(model.document.classification) ||
+        !access.canSeeModelData(model.object(configuration.type).classification)
+      ) {
+        const namespace = await pgvectorNamespace(this.db, client);
+        const backend: Backend = namespace ? 'pgvector' : 'jsonb';
+        return { backend, value: await read({ candidates: [], client, namespace, match: '', values: [] }) };
+      }
       let seen = 0;
       const accept = (objects: ObjectData[]) => {
         seen += objects.length;
@@ -716,19 +805,27 @@ export class SemanticSearch {
       }
       // Stable identity order breaks equal scores the same way in each backend.
       candidates.sort((a, b) => a.tie < b.tie ? -1 : a.tie > b.tie ? 1 : 0);
+      const vectorScopes = [...new Set([...readScopes, ...graph.effectiveReadScopes])];
       const values = [
-        model.document.id, model.release, configuration.name, access.principal.owner, configuration.binding, configuration.dimensions,
+        model.document.id, model.release, configuration.name, vectorScopes, configuration.binding, configuration.dimensions,
         JSON.stringify(candidates.map(({ object, textDigest }, ordinal) =>
           ({ ...object.ref, revision: object.revision, text_digest: textDigest, ordinal }))),
       ];
-      const match = `FROM ${this.db.schema}.semantic_vectors v
-        JOIN jsonb_to_recordset($7::jsonb) AS accepted(type text,id text,revision bigint,text_digest text,ordinal integer)
-          ON (v.type,v.id,v.revision,v.text_digest)=(accepted.type,accepted.id,accepted.revision,accepted.text_digest)
-        WHERE v.ontology=$1 AND v.release=$2 AND v.name=$3 AND v.owner=$4 AND v.binding=$5 AND v.dimensions=$6`;
+      const revisionJoin = model.scenario
+        ? '(v.type,v.id,v.text_digest)=(accepted.type,accepted.id,accepted.text_digest)'
+        : '(v.type,v.id,v.revision,v.text_digest)=(accepted.type,accepted.id,accepted.revision,accepted.text_digest)';
       const namespace = await pgvectorNamespace(this.db, client);
+      const match = `FROM (
+          SELECT DISTINCT ON (accepted.ordinal) accepted.ordinal, v.vector${namespace ? ', v.pg_embedding' : ''}
+          FROM ${this.db.schema}.semantic_vectors v
+          JOIN jsonb_to_recordset($7::jsonb) AS accepted(type text,id text,revision bigint,text_digest text,ordinal integer)
+            ON ${revisionJoin}
+          WHERE v.ontology=$1 AND v.release=$2 AND v.name=$3 AND v.owner=ANY($4::text[]) AND v.binding=$5 AND v.dimensions=$6
+          ORDER BY accepted.ordinal, array_position($4::text[], v.owner)
+        ) matched`;
       const backend: Backend = namespace ? 'pgvector' : 'jsonb';
       return { backend, value: await read({ candidates, client, namespace, match, values }) };
-    });
+    }));
   }
   private async rank(snapshot: CandidateSnapshot, query: number[], limit: number): Promise<ScoredCandidate[]> {
     if (!snapshot.candidates.length) return [];
@@ -737,7 +834,7 @@ export class SemanticSearch {
       // Materialize the ACL- and freshness-matched vectors before scoring. The planner cannot use an
       // approximate vector index in place of the exact authorized ranking, even if one was added separately.
       const result = await this.db.query<ScoredCandidate>(`WITH eligible AS MATERIALIZED (
-        SELECT accepted.ordinal,v.pg_embedding ${match}
+        SELECT matched.ordinal, matched.pg_embedding ${match}
       ), scored AS (
         SELECT ordinal, pg_embedding OPERATOR(${namespace}.<=>) $8::${namespace}.vector AS distance FROM eligible
       )
@@ -746,7 +843,7 @@ export class SemanticSearch {
       return result.rows;
     }
     const result = await this.db.query<{ ordinal: number; vector: unknown }>(
-      `SELECT accepted.ordinal,v.vector ${match}`, values, client);
+      `SELECT matched.ordinal, matched.vector ${match}`, values, client);
     const top: ScoredCandidate[] = [];
     for (const { ordinal, vector } of result.rows) {
       const score = cosineScore(vector, query);
@@ -769,16 +866,32 @@ export class SemanticSearch {
     if (nestedProps.some(part => /^0[0-9]+$|^[0-9]{10,}$/.test(part))) return false;
     return true;
   }
-  private buildSqlScope(access: Access, model: PublishedOntology, configuration: Configuration) {
+  private buildSqlScope(
+    access: Access,
+    model: PublishedOntology,
+    configuration: Configuration,
+    graph: Objects,
+    scenarioOwner?: string,
+  ) {
     access.read(model, configuration.type);
     const [rootProp, ...nestedProps] = configuration.property.split('.');
-    if (!access.canRead(model, configuration.type)) return null;
+    if (
+      !access.canRead(model, configuration.type) ||
+      !access.canSeeModelData(model.document.classification) ||
+      !access.canSeeModelData(model.object(configuration.type).classification)
+    ) {
+      return null;
+    }
+    const readScopes = [...graph.readScopesForTypes([configuration.type])];
+    if (!readScopes.length) return null;
+    const vectorScopes = [...new Set([...readScopes, ...graph.effectiveReadScopes])];
     const values: unknown[] = [
-      model.projection, access.principal.owner, model.document.id, model.release,
+      model.projection, readScopes, model.document.id, model.release,
       configuration.name, configuration.type, configuration.binding, configuration.dimensions,
+      vectorScopes,
     ];
     const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
-    const tables = viewTables(this.db, model, access.principal.owner, values, [configuration.type]);
+    const tables = scopedViewTables(this.db, model, scenarioOwner ?? graph.scenarioOwner, readScopes, values, [configuration.type]);
     const rowSql = access.rowSql(model, configuration.type, values, 'o.properties');
     const cellSql = access.cellSql(model, configuration.type, rootProp!, values, 'o.properties');
     const propPath = bind([rootProp!, ...nestedProps]);
@@ -795,16 +908,43 @@ export class SemanticSearch {
         `jsonb_typeof(o.properties->'endOffset')='number'`,
       );
     }
-    const fromWhere = `FROM ${this.db.schema}.semantic_vectors v
-      JOIN ${tables.objects} o
-        ON o.projection=$1 AND o.owner=$2 AND o.type=v.type AND o.id=v.id AND o.revision=v.revision
-      WHERE v.ontology=$3 AND v.release=$4 AND v.name=$5 AND v.owner=$2
-        AND v.type=$6 AND v.binding=$7 AND v.dimensions=$8
+    const basePrefix = tables.prefix ? `${tables.prefix.trimEnd()}, ` : 'WITH ';
+    const visibleCte = `${basePrefix}visible_objects AS (
+      SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
+        o.projection, o.owner, o.type, o.id, o.revision, o.properties
+      FROM ${tables.objects} o
+      WHERE o.projection=$1 AND o.owner=ANY($2::text[]) AND o.type=$6
         AND ${rowSql} AND ${cellSql}
         AND jsonb_typeof(${propExpr})='string'
-        AND v.text_digest=encode(sha256(convert_to(to_json((${propExpr}#>>'{}'))::text,'UTF8')),'hex')
-        ${extraClauses.length ? 'AND ' + extraClauses.join(' AND ') : ''}`;
-    return { prefix: tables.prefix, objectsTable: tables.objects, fromWhere, values, bind };
+        ${extraClauses.length ? 'AND ' + extraClauses.join(' AND ') : ''}
+      ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($2::text[], o.owner)
+    ) `;
+    const revisionMatch = model.scenario ? '' : 'AND v.revision=o.revision';
+    const fromWhere = `FROM visible_objects o
+      JOIN LATERAL (
+        SELECT v.vector, v.owner AS vector_owner
+        FROM ${this.db.schema}.semantic_vectors v
+        WHERE v.ontology=$3 AND v.release=$4 AND v.name=$5
+          AND v.owner=ANY($9::text[]) AND v.type=o.type AND v.id=o.id
+          ${revisionMatch}
+          AND v.binding=$7 AND v.dimensions=$8
+          AND v.text_digest=encode(sha256(convert_to(to_json((${propExpr}#>>'{}'))::text,'UTF8')),'hex')
+        ORDER BY CASE WHEN v.owner=o.owner THEN 0 ELSE 1 END, array_position($9::text[], v.owner)
+        LIMIT 1
+      ) v ON true`;
+    const fromWherePgvector = `FROM visible_objects o
+      JOIN LATERAL (
+        SELECT v.pg_embedding, v.owner AS vector_owner
+        FROM ${this.db.schema}.semantic_vectors v
+        WHERE v.ontology=$3 AND v.release=$4 AND v.name=$5
+          AND v.owner=ANY($9::text[]) AND v.type=o.type AND v.id=o.id
+          ${revisionMatch}
+          AND v.binding=$7 AND v.dimensions=$8
+          AND v.text_digest=encode(sha256(convert_to(to_json((${propExpr}#>>'{}'))::text,'UTF8')),'hex')
+        ORDER BY CASE WHEN v.owner=o.owner THEN 0 ELSE 1 END, array_position($9::text[], v.owner)
+        LIMIT 1
+      ) v ON true`;
+    return { prefix: visibleCte, objectsTable: tables.objects, fromWhere, fromWherePgvector, values, bind, readScopes };
   }
   async search(access: Access, model: PublishedOntology, raw: unknown) {
     const input = semanticSearchSchema.parse(raw),
@@ -814,66 +954,74 @@ export class SemanticSearch {
     let backend: Backend;
     let items: { object: ObjectData; citation?: ReturnType<typeof chunkCitation>; score: number }[];
     if (this.canPushSql(model, configuration, input.from)) {
-      const outcome = await this.db.transaction(async (client) => {
+      const outcome = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async (client) => {
         await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
         await access.refresh(client, [model.document.id]);
-        await checkScenario(this.db, model, access.principal.owner, client);
+        const scenarioOwner = await checkSemanticScenario(this.db, model, access, client);
         const namespace = await pgvectorNamespace(this.db, client);
         const resolvedBackend: Backend = namespace ? 'pgvector' : 'jsonb';
-        const scope = this.buildSqlScope(access, model, configuration);
-        if (!scope) return { backend: resolvedBackend, items: [] };
         const graph = new Objects(this.db, model, access, client);
+        const scope = this.buildSqlScope(access, model, configuration, graph, scenarioOwner);
+        if (!scope) return { backend: resolvedBackend, items: [] };
         if (namespace) {
           const queryParam = scope.bind(JSON.stringify(query));
           const limitParam = scope.bind(input.limit);
           const result = await this.db.readQuery<Record<string, unknown> & { score: number }>(
-            `${scope.prefix}SELECT o.type,o.id,o.revision,o.properties,
+            `${scope.prefix}SELECT o.owner,o.type,o.id,o.revision,o.properties,
               1-(v.pg_embedding OPERATOR(${namespace}.<=>) ${queryParam}::${namespace}.vector) AS score
-            ${scope.fromWhere}
+            ${scope.fromWherePgvector}
             ORDER BY v.pg_embedding OPERATOR(${namespace}.<=>) ${queryParam}::${namespace}.vector, o.type COLLATE "C", o.id COLLATE "C"
             LIMIT ${limitParam}`,
             scope.values, client,
           );
-          const hydrated = await graph.hydrateStoredRows(result.rows);
+          const allowedRows = result.rows.filter(row =>
+            access.rowAllowed(model, String(row.type), row.properties as Record<string, unknown>),
+          );
+          const hydrated = await graph.hydrateStoredRows(allowedRows);
           const mapped = hydrated.map((object, index) => {
             const citation = object.ref.type === documentChunkType ? chunkCitation(object) : undefined;
-            return { object, ...(citation ? { citation } : {}), score: Number(result.rows[index]!.score) };
+            return { object, ...(citation ? { citation } : {}), score: Number(allowedRows[index]!.score) };
           });
           return { backend: resolvedBackend, items: mapped };
         }
-        const vectorRows = await this.db.readQuery<{ type: string; id: string; vector: unknown }>(
-          `${scope.prefix}SELECT v.type,v.id,v.vector ${scope.fromWhere}`,
+        const vectorRows = await this.db.readQuery<{ owner: string; type: string; id: string; vector: unknown }>(
+          `${scope.prefix}SELECT o.owner,o.type,o.id,v.vector ${scope.fromWhere}`,
           scope.values, client,
         );
         const topHeap: KeyedScore[] = [];
-        for (const { type, id, vector } of vectorRows.rows) {
+        for (const { owner, type, id, vector } of vectorRows.rows) {
           const score = cosineScore(vector, query);
           if (topHeap.length < input.limit || score >= topHeap[0]!.score) {
-            pushTopK(topHeap, input.limit, { type, id, score }, compareKeyedScore);
+            pushTopK(topHeap, input.limit, { owner, type, id, score }, compareKeyedScore);
           }
         }
         const top = topHeap.sort(compareKeyedScore);
         if (!top.length) return { backend: resolvedBackend, items: [] };
         const hydrateValues: unknown[] = [
-          model.projection, access.principal.owner,
-          JSON.stringify(top.map((item, ordinal) => ({ type: item.type, id: item.id, ordinal }))),
+          model.projection, scope.readScopes,
+          JSON.stringify(top.map((item, ordinal) => ({ owner: item.owner, type: item.type, id: item.id, ordinal }))),
         ];
-        const hydrateTables = viewTables(this.db, model, access.principal.owner, hydrateValues, [configuration.type]);
+        const hydrateTables = scopedViewTables(this.db, model, scenarioOwner ?? graph.scenarioOwner, scope.readScopes, hydrateValues, [configuration.type]);
+        const hydrateRowSql = access.rowSql(model, configuration.type, hydrateValues, 'o.properties');
         const hydratedResult = await this.db.readQuery<Record<string, unknown> & { ordinal: number }>(
-          `${hydrateTables.prefix}SELECT k.ordinal,o.type,o.id,o.revision,o.properties
-          FROM jsonb_to_recordset($3::jsonb) AS k(type text,id text,ordinal integer)
-          JOIN ${hydrateTables.objects} o ON o.projection=$1 AND o.owner=$2 AND o.type=k.type AND o.id=k.id
+          `${hydrateTables.prefix}SELECT k.ordinal,o.owner,o.type,o.id,o.revision,o.properties
+          FROM jsonb_to_recordset($3::jsonb) AS k(owner text,type text,id text,ordinal integer)
+          JOIN ${hydrateTables.objects} o ON o.projection=$1 AND o.owner=k.owner AND o.owner=ANY($2::text[]) AND o.type=k.type AND o.id=k.id
+          WHERE ${hydrateRowSql}
           ORDER BY k.ordinal`,
           hydrateValues, client,
         );
-        const hydrated = await graph.hydrateStoredRows(hydratedResult.rows);
+        const allowedRows = hydratedResult.rows.filter(row =>
+          access.rowAllowed(model, String(row.type), row.properties as Record<string, unknown>),
+        );
+        const hydrated = await graph.hydrateStoredRows(allowedRows);
         const mapped = hydrated.map((object, index) => {
           const citation = object.ref.type === documentChunkType ? chunkCitation(object) : undefined;
-          const ordinal = Number(hydratedResult.rows[index]!.ordinal);
+          const ordinal = Number(allowedRows[index]!.ordinal);
           return { object, ...(citation ? { citation } : {}), score: top[ordinal]!.score };
         });
         return { backend: resolvedBackend, items: mapped };
-      });
+      }));
       backend = outcome.backend;
       items = outcome.items;
     } else {
@@ -902,20 +1050,21 @@ export class SemanticSearch {
     let backend: Backend;
     let currentAuthorizedObjects: number;
     if (this.canPushSql(model, configuration)) {
-      const outcome = await this.db.transaction(async (client) => {
+      const outcome = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async (client) => {
         await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
         await access.refresh(client, [model.document.id]);
-        await checkScenario(this.db, model, access.principal.owner, client);
+        const scenarioOwner = await checkSemanticScenario(this.db, model, access, client);
         const namespace = await pgvectorNamespace(this.db, client);
         const resolvedBackend: Backend = namespace ? 'pgvector' : 'jsonb';
-        const scope = this.buildSqlScope(access, model, configuration);
+        const graph = new Objects(this.db, model, access, client);
+        const scope = this.buildSqlScope(access, model, configuration, graph, scenarioOwner);
         if (!scope) return { backend: resolvedBackend, count: 0 };
         const result = await this.db.readQuery(
           `${scope.prefix}SELECT count(*) AS count ${scope.fromWhere}`,
           scope.values, client,
         );
         return { backend: resolvedBackend, count: Number(result.rows[0]?.count ?? 0) };
-      });
+      }));
       backend = outcome.backend;
       currentAuthorizedObjects = outcome.count;
     } else {

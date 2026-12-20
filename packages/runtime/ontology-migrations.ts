@@ -248,7 +248,17 @@ export class OntologyDataMigrations {
           !targetDefinition.properties[sourceDefinition.primaryKey]
         )
           delete properties[sourceDefinition.primaryKey];
-        properties[targetDefinition.primaryKey] = row.id;
+        const targetPkType = targetDefinition.properties[targetDefinition.primaryKey]?.schema.type;
+        if (targetPkType === 'integer') {
+          if (!/^-?(?:0|[1-9]\d*)$/.test(row.id))
+            throw new Conflict(`Cannot map object ${row.type}:${row.id} to integer primary key ${targetType}.${targetDefinition.primaryKey}`);
+          const numericId = Number(row.id);
+          if (!Number.isSafeInteger(numericId))
+            throw new Conflict(`Object identity ${row.type}:${row.id} exceeds safe integer range for ${targetType}.${targetDefinition.primaryKey}`);
+          properties[targetDefinition.primaryKey] = numericId;
+        } else {
+          properties[targetDefinition.primaryKey] = row.id;
+        }
         return { source: row, ref, properties: target.parseObject(ref, properties) };
       });
       if (prepared.length) {
@@ -263,7 +273,7 @@ export class OntologyDataMigrations {
       const sourceLinks = (
         await this.db.query(
           `WITH selected AS(SELECT * FROM jsonb_to_recordset($4::jsonb) AS item(type text,id text))
-        SELECT type,from_type,from_id,to_type,to_id FROM ${this.db.schema}.links link WHERE projection=$1 AND owner=$2 AND type=ANY($3::text[])
+        SELECT type,from_type,from_id,to_type,to_id,properties FROM ${this.db.schema}.links link WHERE projection=$1 AND owner=$2 AND type=ANY($3::text[])
         AND EXISTS(SELECT 1 FROM selected WHERE (selected.type=link.from_type AND selected.id=link.from_id) OR (selected.type=link.to_type AND selected.id=link.to_id))
         ORDER BY type,from_type,from_id,to_type,to_id LIMIT 100001`,
           [
@@ -277,20 +287,50 @@ export class OntologyDataMigrations {
       ).rows;
       if (sourceLinks.length > 100000) throw new Conflict('Data migration exceeds 100000 relationships');
       const edges = sourceLinks.map((row) => {
+        const sourceLinkType = String(row.type);
+        const targetLinkType = input.links[sourceLinkType]!;
+        const sourceLinkDef = source.links.get(sourceLinkType)!;
         const from = { type: String(row.from_type), id: String(row.from_id) },
           to = { type: String(row.to_type), id: String(row.to_id) };
         if (!sourceRefs.has(key(from)) || !sourceRefs.has(key(to)))
           throw new Conflict('Include both endpoints of every selected relationship');
+        if (!access.canSeeModelData(sourceLinkDef.classification))
+          throw new Conflict('Data migration cannot copy hidden source relationships');
+        access.observeClassification(sourceLinkDef.classification);
+        const rawProps =
+          row.properties && typeof row.properties === 'object' && !Array.isArray(row.properties)
+            ? (row.properties as Record<string, unknown>)
+            : undefined;
+        if (rawProps) {
+          for (const propName of Object.keys(rawProps)) {
+            const sourcePropDef = sourceLinkDef.properties?.[propName];
+            if (!sourcePropDef) continue;
+            if (!access.canSeeModelData(sourcePropDef.classification))
+              throw new Conflict('Data migration cannot copy hidden source link fields');
+            access.observeClassification(sourcePropDef.classification);
+          }
+        }
+        const parsedTargetProps = target.parseLinkProperties(targetLinkType, rawProps);
+        const originalProps = rawProps && Object.keys(rawProps).length ? rawProps : undefined;
         return {
-          original: { type: String(row.type), from, to },
+          original: {
+            type: sourceLinkType,
+            from,
+            to,
+            ...(originalProps ? { properties: originalProps } : {}),
+          },
           target: {
-            type: input.links[row.type]!,
+            type: targetLinkType,
             from: { ...from, type: input.types[from.type]! },
             to: { ...to, type: input.types[to.type]! },
+            ...(parsedTargetProps ? { properties: parsedTargetProps } : {}),
           },
         };
       });
-      if (new Set(edges.map((edge) => digest(edge.target))).size !== edges.length)
+      if (
+        new Set(edges.map((edge) => digest({ type: edge.target.type, from: edge.target.from, to: edge.target.to }))).size !==
+        edges.length
+      )
         throw new Conflict('Several source relationships map to one target identity');
       const destination = graphs.get(input.targetOntology)!;
       for (const item of prepared) {
@@ -397,6 +437,36 @@ export class OntologyDataMigrations {
             !access.cell(model, type, field, current.properties)
           )
             throw new Conflict('Migration provenance contains currently hidden fields');
+      }
+    }
+    const links = (
+      await this.db.query(
+        `SELECT source_link,target_link FROM ${this.db.schema}.ontology_migration_links WHERE migration_id=$1`,
+        [id],
+        client,
+      )
+    ).rows;
+    for (const row of links) {
+      for (const [model, entry] of [
+        [source, row.source_link as { type?: string; properties?: Record<string, unknown> } | null],
+        [target, row.target_link as { type?: string; properties?: Record<string, unknown> } | null],
+      ] as const) {
+        const linkType = entry?.type;
+        if (!linkType) continue;
+        const linkDef = model.links.get(linkType);
+        if (!linkDef) continue;
+        if (!access.canSeeModelData(linkDef.classification))
+          throw new Conflict('Migration provenance contains currently hidden relationships');
+        access.observeClassification(linkDef.classification);
+        if (entry.properties && typeof entry.properties === 'object' && !Array.isArray(entry.properties)) {
+          for (const field of Object.keys(entry.properties)) {
+            const propDef = linkDef.properties?.[field];
+            if (!propDef) continue;
+            if (!access.canSeeModelData(propDef.classification))
+              throw new Conflict('Migration provenance contains currently hidden link fields');
+            access.observeClassification(propDef.classification);
+          }
+        }
       }
     }
   }
