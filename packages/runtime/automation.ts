@@ -1,4 +1,5 @@
 import { checkPolicy, promoteWorkflowGraphSchema, verifyImprovement, type GraphProvenance } from './workflow-graph-policy.js';
+import { clockCommitted, clockRun, clockTime, dueAtSchema, dueObservation, validateClock } from './due-clock.js';
 import { publicationHistory } from './workflow-evidence.js';
 import { assertRelatedPromotion, authorizeRelated, canInspectRelated, executeRelated, rejectUnverifiedGuard, skipIfUnrelatedSchema } from './workflow-related.js';
 import { describeStructure, structuralDraft } from './workflow-structure.js';
@@ -205,7 +206,7 @@ const baseRule = z.strictObject({
   maxFanOut: maxFanOutSchema.optional(),
 });
 const ruleQuerySchema = querySchema.omit({ cursor: true, limit: true, select: true });
-/** Object-set rules become due this often, field-change rules every five seconds; a scan without a relevant change reads only the commit journal. */
+/** Object-set and time rules wake every 30s. Only clocks need a fresh query on an unchanged journal. */
 const objectRuleSeconds = 30;
 /** An object-set rule re-reads its whole set at least this often, besides the changes it consumes. */
 const reconcileSeconds = 600;
@@ -219,7 +220,13 @@ const onModified = z.strictObject({
   })).min(1).max(12),
   includeAdded: z.boolean().default(false),
 });
-const objectRule = baseRule.extend({ query: ruleQuerySchema, onModified: onModified.optional(), onRemoved: z.boolean().optional() });
+function validClock(rule: { dueAt?: unknown; query?: z.output<typeof ruleQuerySchema>; onModified?: unknown; onRemoved?: boolean }) {
+  return !rule.dueAt || !!rule.query && !rule.query.asOf && !rule.query.from && !rule.onModified && rule.onRemoved === undefined;
+}
+const clockCondition = 'Due time requires a live root query without change or removal triggers';
+const objectRule = baseRule.extend({
+  query: ruleQuerySchema, onModified: onModified.optional(), onRemoved: z.boolean().optional(), dueAt: dueAtSchema.optional(),
+}).refine(validClock, clockCondition);
 const processRule = z.union([
   baseRule.extend({ process: processRuleSchema }),
   baseRule.omit({ workflow:true }).extend({ process:processRuleSchema, effect:singleAction, replayFrom: z.string().regex(/^\d{1,19}$/).optional() }),
@@ -230,8 +237,8 @@ const ruleSchema = z.union([objectRule, processRule]);
 export const saveRuleSchema = baseRule.extend({
   workflow: z.uuid().optional(), effect: singleAction.optional(), notify: notifySchema.optional(),
   query: ruleQuerySchema.optional(), onModified: onModified.optional(), onRemoved: z.boolean().optional(), replayFrom: z.string().regex(/^\d{1,19}$/).optional(),
-  process: processRuleSchema.optional(),
-}).refine(rule => Boolean(rule.query) !== Boolean(rule.process), 'Select one object query or process transition condition')
+  process: processRuleSchema.optional(), dueAt: dueAtSchema.optional(),
+}).refine(validClock, clockCondition).refine(rule => Boolean(rule.query) !== Boolean(rule.process), 'Select one object query or process transition condition')
   .refine(rule => !rule.notify || !rule.workflow && !rule.effect && !!rule.process,
     'A notification rule needs a process condition, without a workflow or an Action')
   .refine(rule => !!rule.notify || Boolean(rule.workflow) !== Boolean(rule.effect) && (!rule.effect || !!rule.process),
@@ -692,7 +699,8 @@ export class Automation {
     }
     const { access, model, owner, client } = graph;
     const identity = { id: rule.workflow, owner, ontology: model.document.id };
-    if (this.usesPublishedRuleWorkflow(identity.ontology)) {
+    const clock = 'dueAt' in rule && rule.dueAt;
+    if (clock || this.usesPublishedRuleWorkflow(identity.ontology)) {
       const row = await readRuleWorkflowPublication(this.db, identity, client, lock);
       if (!row) throw new NotFound('Rule workflow is unavailable');
       const { published_revision, published_body, published_release, published_target } = row;
@@ -704,6 +712,11 @@ export class Automation {
       if (targets.some(type => type !== published_target))
         throw new Conflict('Rule trigger object type must match the published workflow target type');
       const definition = await this.checkPublishedWorkflow(access, model, publication, client);
+      if (clock) {
+        if (rule.enabled && published_release !== model.release)
+          throw new Conflict('Rebind the due-time workflow to the active Ontology release');
+        validateClock(graph, published_target, clock, definition);
+      }
       if (definition.proposal?.llm) {
         const revision = await readWorkflowRevision(this.db, identity, published_revision, client);
         if (!revision || revision.body_digest !== digest(revision.body) || revision.body_digest !== digest(published_body))
@@ -772,7 +785,7 @@ export class Automation {
       await this.active(model, client);
       const graph = new Objects(this.db, model, access, client);
       try {
-        const { definition } = await this.ruleDefinition(input, graph, this.usesPublishedRuleWorkflow(model.document.id));
+        const { definition } = await this.ruleDefinition(input, graph, Boolean('dueAt' in input && input.dueAt) || this.usesPublishedRuleWorkflow(model.document.id));
         this.authorize(access, model, definition.steps);
         if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
       } catch (error) {
@@ -2039,9 +2052,13 @@ export class Automation {
       const verifiedEffectRelease = rule.match_release === null || rule.match_release === undefined
         ? (rule.effect_release === null || rule.effect_release === undefined ? null : String(rule.effect_release))
         : String(rule.match_release);
+      // An unrelated owner commit must not trigger a full clock scan on every worker tick.
+      if (bodyObj?.dueAt && !force && !rule.retry_due && !securityEpochChanged && rule.match_release === activeRelease)
+        continue;
       const mustRun = rule.last_scan === null
         || hasFailures
         || Boolean(rule.heartbeat_due)
+        || Boolean(bodyObj?.dueAt && rule.retry_due)
         || activeRelease === null
         || (!process && (
           rule.match_commit === null
@@ -2489,7 +2506,7 @@ export class Automation {
         setReconciledAt: true,
       };
     };
-    if (rule.match_commit === null || rule.match_release !== model.release || rule.match_visibility !== visibility || rule.reconcile_due)
+    if (input.dueAt || rule.match_commit === null || rule.match_release !== model.release || rule.match_visibility !== visibility || rule.reconcile_due)
       return full();
     const position = String(rule.match_commit);
     if (BigInt(latest) <= BigInt(position)) {
@@ -2580,7 +2597,7 @@ export class Automation {
   /** Evaluates a rule's matches in read-only Phase 1, returning pure write intents for Phase 2 commit. */
   private async planEvaluateMatches(graph: Objects, ruleId: string, revision: number,
     input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, candidates?: readonly ObjectRef[]) {
-    const limit = input.onModified ? fieldMatchLimit : objectMatchLimit;
+    const limit = input.onModified || input.dueAt ? fieldMatchLimit : objectMatchLimit;
     return (await this.#evaluateMatches(graph, ruleId, revision, input, body, limit, candidates)).plan;
   }
   async #evaluateMatches(graph: Objects, ruleId: string, revision: number,
@@ -2603,6 +2620,16 @@ export class Automation {
         }
       } while (cursor);
     }
+    // Enforce the cap on the whole query before filtering out future or undated objects.
+    const observations = new Map<string, string>();
+    if (input.dueAt) {
+      const now = await clockTime(graph);
+      for (const [key, item] of matched) {
+        const observed = await dueObservation(graph, item, input.dueAt, now);
+        if (observed) observations.set(key, observed);
+        else matched.delete(key);
+      }
+    }
     const previous = (candidates
       ? await this.db.query(`SELECT m.* FROM ${this.db.schema}.rule_matches m
           JOIN unnest($2::text[],$3::text[]) AS candidate(type,id) ON candidate.type=m.type AND candidate.id=m.id WHERE m.rule_id=$1`,
@@ -2616,9 +2643,13 @@ export class Automation {
     const encodedScopes = encodePrincipalScopes(access.principal);
     for (const [key, item] of matched) {
       const before = prior.get(key);
-      const observed = input.onModified ? await fieldWatchDigest(graph, item, input.onModified.watch, { ruleId, defaultMaxFanOut: input.maxFanOut }) : null;
+      const observed = input.dueAt ? observations.get(key)! : input.onModified
+        ? await fieldWatchDigest(graph, item, input.onModified.watch, { ruleId, defaultMaxFanOut: input.maxFanOut }) : null;
+      const revised = input.dueAt && before?.matched && before.observed_digest === observed && Number(before.revision) !== item.revision;
+      if (revised && await clockCommitted(graph, clockRun(ruleId, revision, model.release, observed!, Number(before.revision)).requestId))
+        continue;
       const triggered = !before?.matched ? !input.onModified || input.onModified.includeAdded
-        : Boolean(input.onModified && before.observed_digest !== observed);
+        : Boolean(revised || (input.onModified || input.dueAt) && before.observed_digest !== observed);
       const generation = Number(before?.generation ?? 0) + (triggered ? 1 : 0);
       if (!triggered && before?.matched && Number(before.revision) === item.revision && (before.observed_digest ?? null) === observed) continue;
       if (!before?.matched) newlyMatchedCount++;
@@ -2630,14 +2661,15 @@ export class Automation {
             objectRef: item.ref, parentWorkflowRunId: parentRunId, triggerDepth: depth, maxTriggerDepth: MAX_TRIGGER_DEPTH,
           }));
         } else {
-          const fingerprint = digest([ruleId, revision, item.ref, generation]);
+          const due = input.dueAt && clockRun(ruleId, revision, model.release, observed!, item.revision);
+          const fingerprint = due?.fingerprint ?? digest([ruleId, revision, item.ref, generation]);
           runsToInsert.push({
             id: randomUUID(),
             owner,
             actorOwner: access.actorOwner,
             ontology: model.document.id,
             release: model.release,
-            requestId: 'rule:' + fingerprint,
+            requestId: due?.requestId ?? 'rule:' + fingerprint,
             fingerprint,
             workflowId: input.workflow,
             body,
@@ -2845,6 +2877,32 @@ export class Automation {
       moreBacklog,
     };
   }
+  private async verifyClock(graph: Objects, object: ObjectRef, row: QueryResultRow) {
+    const { access, model, owner, client } = graph;
+    await this.db.setOwner(client, access.actorOwner);
+    await this.active(model, client);
+    await access.refresh(client);
+    access.requireWriteScope(owner);
+    const [, , ruleId, revision] = String(row.request_id).split(':');
+    const { rows: [current] } = await this.db.query(
+      `SELECT body FROM ${this.db.schema}.object_rules WHERE id=$1 AND owner=$2 AND ontology=$3
+       AND revision=$4 AND enabled AND coalesce(actor_owner, owner)=$5 FOR SHARE`,
+      [ruleId, owner, model.document.id, revision, access.actorOwner], client);
+    if (!current) throw new ProcessTriggerInactive('Due-time rule changed or was disabled');
+    const rule = objectRule.parse(current.body);
+    if (!rule.dueAt || rule.workflow !== row.workflow_id) throw new ProcessTriggerInactive('Due-time binding changed');
+    const { definition, publication } = await this.ruleDefinition(rule, graph, true);
+    if (!publication || publication.published_revision !== row.workflow_revision ||
+        publication.publication_generation !== String(row.publication_generation) || digest(definition) !== digest(row.body))
+      throw new ProcessTriggerInactive('Due-time workflow publication changed');
+    await graph.lockWrites();
+    const item = (await graph.queryAmong(rule.query, [object.id])).find(entry => entry.ref.type === object.type);
+    if (!item) throw new ProcessTriggerInactive('Object no longer matches the due-time rule');
+    const observed = await dueObservation(graph, item, rule.dueAt, await clockTime(graph));
+    const key = observed && clockRun(ruleId!, Number(revision), model.release, observed, item.revision);
+    if (!key || key.requestId !== row.request_id || key.fingerprint !== row.digest)
+      throw new ProcessTriggerInactive('Object is no longer due at the scheduled revision');
+  }
   private async verifyProcessTrigger(graph: Objects, object: ObjectRef, trigger: ProcessTrigger, firstStep: boolean) {
     const { access, client, model, owner } = graph;
     await this.db.setOwner(client, access.actorOwner);
@@ -2985,6 +3043,7 @@ export class Automation {
       const steps = executionSteps(sourceSteps);
       const configured = await resolveQueuedWorkflowLlm(this.db, row as Parameters<typeof resolveQueuedWorkflowLlm>[1]);
       const trigger = row.process_trigger ? processTriggerSchema.parse(row.process_trigger) : undefined;
+      const due = row.request_id.length > 128 && row.request_id.startsWith('rule:due:');
       const triggeringObject = objectRefSchema.parse(row.object_ref);
       if (configured) await this.db.transaction(async client => {
         await guard(client);
@@ -3011,6 +3070,7 @@ export class Automation {
           if (prior) return prior;
           authorizeCondition(access, model, triggeringObject.type, item);
           const graph = new Objects(this.db, model, access, client);
+          if (due) await this.verifyClock(graph, triggeringObject, row);
           if (item.skipIfUnrelated) await lockEdits(this.db, model, row.owner, client);
           if (trigger && (item.when || item.skipIfUnrelated)) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
           let object: ObjectData;
@@ -3151,9 +3211,12 @@ export class Automation {
           }
           const markings = z.array(z.string()).parse(frozen.read_markings);
           await access.restoreReads(frozen.requirements as Requirement[], markings);
-          if (trigger) await this.db.transaction(async client => {
+          // A retry can reuse frozen inputs. Recheck before invoking the host as well as at commit.
+          if (trigger || due) await this.db.transaction(async client => {
             await guard(client);
-            await this.verifyProcessTrigger(new Objects(this.db, model, access, client), triggeringObject, trigger, firstAction);
+            const graph = new Objects(this.db, model, access, client);
+            if (due) await this.verifyClock(graph, triggeringObject, row);
+            else if (trigger) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
           });
           const boundResults = Object.entries(item.input)
             .filter(([, binding]) => 'step' in binding)
@@ -3163,12 +3226,13 @@ export class Automation {
           let checkedTransaction: string | undefined;
           const checkCommit = async (client: Sql) => {
             await guard(client);
-            const transaction = trigger ? String((await this.db.query(
+            const transaction = trigger || due ? String((await this.db.query(
               'SELECT pg_current_xact_id()::text AS id', [], client)).rows[0]!.id) : undefined;
             // Authorize before edits under the write lock; a valid Action may subsequently delete its input.
             if (!checkedInputs || checkedTransaction !== transaction) {
               const graph = new Objects(this.db, model, access, client);
               if (trigger) await this.verifyProcessTrigger(graph, triggeringObject, trigger, firstAction);
+              else if (due) await this.verifyClock(graph, triggeringObject, row);
               else await graph.lockWrites();
               await access.restoreReads(frozen.requirements as Requirement[], markings, client);
               if ((item.when || item.skipIfUnrelated) && !await matchesCondition(graph, item, await graph.read(triggeringObject)))
@@ -3189,7 +3253,7 @@ export class Automation {
             );
           };
           const commitGuard = (client: Sql) =>
-            trigger && client === this.db.pool ? this.db.transaction(checkCommit) : checkCommit(client);
+            (trigger || due) && client === this.db.pool ? this.db.transaction(checkCommit) : checkCommit(client);
           const apply = () => this.actions.apply(
             access,
             model,
@@ -3201,7 +3265,7 @@ export class Automation {
             executionSignal,
             { kind: 'workflow', id: String(row.id) },
           );
-          result = await (trigger?.relatedPath ? withoutExternalDispatch(apply) : apply());
+          result = await (trigger?.relatedPath || due ? withoutExternalDispatch(apply) : apply());
         }
         await this.db.transaction(async (client) => {
           await guard(client);
