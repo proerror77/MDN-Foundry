@@ -19,7 +19,7 @@ import {
   type ResolvedFollowOrderKey,
 } from './follow-cursor.js';
 import { TimeSeriesSync, type TimeSeriesQueryOptions } from './time-series-sync.js';
-import { compareValues, matchesPredicate, nestedValue, orderSchema, predicateFields, predicateSchema, regexMatches, propertyPathSchema } from './query-filter.js';
+import { compareValues, matchesPredicate, nestedValue, orderSchema, predicateFields, predicateSchema, regexMatches, propertyPathSchema, tokenizeFullText, type Predicate } from './query-filter.js';
 import { journalLinks, recordObjectEdit, recordObjectEdits, resolveSourceEdits } from './edit-history.js';
 import { z } from 'zod';
 import { Conflict, LimitExceededError, NotFound, OptimisticLockConflict, PermissionDenied, InvalidInput, digest, type ExecutionActor } from '../core/identity.js';
@@ -40,7 +40,7 @@ import {
   parseOrgScopeOwner,
 } from './organizations.js';
 import { lockEdits, stageObject, stageLink, type ScenarioMutation } from './scenario-store.js';
-import { isNumeric, storedPredicate, supportsStoredOrder, supportsStoredPredicate, type Metric } from './stored-query.js';
+import { buildSimpleTsQuery, isNumeric, storedPredicate, supportsStoredOrder, supportsStoredPredicate, type Metric } from './stored-query.js';
 import { followWithKernel, queryWithKernel, type KernelClient } from './kernel/client.js';
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, referenceOffset, type KernelCursor,
   type KernelUse } from './kernel/routing.js';
@@ -1215,6 +1215,33 @@ export class Objects {
         && this.access.canSeeModelData(this.model.object(args.type).properties[field]?.classification)
         && this.access.property(this.model, args.type, field));
       if (exact.length) clauses.push(`o.properties @> ${bind(JSON.stringify(Object.fromEntries(exact)))}::jsonb`);
+    }
+    // Positive top-level/conjunctive full-text predicates use `object_search_index` GIN narrowing on live queries.
+    if (!this.model.scenario && !args.asOf && args.filter && !processLogTarget(this.model, args.type)) {
+      const ftQueries: string[] = [];
+      const collectPositiveFt = (pred: Predicate) => {
+        if (pred.op === 'all') {
+          for (const child of pred.predicates) collectPositiveFt(child);
+        } else if (pred.op === 'fullText' || pred.op === 'phrase' || pred.op === 'prefix') {
+          const tokens = tokenizeFullText(pred.value);
+          if (tokens.length && tokens.every(tok => /^[a-z0-9]+$/.test(tok))) {
+            const q = buildSimpleTsQuery(pred.op, pred.value, pred.op === 'fullText' ? (pred.match ?? 'all') : 'all');
+            if (q) ftQueries.push(q);
+          }
+        }
+      };
+      collectPositiveFt(args.filter);
+      if (ftQueries.length) {
+        const combined = ftQueries.map(q => `(${q})`).join(' & ');
+        clauses.push(`(EXISTS (
+          SELECT 1 FROM ${this.db.schema}.object_search_index osi
+          WHERE osi.projection=o.projection AND osi.owner=o.owner AND osi.type=o.type AND osi.id=o.id
+            AND (osi.search_vector @@ to_tsquery('simple', ${bind(combined)}::text) OR osi.truncated)
+        ) OR NOT EXISTS (
+          SELECT 1 FROM ${this.db.schema}.object_search_index osi_row
+          WHERE osi_row.projection=o.projection AND osi_row.owner=o.owner AND osi_row.type=o.type AND osi_row.id=o.id
+        ))`);
+      }
     }
     if (args.intervalOverlap) {
       const window = args.intervalOverlap;

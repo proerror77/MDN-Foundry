@@ -86,6 +86,19 @@ function contract(model: Ontology, root: SavedSet, sets: ReadonlyMap<string, Sav
         // Two sets of the same type may have different members.
         return left;
       }
+      case 'sharedProperty': {
+        const sp = model.sharedProperty(node.sharedProperty);
+        const kinds = valueKinds(sp.schema).filter(kind => kind !== 'null');
+        fields.set('sharedProperty.' + node.sharedProperty, digest([...new Set(kinds.map(kind => kind === 'integer' ? 'number' : kind))]));
+        const allowed = node.types ? new Set(node.types) : undefined;
+        const selected = new Set<string>();
+        for (const { objectType } of model.sharedPropertyImplementations(node.sharedProperty)) {
+          if (allowed && !allowed.has(objectType)) continue;
+          selected.add(objectType);
+          dependencies.add(objectType);
+        }
+        return selected;
+      }
     }
   }
 

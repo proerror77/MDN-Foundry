@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { canonical, Conflict, digest, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict } from '../core/identity.js';
 import { combineClassification } from '../ontology/classification.js';
-import { propertyPathSchema } from '../ontology/property-path.js';
-import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
+import { fieldSchema, propertyPathSchema } from '../ontology/property-path.js';
+import { objectRefSchema, ontologyName, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { capturingDecisionReads, observeDecisionRead, observeReadInput, observedPage } from './decision-evidence.js';
 import { Access, PermissionDenied } from './access.js';
 import { Database, type Sql } from './database.js';
@@ -16,7 +16,7 @@ import {
   organizationIdSchema,
   parseOrgScopeOwner,
 } from './organizations.js';
-import { nestedValue } from './query-filter.js';
+import { compareValues, nestedValue, orderSchema, predicateSchema, type Predicate } from './query-filter.js';
 import { Objects, querySchema } from './objects.js';
 import { projectView } from './object-view.js';
 import { aggregateWithKernel, evaluateWithKernel, type KernelClient } from './kernel/client.js';
@@ -24,6 +24,7 @@ import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, 
   type KernelUse } from './kernel/routing.js';
 
 const setQuerySchema = querySchema.omit({ limit: true, cursor: true, select: true });
+const sharedPropertyWhereSchema = z.record(propertyPathSchema, z.union([z.string(), z.number().finite(), z.boolean(), z.null()]));
 export type SetExpression =
   | { op: 'query'; query: z.input<typeof setQuerySchema> }
   | { op: 'refs'; objects: ObjectRef[] }
@@ -32,7 +33,15 @@ export type SetExpression =
   | { op: 'traverse'; set: SetExpression; frontierLimit?: number; path: { link: string; as?: string }[] }
   | { op: 'saved'; id: string }
   // Palantir's Machinery output object sets: the processes a Machinery analysis selects, analyzed again on each read.
-  | { op: 'machinery'; analysis: Record<string, unknown> };
+  | { op: 'machinery'; analysis: Record<string, unknown> }
+  | {
+      op: 'sharedProperty';
+      sharedProperty: string;
+      where?: Record<string, string | number | boolean | null>;
+      filter?: Predicate;
+      orderBy?: z.input<typeof orderSchema>;
+      types?: string[];
+    };
 const expression: z.ZodType<SetExpression> = z.lazy(() => z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('query'), query: setQuerySchema }),
   z.strictObject({ op: z.literal('refs'), objects: z.array(objectRefSchema).max(10000) }),
@@ -42,7 +51,38 @@ const expression: z.ZodType<SetExpression> = z.lazy(() => z.discriminatedUnion('
   z.strictObject({ op: z.literal('traverse'), set: expression, frontierLimit: z.number().int().min(1).max(10000).optional(), path: z.array(z.strictObject({ link: z.string().min(1).max(80), as: z.string().min(1).max(80).optional() })).min(1).max(8) }),
   z.strictObject({ op: z.literal('saved'), id: z.uuid() }),
   z.strictObject({ op: z.literal('machinery'), analysis: z.record(z.string(), z.unknown()) }),
+  z.strictObject({
+    op: z.literal('sharedProperty'),
+    sharedProperty: ontologyName,
+    where: sharedPropertyWhereSchema.optional(),
+    filter: predicateSchema.optional(),
+    orderBy: orderSchema.optional(),
+    types: z.array(ontologyName).min(1).max(50).optional(),
+  }),
 ]));
+
+function normalizeSetInput(input: unknown, depth = 0): unknown {
+  if (depth > 40 || !input || typeof input !== 'object' || Array.isArray(input)) return input;
+  const record = input as Record<string, unknown>;
+  if (record.kind === 'sharedProperty' && record.op === undefined) {
+    const { kind: _kind, ...rest } = record;
+    return { op: 'sharedProperty', ...rest };
+  }
+  if (record.op === 'union' || record.op === 'intersection') {
+    if (Array.isArray(record.sets)) {
+      return { ...record, sets: record.sets.map(child => normalizeSetInput(child, depth + 1)) };
+    }
+  } else if (record.op === 'difference') {
+    return {
+      ...record,
+      left: normalizeSetInput(record.left, depth + 1),
+      right: normalizeSetInput(record.right, depth + 1),
+    };
+  } else if (record.op === 'traverse') {
+    return { ...record, set: normalizeSetInput(record.set, depth + 1) };
+  }
+  return input;
+}
 
 // Check depth before recursive parsing, including programmatic callers outside HTTP body limits.
 function boundedExpression(input: unknown): boolean {
@@ -56,7 +96,11 @@ function boundedExpression(input: unknown): boolean {
   }
   return true;
 }
-export const setExpressionSchema = z.unknown().refine(boundedExpression, 'Object set expression is too large or deeply nested').pipe(expression);
+export const setExpressionSchema = z
+  .unknown()
+  .refine(boundedExpression, 'Object set expression is too large or deeply nested')
+  .transform(value => normalizeSetInput(value))
+  .pipe(expression);
 export const evaluateSetSchema = z.strictObject({ set: setExpressionSchema, view: z.string().optional(), limit: z.number().int().min(1).max(100).default(50), cursor: z.string().optional() });
 const metricSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('count'), property: propertyPathSchema.optional() }),
@@ -65,6 +109,23 @@ const metricSchema = z.discriminatedUnion('op', [
 export const aggregateSetSchema = z.strictObject({ set: setExpressionSchema, view: z.string().optional(), groupBy: z.array(propertyPathSchema).max(5).default([]), metrics: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/), metricSchema).refine(value => Object.keys(value).length > 0 && Object.keys(value).length <= 20) });
 export const evaluateSetViewSchema = evaluateSetSchema.extend({ scenarioId: z.uuid().optional() });
 export const aggregateSetViewSchema = aggregateSetSchema.extend({ scenarioId: z.uuid().optional() });
+export const evaluateSharedPropertySchema = z.strictObject({
+  sharedProperty: ontologyName,
+  where: sharedPropertyWhereSchema.optional(),
+  filter: predicateSchema.optional(),
+  orderBy: orderSchema.optional(),
+  types: z.array(ontologyName).min(1).max(50).optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+  cursor: z.string().optional(),
+});
+export const aggregateSharedPropertySchema = z.strictObject({
+  sharedProperty: ontologyName,
+  where: sharedPropertyWhereSchema.optional(),
+  filter: predicateSchema.optional(),
+  types: z.array(ontologyName).min(1).max(50).optional(),
+  groupBy: z.array(propertyPathSchema).max(5).default([]),
+  metrics: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9]*$/), metricSchema).refine(value => Object.keys(value).length > 0 && Object.keys(value).length <= 20),
+});
 export const saveSetSchema = z.strictObject({
   id: z.uuid().optional(),
   revision: z.number().int().positive().optional(),
@@ -91,6 +152,76 @@ export async function initializeObjectSets(db: Database) {
 type SavedRow = { id: string; ontology: string; owner: string; name: string; mode: 'static' | 'dynamic'; expression: SetExpression; readers: string[]; revision: string | number; input_digest: string };
 const refKey = (ref: ObjectRef) => canonical(ref);
 const sorted = (objects: ObjectData[]) => objects.sort((a, b) => Buffer.compare(Buffer.from(refKey(a.ref)), Buffer.from(refKey(b.ref))));
+
+function remapSharedPropertyPath(path: string, sharedProperty: string, localProperty: string): string {
+  if (path === sharedProperty) return localProperty;
+  if (path.startsWith(sharedProperty + '.')) return localProperty + path.slice(sharedProperty.length);
+  return path;
+}
+
+function remapSharedPropertyPredicate(predicate: Predicate, sharedProperty: string, localProperty: string): Predicate {
+  if (predicate.op === 'all' || predicate.op === 'any') {
+    return {
+      op: predicate.op,
+      predicates: predicate.predicates.map(child => remapSharedPropertyPredicate(child, sharedProperty, localProperty)),
+    };
+  }
+  if (predicate.op === 'not') {
+    return { op: 'not', predicate: remapSharedPropertyPredicate(predicate.predicate, sharedProperty, localProperty) };
+  }
+  return { ...predicate, property: remapSharedPropertyPath(predicate.property, sharedProperty, localProperty) };
+}
+
+function sharedPropertyClassification(model: PublishedOntology, spName: string) {
+  let label = model.document.classification;
+  const byName = new Map<string, NonNullable<PublishedOntology['document']['sharedProperties']>[number]>();
+  for (const sp of [...(model.document.sharedProperties ?? []), ...(model.resolvedDocument.sharedProperties ?? [])]) {
+    byName.set(sp.apiName, sp);
+  }
+  let current: string | undefined = spName;
+  const seen = new Set<string>();
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const def = byName.get(current);
+    label = combineClassification(label, def?.classification);
+    current = def?.sharedProperty;
+  }
+  return label;
+}
+
+function projectSharedPropertyObject(
+  model: PublishedOntology,
+  object: ObjectData,
+  sharedPropertyName: string,
+  localPropByType: ReadonlyMap<string, string>,
+): ObjectData {
+  const def = model.object(object.ref.type);
+  const localProp = localPropByType.get(object.ref.type);
+  const projected: Record<string, unknown> = {
+    [def.primaryKey]: object.properties[def.primaryKey] ?? object.ref.id,
+    ...(def.titleProperty !== def.primaryKey ? { [def.titleProperty]: object.properties[def.titleProperty] ?? null } : {}),
+    [sharedPropertyName]: localProp ? (object.properties[localProp] ?? null) : null,
+  };
+  return { ref: object.ref, revision: object.revision, properties: projected };
+}
+
+function sortByOrderSpecs(
+  objects: ObjectData[],
+  orderBy: readonly { property: string; direction?: 'asc' | 'desc' }[],
+): ObjectData[] {
+  return [...objects].sort((left, right) => {
+    for (const spec of orderBy) {
+      const lv = nestedValue(left.properties, spec.property);
+      const rv = nestedValue(right.properties, spec.property);
+      if (lv === null && rv === null) continue;
+      if (lv === null) return 1;
+      if (rv === null) return -1;
+      const cmp = compareValues(lv, rv);
+      if (cmp !== 0) return spec.direction === 'desc' ? -cmp : cmp;
+    }
+    return Buffer.compare(Buffer.from(refKey(left.ref)), Buffer.from(refKey(right.ref)));
+  });
+}
 
 /** Object sets reuse the live object's authorization and Scenario view for every evaluation. */
 export class ObjectSets {
@@ -335,6 +466,61 @@ export class ObjectSets {
           for (const key of right.keys()) left.delete(key);
           return left;
         }
+        case 'sharedProperty': {
+          access.definition(model, 'sharedProperty', node.sharedProperty);
+          const spLabel = sharedPropertyClassification(model, node.sharedProperty);
+          if (!access.canSeeModelData(spLabel)) return result;
+          access.observeClassification(spLabel);
+          const impls = model.sharedPropertyImplementations(node.sharedProperty);
+          const allowedTypes = node.types ? new Set(node.types) : undefined;
+          const byType = new Map<string, string[]>();
+          for (const { objectType, property } of impls) {
+            if (allowedTypes && !allowedTypes.has(objectType)) continue;
+            const list = byType.get(objectType) ?? [];
+            list.push(property);
+            byType.set(objectType, list);
+          }
+          for (const [objectType, localProps] of byType) {
+            if (!access.canRead(model, objectType)) continue;
+            const def = model.object(objectType);
+            if (!access.canSeeModelData(combineClassification(model.document.classification, def.classification))) continue;
+            for (const localProp of localProps) {
+              const remappedWhere = node.where
+                ? Object.fromEntries(
+                    Object.entries(node.where).map(([k, v]) => [remapSharedPropertyPath(k, node.sharedProperty, localProp), v]),
+                  )
+                : {};
+              const remappedFilter = node.filter
+                ? remapSharedPropertyPredicate(node.filter, node.sharedProperty, localProp)
+                : undefined;
+              const concreteQuery = {
+                type: objectType,
+                where: remappedWhere,
+                ...(remappedFilter ? { filter: remappedFilter } : {}),
+              };
+              if (!capturingDecisionReads()) {
+                const matches = await objects.queryAll(concreteQuery, this.maximumObjects);
+                for (let index = 0; index <= matches.length; index += 100) count();
+                for (const object of matches) {
+                  loaded.set(cacheKey(currentScopes, object.ref), object);
+                  add(await readWith(objects, currentScopes, object.ref));
+                }
+              } else {
+                let cursor: string | undefined;
+                do {
+                  count();
+                  const page = await objects.query({ ...concreteQuery, limit: 100, cursor });
+                  for (const object of page.items) {
+                    loaded.set(cacheKey(currentScopes, object.ref), object);
+                    add(await readWith(objects, currentScopes, object.ref));
+                  }
+                  cursor = page.cursor;
+                } while (cursor);
+              }
+            }
+          }
+          return result;
+        }
       }
     };
     return sorted([...(await visit(set, new Set(rootId ? [rootId] : []), 0, initialScopes)).values()]);
@@ -370,6 +556,45 @@ export class ObjectSets {
     const input = evaluateSetSchema.parse(raw);
     return observeDecisionRead({ db: this.db, access, model }, { kind: 'set', input, maximum: this.maximumObjects },
       () => this.evaluateSet(access, model, input, client), observedPage);
+  }
+  async evaluateSharedProperty(access: Access, model: PublishedOntology, raw: unknown, client?: Sql) {
+    const args = evaluateSharedPropertySchema.parse(raw);
+    return this.evaluate(
+      access,
+      model,
+      {
+        set: {
+          op: 'sharedProperty',
+          sharedProperty: args.sharedProperty,
+          ...(args.where ? { where: args.where } : {}),
+          ...(args.filter ? { filter: args.filter } : {}),
+          ...(args.orderBy ? { orderBy: args.orderBy } : {}),
+          ...(args.types ? { types: args.types } : {}),
+        },
+        limit: args.limit,
+        ...(args.cursor ? { cursor: args.cursor } : {}),
+      },
+      client,
+    );
+  }
+  async aggregateSharedProperty(access: Access, model: PublishedOntology, raw: unknown, client?: Sql) {
+    const args = aggregateSharedPropertySchema.parse(raw);
+    return this.aggregate(
+      access,
+      model,
+      {
+        set: {
+          op: 'sharedProperty',
+          sharedProperty: args.sharedProperty,
+          ...(args.where ? { where: args.where } : {}),
+          ...(args.filter ? { filter: args.filter } : {}),
+          ...(args.types ? { types: args.types } : {}),
+        },
+        groupBy: args.groupBy,
+        metrics: args.metrics,
+      },
+      client,
+    );
   }
   private async evaluateSet(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>, existing?: Sql) {
     if (!this.kernelAllowed(access, model, existing)) return this.referenceEvaluate(access, model, input, existing);
@@ -421,6 +646,19 @@ export class ObjectSets {
       return result && { items: ontologyValues(result.items), total: result.total };
     });
   }
+  private resolveSharedPropertyRoot(
+    node: SetExpression,
+    savedCache: ReadonlyMap<string, SetExpression>,
+  ): Extract<SetExpression, { op: 'sharedProperty' }> | undefined {
+    let current: SetExpression | undefined = node;
+    const seen = new Set<string>();
+    while (current?.op === 'saved') {
+      if (seen.has(current.id)) return undefined;
+      seen.add(current.id);
+      current = savedCache.get(current.id);
+    }
+    return current?.op === 'sharedProperty' ? current : undefined;
+  }
   private async referenceEvaluate(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>, existing?: Sql) {
     const evaluate = async (client: Sql) => {
       if (input.view) access.definition(model, model.interfaces.has(input.view) ? 'interface' : 'object', input.view);
@@ -437,8 +675,27 @@ export class ObjectSets {
           native = await new Objects(this.db, model, access, client).readStoredSet(plan.query, plan.path, this.maximumObjects);
         }
       }
-      const all = allowedView ? (native ? sorted(native) : await this.resolve(access, model, input.set, client))
-        .map(object => this.project(access, model, object, input.view)) : [];
+      const savedCache = new Map<string, SetExpression>();
+      let all: ObjectData[];
+      if (!allowedView) {
+        all = [];
+      } else {
+        const resolved = native
+          ? sorted(native)
+          : await this.resolve(access, model, input.set, client, undefined, undefined, false, savedCache);
+        const spRoot = !input.view ? this.resolveSharedPropertyRoot(input.set, savedCache) : undefined;
+        if (spRoot) {
+          const spName = spRoot.sharedProperty;
+          const localPropByType = new Map<string, string>();
+          for (const { objectType, property } of model.sharedPropertyImplementations(spName)) {
+            if (!localPropByType.has(objectType)) localPropByType.set(objectType, property);
+          }
+          const projected = resolved.map(object => projectSharedPropertyObject(model, object, spName, localPropByType));
+          all = spRoot.orderBy?.length ? sortByOrderSpecs(projected, spRoot.orderBy) : projected;
+        } else {
+          all = resolved.map(object => this.project(access, model, object, input.view));
+        }
+      }
       const identity = digest({ owner: access.principal.owner, scopes: access.readableScopes, release: model.release, scenario: model.scenario ?? null, set: input.set, view: input.view, objects: all });
       observeReadInput({ setMembership: identity });
       const offset = input.cursor ? z.strictObject({ identity: z.literal(identity), offset: z.number().int().nonnegative().max(all.length) }).parse(JSON.parse(Buffer.from(input.cursor, 'base64url').toString())).offset : 0;
@@ -526,6 +783,13 @@ export class ObjectSets {
       }
       case 'machinery':
         return result;
+      case 'sharedProperty': {
+        const allowed = node.types ? new Set(node.types) : undefined;
+        for (const { objectType } of model.sharedPropertyImplementations(node.sharedProperty)) {
+          if (!allowed || allowed.has(objectType)) result.add(objectType);
+        }
+        return result;
+      }
     }
   }
   private async referenceAggregate(access: Access, model: PublishedOntology, input: z.output<typeof aggregateSetSchema>, existing?: Sql) {
@@ -547,11 +811,37 @@ export class ObjectSets {
       }
       const savedCache = new Map<string, SetExpression>();
       const resolved = allowedView ? await this.resolve(access, model, input.set, client, undefined, undefined, false, savedCache) : [];
-      const all = resolved.map(object => this.project(access, model, object, input.view));
+      const spRoot = !input.view ? this.resolveSharedPropertyRoot(input.set, savedCache) : undefined;
+      const spName = spRoot?.sharedProperty;
+      const localPropByType = new Map<string, string>();
+      if (spName) {
+        for (const { objectType, property } of model.sharedPropertyImplementations(spName)) {
+          if (!localPropByType.has(objectType)) localPropByType.set(objectType, property);
+        }
+      }
+      const all = spName
+        ? resolved.map(object => projectSharedPropertyObject(model, object, spName, localPropByType))
+        : resolved.map(object => this.project(access, model, object, input.view));
       const fields = new Set([...input.groupBy, ...Object.values(input.metrics).flatMap(metric => metric.property ? [metric.property] : [])]);
-      const types = new Set(input.view ? [input.view] : all.map(object => object.ref.type));
-      if (!types.size && input.set.op === 'query') types.add(input.set.query.type);
-      for (const type of types) for (const field of fields) model.propertyPath(type, field);
+      if (spName) {
+        const spDef = model.sharedProperty(spName);
+        for (const field of fields) {
+          const [root, ...nested] = propertyPathSchema.parse(field).split('.');
+          if (root === spName) {
+            let schema: Record<string, unknown> | undefined = spDef.schema;
+            for (const part of nested) schema = schema && fieldSchema(schema, part);
+            if (!schema) throw new InvalidInput('Unknown shared property path ' + field);
+          } else {
+            for (const object of resolved) {
+              model.propertyPath(object.ref.type, field);
+            }
+          }
+        }
+      } else {
+        const types = new Set(input.view ? [input.view] : all.map(object => object.ref.type));
+        if (!types.size && input.set.op === 'query') types.add(input.set.query.type);
+        for (const type of types) for (const field of fields) model.propertyPath(type, field);
+      }
       if (allowedView && access.capturingObjectReads) {
         const rootFields = [...new Set([...fields].map(name => name.split('.')[0]!))];
         const setTargetTypes = this.collectSetTargetTypes(model, input.set, savedCache);
@@ -569,6 +859,9 @@ export class ObjectSets {
           for (const type of setTargetTypes) concreteTypes.add(type);
         }
         const resolveLocalProperty = (concreteType: string, root: string): string | undefined => {
+          if (spName && root === spName) {
+            return localPropByType.get(concreteType);
+          }
           if (input.view) {
             if (!model.implements(concreteType, input.view)) return undefined;
             if (concreteType === input.view) {

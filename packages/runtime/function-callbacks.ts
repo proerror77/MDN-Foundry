@@ -179,6 +179,16 @@ function checkDependencies(session: Session) {
         }
         return [];
       }
+      case 'sharedProperty': {
+        const allowed = expr.types ? new Set(expr.types) : undefined;
+        const types = new Set<string>();
+        for (const { objectType } of model.sharedPropertyImplementations(expr.sharedProperty)) {
+          if (allowed && !allowed.has(objectType)) continue;
+          requireObject(objectType);
+          types.add(objectType);
+        }
+        return [...types];
+      }
     }
   };
 

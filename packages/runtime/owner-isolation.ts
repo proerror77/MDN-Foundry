@@ -38,11 +38,13 @@ const protectedTables = [
   'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
   'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
+  'object_search_index', 'media_sets', 'media_blobs', 'media_items',
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>([]);
 const projectionScopedTables = new Set<string>([
   'objects', 'links', 'source_values', 'object_edits', 'edit_history', 'link_history', 'execution_trace', 'time_series_points',
+  'object_search_index',
 ]);
 const releaseScopedTables = new Set<string>(['actions', 'action_changes', 'materializations']);
 const ontologyReleaseScopedTables = new Set<string>(['solution_installation_alignments', 'solution_alignment_successors']);
@@ -55,6 +57,7 @@ const ontologyScopedTables = new Set<string>([
   'solution_installations', 'solution_install_jobs', 'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
   'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
+  'media_sets', 'media_items',
 ]);
 const scenarioScopedTables = new Set<string>(['scenario_objects', 'scenario_links', 'scenario_actions']);
 const registeredStrictPrivateTables = new Set<string>();
@@ -94,13 +97,71 @@ function resolveIsolationTables(extra?: readonly string[]) {
   return { allTables: [...all], strictTables: strict };
 }
 
+/** Resolves the exact RLS read/write/delete SQL predicates for a table in `schema`. */
+export function ownerIsolationPolicyForTable(
+  schema: string,
+  table: string,
+  extraStrictPrivateTables?: readonly string[],
+): { readExpr: string; writeExpr: string; deleteExpr: string } {
+  const s = schema;
+  const currentOwner = "nullif(current_setting('eigos.owner',true),'')";
+  const { strictTables } = resolveIsolationTables(extraStrictPrivateTables);
+  let readExpr: string;
+  let writeExpr: string;
+  let deleteExpr: string;
+  if (table === 'materialized_objects' || table === 'materialized_links') {
+    readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
+    writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_release_scope(snapshot.owner, snapshot.release))`;
+    deleteExpr = writeExpr;
+  } else if (table === 'query_usage_v1') {
+    readExpr = writeExpr = deleteExpr = queryUsageOwnerPredicate;
+  } else if (strictTables.has(table)) {
+    readExpr = `owner=${currentOwner}`;
+    writeExpr = readExpr;
+    deleteExpr = readExpr;
+  } else if (scenarioScopedTables.has(table)) {
+    readExpr = `${s}.rls_can_read_scenario(scenario_id, owner)`;
+    writeExpr = `${s}.rls_can_write_scenario_scope(scenario_id, owner)`;
+    deleteExpr = writeExpr;
+  } else if (table === 'scenario_approvals') {
+    readExpr = `${s}.rls_can_read_scenario(scenario_id, owner) OR (reviewer=${currentOwner} AND owner NOT LIKE 'org:%')`;
+    writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id, owner, reviewer)`;
+    deleteExpr = `${s}.rls_can_write_scenario_scope(scenario_id, owner)`;
+  } else if (table === 'object_sets') {
+    readExpr = `${s}.rls_can_read_scope(owner) OR (readers ? ${currentOwner} AND owner NOT LIKE 'org:%')`;
+    writeExpr = `${s}.rls_can_write_ontology_scope(owner, ontology)`;
+    deleteExpr = writeExpr;
+  } else if (projectionScopedTables.has(table)) {
+    readExpr = `${s}.rls_can_read_scope(owner)`;
+    writeExpr = `${s}.rls_can_write_projection_scope(owner, projection)`;
+    deleteExpr = writeExpr;
+  } else if (releaseScopedTables.has(table)) {
+    readExpr = `${s}.rls_can_read_scope(owner)`;
+    writeExpr = `${s}.rls_can_write_release_scope(owner, release)`;
+    deleteExpr = writeExpr;
+  } else if (ontologyReleaseScopedTables.has(table)) {
+    readExpr = `${s}.rls_can_read_scope(owner)`;
+    writeExpr = `${s}.rls_can_write_release_scope(owner, ontology_release)`;
+    deleteExpr = writeExpr;
+  } else if (ontologyScopedTables.has(table)) {
+    readExpr = `${s}.rls_can_read_scope(owner)`;
+    writeExpr = `${s}.rls_can_write_ontology_scope(owner, ontology)`;
+    deleteExpr = writeExpr;
+  } else {
+    readExpr = `${s}.rls_can_read_scope(owner)`;
+    writeExpr = `${s}.rls_can_write_scope(owner)`;
+    deleteExpr = writeExpr;
+  }
+  return { readExpr, writeExpr, deleteExpr };
+}
+
 export async function installOwnerIsolation(db: Database, options: OwnerIsolationOptions = {}) {
   const s = db.schema;
   const mode = options.mode ?? 'maintenance';
   const lockTimeoutMs = options.lockTimeoutMs ?? 2000;
   const maxLockAttempts = options.maxLockAttempts ?? 5;
   const schemaName = s.replace(/^"|"$/g, '').replaceAll('""', '"');
-  const { allTables, strictTables } = resolveIsolationTables(options.extraStrictPrivateTables);
+  const { allTables } = resolveIsolationTables(options.extraStrictPrivateTables);
   const updatedTables: string[] = [];
 
   const defaultCollabPrefixesLiteral = pg.escapeLiteral(JSON.stringify(DEFAULT_MEMBER_COLLAB_ORG_PREFIXES));
@@ -356,75 +417,31 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       GRANT EXECUTE ON FUNCTION ${s}.rls_can_write_scenario_approval(uuid, text, text) TO PUBLIC;
     `;
 
-  const policyForTable = (table: string) => {
-    const currentOwner = "nullif(current_setting('eigos.owner',true),'')";
-    let readExpr: string;
-    let writeExpr: string;
-    let deleteExpr: string;
-    if (table === 'materialized_objects' || table === 'materialized_links') {
-      readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
-      writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_release_scope(snapshot.owner, snapshot.release))`;
-      deleteExpr = writeExpr;
-    } else if (table === 'query_usage_v1') {
-      readExpr = writeExpr = deleteExpr = queryUsageOwnerPredicate;
-    } else if (strictTables.has(table)) {
-      readExpr = `owner=${currentOwner}`;
-      writeExpr = readExpr;
-      deleteExpr = readExpr;
-    } else if (scenarioScopedTables.has(table)) {
-      readExpr = `${s}.rls_can_read_scenario(scenario_id, owner)`;
-      writeExpr = `${s}.rls_can_write_scenario_scope(scenario_id, owner)`;
-      deleteExpr = writeExpr;
-    } else if (table === 'scenario_approvals') {
-      readExpr = `${s}.rls_can_read_scenario(scenario_id, owner) OR (reviewer=${currentOwner} AND owner NOT LIKE 'org:%')`;
-      writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id, owner, reviewer)`;
-      deleteExpr = `${s}.rls_can_write_scenario_scope(scenario_id, owner)`;
-    } else if (table === 'object_sets') {
-      readExpr = `${s}.rls_can_read_scope(owner) OR (readers ? ${currentOwner} AND owner NOT LIKE 'org:%')`;
-      writeExpr = `${s}.rls_can_write_ontology_scope(owner, ontology)`;
-      deleteExpr = writeExpr;
-    } else if (projectionScopedTables.has(table)) {
-      readExpr = `${s}.rls_can_read_scope(owner)`;
-      writeExpr = `${s}.rls_can_write_projection_scope(owner, projection)`;
-      deleteExpr = writeExpr;
-    } else if (releaseScopedTables.has(table)) {
-      readExpr = `${s}.rls_can_read_scope(owner)`;
-      writeExpr = `${s}.rls_can_write_release_scope(owner, release)`;
-      deleteExpr = writeExpr;
-    } else if (ontologyReleaseScopedTables.has(table)) {
-      readExpr = `${s}.rls_can_read_scope(owner)`;
-      writeExpr = `${s}.rls_can_write_release_scope(owner, ontology_release)`;
-      deleteExpr = writeExpr;
-    } else if (ontologyScopedTables.has(table)) {
-      readExpr = `${s}.rls_can_read_scope(owner)`;
-      writeExpr = `${s}.rls_can_write_ontology_scope(owner, ontology)`;
-      deleteExpr = writeExpr;
-    } else {
-      readExpr = `${s}.rls_can_read_scope(owner)`;
-      writeExpr = `${s}.rls_can_write_scope(owner)`;
-      deleteExpr = writeExpr;
-    }
-    return { readExpr, writeExpr, deleteExpr };
-  };
+  const policyForTable = (table: string) => ownerIsolationPolicyForTable(s, table, options.extraStrictPrivateTables);
 
   if (mode === 'online') {
     await db.query(installFunctionsSql);
-    const existingState = new Map<string, { rls: boolean; policies: Set<string> }>();
+    const existingState = new Map<string, { rls: boolean; policies: Set<string>; writeChecks: string[] }>();
     const relRows = (await db.query<{ relname: string; relrowsecurity: boolean }>(
       `SELECT c.relname, c.relrowsecurity
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = ANY($2::text[])`,
       [schemaName, allTables],
     )).rows;
-    for (const r of relRows) existingState.set(r.relname, { rls: r.relrowsecurity, policies: new Set() });
-    const polRows = (await db.query<{ tablename: string; policyname: string; permissive: string }>(
-      `SELECT tablename, policyname, permissive
+    for (const r of relRows) existingState.set(r.relname, { rls: r.relrowsecurity, policies: new Set(), writeChecks: [] });
+    const polRows = (await db.query<{ tablename: string; policyname: string; permissive: string; with_check: string | null }>(
+      `SELECT tablename, policyname, permissive, with_check
          FROM pg_policies
         WHERE schemaname = $1 AND tablename = ANY($2::text[])`,
       [schemaName, allTables],
     )).rows;
     for (const p of polRows) {
-      existingState.get(p.tablename)?.policies.add(`${p.policyname}:${p.permissive}`);
+      const entry = existingState.get(p.tablename);
+      if (!entry) continue;
+      entry.policies.add(`${p.policyname}:${p.permissive}`);
+      if (p.permissive === 'RESTRICTIVE' && (p.policyname === policy || p.policyname === `${policy}_write`) && p.with_check) {
+        entry.writeChecks.push(p.with_check);
+      }
     }
 
     for (const table of allTables) {
@@ -432,8 +449,16 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       const expected = new Set<string>([`${policy}:RESTRICTIVE`, `${policy}_access:PERMISSIVE`]);
       if (writeExpr !== readExpr) expected.add(`${policy}_write:RESTRICTIVE`);
       if (deleteExpr !== readExpr) expected.add(`${policy}_delete:RESTRICTIVE`);
+      const requiredWriteHelper = [
+        'rls_can_write_projection_scope',
+        'rls_can_write_ontology_scope',
+        'rls_can_write_release_scope',
+        'rls_can_write_scenario_scope',
+      ].find(helper => writeExpr.includes(helper));
       const st = existingState.get(table);
-      if (st?.rls && [...expected].every(name => st.policies.has(name))) {
+      const writeHelperSatisfied = !requiredWriteHelper
+        || (Boolean(st?.writeChecks.length) && st!.writeChecks.every(check => check.includes(requiredWriteHelper)));
+      if (st?.rls && [...expected].every(name => st.policies.has(name)) && writeHelperSatisfied) {
         continue;
       }
       const relation = `${s}.${table}`;

@@ -6,9 +6,18 @@ import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
 import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
+import {
+  FULL_TEXT_SEARCH_INDEXES,
+  FULL_TEXT_SEARCH_TABLES,
+  fullTextSearchFunctionDdl,
+  fullTextSearchTableDdl,
+  fullTextSearchTriggerDdl,
+  fullTextSearchTriggerFunctionDdl,
+} from './full-text-search.js';
+import { MEDIA_SET_INDEXES, MEDIA_SET_TABLES, mediaSetTableDdl } from './media-sets.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
-import { queryUsageOwnerPredicate } from './owner-isolation.js';
+import { ownerIsolationPolicyForTable } from './owner-isolation.js';
 import { queryUsageDdl } from './query-usage.js';
 import { resource, type Requirement } from './access.js';
 import {
@@ -356,6 +365,10 @@ async function propagateOwnerRlsOnline(
     target_rls: boolean | null;
     target_force: boolean | null;
     has_rls_fns: boolean;
+    has_proj_fn: boolean;
+    has_ont_fn: boolean;
+    has_rel_fn: boolean;
+    has_scn_fn: boolean;
   }>(
     `WITH peers AS (
        SELECT c.relrowsecurity, c.relforcerowsecurity
@@ -369,7 +382,11 @@ async function propagateOwnerRlsOnline(
             (tgt.oid IS NOT NULL) AS target_exists,
             tgt.relrowsecurity AS target_rls,
             tgt.relforcerowsecurity AS target_force,
-            (to_regprocedure($3) IS NOT NULL AND to_regprocedure($4) IS NOT NULL) AS has_rls_fns
+            (to_regprocedure($3) IS NOT NULL AND to_regprocedure($4) IS NOT NULL) AS has_rls_fns,
+            (to_regprocedure($5) IS NOT NULL) AS has_proj_fn,
+            (to_regprocedure($6) IS NOT NULL) AS has_ont_fn,
+            (to_regprocedure($7) IS NOT NULL) AS has_rel_fn,
+            (to_regprocedure($8) IS NOT NULL AND to_regprocedure($9) IS NOT NULL) AS has_scn_fn
        FROM (SELECT to_regclass($2) AS tgt_oid) refs
        LEFT JOIN pg_class tgt ON tgt.oid = refs.tgt_oid`,
     [
@@ -377,6 +394,11 @@ async function propagateOwnerRlsOnline(
       `${s}.${safeTarget}`,
       `${s}.rls_can_read_scope(text)`,
       `${s}.rls_can_write_scope(text)`,
+      `${s}.rls_can_write_projection_scope(text, text)`,
+      `${s}.rls_can_write_ontology_scope(text, text)`,
+      `${s}.rls_can_write_release_scope(text, text)`,
+      `${s}.rls_can_read_scenario(uuid, text)`,
+      `${s}.rls_can_write_scenario_scope(uuid, text)`,
     ],
   )).rows[0];
   if (requireOwnerPredicates && (!meta?.target_exists || (meta.peer_rls && !meta.has_rls_fns))) {
@@ -384,28 +406,47 @@ async function propagateOwnerRlsOnline(
   }
   if (!meta?.target_exists || !meta.peer_rls || !meta.has_rls_fns) return;
 
-  const polRows = (await db.query<{ policyname: string; permissive: string }>(
-    `SELECT policyname, permissive
+  const desired = ownerIsolationPolicyForTable(s, safeTarget);
+  const canRead = desired.readExpr.includes('rls_can_read_scenario') && !meta.has_scn_fn
+    ? `${s}.rls_can_read_scope(owner)`
+    : desired.readExpr;
+  const resolveWriteExpr = (expr: string) => {
+    if (expr.includes('rls_can_write_projection_scope') && !meta.has_proj_fn) return `${s}.rls_can_write_scope(owner)`;
+    if (expr.includes('rls_can_write_ontology_scope') && !meta.has_ont_fn) return `${s}.rls_can_write_scope(owner)`;
+    if (expr.includes('rls_can_write_release_scope') && !meta.has_rel_fn) return `${s}.rls_can_write_scope(owner)`;
+    if (expr.includes('rls_can_write_scenario_scope') && !meta.has_scn_fn) return `${s}.rls_can_write_scope(owner)`;
+    return expr;
+  };
+  const canWrite = resolveWriteExpr(desired.writeExpr);
+  const canDelete = resolveWriteExpr(desired.deleteExpr);
+  const requiredWriteHelper = [
+    'rls_can_write_projection_scope',
+    'rls_can_write_ontology_scope',
+    'rls_can_write_release_scope',
+    'rls_can_write_scenario_scope',
+  ].find(helper => canWrite.includes(helper));
+
+  const polRows = (await db.query<{ policyname: string; permissive: string; qual: string | null; with_check: string | null }>(
+    `SELECT policyname, permissive, qual, with_check
        FROM pg_policies
       WHERE schemaname = $1 AND tablename = $2`,
     [schemaName, safeTarget],
   )).rows;
   const present = new Set(polRows.map(p => `${p.policyname}:${p.permissive}`));
-  const expected = [
-    'eigos_owner_isolation:RESTRICTIVE',
-    'eigos_owner_isolation_write:RESTRICTIVE',
-    'eigos_owner_isolation_delete:RESTRICTIVE',
-    'eigos_owner_isolation_access:PERMISSIVE',
-  ];
+  const expected = ['eigos_owner_isolation:RESTRICTIVE', 'eigos_owner_isolation_access:PERMISSIVE'];
+  if (canWrite !== canRead) expected.push('eigos_owner_isolation_write:RESTRICTIVE');
+  if (canDelete !== canRead) expected.push('eigos_owner_isolation_delete:RESTRICTIVE');
   const forceSatisfied = !meta.peer_force || Boolean(meta.target_force);
-  if (meta.target_rls && forceSatisfied && expected.every(key => present.has(key))) {
+  const writePolicy = polRows.find(p => p.policyname === 'eigos_owner_isolation_write' && p.permissive === 'RESTRICTIVE');
+  const mainPolicy = polRows.find(p => p.policyname === 'eigos_owner_isolation' && p.permissive === 'RESTRICTIVE');
+  const writeHelperSatisfied = !requiredWriteHelper
+    || (Boolean(writePolicy?.with_check?.includes(requiredWriteHelper))
+      && Boolean(mainPolicy?.with_check?.includes(requiredWriteHelper)));
+  if (meta.target_rls && forceSatisfied && expected.every(key => present.has(key)) && writeHelperSatisfied) {
     return;
   }
 
   const relation = `${s}.${safeTarget}`;
-  const privatePredicate = safeTarget === 'query_usage_v1' ? queryUsageOwnerPredicate : undefined;
-  const canRead = privatePredicate ?? `${s}.rls_can_read_scope(owner)`;
-  const canWrite = privatePredicate ?? `${s}.rls_can_write_scope(owner)`;
   let applied = false;
   for (let attempt = 1; attempt <= opts.maxLockAttempts; attempt++) {
     try {
@@ -421,18 +462,22 @@ async function propagateOwnerRlsOnline(
           [],
           client,
         );
-        await db.query(
-          `CREATE POLICY eigos_owner_isolation_write ON ${relation} AS RESTRICTIVE FOR UPDATE
-             USING (${canWrite}) WITH CHECK (${canWrite})`,
-          [],
-          client,
-        );
-        await db.query(
-          `CREATE POLICY eigos_owner_isolation_delete ON ${relation} AS RESTRICTIVE FOR DELETE
-             USING (${canWrite})`,
-          [],
-          client,
-        );
+        if (canWrite !== canRead) {
+          await db.query(
+            `CREATE POLICY eigos_owner_isolation_write ON ${relation} AS RESTRICTIVE FOR UPDATE
+               USING (${canWrite}) WITH CHECK (${canWrite})`,
+            [],
+            client,
+          );
+        }
+        if (canDelete !== canRead) {
+          await db.query(
+            `CREATE POLICY eigos_owner_isolation_delete ON ${relation} AS RESTRICTIVE FOR DELETE
+               USING (${canDelete})`,
+            [],
+            client,
+          );
+        }
         await db.query(`DROP POLICY IF EXISTS eigos_owner_isolation_access ON ${relation}`, [], client);
         await db.query(
           `CREATE POLICY eigos_owner_isolation_access ON ${relation} USING (true) WITH CHECK (true)`,
@@ -559,6 +604,34 @@ async function propagateMlLifecycleRlsAndGrantsOnline(
     ['compute_endpoints', 'releases'],
     opts,
   );
+}
+
+async function ensureFullTextSearchTriggerAndGrantsOnline(
+  db: Database,
+  opts: ResolvedOnlineMigrationOptions,
+): Promise<void> {
+  const s = db.schema;
+  await runLockSafeDdl(db, fullTextSearchFunctionDdl(s), opts);
+  await runLockSafeDdl(db, fullTextSearchTriggerFunctionDdl(s), opts);
+  const triggerPresent = (await db.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_catalog.pg_trigger
+        WHERE tgrelid = to_regclass($1)
+          AND tgname = 'eigos_sync_object_search_index'
+          AND NOT tgisinternal
+     ) AS exists`,
+    [`${s}.objects`],
+  )).rows[0]?.exists;
+  if (!triggerPresent) {
+    await runLockSafeDdl(db, fullTextSearchTriggerDdl(s), opts);
+  }
+  for (const fnSig of [
+    `${s}.jsonb_extract_search_info(jsonb, integer)`,
+    `${s}.jsonb_extract_search_text(jsonb, integer)`,
+    `${s}.sync_object_search_index()`,
+  ]) {
+    await propagateFunctionExecuteOnline(db, fnSig, ['objects', 'releases'], opts);
+  }
 }
 
 async function propagateDataHealthRlsAndGrantsOnline(
@@ -1474,6 +1547,40 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }, opts);
     },
   },
+  {
+    id: 'osv2-full-text-search-v1',
+    phase: 'expand',
+    description: 'Create owner-RLS-protected object_search_index table, GIN tsvector index, search helpers, and atomic objects sync trigger',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, fullTextSearchTableDdl(db.schema), opts);
+      await ensureColumnOnline(db, { table: 'object_search_index', column: 'truncated', definition: 'boolean NOT NULL DEFAULT false' }, opts);
+      for (const index of FULL_TEXT_SEARCH_INDEXES) {
+        await createIndexConcurrently(db, index, opts);
+      }
+      await ensureFullTextSearchTriggerAndGrantsOnline(db, opts);
+      for (const table of FULL_TEXT_SEARCH_TABLES) {
+        await propagateOwnerRlsOnline(db, table, ['objects'], opts);
+        await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+    },
+  },
+  {
+    id: 'osv2-media-sets-v1',
+    phase: 'expand',
+    description: 'Create owner-RLS-protected MediaSet tables (media_sets, media_blobs, media_items) and propagate RLS and runtime privileges',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, mediaSetTableDdl(db.schema), opts);
+      for (const index of MEDIA_SET_INDEXES) {
+        await createIndexConcurrently(db, index, opts);
+      }
+      for (const table of MEDIA_SET_TABLES) {
+        await propagateOwnerRlsOnline(db, table, ['objects'], opts);
+        await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+    },
+  },
   residentAlignmentStep,
 ];
 
@@ -1728,6 +1835,11 @@ export async function upgradePublicationStorage(
   await configureQueryUsageAccess(db, maintenanceOpts);
   await configureWorkflowMonitorAccess(db, maintenanceOpts);
   await configureGraphTrialAccess(db, maintenanceOpts);
+  await ensureFullTextSearchTriggerAndGrantsOnline(db, maintenanceOpts);
+  for (const table of [...FULL_TEXT_SEARCH_TABLES, ...MEDIA_SET_TABLES]) {
+    await propagateOwnerRlsOnline(db, table, ['objects'], maintenanceOpts);
+    await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], maintenanceOpts);
+  }
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;

@@ -186,13 +186,18 @@ export function remapResources(
     action.objectParameters = Object.fromEntries(
       Object.entries(action.objectParameters).map(([name, target]) => [name, reference(target)]),
     );
+    if (action.objectListParameters) {
+      action.objectListParameters = Object.fromEntries(
+        Object.entries(action.objectListParameters).map(([name, target]) => [name, reference(target)]),
+      );
+    }
     if (action.function) action.function = rename('function', action.function);
     for (const condition of action.submissionCriteria)
       condition.function = rename('function', condition.function);
     for (const effect of action.effects ?? [])
       if ('webhook' in effect && effect.webhook.function)
         effect.webhook.function = rename('function', effect.webhook.function);
-    if (action.result) action.result.type = rename('object', action.result.type);
+    if (action.result && 'type' in action.result) action.result.type = rename('object', action.result.type);
     if (action.reservation?.sharedSource) {
       action.reservation.sharedSource = rename('datasource', action.reservation.sharedSource);
     }
@@ -202,6 +207,15 @@ export function remapResources(
         rule.link = rename('link', rule.link);
         rule.from.type = rename('object', rule.from.type);
         rule.to.type = rename('object', rule.to.type);
+      }
+      if (rule.op === 'forEachObject') {
+        for (const sub of rule.rules) {
+          if (sub.op === 'addLink' || sub.op === 'removeLink') {
+            sub.link = rename('link', sub.link);
+            if ('type' in sub.from) sub.from.type = rename('object', sub.from.type);
+            if ('type' in sub.to) sub.to.type = rename('object', sub.to.type);
+          }
+        }
       }
       if (rule.op === 'applyScenario') {
         rule.objectTypes = rule.objectTypes.map((name) => rename('object', name));
