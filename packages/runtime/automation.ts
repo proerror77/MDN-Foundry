@@ -1,3 +1,4 @@
+import { FrozenRuleReviews, frozenSnapshot, type FrozenBatch } from './frozen-rule-review.js';
 import { checkPolicy, promoteWorkflowGraphSchema, verifyImprovement, type GraphProvenance } from './workflow-graph-policy.js';
 import { clockCommitted, clockRun, clockTime, dueAtSchema, dueObservation, isClockRun, validateClock } from './due-clock.js';
 import { publicationHistory } from './workflow-evidence.js';
@@ -2561,12 +2562,54 @@ export class Automation {
       moreBacklog: !drained,
     };
   }
+  readonly #reviews = new FrozenRuleReviews();
   /** Internal recovery diagnostic. Never returns a plan that the dispatcher can commit. */
   async previewFrozenRule(caller: Access, expected: PublishedOntology, { id, revision }: { id: string; revision: number }) {
+    return this.#withFrozenRule(caller, expected, { id, revision }, async (graph, input, workflow) => {
+      const { matchedCount, plan } = await this.#evaluateMatches(graph, id, revision, input, workflow.definition, objectMatchLimit);
+      return {
+        id, revision, release: graph.model.release, commit: await latestCommit(this.db, graph.owner, graph.client),
+        matched: matchedCount, plannedRuns: plan.runsToInsert.length, upserts: plan.matchesToUpsert.length,
+        removals: plan.matchesToUnmatch.length, dispatchLimit: fieldMatchLimit, overLimit: matchedCount > fieldMatchLimit,
+        canDispatch: false as const,
+      };
+    });
+  }
+  previewFrozenRuleBatch(caller: Access, expected: PublishedOntology, rule: { id: string; revision: number }, previous?: FrozenBatch) {
+    const prior = structuredClone(previous);
+    return this.#frozenReview(caller, expected, rule, snapshot => this.#reviews.next(snapshot, prior));
+  }
+  verifyFrozenRuleBatches(caller: Access, expected: PublishedOntology, rule: { id: string; revision: number }, pages: readonly FrozenBatch[]) {
+    const receipts = structuredClone(pages);
+    return this.#frozenReview(caller, expected, rule, snapshot => this.#reviews.verify(snapshot, receipts));
+  }
+  #frozenReview<T>(caller: Access, expected: PublishedOntology, { id, revision }: { id: string; revision: number },
+    check: (snapshot: Awaited<ReturnType<typeof frozenSnapshot>>) => Promise<T>) {
+    return this.#withFrozenRule(caller, expected, { id, revision }, async (graph, input, workflow, stored) => {
+      if (input.query.asOf || input.query.from) throw new Conflict('Frozen batches require a live root query');
+      const items = await graph.queryAll(input.query, objectMatchLimit);
+      const commit = await latestCommit(this.db, graph.owner, graph.client);
+      const binding = { id, revision, stored, workflow, owner: graph.owner, actor: caller.actorOwner,
+        ontology: graph.model.document.id, release: graph.model.release, visibility: graph.access.visibilityDigest };
+      return check(await frozenSnapshot(graph, id, input.workflow, binding, commit, items, fieldMatchLimit, async refs => {
+        const { matchedCount, plan } = await this.#evaluateMatches(graph, id, revision, input, workflow.definition, objectMatchLimit, refs);
+        if (matchedCount !== refs.length || plan.matchesToUnmatch.length) throw new Conflict('Frozen page membership changed');
+        return plan.runsToInsert;
+      }));
+    });
+  }
+  async #withFrozenRule<T>(caller: Access, expected: PublishedOntology, { id, revision }: { id: string; revision: number },
+    inspect: (graph: Objects, input: z.output<typeof objectRule>, workflow: Awaited<ReturnType<Automation['ruleDefinition']>>,
+      stored: unknown) => Promise<T>) {
     const owner = caller.principal.owner;
     requireScope(caller.principal, 'ontology:read');
     requireScope(caller.principal, 'ontology:write');
-    return this.db.transaction(async client => {
+    const fetchRule = async (client: Sql) => (await this.db.query(
+      `SELECT body,scopes,match_commit,match_release,match_visibility,process_commit,process_cursor FROM ${this.db.schema}.object_rules
+       WHERE id=$1 AND revision=$2 AND owner=$3 AND ontology=$4 AND NOT enabled
+         AND coalesce(actor_owner,owner)=$5`,
+      [id, revision, owner, expected.document.id, caller.actorOwner], client)).rows[0];
+    const checked = await this.db.transaction(async client => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
       await this.db.setOwner(client, caller.actorOwner);
       const model = await this.metadata.active(expected.document.id, client, false);
@@ -2574,11 +2617,7 @@ export class Automation {
       await caller.refresh(client);
       caller.requireWriteScope(owner);
       caller.require(model.document.id, 'view_definition', model.document.id);
-      const rule = (await this.db.query(
-        `SELECT body,scopes FROM ${this.db.schema}.object_rules
-         WHERE id=$1 AND revision=$2 AND owner=$3 AND ontology=$4 AND NOT enabled
-           AND coalesce(actor_owner,owner)=$5`,
-        [id, revision, owner, model.document.id, caller.actorOwner], client)).rows[0];
+      const rule = await fetchRule(client);
       if (!rule) throw new NotFound('Frozen rule unavailable');
       const input = objectRule.parse(rule.body);
       if (!input.onModified || input.onModified.watch.some(watch => watch.path.length))
@@ -2589,22 +2628,38 @@ export class Automation {
       access.requireWriteScope(owner);
       if (access.visibilityDigest !== caller.visibilityDigest) throw new PermissionDenied('Rule visibility mismatch');
       const graph = new Objects(this.db, model, access, client);
-      const { definition } = await this.ruleDefinition(input, graph);
+      const workflow = await this.ruleDefinition(input, graph);
+      const { definition } = workflow;
       this.authorize(access, model, definition.steps);
       if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
       for (const type of model.concreteTypes(input.query.type)) {
         access.readMetadata(model, type);
         validateFieldWatch(graph, type, input.onModified.watch);
       }
-      const { matchedCount, plan } = await this.#evaluateMatches(graph, id, revision, input, definition, objectMatchLimit);
+      const result = await inspect(graph, input, workflow, rule);
+      return { result, access, visibility: access.visibilityDigest, stored: digest(rule) };
+    });
+    // A refresh in the scan's repeatable-read snapshot cannot see a concurrent revocation.
+    // Re-authorize both identities and every captured read before releasing any evidence.
+    return this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION READ ONLY', [], client);
+      await this.db.setOwner(client, caller.actorOwner);
+      const model = await this.metadata.active(expected.document.id, client, false);
+      const current = await fetchRule(client);
+      if (!current || model.release !== expected.release || digest(current) !== checked.stored)
+        throw new Conflict('Frozen rule or publication changed during review');
+      const requester = await caller.fork(client);
+      requester.require(model.document.id, 'view_definition', model.document.id);
+      const { access, visibility } = checked;
       await access.refresh(client);
-      if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Rule visibility changed');
-      return {
-        id, revision, release: model.release, commit: await latestCommit(this.db, owner, client),
-        matched: matchedCount, plannedRuns: plan.runsToInsert.length, upserts: plan.matchesToUpsert.length,
-        removals: plan.matchesToUnmatch.length, dispatchLimit: fieldMatchLimit, overLimit: matchedCount > fieldMatchLimit,
-        canDispatch: false as const,
-      };
+      for (const identity of [requester, access]) {
+        identity.requireReadScope(owner);
+        identity.requireWriteScope(owner);
+        if (identity.actorOwner !== caller.actorOwner || identity.visibilityDigest !== visibility ||
+            !await identity.checkReturnRequirements(access.requirements(), client))
+          throw new PermissionDenied('Rule visibility changed during review');
+      }
+      return checked.result;
     });
   }
   /** Evaluates a rule's matches in read-only Phase 1, returning pure write intents for Phase 2 commit. */
