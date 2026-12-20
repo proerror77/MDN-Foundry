@@ -1565,3 +1565,166 @@ test('144.6: All 4 relational transforms — aggregate, union (union + strict), 
   assert.equal(linPreview.emittedRows, 1);
   assert.deepEqual(linPreview.sampleEmitted[0], { id: 'g1', label: 'g1', amount: 35 });
 });
+
+test('144.7: Review regressions — Datasets.listDatasets({},...) & observeClassification, createBranch ontology CBAC, dataset-only DAG listQuarantined/replayQuarantined & replace_datasource guards', async t => {
+  const env = await createEnv('rev-owner', ['rev-low']);
+  t.after(() => env.close());
+
+  await grantMarkings(env.db, 'rev-owner', ['PII', 'FINANCE']);
+  const highAccess = await Access.load(env.db, { owner: 'rev-owner', scopes: ['ontology:read', 'ontology:write'] });
+  const datasets = new Datasets(env.db);
+  const pipelines = new Pipelines(env.db, { snapshotStorageRoot: env.snapshotStorageRoot, datasets });
+
+  // 1. Finding #2 & #4: `datasets.listDatasets(access, model, {})` matches services.ts DatasetsServiceLike signature
+  //    and records observed classification on returned datasets & transactions.
+  const ds = await datasets.createDataset(highAccess, env.model, {
+    name: 'rev-classified-ds',
+    classification: { sensitivity: 'CONFIDENTIAL', compartments: ['PII'] },
+  });
+  await datasets.commitTransaction(highAccess, env.model, {
+    datasetId: ds.id,
+    kind: 'SNAPSHOT',
+    rows: [
+      { id: 'R1', score: 10 },
+      { id: 'R2', score: null },
+    ],
+  });
+
+  const freshListAccess = await Access.load(env.db, { owner: 'rev-owner', scopes: ['ontology:read'] });
+  const listed = await datasets.listDatasets(freshListAccess, env.model, {});
+  assert.equal(listed.items.some(item => item.id === ds.id), true);
+  assert.equal(freshListAccess.exportedClassification().sensitivity, 'CONFIDENTIAL');
+  assert.equal(freshListAccess.exportedClassification().compartments.includes('PII'), true);
+
+  const freshTxAccess = await Access.load(env.db, { owner: 'rev-owner', scopes: ['ontology:read'] });
+  const txListed = await datasets.listTransactions(freshTxAccess, env.model, { datasetId: ds.id });
+  assert.equal(txListed.items.length, 1);
+  assert.equal(freshTxAccess.exportedClassification().sensitivity, 'CONFIDENTIAL');
+
+  // 2. Finding #4: `createBranch` enforces ontology-level classification (`combineClassification(model.document.classification, ds.classification)`)
+  const elevatedModel = Object.assign(Object.create(Object.getPrototypeOf(env.model)), env.model, {
+    document: {
+      ...env.model.document,
+      classification: { sensitivity: 'RESTRICTED' as const, compartments: ['TOP_SECRET'] },
+    },
+  });
+  await assert.rejects(
+    () => datasets.createBranch(highAccess, elevatedModel, { datasetId: ds.id, branch: 'blocked-branch' }),
+    PermissionDenied,
+  );
+
+  // 3. Finding #5a: Dataset-only DAG quarantined rows work in `listQuarantined` and fail cleanly with `InvalidInput` in `replayQuarantined`
+  const outDs = await datasets.createDataset(highAccess, env.model, { name: 'rev-quarantine-out' });
+  const qDagPipe = await pipelines.register(highAccess, env.model, {
+    name: 'dataset-only-quarantine-dag',
+    version: '1.0.0',
+    definition: {
+      inputs: [{ alias: 'src', kind: 'dataset', datasetId: ds.id }],
+      expectations: [{ kind: 'not_null', name: 'score_present', field: 'score', onFailure: 'quarantine_row' }],
+      dag: {
+        nodes: [
+          { id: 'in_src', kind: 'input', inputAlias: 'src' },
+          { id: 'out_ds', kind: 'dataset_output', datasetId: outDs.id, branch: 'master', transactionKind: 'SNAPSHOT' },
+        ],
+        edges: [{ from: 'in_src', to: 'out_ds' }],
+      },
+    },
+  });
+  const qBuild = await pipelines.run(highAccess, env.model, { pipelineId: qDagPipe.id });
+  assert.equal(qBuild.state, 'succeeded');
+  assert.equal(qBuild.quarantinedRows, 1);
+
+  const quarantined = await pipelines.listQuarantined(highAccess, env.model, qBuild.id);
+  assert.equal(quarantined.length, 1);
+  assert.equal(quarantined[0]!.datasource, 'dataset');
+  assert.equal(quarantined[0]!.reasonCode, 'expectation:not_null');
+
+  await assert.rejects(
+    () =>
+      pipelines.replayQuarantined(highAccess, env.model, {
+        quarantinedRowIds: [quarantined[0]!.id],
+        patches: { [quarantined[0]!.id]: { score: 42 } },
+      }),
+    InvalidInput,
+  );
+
+  // 4. Finding #5b: `replace_datasource` rejected on dataset-only and multi-datasource DAGs,
+  //    and enforces `replacementExpectation` on single-ontology-sink DAGs!
+  await assert.rejects(
+    () =>
+      pipelines.register(highAccess, env.model, {
+        name: 'bad-replace-dataset-only-dag',
+        version: '1.0.0',
+        definition: {
+          fullSyncBehavior: 'replace_datasource',
+          inputs: [{ alias: 'src', kind: 'dataset', datasetId: ds.id }],
+          dag: {
+            nodes: [
+              { id: 'in_src', kind: 'input', inputAlias: 'src' },
+              { id: 'out_ds', kind: 'dataset_output', datasetId: outDs.id, branch: 'master', transactionKind: 'SNAPSHOT' },
+            ],
+            edges: [{ from: 'in_src', to: 'out_ds' }],
+          },
+        },
+      }),
+    InvalidInput,
+  );
+
+  await assert.rejects(
+    () =>
+      pipelines.register(highAccess, env.model, {
+        name: 'bad-replace-multi-ds-dag',
+        version: '1.0.0',
+        definition: {
+          fullSyncBehavior: 'replace_datasource',
+          inputs: [{ alias: 'src', kind: 'dataset', datasetId: ds.id }],
+          dag: {
+            nodes: [
+              { id: 'in_src', kind: 'input', inputAlias: 'src' },
+              { id: 'out_a', kind: 'ontology_output', targetDatasource: 'PlainSummaryFeed' },
+              { id: 'out_b', kind: 'ontology_output', targetDatasource: 'ClassifiedSummaryFeed' },
+            ],
+            edges: [
+              { from: 'in_src', to: 'out_a' },
+              { from: 'in_src', to: 'out_b' },
+            ],
+          },
+        },
+      }),
+    InvalidInput,
+  );
+
+  // Single-ontology-sink DAG with `replace_datasource` MUST abort when a row is quarantined (`replacementExpectation`)!
+  const replaceDs = await datasets.createDataset(highAccess, env.model, { name: 'rev-replace-src' });
+  await datasets.commitTransaction(highAccess, env.model, {
+    datasetId: replaceDs.id,
+    kind: 'SNAPSHOT',
+    rows: [
+      { id: 'OK1', label: 'Good', amount: 10 },
+      { id: 'BAD1', label: null, amount: 20 },
+    ],
+  });
+  const replaceDag = await pipelines.register(highAccess, env.model, {
+    name: 'single-sink-replace-dag',
+    version: '1.0.0',
+    targetDatasource: 'PlainSummaryFeed',
+    definition: {
+      fullSyncBehavior: 'replace_datasource',
+      inputs: [{ alias: 'src', kind: 'dataset', datasetId: replaceDs.id }],
+      expectations: [{ kind: 'not_null', name: 'label_req', field: 'label', onFailure: 'quarantine_row' }],
+      dag: {
+        nodes: [
+          { id: 'in_src', kind: 'input', inputAlias: 'src' },
+          { id: 'out_onto', kind: 'ontology_output', targetDatasource: 'PlainSummaryFeed' },
+        ],
+        edges: [{ from: 'in_src', to: 'out_onto' }],
+      },
+    },
+  });
+  const repBuild = await pipelines.run(highAccess, env.model, { pipelineId: replaceDag.id, mode: 'full' });
+  assert.equal(repBuild.state, 'aborted', 'replace_datasource DAG with quarantined rows MUST abort via replacementExpectation');
+  assert.equal(
+    repBuild.expectationReport.some(r => r.kind === 'complete_snapshot' && !r.passed),
+    true,
+  );
+});

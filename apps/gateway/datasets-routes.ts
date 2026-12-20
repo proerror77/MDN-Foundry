@@ -14,6 +14,8 @@ export interface DatasetRoutesDeps {
   defaultOntology: string;
   principal: (req: Request) => Principal;
   datasets?: Datasets;
+  confirmReadAccess?: (access: Access) => Promise<void>;
+  authorizeMemberRequest?: (req: Request) => Promise<void>;
 }
 
 function queryStringParam(req: Request, key: string): string | undefined {
@@ -60,6 +62,9 @@ export function mountDatasetRoutes(app: express.Express, deps: DatasetRoutesDeps
   const resolveContext = async (req: Request, write: boolean, bodyMeta?: { ontology?: string; organization?: string }) => {
     const p = deps.principal(req);
     requireScope(p, write ? 'ontology:write' : 'ontology:read');
+    if (deps.authorizeMemberRequest) {
+      await deps.authorizeMemberRequest(req);
+    }
     const rawOnto = queryStringParam(req, 'ontology') ?? bodyMeta?.ontology ?? deps.defaultOntology;
     const targetOntology = ontologyName.parse(rawOnto);
     const rawOrg = queryStringParam(req, 'organization') ?? bodyMeta?.organization;
@@ -72,54 +77,77 @@ export function mountDatasetRoutes(app: express.Express, deps: DatasetRoutesDeps
     return { access, model };
   };
 
+  const finishRead = async (req: Request, access: Access) => {
+    if (deps.confirmReadAccess) {
+      await deps.confirmReadAccess(access);
+    }
+    if (deps.authorizeMemberRequest) {
+      await deps.authorizeMemberRequest(req);
+    }
+  };
+
+  const finishWrite = async (req: Request) => {
+    if (deps.authorizeMemberRequest) {
+      await deps.authorizeMemberRequest(req);
+    }
+  };
+
   app.post('/api/v2/datasets', async (req, res) => {
     const { ontology, organization, payload } = stripRoutingFields(req.body);
     const { access, model } = await resolveContext(req, true, { ontology, organization });
-    res.status(201).json(await datasets.createDataset(access, model, payload));
+    const created = await datasets.createDataset(access, model, payload);
+    await finishWrite(req);
+    res.status(201).json(created);
   });
 
   app.get('/api/v2/datasets', async (req, res) => {
     const { access, model } = await resolveContext(req, false);
-    res.json(await datasets.listDatasets(access, model));
+    const result = await datasets.listDatasets(access, model);
+    await finishRead(req, access);
+    res.json(result);
   });
 
   app.get('/api/v2/datasets/:datasetId', async (req, res) => {
     const { access, model } = await resolveContext(req, false);
-    res.json(await datasets.getDataset(access, model, String(req.params.datasetId)));
+    const result = await datasets.getDataset(access, model, String(req.params.datasetId));
+    await finishRead(req, access);
+    res.json(result);
   });
 
   app.get('/api/v2/datasets/:datasetId/branches', async (req, res) => {
     const { access, model } = await resolveContext(req, false);
-    res.json(await datasets.listBranches(access, model, String(req.params.datasetId)));
+    const result = await datasets.listBranches(access, model, String(req.params.datasetId));
+    await finishRead(req, access);
+    res.json(result);
   });
 
   app.post('/api/v2/datasets/:datasetId/branches', async (req, res) => {
     const { ontology, organization, payload } = stripRoutingFields(req.body);
     const { access, model } = await resolveContext(req, true, { ontology, organization });
-    res.status(201).json(
-      await datasets.createBranch(access, model, { ...payload, datasetId: String(req.params.datasetId) }),
-    );
+    const result = await datasets.createBranch(access, model, { ...payload, datasetId: String(req.params.datasetId) });
+    await finishWrite(req);
+    res.status(201).json(result);
   });
 
   app.post('/api/v2/datasets/:datasetId/branches/merge', async (req, res) => {
     const { ontology, organization, payload } = stripRoutingFields(req.body);
     const { access, model } = await resolveContext(req, true, { ontology, organization });
-    res.json(
-      await datasets.mergeBranch(access, model, { ...payload, datasetId: String(req.params.datasetId) }),
-    );
+    const result = await datasets.mergeBranch(access, model, { ...payload, datasetId: String(req.params.datasetId) });
+    await finishWrite(req);
+    res.json(result);
   });
 
   app.get('/api/v2/datasets/:datasetId/transactions', async (req, res) => {
     const { access, model } = await resolveContext(req, false);
     const branch = queryStringParam(req, 'branch');
     const limit = queryIntParam(req, 'limit');
-    res.json(
-      await datasets.listTransactions(access, model, {
-        datasetId: String(req.params.datasetId),
-        ...(branch !== undefined ? { branch } : {}),
-        ...(limit !== undefined ? { limit } : {}),
-      }),
-    );
+    const result = await datasets.listTransactions(access, model, {
+      datasetId: String(req.params.datasetId),
+      ...(branch !== undefined ? { branch } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    await finishRead(req, access);
+    res.json(result);
   });
 
   app.post('/api/v2/datasets/:datasetId/transactions', async (req, res) => {
@@ -131,23 +159,23 @@ export function mountDatasetRoutes(app: express.Express, deps: DatasetRoutesDeps
       throw new InvalidInput('Field "commit" must be a boolean when provided');
     }
     const datasetId = String(req.params.datasetId);
-    if (commitFlag === false) {
-      res.status(201).json(await datasets.openTransaction(access, model, { ...payload, datasetId }));
-      return;
-    }
-    res.status(201).json(await datasets.commitTransaction(access, model, { ...payload, datasetId }));
+    const result = commitFlag === false
+      ? await datasets.openTransaction(access, model, { ...payload, datasetId })
+      : await datasets.commitTransaction(access, model, { ...payload, datasetId });
+    await finishWrite(req);
+    res.status(201).json(result);
   });
 
   app.post('/api/v2/datasets/:datasetId/transactions/:transactionId/commit', async (req, res) => {
     const { ontology, organization, payload } = stripRoutingFields(req.body);
     const { access, model } = await resolveContext(req, true, { ontology, organization });
-    res.json(
-      await datasets.commitTransaction(access, model, {
-        ...payload,
-        datasetId: String(req.params.datasetId),
-        transactionId: String(req.params.transactionId),
-      }),
-    );
+    const result = await datasets.commitTransaction(access, model, {
+      ...payload,
+      datasetId: String(req.params.datasetId),
+      transactionId: String(req.params.transactionId),
+    });
+    await finishWrite(req);
+    res.json(result);
   });
 
   app.post('/api/v2/datasets/:datasetId/transactions/:transactionId/abort', async (req, res) => {
@@ -155,7 +183,9 @@ export function mountDatasetRoutes(app: express.Express, deps: DatasetRoutesDeps
     const { access, model } = await resolveContext(req, true, { ontology, organization });
     const datasetId = String(req.params.datasetId);
     const transactionId = String(req.params.transactionId);
-    res.json(await datasets.abortTransaction(access, model, { datasetId, transactionId }));
+    const result = await datasets.abortTransaction(access, model, { datasetId, transactionId });
+    await finishWrite(req);
+    res.json(result);
   });
 
   app.get('/api/v2/datasets/:datasetId/branches/:branch/view', async (req, res) => {
@@ -163,29 +193,29 @@ export function mountDatasetRoutes(app: express.Express, deps: DatasetRoutesDeps
     const limit = queryIntParam(req, 'limit');
     const offset = queryIntParam(req, 'offset');
     const asOfTransactionId = queryStringParam(req, 'asOfTransactionId');
-    res.json(
-      await datasets.readBranchView(access, model, {
-        datasetId: String(req.params.datasetId),
-        branch: String(req.params.branch),
-        ...(limit !== undefined ? { limit } : {}),
-        ...(offset !== undefined ? { offset } : {}),
-        ...(asOfTransactionId !== undefined ? { asOfTransactionId } : {}),
-      }),
-    );
+    const result = await datasets.readBranchView(access, model, {
+      datasetId: String(req.params.datasetId),
+      branch: String(req.params.branch),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+      ...(asOfTransactionId !== undefined ? { asOfTransactionId } : {}),
+    });
+    await finishRead(req, access);
+    res.json(result);
   });
 
   app.get('/api/v2/datasets/:datasetId/branches/:branch/preview', async (req, res) => {
     const { access, model } = await resolveContext(req, false);
     const limit = queryIntParam(req, 'limit');
     const offset = queryIntParam(req, 'offset');
-    res.json(
-      await datasets.previewRows(access, model, {
-        datasetId: String(req.params.datasetId),
-        branch: String(req.params.branch),
-        ...(limit !== undefined ? { limit } : {}),
-        ...(offset !== undefined ? { offset } : {}),
-      }),
-    );
+    const result = await datasets.previewRows(access, model, {
+      datasetId: String(req.params.datasetId),
+      branch: String(req.params.branch),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    });
+    await finishRead(req, access);
+    res.json(result);
   });
 
   app.get('/api/v2/datasets/:datasetId/schema-diff', async (req, res) => {
@@ -194,15 +224,15 @@ export function mountDatasetRoutes(app: express.Express, deps: DatasetRoutesDeps
     const toTransactionId = queryStringParam(req, 'toTransactionId');
     const fromBranch = queryStringParam(req, 'fromBranch');
     const toBranch = queryStringParam(req, 'toBranch');
-    res.json(
-      await datasets.diffSchemas(access, model, {
-        datasetId: String(req.params.datasetId),
-        ...(fromTransactionId !== undefined ? { fromTransactionId } : {}),
-        ...(toTransactionId !== undefined ? { toTransactionId } : {}),
-        ...(fromBranch !== undefined ? { fromBranch } : {}),
-        ...(toBranch !== undefined ? { toBranch } : {}),
-      }),
-    );
+    const result = await datasets.diffSchemas(access, model, {
+      datasetId: String(req.params.datasetId),
+      ...(fromTransactionId !== undefined ? { fromTransactionId } : {}),
+      ...(toTransactionId !== undefined ? { toTransactionId } : {}),
+      ...(fromBranch !== undefined ? { fromBranch } : {}),
+      ...(toBranch !== undefined ? { toBranch } : {}),
+    });
+    await finishRead(req, access);
+    res.json(result);
   });
 
   return datasets;

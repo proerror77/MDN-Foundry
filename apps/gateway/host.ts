@@ -955,16 +955,24 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     const ontology = ontologyName.parse(String(req.params.ontology));
     res.json(await sqlQuery(principal(req), req.body, ontology, req));
   });
-  const datasets = mountDatasetRoutes(app, { db, metadata, defaultOntology: ontologyId, principal });
+  const authorizeMemberRequest = async (req: Request) => {
+    if (memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
+  };
+  const datasets = mountDatasetRoutes(app, {
+    db,
+    metadata,
+    defaultOntology: ontologyId,
+    principal,
+    confirmReadAccess,
+    authorizeMemberRequest,
+  });
   const subscriptionHub = mountObjectSetSubscriptions(app, {
     db,
     metadata,
     scenarios,
     principal,
     confirmReadAccess,
-    authorizeMemberRequest: async req => {
-      if (memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
-    },
+    authorizeMemberRequest,
   });
   app.post('/ontology/functions', async (req, res) => {
     if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')

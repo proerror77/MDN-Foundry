@@ -21,8 +21,10 @@ import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import {
   buildAuthorizeUrl,
   createOAuthState,
@@ -928,4 +930,248 @@ test('W2.1-REST — Gateway /api/v2/datasets/* full CRUD/branch/tx/view/diff RES
     headers: { Authorization: 'Bearer outsider' },
   });
   assert.equal(outsiderRes.status, 404);
+});
+
+test('W2.5 — Review regressions: multi-owner NOTIFY wake isolation under FORCE ROW LEVEL SECURITY + Workshop Builder layout/blank-field/400 schema parity', async t => {
+  // --- Part A (Finding #3): Workshop Builder default template & normalizeWidgetLayouts match strict server schema ---
+  const runtimeUrl = pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/workshop-runtime.js')).href;
+  const solutionViewsUrl = pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/solution-views.js')).href;
+  const runtimeMod = await import(runtimeUrl);
+  const solutionViewsMod = await import(solutionViewsUrl);
+
+  const sampleModel = {
+    objectTypes: [
+      {
+        apiName: 'Deal',
+        properties: {
+          id: { type: 'string' },
+          title: { type: 'string' },
+          region: { type: 'string' },
+          amount: { type: 'number' },
+        },
+      },
+    ],
+    actionTypes: [
+      {
+        apiName: 'ApproveDeal',
+        objectParameters: { deal: 'Deal' },
+      },
+    ],
+  };
+
+  const draft = solutionViewsMod.createDefaultWorkshopAppDraft(sampleModel);
+  const validatedDraft = runtimeMod.validateWorkshopApp(draft);
+  assert.equal(validatedDraft.valid, true);
+  assert.ok(validatedDraft.app.widgets.length >= 4);
+  for (const w of validatedDraft.app.widgets) {
+    assert.ok(w.layout && typeof w.layout === 'object', `Widget ${w.id} must have complete layout`);
+    assert.deepEqual(Object.keys(w.layout).sort(), ['col', 'colSpan', 'row', 'rowSpan']);
+    assert.ok(Number.isInteger(w.layout.col) && w.layout.col >= 1 && w.layout.col <= 12);
+    assert.ok(Number.isInteger(w.layout.row) && w.layout.row >= 1 && w.layout.row <= 128);
+    assert.ok(Number.isInteger(w.layout.colSpan) && w.layout.colSpan >= 1 && w.layout.colSpan <= 12);
+    assert.ok(Number.isInteger(w.layout.rowSpan) && w.layout.rowSpan >= 1 && w.layout.rowSpan <= 12);
+    assert.notEqual(w.objectType, '');
+    assert.notEqual(w.action, '');
+  }
+
+  // Partial layout & blank optional fields are normalized cleanly to match strict server Zod schema
+  const partialApp = {
+    id: 'partial-norm-app',
+    title: 'Partial App',
+    version: '1.0.0',
+    variables: [
+      { name: 'noteVar', label: '', kind: 'string' },
+      { name: 'refVar', label: '  ', kind: 'objectRef', objectType: '' },
+    ],
+    widgets: [
+      {
+        id: 'w-one',
+        title: 'One',
+        kind: 'metric-card',
+        objectType: '',
+        bindings: { value: 'noteVar' },
+        layout: { colSpan: 8 },
+      },
+      {
+        id: 'w-two',
+        title: 'Two',
+        kind: 'action-button',
+        action: '',
+        bindings: {},
+        config: { actionParamBindings: { good: 'noteVar', empty: '   ' } },
+        layout: { colSpan: 6 },
+      },
+    ],
+  };
+  const norm = runtimeMod.validateWorkshopApp(partialApp).app;
+  assert.equal('label' in norm.variables[0], false);
+  assert.equal('objectType' in norm.variables[1], false);
+  assert.equal('objectType' in norm.widgets[0], false);
+  assert.equal('action' in norm.widgets[1], false);
+  assert.deepEqual(norm.widgets[0].layout, { col: 1, row: 1, colSpan: 8, rowSpan: 1 });
+  assert.deepEqual(norm.widgets[1].layout, { col: 1, row: 2, colSpan: 6, rowSpan: 1 });
+  assert.deepEqual(norm.widgets[1].config.actionParamBindings, { good: 'noteVar' });
+
+  // Verify solution-views.js no longer swallows HTTP 400 validation errors as missing-service fallback
+  const solutionViewsSrc = readFileSync(join(process.cwd(), 'apps/ontology-workbench/solution-views.js'), 'utf8');
+  assert.equal(solutionViewsSrc.includes('err?.status === 404 || err?.status === 400'), false);
+
+  // --- Part B (Finding #1): Concurrent multi-owner NOTIFY wake isolation under real FORCE ROW LEVEL SECURITY ---
+  const f = await fixture();
+  t.after(f.close);
+
+  const doc = dealOntology('SubRlsMultiOwner');
+  const modelDef = new Ontology(doc);
+  const runtime = assembleRuntime(f.db, doc.functionTypes, new Map());
+  const metadata = new Metadata(f.db, doc.id);
+
+  const ownerA: Principal = { owner: 'user:rls-owner-a', scopes: ['ontology:read', 'ontology:write'] };
+  const ownerB: Principal = { owner: 'user:rls-owner-b', scopes: ['ontology:read', 'ontology:write'] };
+  const grants = [
+    ...businessGrants(modelDef),
+    { resource: doc.id, permission: 'edit_definition' as const },
+    { resource: doc.id, permission: 'manage_definition' as const },
+  ];
+  await setGrants(f.db, ownerA.owner, grants);
+  await setGrants(f.db, ownerB.owner, grants);
+  const published = await metadata.publish(doc, runtime, await Access.load(f.db, ownerA));
+
+  // Enable full Owner Isolation + FORCE ROW LEVEL SECURITY + NOSUPERUSER NOBYPASSRLS database role!
+  await installOwnerIsolation(f.db);
+  await f.db.query(`
+    ALTER TABLE ${f.schema}.objects FORCE ROW LEVEL SECURITY;
+    ALTER TABLE ${f.schema}.change_commits FORCE ROW LEVEL SECURITY;
+  `);
+
+  const roleName = 'rls_sub_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  await f.db.query(`
+    CREATE ROLE "${roleName}" LOGIN PASSWORD 'rls-sub-secret' NOSUPERUSER NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA ${f.schema} TO "${roleName}";
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${f.schema} TO "${roleName}";
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${f.schema} TO "${roleName}";
+  `);
+  const rlsUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  rlsUrl.username = roleName;
+  rlsUrl.password = 'rls-sub-secret';
+  const rlsDb = new Database(rlsUrl.toString(), f.schema, f.db.runtimeId, undefined, true);
+  t.after(async () => {
+    await rlsDb.close();
+    await f.db.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${f.schema} FROM "${roleName}"`).catch(() => {});
+    await f.db.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${f.schema} FROM "${roleName}"`).catch(() => {});
+    await f.db.query(`REVOKE USAGE ON SCHEMA ${f.schema} FROM "${roleName}"`).catch(() => {});
+    await f.db.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
+  });
+  await assertOwnerIsolation(rlsDb);
+
+  // Seed one private deal per owner under strict RLS
+  const rlsRuntime = assembleRuntime(rlsDb, doc.functionTypes, new Map());
+  await rlsDb.withOwner(ownerA.owner, async () => {
+    const aObjs = new Objects(rlsDb, published, await Access.load(rlsDb, ownerA, undefined, [doc.id]));
+    await aObjs.create(
+      { type: 'Deal', id: 'deal-a-init' },
+      { id: 'deal-a-init', title: 'Owner A Initial', region: 'APAC', amount: 100 },
+    );
+  }, { ontology: doc.id });
+  await rlsDb.withOwner(ownerB.owner, async () => {
+    const bObjs = new Objects(rlsDb, published, await Access.load(rlsDb, ownerB, undefined, [doc.id]));
+    await bObjs.create(
+      { type: 'Deal', id: 'deal-b-init' },
+      { id: 'deal-b-init', title: 'Owner B Initial', region: 'APAC', amount: 200 },
+    );
+  }, { ontology: doc.id });
+
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address() as AddressInfo;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  const publicUrl = `http://127.0.0.1:${port}`;
+  const config = readConfig({
+    DATABASE_URL: rlsUrl.toString(),
+    EIGOS_PG_SCHEMA: f.schema,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: 'rls-sub-token-0123456789abcdef0123456789',
+    HOST: '127.0.0.1',
+    PORT: String(port),
+    PUBLIC_URL: publicUrl,
+  });
+  const host = createHostApp(
+    config,
+    rlsDb,
+    { ...rlsRuntime, projectTaskResult: v => v },
+    doc.id,
+    async tok => {
+      if (tok === 'ownerA') return ownerA;
+      if (tok === 'ownerB') return ownerB;
+      throw new Error('Unauthorized');
+    },
+  );
+  const server = host.app.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    host.closeSubscriptions();
+    await new Promise<void>(resolve => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    });
+  });
+
+  const clientA = new OntologyClient({ baseUrl: publicUrl, token: 'ownerA', ontology: doc.id });
+  const clientB = new OntologyClient({ baseUrl: publicUrl, token: 'ownerB', ontology: doc.id });
+  const eventsA: ObjectSetSubscriptionEvent[] = [];
+  const eventsB: ObjectSetSubscriptionEvent[] = [];
+
+  // Owner A subscribes FIRST (initializing the shared PG LISTEN PoolClient inside Owner A's ALS context!).
+  // Use a long pollIntervalMs (10s) so refreshes MUST be driven by PG NOTIFY wake, not polling!
+  const subA = clientA
+    .objectSet('Deal')
+    .where({ region: 'APAC' })
+    .subscribe({ onEvent: ev => { eventsA.push(ev); } }, { heartbeatMs: 10_000, pollIntervalMs: 10_000 });
+  await subA.ready;
+
+  const subB = clientB
+    .objectSet('Deal')
+    .where({ region: 'APAC' })
+    .subscribe({ onEvent: ev => { eventsB.push(ev); } }, { heartbeatMs: 10_000, pollIntervalMs: 10_000 });
+  await subB.ready;
+  assert.equal(host.activeSubscriptions(), 2);
+
+  // Brief pause so shared PG LISTEN is guaranteed attached before live mutations
+  await new Promise(resolve => setTimeout(resolve, 150));
+
+  // Owner B writes a new Deal -> PG NOTIFY wakes Owner B via shared PoolClient opened during Owner A's request!
+  await rlsDb.withOwner(ownerB.owner, async () => {
+    const bObjs = new Objects(rlsDb, published, await Access.load(rlsDb, ownerB, undefined, [doc.id]));
+    await bObjs.create(
+      { type: 'Deal', id: 'deal-b-notify-live' },
+      { id: 'deal-b-notify-live', title: 'Owner B Live Notify', region: 'APAC', amount: 777 },
+    );
+  }, { ontology: doc.id });
+
+  // Owner A also writes a new Deal
+  await rlsDb.withOwner(ownerA.owner, async () => {
+    const aObjs = new Objects(rlsDb, published, await Access.load(rlsDb, ownerA, undefined, [doc.id]));
+    await aObjs.create(
+      { type: 'Deal', id: 'deal-a-notify-live' },
+      { id: 'deal-a-notify-live', title: 'Owner A Live Notify', region: 'APAC', amount: 333 },
+    );
+  }, { ontology: doc.id });
+
+  // Both owners receive their own NOTIFY-driven live events well under the 10s pollIntervalMs!
+  await waitForCondition(() => eventsB.some(e => e.type === 'added' && e.object.ref.id === 'deal-b-notify-live'), 4000);
+  await waitForCondition(() => eventsA.some(e => e.type === 'added' && e.object.ref.id === 'deal-a-notify-live'), 4000);
+
+  const jsonA = JSON.stringify(eventsA);
+  const jsonB = JSON.stringify(eventsB);
+  assert.equal(jsonA.includes('deal-a-init'), true);
+  assert.equal(jsonA.includes('deal-a-notify-live'), true);
+  assert.equal(jsonA.includes('deal-b-'), false, 'Owner A must NEVER receive Owner B rows under FORCE RLS');
+  assert.equal(jsonB.includes('deal-b-init'), true);
+  assert.equal(jsonB.includes('deal-b-notify-live'), true);
+  assert.equal(jsonB.includes('deal-a-'), false, 'Owner B NOTIFY wake must NEVER read Owner A RLS context');
+
+  subA.close();
+  subB.close();
+  await Promise.all([subA.done, subB.done]);
+  await waitForCondition(() => host.activeSubscriptions() === 0);
 });

@@ -7,6 +7,7 @@ import {
   VARIABLE_KINDS,
   WIDGET_KINDS,
   createReactiveStore,
+  packWidgetLayouts,
   validateWorkshopApp,
 } from './workshop-runtime.js';
 import { syncStateLabel, syncTime } from './sync-status.js';
@@ -359,7 +360,7 @@ export function createDefaultWorkshopAppDraft(model) {
     version: '1.0.0',
     description: `基于 ${objectTypeName} 的实时响应式 Workshop 应用`,
     variables,
-    widgets,
+    widgets: packWidgetLayouts(widgets, 12),
     layout: { columns: 12, gap: 16 },
   };
 }
@@ -417,7 +418,7 @@ export async function renderSolutionViews(container, ctx) {
     } catch (err) {
       reactiveApps = [];
       reactiveAppsLoaded = true;
-      if (err?.status === 404 || err?.status === 400) {
+      if (err?.status === 404) {
         reactivePersistenceAvailable = false;
       } else {
         notice?.(`加载响应式应用列表失败：${err?.message || '未知错误'}`, true);
@@ -650,7 +651,7 @@ export async function renderSolutionViews(container, ctx) {
           );
           notice?.(`已保存 Workshop 应用「${validated.app.title}」`);
         } catch (err) {
-          if (err?.status === 404 || err?.status === 400) {
+          if (err?.status === 404) {
             reactivePersistenceAvailable = false;
             saveReceipt.replaceChildren(
               element(
@@ -660,7 +661,15 @@ export async function renderSolutionViews(container, ctx) {
               ),
             );
           } else {
-            throw err;
+            const msg = err?.message || '保存失败，请检查配置';
+            saveReceipt.replaceChildren(
+              element(
+                'div',
+                { class: 'rw-receipt-warn', role: 'alert' },
+                `保存失败${err?.status ? ` (HTTP ${err.status})` : ''}：${msg}`,
+              ),
+            );
+            notice?.(`保存失败：${msg}`, true);
           }
         }
       },
@@ -745,7 +754,6 @@ export async function renderSolutionViews(container, ctx) {
         ? structuredClone(existing)
         : {
             name: `var${activeBuilderDraft.variables.length + 1}`,
-            label: '',
             kind: 'string',
           };
 
@@ -777,11 +785,13 @@ export async function renderSolutionViews(container, ctx) {
           {
             onchange: () => {
               formDraft.kind = kindSel.value;
-              if (formDraft.kind === 'objectSet' && !formDraft.objectType) {
-                formDraft.objectType = objectTypeNames[0] || '';
+              if (formDraft.kind === 'objectSet' && !formDraft.objectType && objectTypeNames[0]) {
+                formDraft.objectType = objectTypeNames[0];
               }
               if (formDraft.kind === 'derived' && !formDraft.expression) {
-                formDraft.expression = { op: 'count', source: otherVarNames[0] || '' };
+                formDraft.expression = otherVarNames[0]
+                  ? { op: 'count', source: otherVarNames[0] }
+                  : { op: 'count' };
               }
               redrawForm();
             },
@@ -796,7 +806,11 @@ export async function renderSolutionViews(container, ctx) {
             ? element(
                 'select',
                 {
-                  onchange: () => { formDraft.objectType = otCtrl.value; },
+                  onchange: () => {
+                    const val = otCtrl.value.trim();
+                    if (val) formDraft.objectType = val;
+                    else delete formDraft.objectType;
+                  },
                 },
                 element('option', { value: '' }, '（可选 / 选择对象类型）'),
                 ...objectTypeNames.map((ot) =>
@@ -807,7 +821,11 @@ export async function renderSolutionViews(container, ctx) {
                 type: 'text',
                 value: formDraft.objectType || '',
                 placeholder: 'ObjectType',
-                oninput: () => { formDraft.objectType = otCtrl.value.trim(); },
+                oninput: () => {
+                  const val = otCtrl.value.trim();
+                  if (val) formDraft.objectType = val;
+                  else delete formDraft.objectType;
+                },
               });
           extraFields.push(element('label', { class: 'rw-inline-field' }, element('span', {}, '对象类型 (objectType)'), otCtrl));
         }
@@ -893,7 +911,7 @@ export async function renderSolutionViews(container, ctx) {
         }
 
         if (formDraft.kind === 'derived') {
-          formDraft.expression ??= { op: 'count', source: otherVarNames[0] || '' };
+          formDraft.expression ??= otherVarNames[0] ? { op: 'count', source: otherVarNames[0] } : { op: 'count' };
           const opSel = element(
             'select',
             {
@@ -972,7 +990,14 @@ export async function renderSolutionViews(container, ctx) {
             button(
               existing ? '更新变量' : '添加变量',
               () => {
+                if (typeof formDraft.label === 'string' && !formDraft.label.trim()) delete formDraft.label;
+                if (formDraft.kind !== 'objectSet' && typeof formDraft.objectType === 'string' && !formDraft.objectType.trim()) {
+                  delete formDraft.objectType;
+                }
                 if (formDraft.kind === 'derived') {
+                  if (typeof formDraft.expression?.source === 'string' && !formDraft.expression.source.trim()) {
+                    delete formDraft.expression.source;
+                  }
                   const deps = [];
                   if (formDraft.expression?.source) deps.push(formDraft.expression.source);
                   if (Array.isArray(formDraft.expression?.args)) deps.push(...formDraft.expression.args);
@@ -1001,6 +1026,11 @@ export async function renderSolutionViews(container, ctx) {
 
     function renderWidgetForm(existingIdx) {
       const existing = existingIdx >= 0 ? activeBuilderDraft.widgets[existingIdx] : null;
+      const gridCols = activeBuilderDraft.layout?.columns ?? 12;
+      const nextRow = activeBuilderDraft.widgets.reduce(
+        (acc, w) => Math.max(acc, (w.layout?.row ?? 1) + (w.layout?.rowSpan ?? 1)),
+        1,
+      );
       const formDraft = existing
         ? structuredClone(existing)
         : {
@@ -1010,12 +1040,17 @@ export async function renderSolutionViews(container, ctx) {
             bindings: {},
             outputs: {},
             config: {},
-            layout: { colSpan: 6 },
+            layout: { col: 1, row: Math.min(128, nextRow), colSpan: 6, rowSpan: 1 },
           };
       formDraft.bindings ??= {};
       formDraft.outputs ??= {};
       formDraft.config ??= {};
-      formDraft.layout ??= { colSpan: 6 };
+      formDraft.layout = {
+        col: formDraft.layout?.col ?? 1,
+        row: formDraft.layout?.row ?? Math.min(128, nextRow),
+        colSpan: formDraft.layout?.colSpan ?? 6,
+        rowSpan: formDraft.layout?.rowSpan ?? 1,
+      };
 
       const formBox = element('div', { class: 'rw-form-card' });
 
@@ -1051,7 +1086,13 @@ export async function renderSolutionViews(container, ctx) {
           oninput: () => {
             const n = Number(colSpanInp.value);
             if (Number.isInteger(n) && n >= 1 && n <= 12) {
-              formDraft.layout = { ...formDraft.layout, colSpan: n };
+              const col = Math.min(formDraft.layout?.col ?? 1, Math.max(1, gridCols - n + 1));
+              formDraft.layout = {
+                col,
+                row: formDraft.layout?.row ?? 1,
+                colSpan: n,
+                rowSpan: formDraft.layout?.rowSpan ?? 1,
+              };
             }
           },
         });
@@ -1251,7 +1292,13 @@ export async function renderSolutionViews(container, ctx) {
           const actionCtrl = actionTypeNames.length
             ? element(
                 'select',
-                { onchange: () => { formDraft.action = actionCtrl.value; } },
+                {
+                  onchange: () => {
+                    const val = actionCtrl.value.trim();
+                    if (val) formDraft.action = val;
+                    else delete formDraft.action;
+                  },
+                },
                 element('option', { value: '' }, '（选择 Ontology Action）'),
                 ...actionTypeNames.map((act) =>
                   element('option', { value: act, selected: formDraft.action === act }, act),
@@ -1261,7 +1308,11 @@ export async function renderSolutionViews(container, ctx) {
                 type: 'text',
                 value: formDraft.action || '',
                 placeholder: 'ActionName',
-                oninput: () => { formDraft.action = actionCtrl.value.trim(); },
+                oninput: () => {
+                  const val = actionCtrl.value.trim();
+                  if (val) formDraft.action = val;
+                  else delete formDraft.action;
+                },
               });
           const labelInp = element('input', {
             type: 'text',
@@ -1287,10 +1338,11 @@ export async function renderSolutionViews(container, ctx) {
                 if (eq > 0) {
                   const k = part.slice(0, eq).trim();
                   const v = part.slice(eq + 1).trim();
-                  if (k) map[k] = v;
+                  if (k && v) map[k] = v;
                 }
               }
-              formDraft.config.actionParamBindings = map;
+              if (Object.keys(map).length > 0) formDraft.config.actionParamBindings = map;
+              else delete formDraft.config.actionParamBindings;
             },
           });
           const refreshInp = element('input', {
@@ -1328,10 +1380,16 @@ export async function renderSolutionViews(container, ctx) {
             button(
               existing ? '更新组件' : '添加组件',
               () => {
+                if (typeof formDraft.objectType === 'string' && !formDraft.objectType.trim()) delete formDraft.objectType;
+                if (typeof formDraft.action === 'string' && !formDraft.action.trim()) delete formDraft.action;
                 if (Object.keys(formDraft.outputs).length === 0) delete formDraft.outputs;
                 if (Object.keys(formDraft.config).length === 0) delete formDraft.config;
                 if (existingIdx >= 0) activeBuilderDraft.widgets[existingIdx] = formDraft;
                 else activeBuilderDraft.widgets.push(formDraft);
+                activeBuilderDraft.widgets = packWidgetLayouts(
+                  activeBuilderDraft.widgets,
+                  activeBuilderDraft.layout?.columns ?? 12,
+                );
                 editingWidgetIdx = -1;
                 renderEditor();
                 validateAndUpdatePreview(true);

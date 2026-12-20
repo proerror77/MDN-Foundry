@@ -519,26 +519,63 @@ export function validateWorkshopApp(app) {
       if (!isPlainObject(widget.layout)) {
         throw new Error(`Widget "${widget.id}" layout must be a plain object`);
       }
-      for (const dim of ['col', 'row', 'colSpan', 'rowSpan']) {
-        if (widget.layout[dim] !== undefined && !isPositiveInt(widget.layout[dim], 1, 64)) {
-          throw new Error(`Widget "${widget.id}" layout.${dim} must be a positive integer`);
+      const layoutBounds = { col: [1, 12], row: [1, 128], colSpan: [1, 12], rowSpan: [1, 12] };
+      for (const key of Object.keys(widget.layout)) {
+        if (!Object.hasOwn(layoutBounds, key)) {
+          throw new Error(`Widget "${widget.id}" layout contains unsupported key "${key}"`);
+        }
+      }
+      for (const [dim, [min, max]] of Object.entries(layoutBounds)) {
+        if (widget.layout[dim] !== undefined && !isPositiveInt(widget.layout[dim], min, max)) {
+          throw new Error(`Widget "${widget.id}" layout.${dim} must be an integer between ${min} and ${max}`);
         }
       }
     }
   }
+
+  const gridColumns = app.layout?.columns ?? 12;
+  const normalizedVariables = app.variables.map((v) => {
+    const copy = cloneValue(v);
+    if (typeof copy.label === 'string' && !copy.label.trim()) delete copy.label;
+    if (copy.kind !== 'objectSet' && typeof copy.objectType === 'string' && !copy.objectType.trim()) {
+      delete copy.objectType;
+    }
+    if (copy.expression && typeof copy.expression === 'object') {
+      if (typeof copy.expression.source === 'string' && !copy.expression.source.trim()) {
+        delete copy.expression.source;
+      }
+    }
+    return copy;
+  });
+
+  const normalizedWidgets = packWidgetLayouts(
+    app.widgets.map((w) => {
+      const copy = cloneValue(w);
+      copy.bindings = cloneValue(w.bindings ?? {});
+      if (typeof copy.objectType === 'string' && !copy.objectType.trim()) delete copy.objectType;
+      if (typeof copy.action === 'string' && !copy.action.trim()) delete copy.action;
+      if (copy.config && isPlainObject(copy.config) && isPlainObject(copy.config.actionParamBindings)) {
+        const cleanedBindings = {};
+        for (const [param, spec] of Object.entries(copy.config.actionParamBindings)) {
+          if (typeof spec === 'string' && !spec.trim()) continue;
+          cleanedBindings[param] = spec;
+        }
+        copy.config.actionParamBindings = cleanedBindings;
+      }
+      return copy;
+    }),
+    gridColumns,
+  );
 
   const normalizedApp = {
     id: app.id,
     title: app.title,
     version,
     ...(app.description !== undefined ? { description: app.description } : {}),
-    variables: app.variables.map((v) => cloneValue(v)),
-    widgets: app.widgets.map((w) => ({
-      ...cloneValue(w),
-      bindings: cloneValue(w.bindings ?? {}),
-    })),
+    variables: normalizedVariables,
+    widgets: normalizedWidgets,
     layout: {
-      columns: app.layout?.columns ?? 12,
+      columns: gridColumns,
       gap: app.layout?.gap ?? 16,
     },
   };
@@ -549,6 +586,61 @@ export function validateWorkshopApp(app) {
     order,
     app: normalizedApp,
   };
+}
+
+/**
+ * Packs/normalizes every widget layout into complete server-compatible
+ * `{ col: 1..12, row: 1..128, colSpan: 1..12, rowSpan: 1..12 }` coordinates.
+ */
+export function packWidgetLayouts(widgets, gridColumns = 12) {
+  const cols = isPositiveInt(gridColumns, 1, 12) ? gridColumns : 12;
+  let curRow = 1;
+  let curCol = 1;
+  let rowMaxSpan = 1;
+
+  return widgets.map((w) => {
+    const copy = cloneValue(w);
+    if (copy.layout === undefined) return copy;
+
+    const rawSpan = isPositiveInt(copy.layout.colSpan, 1, 12) ? copy.layout.colSpan : cols;
+    const colSpan = Math.min(cols, Math.max(1, rawSpan));
+    const rowSpan = isPositiveInt(copy.layout.rowSpan, 1, 12) ? copy.layout.rowSpan : 1;
+
+    let col;
+    let row;
+    if (isPositiveInt(copy.layout.col, 1, 12) && isPositiveInt(copy.layout.row, 1, 128)) {
+      col = Math.min(copy.layout.col, Math.max(1, cols - colSpan + 1));
+      row = copy.layout.row;
+      if (row > curRow || (row === curRow && col + colSpan > curCol)) {
+        curRow = row;
+        curCol = col + colSpan;
+        rowMaxSpan = Math.max(rowMaxSpan, rowSpan);
+        if (curCol > cols) {
+          curRow = Math.min(128, curRow + rowMaxSpan);
+          curCol = 1;
+          rowMaxSpan = 1;
+        }
+      }
+    } else {
+      if (curCol + colSpan - 1 > cols) {
+        curRow = Math.min(128, curRow + rowMaxSpan);
+        curCol = 1;
+        rowMaxSpan = 1;
+      }
+      col = curCol;
+      row = curRow;
+      rowMaxSpan = Math.max(rowMaxSpan, rowSpan);
+      curCol += colSpan;
+      if (curCol > cols) {
+        curRow = Math.min(128, curRow + rowMaxSpan);
+        curCol = 1;
+        rowMaxSpan = 1;
+      }
+    }
+
+    copy.layout = { col, row, colSpan, rowSpan };
+    return copy;
+  });
 }
 
 /**

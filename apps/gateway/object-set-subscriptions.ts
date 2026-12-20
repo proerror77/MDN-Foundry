@@ -308,43 +308,51 @@ export function mountObjectSetSubscriptions(
       items: ObjectData[];
       commit: string;
       securityTag: string;
-    }> => {
-      if (deps.authorizeMemberRequest) {
-        await deps.authorizeMemberRequest(req);
-      }
-      const loadedAccess = await Access.load(deps.db, p, undefined, [targetOntology]);
-      const access = parsed.organization !== undefined
-        ? loadedAccess.forOrganization(parsed.organization)
-        : loadedAccess;
-      if (parsed.organization !== undefined) {
-        access.requireReadScope(access.principal.owner);
-      }
-      const baseModel = await deps.metadata.active(targetOntology);
-      const model = parsed.scenarioId
-        ? await deps.scenarios.view(access, baseModel, parsed.scenarioId)
-        : baseModel;
-      // Enforce explicit object/interface read authorization on every evaluation (initial + live refresh)
-      // so unauthorized callers get 403 up front and mid-stream `view_objects` revocation always terminates
-      // deterministically with `PERMISSION_DENIED` instead of degrading silently to an empty heartbeat stream.
-      const targetKind = model.interfaces.has(parsed.query.type) ? 'interface' : 'object';
-      access.definition(model, targetKind, parsed.query.type);
-      const concreteTypes = model.concreteTypes(parsed.query.type);
-      if (!concreteTypes.some(type => access.canRead(model, type))) {
-        throw new PermissionDenied(`Permission required: view_objects on ${parsed.query.type}`);
-      }
-      const result = await new Objects(deps.db, model, access).query(parsed.query);
-      await deps.confirmReadAccess(access);
-      if (deps.authorizeMemberRequest) {
-        await deps.authorizeMemberRequest(req);
-      }
-      const commit = await latestCommitForScopes(deps.db, access, model.document.id);
-      const securityTag = digest({
-        release: model.release,
-        fingerprint: principalScopeFingerprint(access, model.document.id, deps.db.sandboxEnabled),
-        scopes: [...access.readableScopes].sort(),
-      });
-      return { model, access, items: result.items, commit, securityTag };
-    };
+    }> =>
+      // Explicitly bind each subscriber's own RLS owner/member/ontology context on EVERY
+      // initial, poll, and NOTIFY-triggered evaluation so a shared PG LISTEN PoolClient
+      // never leaks the first subscriber's AsyncLocalStorage owner context into other tenants.
+      deps.db.withOwner(
+        p.owner,
+        async () => {
+          if (deps.authorizeMemberRequest) {
+            await deps.authorizeMemberRequest(req);
+          }
+          const loadedAccess = await Access.load(deps.db, p, undefined, [targetOntology]);
+          const access = parsed.organization !== undefined
+            ? loadedAccess.forOrganization(parsed.organization)
+            : loadedAccess;
+          if (parsed.organization !== undefined) {
+            access.requireReadScope(access.principal.owner);
+          }
+          const baseModel = await deps.metadata.active(targetOntology);
+          const model = parsed.scenarioId
+            ? await deps.scenarios.view(access, baseModel, parsed.scenarioId)
+            : baseModel;
+          // Enforce explicit object/interface read authorization on every evaluation (initial + live refresh)
+          // so unauthorized callers get 403 up front and mid-stream `view_objects` revocation always terminates
+          // deterministically with `PERMISSION_DENIED` instead of degrading silently to an empty heartbeat stream.
+          const targetKind = model.interfaces.has(parsed.query.type) ? 'interface' : 'object';
+          access.definition(model, targetKind, parsed.query.type);
+          const concreteTypes = model.concreteTypes(parsed.query.type);
+          if (!concreteTypes.some(type => access.canRead(model, type))) {
+            throw new PermissionDenied(`Permission required: view_objects on ${parsed.query.type}`);
+          }
+          const result = await new Objects(deps.db, model, access).query(parsed.query);
+          await deps.confirmReadAccess(access);
+          if (deps.authorizeMemberRequest) {
+            await deps.authorizeMemberRequest(req);
+          }
+          const commit = await latestCommitForScopes(deps.db, access, model.document.id);
+          const securityTag = digest({
+            release: model.release,
+            fingerprint: principalScopeFingerprint(access, model.document.id, deps.db.sandboxEnabled),
+            scopes: [...access.readableScopes].sort(),
+          });
+          return { model, access, items: result.items, commit, securityTag };
+        },
+        { memberAccess: Boolean(p.memberAccess), ontology: targetOntology },
+      );
 
     // Perform initial authorization & query BEFORE sending HTTP 200 SSE headers so 400/403/404 are clean JSON errors.
     const initial = await evaluateSnapshot();

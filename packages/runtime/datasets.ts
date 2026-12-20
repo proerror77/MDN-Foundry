@@ -1122,9 +1122,14 @@ export class Datasets {
   async listDatasets(
     access: Access,
     model: PublishedOntology,
-    client?: Sql,
+    rawOrClient?: unknown,
+    maybeClient?: Sql,
   ): Promise<{ items: DatasetRecord[] }> {
     await this.ensureInitialized();
+    const client: Sql | undefined =
+      rawOrClient && typeof (rawOrClient as { query?: unknown }).query === 'function'
+        ? (rawOrClient as Sql)
+        : maybeClient;
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
@@ -1148,7 +1153,9 @@ export class Datasets {
     for (const row of rows) {
       const record = mapDatasetRow(row);
       if (!access.canReadScope(record.owner)) continue;
-      if (!access.canSeeModelData(combineClassification(model.document.classification, record.classification))) continue;
+      const effectiveCls = combineClassification(model.document.classification, record.classification);
+      if (!access.canSeeModelData(effectiveCls)) continue;
+      access.observeClassification(effectiveCls);
       items.push(record);
     }
     return { items };
@@ -1177,7 +1184,7 @@ export class Datasets {
       ).rows[0];
       if (!dsRow) throw new NotFound('Dataset not found');
       const ds = mapDatasetRow(dsRow);
-      access.requireDataClassification(ds.classification);
+      access.requireDataClassification(combineClassification(model.document.classification, ds.classification));
 
       const fromBranch = input.fromBranch ?? ds.defaultBranch;
       const sourceRow = (
@@ -1855,7 +1862,9 @@ export class Datasets {
     const items: DatasetTransactionRecord[] = [];
     for (const row of rows) {
       const rec = mapTransactionRow(row);
-      if (!access.canSeeModelData(combineClassification(model.document.classification, rec.classification))) continue;
+      const effectiveCls = combineClassification(model.document.classification, rec.classification);
+      if (!access.canSeeModelData(effectiveCls)) continue;
+      access.observeClassification(effectiveCls);
       items.push(rec);
     }
     return { items };

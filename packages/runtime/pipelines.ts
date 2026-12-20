@@ -1835,7 +1835,16 @@ function validatePipelineDefinition(
     if (definition.primaryInput !== undefined && !aliases.has(definition.primaryInput)) {
       throw new InvalidInput('primaryInput must reference a declared input alias');
     }
-    return validateAndSortDag(model, definition, targetDatasource);
+    const plan = validateAndSortDag(model, definition, targetDatasource);
+    if (definition.fullSyncBehavior === 'replace_datasource') {
+      const targetDatasources = getPipelineTargetDatasources(targetDatasource, definition);
+      if (targetDatasources.length !== 1) {
+        throw new InvalidInput(
+          'fullSyncBehavior="replace_datasource" requires a DAG with exactly one ontology targetDatasource (not dataset-only or multi-datasource DAGs)',
+        );
+      }
+    }
+    return plan;
   }
 
   if (!targetDatasource) {
@@ -4997,6 +5006,10 @@ export class Pipelines {
         client,
         isPreview: true,
       });
+      const replacementFailure = snapshotsByAlias.size > 0
+        ? replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, dagRes.outcomes)
+        : undefined;
+      if (replacementFailure) dagRes.expectationReport.push(replacementFailure);
       const emitted = dagRes.outcomes.filter(o => o.outcome === 'emitted');
       const merged = dagRes.outcomes.filter(o => o.outcome === 'merged');
       const dropped = dagRes.outcomes.filter(o => o.outcome === 'dropped');
@@ -5008,7 +5021,7 @@ export class Pipelines {
         mergedRows: merged.length,
         droppedRows: dropped.length,
         quarantinedRows: quarantined.length,
-        aborted: dagRes.aborted,
+        aborted: dagRes.aborted || Boolean(replacementFailure),
         outputClassification: dagRes.outputClassification,
         expectationReport: dagRes.expectationReport,
         sampleEmitted: dagRes.previewRows.slice(0, input.sampleLimit),
@@ -5196,11 +5209,13 @@ export class Pipelines {
         ? params.totalInputRows
         : effectiveOutcomes.length;
 
+    const targetDatasources = getPipelineTargetDatasources(pipeline.targetDatasource, pipeline.definition);
+    const replaceTarget = targetDatasources.length === 1 ? targetDatasources[0]! : '';
     const replace =
       pipeline.definition.fullSyncBehavior === 'replace_datasource' &&
       params.mode === 'full' &&
       !params.aborted &&
-      Boolean(pipeline.targetDatasource);
+      replaceTarget.length > 0;
     const state: PipelineBuildRecord['state'] = params.aborted ? 'aborted' : 'succeeded';
     const rawLineageEdges = params.aborted
       ? []
@@ -5278,7 +5293,7 @@ export class Pipelines {
         const txByOutcomeIndex = new Map<PendingOutcome, string>();
         if (replace) {
           const submitted = await this.indexing.submitNext(access, model, {
-            source: pipeline.targetDatasource, stream: params.stream, mode: 'batch', observedAt: params.observedAt, rows: [],
+            source: replaceTarget, stream: params.stream, mode: 'batch', observedAt: params.observedAt, rows: [],
           }, { client, replacement: { buildId, fingerprint: digest(emitted.map(row => row.emittedData)) } });
           indexTxIds.push(submitted.id);
           for (const row of emitted) txByOutcomeIndex.set(row, submitted.id);
@@ -5529,7 +5544,15 @@ export class Pipelines {
     try {
       if (pipeline.definition.dag) {
         const dagRes = await this.evaluateDagPipeline(access, model, pipeline, loadedInputsByAlias, {});
-        const observedAt = input.observedAt ?? new Date().toISOString();
+        const replacementFailure = replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, dagRes.outcomes);
+        if (replacementFailure) dagRes.expectationReport.push(replacementFailure);
+        const dagReplace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && input.mode === 'full';
+        const primarySnap = pipeline.definition.primaryInput
+          ? snapshotsByAlias.get(pipeline.definition.primaryInput)
+          : snapshotsByAlias.values().next().value;
+        const observedAt = dagReplace && primarySnap
+          ? primarySnap.observedAt
+          : input.observedAt ?? new Date().toISOString();
         const stream = input.stream ?? `pipeline:${pipeline.name}`;
         return await this.persistBuildAndEmit(access, model, pipeline, {
           buildId,
@@ -5545,7 +5568,7 @@ export class Pipelines {
           lineageEdges: dagRes.lineageEdges,
           totalInputRows: dagRes.totalInputRows,
           expectationReport: dagRes.expectationReport,
-          aborted: dagRes.aborted,
+          aborted: dagRes.aborted || Boolean(replacementFailure),
           observedAt,
           stream,
         });
@@ -5699,8 +5722,12 @@ export class Pipelines {
     const visible: QuarantinedRowRecord[] = [];
     for (const row of rows) {
       const rec = mapQuarantinedRow(row);
-      authorizeDatasource(access, model, rec.datasource, false);
-      access.requireDataClassification(rec.classification);
+      if (rec.datasource === 'dataset' && !model.sources.has('dataset')) {
+        access.require(model.document.id, 'view_definition', model.document.id);
+      } else {
+        authorizeDatasource(access, model, rec.datasource, false);
+      }
+      access.requireDataClassification(combineClassification(model.document.classification, rec.classification));
       visible.push(rec);
     }
     return visible;
@@ -5726,6 +5753,9 @@ export class Pipelines {
       if (qRow.state !== 'open') {
         throw new Conflict(`Quarantined row ${qRow.id} is already ${qRow.state}`);
       }
+      if (qRow.datasource === 'dataset' && !model.sources.has('dataset')) {
+        throw new InvalidInput('Quarantined rows from dataset-only DAG builds cannot be replayed via datasource replayQuarantined');
+      }
       authorizeDatasource(access, model, qRow.datasource, true);
       access.requireDataClassification(qRow.classification);
     }
@@ -5737,6 +5767,9 @@ export class Pipelines {
     const parentBuildId = [...parentBuildIds][0]!;
     const parentBuild = await this.getBuild(access, model, parentBuildId);
     const pipeline = await this.get(access, model, input.pipelineId ?? parentBuild.pipelineId);
+    if (pipeline.definition.dag) {
+      throw new InvalidInput('replayQuarantined is only supported for linear ontology pipelines (not multi-stage DAG pipelines)');
+    }
     for (const qRow of qRows) {
       if (qRow.datasource !== pipeline.targetDatasource) {
         throw new InvalidInput(
