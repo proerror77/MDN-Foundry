@@ -1,0 +1,146 @@
+name: F01 routing evidence
+on:
+  pull_request:
+    paths:
+      - 'tests/bench-kernel-routing.mjs'
+permissions:
+  contents: read
+concurrency:
+  group: f01-routing-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  routing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [available, unavailable]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+        ports: [5432:5432]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      ROUTE: ${{ matrix.route }}
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: synthetic-only
+      FOUNDRY_KERNEL_ROUTE_METRICS: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: head
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.3
+      - name: Pin the runtime comparison and fixture
+        shell: bash
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          mkdir evidence
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C head rev-parse HEAD)" = "$HEAD_SHA"
+          for input in kernel tests/fixtures/installed-ontology package-lock.json; do
+            test "$(git -C base rev-parse "HEAD:$input")" = "$(git -C head rev-parse "HEAD:$input")"
+          done
+          {
+            echo "$BASE_SHA $HEAD_SHA $ROUTE $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ImageVersion"
+            git -C head ls-tree HEAD kernel tests/fixtures/installed-ontology package-lock.json
+            sha256sum head/tests/bench-kernel-routing.mjs
+            node -v
+            rustc -Vv
+            lscpu
+            free -b
+            docker inspect --format '{{.Image}}' "$PG_CONTAINER"
+            psql -X -c 'select version()' -c 'show all'
+          } > evidence/environment.txt
+          for revision in base head; do
+            (cd "$revision" && npm ci --no-audit --no-fund)
+          done
+      - name: Build one shared release binary for the available path
+        if: matrix.route == 'available'
+        timeout-minutes: 110
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path base/kernel/Cargo.toml --bin eigos-kernel
+          binary="$GITHUB_WORKSPACE/base/kernel/target/release/eigos-kernel"
+          sha256sum "$binary" >> evidence/environment.txt
+          echo "EIGOS_KERNEL_BIN=$binary" >> "$GITHUB_ENV"
+      - name: Alternate five pairs, then rerun base
+        shell: bash
+        timeout-minutes: 225
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          # One new database per invocation. Capture container CPU, network and disk
+          # counters separately from the Node + native process group.
+          snapshot() {
+            docker exec "$PG_CONTAINER" cat /sys/fs/cgroup/cpu.stat /proc/net/dev /sys/fs/cgroup/io.stat
+            psql -XAt -c "select row_to_json(d) from pg_stat_database d where datname='f01'"
+            df -k .
+          }
+          measure() {
+            local label=$1 revision=$2 out="$GITHUB_WORKSPACE/evidence/$1"
+            echo "$label $revision $(date -u +%FT%TZ)" | tee -a evidence/order.txt
+            test "$(df -k --output=avail . | tail -1)" -gt 1048576
+            createdb -T template0 f01
+            export EIGOS_TEST_DATABASE_URL=postgres://postgres:synthetic-only@127.0.0.1:5432/f01
+            snapshot > "$out.before"
+            # GNU timeout owns a separate process group. GNU time includes child CPU.
+            (
+              cd "$revision"
+              exec timeout -k 30s 19m /usr/bin/time -v -o "$out.time" \
+                node --import tsx "$GITHUB_WORKSPACE/head/tests/bench-kernel-routing.mjs" \
+                --mode route --path "$ROUTE" --objects 100000 --concurrency 1 \
+                --warmup 120 --seconds 600 --requests 10000
+            ) > "$out.ndjson" 2> "$out.stderr" &
+            local pid=$! tick=0 status=0
+            echo 'epoch pid ppid pgid rssKiB command' > "$out.tree"
+            while kill -0 "$pid" 2>/dev/null; do
+              ps -e -o pid=,ppid=,pgid=,rss=,comm= | awk -v p="$pid" -v t="$(date +%s)" '$3==p { print t,$0 }' >> "$out.tree"
+              if (( tick % 10 == 0 )); then
+                psql -XAt -c "select clock_timestamp(),count(*) from pg_stat_activity where datname='f01' and wait_event_type='Lock'" >> "$out.locks"
+              fi
+              tick=$((tick+1))
+              sleep 1
+            done
+            wait "$pid" || status=$?
+            snapshot > "$out.after"
+            dropdb f01
+            if (( status )); then
+              tail -30 "$out.stderr"
+              return "$status"
+            fi
+            grep -q ' node$' "$out.tree"
+            if [[ $ROUTE == available ]]; then grep -q ' eigos-kernel$' "$out.tree"; fi
+            tail -1 "$out.ndjson" | jq -e --arg path "$ROUTE" '
+              .event=="measured" and .elapsedMs>=600000 and .requests>=10000 and
+              .errors==[] and .served+.fallback==.requests and
+              (if $path=="available" then .served>0 and .kernelQueries>0 else .fallback==.requests and .kernelQueries==0 end)'
+          }
+          for pair in 1 2 3 4 5; do
+            order=(base head)
+            if (( pair % 2 == 0 )); then order=(head base); fi
+            for revision in "${order[@]}"; do measure "$pair-$revision" "$revision"; done
+          done
+          measure rollback base
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: f01-routing-${{ matrix.route }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
