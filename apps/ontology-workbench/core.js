@@ -4905,8 +4905,9 @@ const pages = {
     $('#main').replaceChildren(container);
     const { renderSolutionViews } = await loadModule(() => import('./solution-views.js'));
     await renderSolutionViews(container, {
-      element, field, button, heading, surface, table, empty, notice, service, request, jsonSchemaForm, stringify,
+      element, field, button, heading, surface, table, empty, notice, select, service, request, applyAction, jsonSchemaForm, stringify,
       ontology: state.ontology, organization: state.organization, installationId: state.solutionInstallation,
+      model: state.model,
       previewSpec: state.pendingWorkshopPreview,
       widgets: solution.widgets,
       onSelectObject: (object) => {

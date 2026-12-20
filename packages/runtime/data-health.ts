@@ -17,6 +17,12 @@ import {
   resolveValidatedAddresses,
   validateHttpJsonUrlBase,
 } from './data-connections.js';
+import {
+  Datasets,
+  computeDatasetSchemaDiff,
+  datasetBranchNameSchema,
+  datasetSchemaSpec,
+} from './datasets.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { SHARED_PUBLIC_SCOPE } from './organizations.js';
@@ -145,11 +151,20 @@ export const dataHealthReasonCodeSchema = z.enum([
   'STUCK_BUILD',
   'QUARANTINE_THRESHOLD_EXCEEDED',
   'CONSUMER_LAG_EXCEEDED',
+  'DATASET_SCHEMA_DRIFT',
+  'DATASET_ROW_COUNT_OUT_OF_RANGE',
   'CHECK_EVALUATION_ERROR',
 ]);
 export type DataHealthReasonCode = z.infer<typeof dataHealthReasonCodeSchema>;
 
-export const dataHealthKindSchema = z.enum(['freshness', 'quarantine_spike', 'consumer_lag']);
+export const dataHealthKindSchema = z.enum([
+  'freshness',
+  'quarantine_spike',
+  'consumer_lag',
+  'dataset_freshness',
+  'dataset_schema_drift',
+  'dataset_row_count',
+]);
 export type DataHealthKind = z.infer<typeof dataHealthKindSchema>;
 
 export const dataHealthMetricNameSchema = z.enum([
@@ -160,6 +175,8 @@ export const dataHealthMetricNameSchema = z.enum([
   'quarantined_rows',
   'consumer_lag_commits',
   'consumer_lag_age_seconds',
+  'dataset_row_count',
+  'dataset_schema_drift',
 ]);
 export type DataHealthMetricName = z.infer<typeof dataHealthMetricNameSchema>;
 
@@ -225,7 +242,14 @@ export const consumerLagTargetSchema = z.discriminatedUnion('kind', [
 ]);
 export type ConsumerLagTarget = z.infer<typeof consumerLagTargetSchema>;
 
-export type DataHealthTarget = FreshnessTarget | QuarantineTarget | ConsumerLagTarget;
+export const datasetTargetSchema = z.strictObject({
+  kind: z.literal('dataset'),
+  datasetId: z.uuid(),
+  branch: datasetBranchNameSchema.default('master'),
+});
+export type DatasetTarget = z.output<typeof datasetTargetSchema>;
+
+export type DataHealthTarget = FreshnessTarget | QuarantineTarget | ConsumerLagTarget | DatasetTarget;
 
 // --- Config schemas ---
 
@@ -306,7 +330,90 @@ export const consumerLagConfigSchema = z
   });
 export type ConsumerLagConfig = z.output<typeof consumerLagConfigSchema>;
 
-export type DataHealthConfig = FreshnessConfig | QuarantineConfig | ConsumerLagConfig;
+export const datasetFreshnessConfigSchema = z
+  .strictObject({
+    maxStalenessSeconds: z.number().finite().positive().max(365 * 86_400),
+    warningStalenessSeconds: z.number().finite().positive().max(365 * 86_400).optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.warningStalenessSeconds !== undefined && cfg.warningStalenessSeconds >= cfg.maxStalenessSeconds) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningStalenessSeconds'],
+        message: 'warningStalenessSeconds must be strictly less than maxStalenessSeconds',
+      });
+    }
+  });
+export type DatasetFreshnessConfig = z.output<typeof datasetFreshnessConfigSchema>;
+
+export const datasetSchemaDriftConfigSchema = z.strictObject({
+  expectedSchemaDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  allowAdditiveChanges: z.boolean().default(false),
+});
+export type DatasetSchemaDriftConfig = z.output<typeof datasetSchemaDriftConfigSchema>;
+
+export const datasetRowCountConfigSchema = z
+  .strictObject({
+    minRows: z.number().int().min(0).max(100_000_000).optional(),
+    maxRows: z.number().int().min(0).max(100_000_000).optional(),
+    warningMinRows: z.number().int().min(0).max(100_000_000).optional(),
+    warningMaxRows: z.number().int().min(0).max(100_000_000).optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (
+      cfg.minRows === undefined &&
+      cfg.maxRows === undefined &&
+      cfg.warningMinRows === undefined &&
+      cfg.warningMaxRows === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minRows'],
+        message: 'At least one of minRows, maxRows, warningMinRows, or warningMaxRows is required',
+      });
+    }
+    if (cfg.minRows !== undefined && cfg.maxRows !== undefined && cfg.minRows > cfg.maxRows) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minRows'],
+        message: 'minRows must be less than or equal to maxRows',
+      });
+    }
+    if (
+      cfg.warningMinRows !== undefined &&
+      cfg.warningMaxRows !== undefined &&
+      cfg.warningMinRows > cfg.warningMaxRows
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningMinRows'],
+        message: 'warningMinRows must be less than or equal to warningMaxRows',
+      });
+    }
+    if (cfg.minRows !== undefined && cfg.warningMinRows !== undefined && cfg.warningMinRows <= cfg.minRows) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningMinRows'],
+        message: 'warningMinRows must be strictly greater than minRows',
+      });
+    }
+    if (cfg.maxRows !== undefined && cfg.warningMaxRows !== undefined && cfg.warningMaxRows >= cfg.maxRows) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningMaxRows'],
+        message: 'warningMaxRows must be strictly less than maxRows',
+      });
+    }
+  });
+export type DatasetRowCountConfig = z.output<typeof datasetRowCountConfigSchema>;
+
+export type DataHealthConfig =
+  | FreshnessConfig
+  | QuarantineConfig
+  | ConsumerLagConfig
+  | DatasetFreshnessConfig
+  | DatasetSchemaDriftConfig
+  | DatasetRowCountConfig;
 
 // --- Service input schemas ---
 
@@ -340,6 +447,24 @@ export const registerDataHealthCheckSchema = z.discriminatedUnion('kind', [
     kind: z.literal('consumer_lag'),
     target: consumerLagTargetSchema,
     config: consumerLagConfigSchema,
+  }),
+  z.strictObject({
+    ...baseRegisterFields,
+    kind: z.literal('dataset_freshness'),
+    target: datasetTargetSchema,
+    config: datasetFreshnessConfigSchema,
+  }),
+  z.strictObject({
+    ...baseRegisterFields,
+    kind: z.literal('dataset_schema_drift'),
+    target: datasetTargetSchema,
+    config: datasetSchemaDriftConfigSchema,
+  }),
+  z.strictObject({
+    ...baseRegisterFields,
+    kind: z.literal('dataset_row_count'),
+    target: datasetTargetSchema,
+    config: datasetRowCountConfigSchema,
   }),
 ]);
 export type RegisterDataHealthCheckInput = z.input<typeof registerDataHealthCheckSchema>;
@@ -864,8 +989,11 @@ function metricUnit(metric: DataHealthMetricName): string | undefined {
     case 'consumer_lag_age_seconds':
       return 'seconds';
     case 'consecutive_failures': return 'builds';
-    case 'quarantined_rows': return 'rows';
+    case 'quarantined_rows':
+    case 'dataset_row_count':
+      return 'rows';
     case 'consumer_lag_commits': return 'commits';
+    case 'dataset_schema_drift': return 'flag';
   }
 }
 
@@ -892,6 +1020,12 @@ export function dataHealthTimeSeriesRefs(
   } else if (kind === 'consumer_lag') {
     base.consumer_lag_commits = ref('consumer_lag_commits');
     base.consumer_lag_age_seconds = ref('consumer_lag_age_seconds');
+  } else if (kind === 'dataset_freshness') {
+    base.staleness_seconds = ref('staleness_seconds');
+  } else if (kind === 'dataset_schema_drift') {
+    base.dataset_schema_drift = ref('dataset_schema_drift');
+  } else if (kind === 'dataset_row_count') {
+    base.dataset_row_count = ref('dataset_row_count');
   }
   return base;
 }
@@ -949,7 +1083,7 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
       ontology text NOT NULL,
       name text NOT NULL,
       description text,
-      kind text NOT NULL CHECK (kind IN ('freshness', 'quarantine_spike', 'consumer_lag')),
+      kind text NOT NULL CHECK (kind IN ('freshness', 'quarantine_spike', 'consumer_lag', 'dataset_freshness', 'dataset_schema_drift', 'dataset_row_count')),
       target jsonb NOT NULL,
       config jsonb NOT NULL,
       cooldown_seconds integer NOT NULL DEFAULT 300 CHECK (cooldown_seconds >= 0 AND cooldown_seconds <= 2592000),
@@ -981,7 +1115,7 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
       check_id uuid NOT NULL REFERENCES ${schema}.data_health_checks(id) ON DELETE CASCADE,
       check_name text NOT NULL DEFAULT '',
       check_kind text NOT NULL DEFAULT 'freshness'
-        CHECK (check_kind IN ('freshness', 'quarantine_spike', 'consumer_lag')),
+        CHECK (check_kind IN ('freshness', 'quarantine_spike', 'consumer_lag', 'dataset_freshness', 'dataset_schema_drift', 'dataset_row_count')),
       target_type text,
       target_id text,
       check_target jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -1144,12 +1278,44 @@ function dataHealthDispatchTableStatements(schema: string): readonly string[] {
 
 export async function initializeDataHealth(db: Database): Promise<void> {
   const s = db.schema;
+  const rawSchema = s.replace(/^"|"$/g, '').replaceAll('""', '"');
   const statements = [
     ...dataHealthTableStatements(s),
     ...DATA_HEALTH_INDEXES.map(
       idx => `CREATE INDEX IF NOT EXISTS ${idx.name} ON ${s}.${idx.table} ${idx.definition}`,
     ),
     ...dataHealthDispatchTableStatements(s),
+    `DO $dh_kind_widen$
+    DECLARE
+      schema_name text := '${rawSchema.replaceAll("'", "''")}';
+      def text;
+    BEGIN
+      SELECT pg_get_constraintdef(c.oid) INTO def
+      FROM pg_constraint c
+      JOIN pg_class r ON r.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = r.relnamespace
+      WHERE n.nspname = schema_name AND r.relname = 'data_health_checks' AND c.conname = 'data_health_checks_kind_check';
+      IF def IS NOT NULL AND position('dataset_freshness' IN def) = 0 THEN
+        EXECUTE format('ALTER TABLE %I.data_health_checks DROP CONSTRAINT data_health_checks_kind_check', schema_name);
+        EXECUTE format(
+          'ALTER TABLE %I.data_health_checks ADD CONSTRAINT data_health_checks_kind_check CHECK (kind IN (''freshness'', ''quarantine_spike'', ''consumer_lag'', ''dataset_freshness'', ''dataset_schema_drift'', ''dataset_row_count''))',
+          schema_name
+        );
+      END IF;
+
+      SELECT pg_get_constraintdef(c.oid) INTO def
+      FROM pg_constraint c
+      JOIN pg_class r ON r.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = r.relnamespace
+      WHERE n.nspname = schema_name AND r.relname = 'data_health_evaluations' AND c.conname = 'data_health_evaluations_check_kind_check';
+      IF def IS NOT NULL AND position('dataset_freshness' IN def) = 0 THEN
+        EXECUTE format('ALTER TABLE %I.data_health_evaluations DROP CONSTRAINT data_health_evaluations_check_kind_check', schema_name);
+        EXECUTE format(
+          'ALTER TABLE %I.data_health_evaluations ADD CONSTRAINT data_health_evaluations_check_kind_check CHECK (check_kind IN (''freshness'', ''quarantine_spike'', ''consumer_lag'', ''dataset_freshness'', ''dataset_schema_drift'', ''dataset_row_count''))',
+          schema_name
+        );
+      END IF;
+    END $dh_kind_widen$`,
   ];
   await db.query(statements.join(';\n') + ';');
 }
@@ -1581,6 +1747,11 @@ function extractTargetIdentity(
       const ck = typeof rawTarget.consumerKind === 'string' ? rawTarget.consumerKind : '';
       const cid = typeof rawTarget.consumerId === 'string' ? rawTarget.consumerId : '';
       return { targetType: kind, targetId: ck && cid ? `${ck}:${cid}` : cid || ck || null };
+    }
+    case 'dataset': {
+      const dsId = typeof rawTarget.datasetId === 'string' ? rawTarget.datasetId : '';
+      const branch = typeof rawTarget.branch === 'string' && rawTarget.branch.trim() ? rawTarget.branch.trim() : 'master';
+      return { targetType: kind, targetId: dsId ? `${dsId}@${branch}` : null };
     }
     default:
       return { targetType: kind, targetId: null };
@@ -2091,6 +2262,50 @@ export class DataHealthEngine {
         }
         return;
       }
+    }
+
+    if (
+      rawKind === 'dataset_freshness' ||
+      rawKind === 'dataset_schema_drift' ||
+      rawKind === 'dataset_row_count'
+    ) {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      if (!targetParsed.success) return;
+      const target = targetParsed.data;
+      const present = (
+        await this.db.query<{ present: string | null }>(
+          `SELECT to_regclass($1)::text AS present`,
+          [`${s}.datasets`],
+          client,
+        )
+      ).rows[0]?.present;
+      if (!present) return;
+
+      const ds = (
+        await this.db.query<{ id: string; classification: unknown }>(
+          `SELECT id, classification
+           FROM ${s}.datasets
+           WHERE owner=$1 AND ontology=$2 AND id=$3`,
+          [scopeOwner, model.document.id, target.datasetId],
+          client,
+        )
+      ).rows[0];
+      if (!ds) return;
+      this.checkClassificationRow(access, ds.classification);
+
+      const txClsRows = (
+        await this.db.query<{ classification: unknown }>(
+          `SELECT DISTINCT classification
+           FROM ${s}.dataset_transactions
+           WHERE owner=$1 AND ontology=$2 AND dataset_id=$3
+             AND branch=$4 AND state='committed'
+             AND classification IS NOT NULL`,
+          [scopeOwner, model.document.id, target.datasetId, target.branch],
+          client,
+        )
+      ).rows;
+      for (const r of txClsRows) this.checkClassificationRow(access, r.classification);
+      return;
     }
   }
 
@@ -3585,10 +3800,8 @@ export class DataHealthEngine {
       };
     }
 
-    const kind: DataHealthKind =
-      rawKind === 'freshness' || rawKind === 'quarantine_spike' || rawKind === 'consumer_lag'
-        ? rawKind
-        : 'freshness';
+    const kindParsed = dataHealthKindSchema.safeParse(rawKind);
+    const kind: DataHealthKind = kindParsed.success ? kindParsed.data : 'freshness';
     const statusCode = DATA_HEALTH_STATUS_CODE[outcome.status];
     const evaluationId = randomUUID();
     const isUnhealthy = outcome.status !== 'healthy';
@@ -4019,6 +4232,33 @@ export class DataHealthEngine {
         return this.configErrorOutcome('consumer_lag', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
       }
       return this.probeConsumerLag(model, scopeOwner, targetParsed.data, configParsed.data, now, client);
+    }
+
+    if (rawKind === 'dataset_freshness') {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      const configParsed = datasetFreshnessConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('dataset_freshness', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeDatasetFreshness(access, model, scopeOwner, targetParsed.data, configParsed.data, now, client);
+    }
+
+    if (rawKind === 'dataset_schema_drift') {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      const configParsed = datasetSchemaDriftConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('dataset_schema_drift', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeDatasetSchemaDrift(access, model, scopeOwner, targetParsed.data, configParsed.data, client);
+    }
+
+    if (rawKind === 'dataset_row_count') {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      const configParsed = datasetRowCountConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('dataset_row_count', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeDatasetRowCount(access, model, scopeOwner, targetParsed.data, configParsed.data, client);
     }
 
     return {
@@ -4891,6 +5131,500 @@ export class DataHealthEngine {
       message: primaryCommits
         ? `Change consumer lag within bounds (${maxLagCommits} commits <= ${config.criticalLagCommits})`
         : `Change consumer lag age within bounds (${maxLagAgeSeconds}s <= ${config.criticalLagAgeSeconds}s)`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async loadDatasetBranchForProbe(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    client: Sql,
+  ): Promise<
+    | {
+        ok: true;
+        dataset: { id: string; name: string; schema: unknown; schemaDigest: string; classification: unknown };
+        branch: { name: string; headTransactionId: string | null };
+      }
+    | { ok: false; message: string; details: Record<string, unknown> }
+  > {
+    const s = this.db.schema;
+    const present = (
+      await this.db.query<{ present: string | null }>(
+        `SELECT to_regclass($1)::text AS present`,
+        [`${s}.datasets`],
+        client,
+      )
+    ).rows[0]?.present;
+    if (!present) {
+      return {
+        ok: false,
+        message: `Target dataset ${target.datasetId} not found (datasets storage not initialized)`,
+        details: { targetKind: 'dataset', datasetId: target.datasetId, branch: target.branch, missingTarget: true },
+      };
+    }
+
+    const ds = (
+      await this.db.query<{
+        id: string;
+        name: string;
+        schema: unknown;
+        schema_digest: string;
+        classification: unknown;
+      }>(
+        `SELECT id, name, schema, schema_digest, classification
+         FROM ${s}.datasets
+         WHERE owner=$1 AND ontology=$2 AND id=$3`,
+        [scopeOwner, model.document.id, target.datasetId],
+        client,
+      )
+    ).rows[0];
+    if (!ds) {
+      return {
+        ok: false,
+        message: `Target dataset ${target.datasetId} not found or deleted`,
+        details: { targetKind: 'dataset', datasetId: target.datasetId, branch: target.branch, missingTarget: true },
+      };
+    }
+    this.checkClassificationRow(access, ds.classification);
+
+    const branchRow = (
+      await this.db.query<{ name: string; head_transaction_id: string | null }>(
+        `SELECT name, head_transaction_id
+         FROM ${s}.dataset_branches
+         WHERE owner=$1 AND ontology=$2 AND dataset_id=$3 AND name=$4`,
+        [scopeOwner, model.document.id, target.datasetId, target.branch],
+        client,
+      )
+    ).rows[0];
+    if (!branchRow) {
+      return {
+        ok: false,
+        message: `Target dataset "${ds.name}" branch "${target.branch}" not found`,
+        details: {
+          targetKind: 'dataset',
+          datasetId: ds.id,
+          datasetName: ds.name,
+          branch: target.branch,
+          missingTarget: true,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      dataset: {
+        id: ds.id,
+        name: ds.name,
+        schema: ds.schema,
+        schemaDigest: ds.schema_digest,
+        classification: ds.classification,
+      },
+      branch: {
+        name: branchRow.name,
+        headTransactionId: branchRow.head_transaction_id ? String(branchRow.head_transaction_id) : null,
+      },
+    };
+  }
+
+  private async probeDatasetFreshness(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    config: DatasetFreshnessConfig,
+    now: Date,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const loaded = await this.loadDatasetBranchForProbe(access, model, scopeOwner, target, client);
+    if (!loaded.ok) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: loaded.message,
+        details: loaded.details,
+        extraMetrics: [],
+      };
+    }
+
+    const s = this.db.schema;
+    const { dataset, branch } = loaded;
+    if (!branch.headTransactionId) {
+      return {
+        status: 'critical',
+        reasonCode: 'NEVER_SYNCED',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}" branch "${branch.name}" has never committed a transaction`,
+        details: {
+          targetKind: 'dataset',
+          datasetId: dataset.id,
+          datasetName: dataset.name,
+          branch: branch.name,
+          headTransactionId: null,
+          maxStalenessSeconds: config.maxStalenessSeconds,
+          warningStalenessSeconds: config.warningStalenessSeconds ?? null,
+        },
+        extraMetrics: [],
+      };
+    }
+
+    const headTx = (
+      await this.db.query<{
+        id: string;
+        observed_at: Date;
+        committed_at: Date | null;
+        classification: unknown;
+      }>(
+        `SELECT id, observed_at, committed_at, classification
+         FROM ${s}.dataset_transactions
+         WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'`,
+        [branch.headTransactionId, dataset.id, scopeOwner, model.document.id],
+        client,
+      )
+    ).rows[0];
+    if (!headTx) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}" branch "${branch.name}" head transaction ${branch.headTransactionId} is missing`,
+        details: {
+          targetKind: 'dataset',
+          datasetId: dataset.id,
+          datasetName: dataset.name,
+          branch: branch.name,
+          headTransactionId: branch.headTransactionId,
+          missingTarget: true,
+        },
+        extraMetrics: [],
+      };
+    }
+    this.checkClassificationRow(access, headTx.classification);
+
+    const latestAt = toDate(headTx.observed_at ?? headTx.committed_at ?? now);
+    const stalenessSeconds = round3(Math.max(0, (now.getTime() - latestAt.getTime()) / 1000));
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'staleness_seconds', value: stalenessSeconds }];
+    const details = {
+      targetKind: 'dataset',
+      datasetId: dataset.id,
+      datasetName: dataset.name,
+      branch: branch.name,
+      headTransactionId: headTx.id,
+      lastObservedAt: latestAt.toISOString(),
+      stalenessSeconds,
+      maxStalenessSeconds: config.maxStalenessSeconds,
+      warningStalenessSeconds: config.warningStalenessSeconds ?? null,
+    };
+
+    if (stalenessSeconds > config.maxStalenessSeconds) {
+      return {
+        status: 'critical',
+        reasonCode: 'STALE_DATA',
+        measuredValue: stalenessSeconds,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}@${branch.name}" stale for ${stalenessSeconds}s (max ${config.maxStalenessSeconds}s)`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningStalenessSeconds !== undefined && stalenessSeconds > config.warningStalenessSeconds) {
+      return {
+        status: 'warning',
+        reasonCode: 'STALE_DATA',
+        measuredValue: stalenessSeconds,
+        threshold: config.warningStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}@${branch.name}" staleness ${stalenessSeconds}s exceeded warning threshold ${config.warningStalenessSeconds}s`,
+        details,
+        extraMetrics,
+      };
+    }
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: stalenessSeconds,
+      threshold: config.maxStalenessSeconds,
+      unit: 'seconds',
+      message: `Dataset "${dataset.name}@${branch.name}" fresh (${stalenessSeconds}s <= ${config.maxStalenessSeconds}s)`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async probeDatasetSchemaDrift(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    config: DatasetSchemaDriftConfig,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const loaded = await this.loadDatasetBranchForProbe(access, model, scopeOwner, target, client);
+    if (!loaded.ok) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: 0,
+        unit: 'flag',
+        message: loaded.message,
+        details: loaded.details,
+        extraMetrics: [],
+      };
+    }
+
+    const s = this.db.schema;
+    const { dataset, branch } = loaded;
+    const dsSchema = datasetSchemaSpec.parse(dataset.schema);
+
+    let currentSchema = dsSchema;
+    let currentDigest = dataset.schemaDigest;
+    let parentTxId: string | null = null;
+
+    if (branch.headTransactionId) {
+      const headTx = (
+        await this.db.query<{
+          id: string;
+          parent_transaction_id: string | null;
+          schema: unknown;
+          schema_digest: string;
+          classification: unknown;
+        }>(
+          `SELECT id, parent_transaction_id, schema, schema_digest, classification
+           FROM ${s}.dataset_transactions
+           WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'`,
+          [branch.headTransactionId, dataset.id, scopeOwner, model.document.id],
+          client,
+        )
+      ).rows[0];
+      if (!headTx) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: 0,
+          unit: 'flag',
+          message: `Dataset "${dataset.name}@${branch.name}" head transaction ${branch.headTransactionId} is missing`,
+          details: { targetKind: 'dataset', datasetId: dataset.id, branch: branch.name, missingTarget: true },
+          extraMetrics: [],
+        };
+      }
+      this.checkClassificationRow(access, headTx.classification);
+      currentSchema = datasetSchemaSpec.parse(headTx.schema);
+      currentDigest = headTx.schema_digest;
+      parentTxId = headTx.parent_transaction_id ? String(headTx.parent_transaction_id) : null;
+    }
+
+    let drifted = false;
+    let baselineDigest: string | null = config.expectedSchemaDigest ?? null;
+    let diffSummary: ReturnType<typeof computeDatasetSchemaDiff> | null = null;
+
+    if (config.expectedSchemaDigest) {
+      if (currentDigest !== config.expectedSchemaDigest) {
+        if (config.allowAdditiveChanges) {
+          let baselineSchema =
+            dataset.schemaDigest === config.expectedSchemaDigest ? dsSchema : null;
+          if (!baselineSchema) {
+            const matchedTx = (
+              await this.db.query<{ schema: unknown; classification: unknown }>(
+                `SELECT schema, classification
+                 FROM ${s}.dataset_transactions
+                 WHERE dataset_id=$1 AND owner=$2 AND ontology=$3 AND schema_digest=$4 AND state='committed'
+                 ORDER BY committed_at DESC NULLS LAST
+                 LIMIT 1`,
+                [dataset.id, scopeOwner, model.document.id, config.expectedSchemaDigest],
+                client,
+              )
+            ).rows[0];
+            if (matchedTx) {
+              this.checkClassificationRow(access, matchedTx.classification);
+              baselineSchema = datasetSchemaSpec.parse(matchedTx.schema);
+            }
+          }
+          if (baselineSchema) {
+            diffSummary = computeDatasetSchemaDiff(baselineSchema, currentSchema);
+            drifted = !(diffSummary.removed.length === 0 && diffSummary.changed.length === 0);
+          } else {
+            drifted = true;
+          }
+        } else {
+          drifted = true;
+        }
+      }
+    } else if (parentTxId) {
+      const prevTx = (
+        await this.db.query<{ schema: unknown; schema_digest: string; classification: unknown }>(
+          `SELECT schema, schema_digest, classification
+           FROM ${s}.dataset_transactions
+           WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'`,
+          [parentTxId, dataset.id, scopeOwner, model.document.id],
+          client,
+        )
+      ).rows[0];
+      if (prevTx) {
+        this.checkClassificationRow(access, prevTx.classification);
+        baselineDigest = prevTx.schema_digest;
+        if (currentDigest !== prevTx.schema_digest) {
+          const prevSchema = datasetSchemaSpec.parse(prevTx.schema);
+          diffSummary = computeDatasetSchemaDiff(prevSchema, currentSchema);
+          drifted = config.allowAdditiveChanges
+            ? !(diffSummary.removed.length === 0 && diffSummary.changed.length === 0)
+            : true;
+        }
+      }
+    }
+
+    const driftFlag = drifted ? 1 : 0;
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'dataset_schema_drift', value: driftFlag }];
+    const details = {
+      targetKind: 'dataset',
+      datasetId: dataset.id,
+      datasetName: dataset.name,
+      branch: branch.name,
+      headTransactionId: branch.headTransactionId,
+      currentSchemaDigest: currentDigest,
+      baselineSchemaDigest: baselineDigest,
+      allowAdditiveChanges: config.allowAdditiveChanges,
+      drifted,
+      ...(diffSummary ? { diff: diffSummary } : {}),
+    };
+
+    if (drifted) {
+      return {
+        status: 'critical',
+        reasonCode: 'DATASET_SCHEMA_DRIFT',
+        measuredValue: 1,
+        threshold: 0,
+        unit: 'flag',
+        message: `Dataset "${dataset.name}@${branch.name}" schema drifted (current=${currentDigest.slice(0, 12)}, expected=${baselineDigest ? baselineDigest.slice(0, 12) : 'baseline'})`,
+        details,
+        extraMetrics,
+      };
+    }
+
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: 0,
+      threshold: 0,
+      unit: 'flag',
+      message: `Dataset "${dataset.name}@${branch.name}" schema matches expected baseline (${currentDigest.slice(0, 12)})`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async probeDatasetRowCount(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    config: DatasetRowCountConfig,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const loaded = await this.loadDatasetBranchForProbe(access, model, scopeOwner, target, client);
+    if (!loaded.ok) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.minRows ?? config.maxRows ?? config.warningMinRows ?? config.warningMaxRows ?? null,
+        unit: 'rows',
+        message: loaded.message,
+        details: loaded.details,
+        extraMetrics: [],
+      };
+    }
+
+    const { dataset, branch } = loaded;
+    const datasets = new Datasets(this.db, { now: this.clock });
+    const view = await datasets.readBranchView(
+      access,
+      model,
+      { datasetId: dataset.id, branch: branch.name, limit: 1, offset: 0 },
+      client,
+    );
+    const totalRows = view.totalRows;
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'dataset_row_count', value: totalRows }];
+    const details = {
+      targetKind: 'dataset',
+      datasetId: dataset.id,
+      datasetName: dataset.name,
+      branch: branch.name,
+      headTransactionId: view.headTransactionId,
+      rowCount: totalRows,
+      minRows: config.minRows ?? null,
+      maxRows: config.maxRows ?? null,
+      warningMinRows: config.warningMinRows ?? null,
+      warningMaxRows: config.warningMaxRows ?? null,
+    };
+
+    if (config.minRows !== undefined && totalRows < config.minRows) {
+      return {
+        status: 'critical',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.minRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} is below minRows ${config.minRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.maxRows !== undefined && totalRows > config.maxRows) {
+      return {
+        status: 'critical',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.maxRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} exceeds maxRows ${config.maxRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningMinRows !== undefined && totalRows < config.warningMinRows) {
+      return {
+        status: 'warning',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.warningMinRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} is below warningMinRows ${config.warningMinRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningMaxRows !== undefined && totalRows > config.warningMaxRows) {
+      return {
+        status: 'warning',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.warningMaxRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} exceeds warningMaxRows ${config.warningMaxRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: totalRows,
+      threshold: config.minRows ?? config.maxRows ?? config.warningMinRows ?? config.warningMaxRows ?? null,
+      unit: 'rows',
+      message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} within configured bounds`,
       details,
       extraMetrics,
     };

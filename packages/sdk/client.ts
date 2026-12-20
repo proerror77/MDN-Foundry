@@ -92,6 +92,43 @@ export interface ClientOptions {
 }
 export type ServiceCallOptions = AbortSignal | { signal?: AbortSignal; organization?: string };
 export type QueryCallOptions = { scenarioId?: string; taskId?: string; organization?: string; signal?: AbortSignal };
+
+export type ObjectSetSubscriptionEvent<T = ObjectData> =
+  | { type: 'initial'; commit: string; ontology: string; objectType: string; items: T[] }
+  | { type: 'added'; commit: string; object: T }
+  | { type: 'modified'; commit: string; object: T; previousRevision?: number }
+  | { type: 'removed'; commit: string; ref: ObjectRef; previousRevision?: number }
+  | { type: 'heartbeat'; commit: string; timestamp: string }
+  | { type: 'error'; code: string; message: string };
+
+export interface ObjectSetSubscribeHandlers<T = ObjectData> {
+  onInitial?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'initial' }>) => void | Promise<void>;
+  onAdded?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'added' }>) => void | Promise<void>;
+  onModified?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'modified' }>) => void | Promise<void>;
+  onRemoved?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'removed' }>) => void | Promise<void>;
+  onHeartbeat?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'heartbeat' }>) => void | Promise<void>;
+  onEvent?: (event: ObjectSetSubscriptionEvent<T>) => void | Promise<void>;
+  onError?: (error: Error) => void;
+}
+
+export interface ObjectSetSubscribeOptions {
+  ontology?: string;
+  organization?: string;
+  scenarioId?: string;
+  heartbeatMs?: number;
+  pollIntervalMs?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
+}
+
+export interface ObjectSetSubscriptionHandle {
+  /** Stop the subscription and close the underlying HTTP stream cleanly. */
+  close(): void;
+  /** Resolves once the SSE connection is established and the initial snapshot event has been delivered. */
+  readonly ready: Promise<void>;
+  /** Resolves when closed cleanly; rejects on unrecoverable stream or authorization error. */
+  readonly done: Promise<void>;
+}
 export type GeoCrs = 'WGS84' | 'GCJ-02';
 export type GeoPosition = [number, number];
 export interface GeoPolygon {
@@ -594,6 +631,143 @@ export class OntologyClient {
   }
   objectSet<T = ObjectData>(type: string): ObjectSet<T> {
     return new ObjectSet<T>(this, { type });
+  }
+  async *objectSetEvents<T = ObjectData>(
+    query: Query,
+    options: ObjectSetSubscribeOptions = {},
+  ): AsyncGenerator<ObjectSetSubscriptionEvent<T>, void> {
+    const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
+    const org = options.organization ?? this.options.organization;
+    const targetOntology = options.ontology ?? this.ontology ?? 'Eigos';
+    const response = await this.fetcher(
+      new URL(`api/v2/ontologies/${encodeURIComponent(targetOntology)}/object-sets/subscribe`, this.base),
+      {
+        method: 'POST',
+        signal: options.signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'text/event-stream',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          query,
+          ...(org !== undefined ? { organization: org } : {}),
+          ...(options.scenarioId !== undefined ? { scenarioId: options.scenarioId } : {}),
+          ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
+          ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+        }),
+      },
+    );
+    if (!response.ok) {
+      throw new OntologyHttpError(response.status, await response.json().catch(() => ({})), { headers: response.headers });
+    }
+    const maxBytes = options.maxBytes ?? (64 * 1024 * 1024);
+    for await (const raw of sseData(response, maxBytes)) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error('ObjectSet subscription stream returned invalid JSON');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('ObjectSet subscription stream returned invalid event payload');
+      }
+      const event = parsed as ObjectSetSubscriptionEvent<T>;
+      if (
+        event.type !== 'initial'
+        && event.type !== 'added'
+        && event.type !== 'modified'
+        && event.type !== 'removed'
+        && event.type !== 'heartbeat'
+        && event.type !== 'error'
+      ) {
+        continue;
+      }
+      yield event;
+      if (event.type === 'error') {
+        throw new Error(`ObjectSet subscription error (${event.code}): ${event.message}`);
+      }
+    }
+  }
+  subscribeObjectSet<T = ObjectData>(
+    query: Query,
+    handlers: ObjectSetSubscribeHandlers<T>,
+    options: ObjectSetSubscribeOptions = {},
+  ): ObjectSetSubscriptionHandle {
+    const internalController = new AbortController();
+    const externalSignal = options.signal;
+    const onExternalAbort = () => internalController.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        internalController.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    let resolveReady!: () => void;
+    let rejectReady!: (err: unknown) => void;
+    let readySettled = false;
+    const ready = new Promise<void>((resolve, reject) => {
+      resolveReady = () => {
+        if (!readySettled) {
+          readySettled = true;
+          resolve();
+        }
+      };
+      rejectReady = (err: unknown) => {
+        if (!readySettled) {
+          readySettled = true;
+          reject(err);
+        }
+      };
+    });
+    // Prevent unhandledRejection when caller only awaits `done` and does not observe `ready`.
+    ready.catch(() => {});
+
+    const done = (async () => {
+      try {
+        for await (const event of this.objectSetEvents<T>(query, { ...options, signal: internalController.signal })) {
+          await handlers.onEvent?.(event);
+          if (event.type === 'initial') {
+            await handlers.onInitial?.(event);
+            resolveReady();
+          } else if (event.type === 'added') {
+            await handlers.onAdded?.(event);
+          } else if (event.type === 'modified') {
+            await handlers.onModified?.(event);
+          } else if (event.type === 'removed') {
+            await handlers.onRemoved?.(event);
+          } else if (event.type === 'heartbeat') {
+            await handlers.onHeartbeat?.(event);
+          }
+        }
+        resolveReady();
+      } catch (error) {
+        if (internalController.signal.aborted) {
+          resolveReady();
+          return;
+        }
+        const err = error instanceof Error ? error : new Error(String(error));
+        rejectReady(err);
+        handlers.onError?.(err);
+        throw err;
+      } finally {
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+      }
+    })();
+
+    if (handlers.onError) {
+      // Prevent Node unhandledRejection crash for fire-and-forget callback subscribers; `await handle.done` still rejects.
+      done.catch(() => {});
+    }
+
+    return {
+      close: () => {
+        internalController.abort();
+      },
+      ready,
+      done,
+    };
   }
   sql(query: string, options: OntologySqlOptions = {}): Promise<OntologySqlResult> {
     const { signal, ontology, organization, ...rest } = options;
@@ -1455,5 +1629,18 @@ export class ObjectSet<T = ObjectData> {
       items.push(item);
     }
     return items;
+  }
+
+  /** Stream real-time ObjectSet subscription events as an async generator. */
+  events(options?: ObjectSetSubscribeOptions): AsyncGenerator<ObjectSetSubscriptionEvent<T>, void> {
+    return this.client.objectSetEvents<T>(this.spec, options);
+  }
+
+  /** Subscribe to live initial/added/modified/removed/heartbeat ObjectSet events via SSE. */
+  subscribe(
+    handlers: ObjectSetSubscribeHandlers<T>,
+    options?: ObjectSetSubscribeOptions,
+  ): ObjectSetSubscriptionHandle {
+    return this.client.subscribeObjectSet<T>(this.spec, handlers, options);
   }
 }

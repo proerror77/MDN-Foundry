@@ -1121,6 +1121,19 @@ const PIPELINE_BUILDER_OPERATIONS = new Set([
   'set_pipeline_sync_schedule_enabled',
   'delete_pipeline_sync_schedule',
   'replay_quarantined_rows',
+  'create_dataset',
+  'list_datasets',
+  'get_dataset',
+  'create_dataset_branch',
+  'list_dataset_branches',
+  'merge_dataset_branch',
+  'open_dataset_transaction',
+  'commit_dataset_transaction',
+  'abort_dataset_transaction',
+  'list_dataset_transactions',
+  'read_dataset_view',
+  'preview_dataset_rows',
+  'diff_dataset_schemas',
 ]);
 
 const MACHINERY_OPERATIONS = new Set([
@@ -1139,6 +1152,7 @@ const MACHINERY_OPERATIONS = new Set([
   'machinery_reviews',
   'machinery_review',
   'run_machinery_review',
+  'ocpm_mine',
 ]);
 
 const MULTI_ORG_OPERATIONS = new Set([
@@ -1153,6 +1167,7 @@ const AI_FDE_OPERATIONS = new Set([
 ]);
 
 const READ_ONLY_SQL_ROUTE = /^\/api\/v2\/ontologies\/[^/]+\/sql\/query$/;
+const READ_ONLY_SUBSCRIBE_ROUTE = /^\/api\/v2\/ontologies\/[^/]+\/object-sets\/subscribe$/;
 const SERVICE_ROUTE = /^\/ontology\/services\/([^/]+)$/;
 const MCP_ROUTE = /^\/mcp(?:\/[^/]+)?$/;
 
@@ -1243,7 +1258,7 @@ function requiredModuleForNormalizedPath(normalizedPath: string): string | null 
   if (normalizedPath === '/workbench/aifde' || normalizedPath.startsWith('/workbench/aifde/')) {
     return 'aiFde';
   }
-  if (normalizedPath === '/ontology/pipeline-uploads') {
+  if (normalizedPath === '/ontology/pipeline-uploads' || normalizedPath === '/api/v2/datasets' || normalizedPath.startsWith('/api/v2/datasets/')) {
     return 'pipelineBuilder';
   }
   const serviceMatch = SERVICE_ROUTE.exec(normalizedPath);
@@ -1261,7 +1276,7 @@ function isReadAllowedWhenExpired(
   const method = methodRaw.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
   if (method !== 'POST') return false;
-  if (normalizedPath === '/ontology/query' || READ_ONLY_SQL_ROUTE.test(normalizedPath)) return true;
+  if (normalizedPath === '/ontology/query' || READ_ONLY_SQL_ROUTE.test(normalizedPath) || READ_ONLY_SUBSCRIBE_ROUTE.test(normalizedPath)) return true;
   const serviceMatch = SERVICE_ROUTE.exec(normalizedPath);
   if (serviceMatch?.[1] && resolveServiceWrite) {
     return resolveServiceWrite(serviceMatch[1]) === false;
