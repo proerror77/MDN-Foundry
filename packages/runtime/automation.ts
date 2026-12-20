@@ -1176,11 +1176,14 @@ export class Automation {
     const live = await this.metadata.active(ontology, client, true);
     if (live.release !== model.release || live.runtimeId !== this.db.runtimeIdForOntology(ontology))
       throw new Conflict('Workflow rebind requires the active runtime');
+    // Enabling monitoring takes the publication lock and shares the workflow head.
+    // Read committed sees any enable that finished before activation acquired those locks.
     // The active and retired rows must both have been written by this activation.
     // A compatible ancestor, or even a committed upgrade, is not a new authorization.
     const successor = await this.db.query(
       `SELECT 1 FROM ${this.db.schema}.releases c JOIN ${this.db.schema}.releases p ON p.digest=c.prepared_from
        WHERE c.digest=$1 AND c.state='active' AND p.digest=$2 AND p.state='retired'
+         AND current_setting('transaction_isolation')='read committed'
          AND c.xmin=pg_current_xact_id()::xid AND p.xmin=c.xmin
          AND p.runtime_id<>c.runtime_id AND p.definition_digest=c.definition_digest AND p.body=c.body
          AND p.projection=c.projection AND p.bindings=c.bindings`,
@@ -1215,15 +1218,21 @@ export class Automation {
          AND p.generation=w.publication_generation AND p.release=w.published_release
          AND p.target_type=w.published_target AND p.revision=w.published_revision
          AND p.body_digest=$9 AND r.body_digest=p.body_digest AND r.body=w.published_body
-         AND (p.kind='publish' OR (p.kind='rollback' AND EXISTS (
+         AND NOT EXISTS (
+           SELECT 1 FROM ${this.db.schema}.workflow_monitor_schedule m
+           WHERE m.owner=w.owner AND m.ontology=w.ontology AND m.workflow_id=w.id
+             AND m.generation=w.publication_generation AND m.enabled)
+         AND ((p.kind='publish' AND p.request_id IS NULL AND p.request_digest IS NULL)
+           OR (p.kind='rollback' AND EXISTS (
            SELECT 1 FROM ${this.db.schema}.workflow_publications src
            WHERE src.workflow_id=p.workflow_id AND src.owner=p.owner AND src.ontology=p.ontology
              AND src.kind='publish' AND src.generation=p.source_generation AND src.generation<p.generation
+             AND src.request_id IS NULL AND src.request_digest IS NULL
              AND src.revision=p.revision AND src.target_type=p.target_type AND src.body_digest=p.body_digest)))
        RETURNING w.publication_generation::text AS generation`,
       [identity.id, identity.owner, ontology, input.expectedGeneration, input.expectedRelease,
         input.targetType, input.revision, live.release, snapshot.body_digest], client);
-    if (!publication) throw new Conflict('Workflow rebind requires matching publication history');
+    if (!publication) throw new Conflict('Workflow rebind requires matching publication history without promotion receipts or active monitoring');
     await recordWorkflowPublication(this.db, client, identity, {
       kind: 'publish', actor: access.actorOwner, generation: publication.generation,
       previousRevision: input.revision, revision: input.revision, release: live.release,
