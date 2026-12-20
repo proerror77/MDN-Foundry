@@ -759,8 +759,38 @@ export async function createIndexConcurrently(
     for (let attempt = 1; attempt <= opts.maxLockAttempts; attempt++) {
       try {
         if (!lockAcquired) {
-          await runBoundedOnClient('SELECT pg_advisory_lock(hashtextextended($1, 0))', [lockKey]);
-          lockAcquired = true;
+          // A blocking SELECT pg_advisory_lock holds the snapshot that CREATE INDEX
+          // CONCURRENTLY may need to drain. Sleep outside PostgreSQL between probes.
+          const budget = Math.min(opts.lockTimeoutMs, opts.statementTimeoutMs);
+          const deadline = performance.now() + budget;
+          const pollMs = Math.min(opts.retryDelayMs, budget / 4, 100);
+          await client.query(`SET statement_timeout = '${opts.statementTimeoutMs}ms'`);
+          do {
+            try {
+              const probe = await client.query<{ acquired: boolean }>(
+                'SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired',
+                [lockKey],
+              );
+              const acquired = probe.rows[0]?.acquired;
+              if (typeof acquired !== 'boolean') throw new Error('Unconfirmed concurrent index lock');
+              lockAcquired = acquired;
+            } catch (error) {
+              // The server might have granted the session lock before we lost the reply.
+              connectionPoisoned = true;
+              throw error;
+            }
+            if (lockAcquired) break;
+            const remaining = deadline - performance.now();
+            if (remaining <= 0) break;
+            await new Promise(resolve => setTimeout(resolve, Math.min(remaining, pollMs)));
+          } while (performance.now() < deadline);
+          await client.query('RESET statement_timeout');
+          if (!lockAcquired) {
+            if (attempt < opts.maxLockAttempts) {
+              await new Promise(resolve => setTimeout(resolve, opts.retryDelayMs * attempt));
+            }
+            continue;
+          }
         }
 
         let existing = await readIndexState(client);
