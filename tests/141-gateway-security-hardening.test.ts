@@ -954,6 +954,41 @@ test('P1 #6 — A2A ontology:read on memberAction read.function, ontology-agnost
   assert.equal(health.overlayConfigDigest, overlayConfigDigest);
   assert.ok(Array.isArray(health.appliedComponents) && health.appliedComponents.length === 1);
 
+  // 3b. GET /health reads manifest._evolveProvenance & manifest._overlayDigest (persisted by component-packages.ts)
+  const explicitOverlayDigest = 'f'.repeat(64);
+  const evolveCandidateDigest = '9'.repeat(64);
+  const evolveProvenance = {
+    candidate_digest: evolveCandidateDigest,
+    proposal_id: 'prop-evolve-90',
+    eval_run_id: 'eval-evolve-90',
+    delivery_mode: 'component_overlay',
+  };
+  await f.db.query(
+    `UPDATE ${f.db.schema}.applied_component_packages
+     SET manifest = $1::jsonb
+     WHERE ontology = $2 AND kind = 'overlay' AND product = 'custom-overlay'`,
+    [
+      JSON.stringify({
+        overlayConfigDigest,
+        _overlayDigest: explicitOverlayDigest,
+        _evolveProvenance: evolveProvenance,
+        overlay: { k: 'v' },
+      }),
+      doc.id,
+    ],
+  );
+  const healthProvRes = await fetch(`${publicUrl}/health`);
+  assert.equal(healthProvRes.status, 200);
+  const healthProv = (await healthProvRes.json()) as Record<string, unknown>;
+  assert.equal(healthProv.activeCandidateDigest, evolveCandidateDigest);
+  assert.equal(healthProv.active_candidate_digest, evolveCandidateDigest);
+  assert.equal(healthProv.activeProposalId, 'prop-evolve-90');
+  assert.equal(healthProv.activeEvalRunId, 'eval-evolve-90');
+  assert.equal(healthProv.overlayDigest, explicitOverlayDigest);
+  const comp0 = (healthProv.appliedComponents as Array<Record<string, unknown>>)[0]!;
+  assert.equal(comp0.overlayDigest, explicitOverlayDigest);
+  assert.deepEqual(comp0.evolve_provenance, evolveProvenance);
+
   // 4. A2A memberAction with read.function MUST reject caller lacking ontology:read!
   const makeA2aPayload = (messageId: string) => ({
     jsonrpc: '2.0',
