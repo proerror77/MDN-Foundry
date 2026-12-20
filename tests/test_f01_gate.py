@@ -17,7 +17,7 @@ def arm(**metrics):
 
 class GateTests(unittest.TestCase):
     def test_joint_pairs_not_independent_vote(self):
-        pairs = [[arm(), arm(p95Ms=105, p99Ms=105, requestsPerSecond=97)] for _ in range(5)]
+        pairs = [[arm(), arm(p95Ms=103, p99Ms=103, requestsPerSecond=97)] for _ in range(5)]
         pairs[0][1] = arm(p95Ms=106)
         self.assertTrue(assess(pairs, 'bc')['passed'])
         pairs[1][1] = arm(requestsPerSecond=96)
@@ -25,6 +25,41 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result['passingPairs'], 3)
         self.assertFalse(result['passed'])
         self.assertTrue(assess(pairs + [[arm(), arm()]] * 5, 'bc')['passed'])
+
+    def test_instrumentation_cap_is_separate_from_calibration_and_database(self):
+        for key in ['p95Ms', 'p99Ms', 'follow.p99Ms', 'cpuUsPerRequest', 'rssKiB']:
+            with self.subTest(key=key):
+                pairs = [[arm(**{key: 100}), arm(**{key: 104})] for _ in range(5)]
+                self.assertTrue(assess(pairs, 'aa')['passed'])
+                result = assess(pairs, 'bc')
+                self.assertIn(key, result['reasons'])
+                self.assertEqual(result['passingPairs'], 0)
+        pairs = [[arm(pgCpuUsPerRequest=100), arm(pgCpuUsPerRequest=105)]] * 5
+        self.assertTrue(assess(pairs, 'bc')['passed'])
+
+    def test_decimal_boundaries_are_inclusive_without_tolerance(self):
+        for phase, key, limit, beyond in [
+            ('bc', 'p95Ms', 1.030, 1.031), ('aa', 'p99Ms', 1.050, 1.051),
+            ('bc', 'pgCpuUsPerRequest', 1.050, 1.051),
+            ('bc', 'requestsPerSecond', 0.970, 0.969),
+        ]:
+            with self.subTest(phase=phase, key=key):
+                def result(value):
+                    return assess([[arm(**{key: 1.000}), arm(**{key: value})]] * 5, phase)
+                self.assertTrue(result(limit)['passed'])
+                self.assertFalse(result(beyond)['passed'])
+                json.dumps(result(limit), allow_nan=False)
+
+    def test_io_total_exactly_at_cap(self):
+        pairs = [[arm(), arm()] for _ in range(5)]
+        for base, head in pairs:
+            base['pgBytes']['pgRxBytes'] = 860
+            head['pgBytes']['pgRxBytes'] = 903
+        result = assess(pairs, 'aa')
+        self.assertTrue(result['passed'])
+        self.assertEqual(result['pgBytesPerRequest']['pgRxBytes']['percentDelta'], 5)
+        pairs[0][1]['pgBytes']['pgRxBytes'] += 1
+        self.assertIn('pgRxBytes', assess(pairs, 'aa')['reasons'])
 
     def test_noise_counts_improvements(self):
         pairs = [[arm(), arm(p95Ms=90)]] * 5
@@ -35,6 +70,54 @@ class GateTests(unittest.TestCase):
         pairs = [[arm(), arm()] for _ in range(5)]
         pairs[1][1]['pgBytes']['pgReadBytes'] = 10
         self.assertIn('pgReadBytes', assess(pairs, 'bc')['reasons'])
+        for _, head in pairs:
+            head['pgBytes']['pgReadBytes'] = 1
+        result = assess(pairs, 'aa')
+        self.assertEqual(result['passingPairs'], 0)
+        self.assertIsNone(result['pgBytesPerRequest']['pgReadBytes']['medianPercentDelta'])
+
+    def test_paired_io_cannot_hide_behind_totals(self):
+        for key in gate['IO']:
+            with self.subTest(key=key):
+                pairs = [[arm(), arm()] for _ in range(5)]
+                for (base, head), value in zip(pairs, [110, 110, 110, 80, 80]):
+                    base['pgBytes'][key] = 100 * base['requests']
+                    head['pgBytes'][key] = value * head['requests']
+                for phase in ('aa', 'bc'):
+                    result = assess(pairs, phase)
+                    self.assertFalse(result['passed'])
+                    self.assertEqual(result['passingPairs'], 2)
+                    self.assertIn(key, result['reasons'])
+                    io = result['pgBytesPerRequest'][key]
+                    self.assertEqual(io['percentDelta'], -2)
+                    self.assertEqual(io['medianPercentDelta'], 10)
+                    self.assertEqual(io['medianAbsPercentDelta'], 10)
+
+    def test_io_noise_and_request_normalization(self):
+        pairs = [[arm(), arm()] for _ in range(5)]
+        for base, head in pairs:
+            base['pgBytes']['pgTxBytes'] = 100
+            head['requests'] *= 2
+            head['pgBytes']['pgTxBytes'] = 180
+        self.assertTrue(assess(pairs, 'bc')['passed'])
+        self.assertIn('pgTxBytes', assess(pairs, 'aa')['reasons'])
+        for _, head in pairs:
+            head['pgBytes']['pgTxBytes'] = 210
+        self.assertTrue(assess(pairs, 'aa')['passed'])
+
+    def test_mixed_zero_baselines_use_absolute_bytes(self):
+        pairs = [[arm(), arm()] for _ in range(5)]
+        for base, head in pairs[2:]:
+            base['pgBytes']['pgReadBytes'] = head['pgBytes']['pgReadBytes'] = 100
+        self.assertTrue(assess(pairs, 'aa')['passed'])
+        pairs[1][1]['pgBytes']['pgReadBytes'] = 1
+        result = assess(pairs, 'bc')
+        self.assertIn('pgReadBytes', result['reasons'])
+        self.assertEqual(result['passingPairs'], 4)
+        self.assertEqual(result['failuresByPair'][1], ['pgReadBytes'])
+        io = result['pgBytesPerRequest']['pgReadBytes']
+        self.assertEqual(io['absoluteDeltas'][:2], [0, 0.0001])
+        self.assertEqual(io['percentDeltas'][:2], [None, None])
 
     def test_invalid_evidence(self):
         for value in ['NaN', '-Infinity', '1e9999']:

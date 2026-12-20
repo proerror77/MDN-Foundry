@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sys
+from fractions import Fraction
 from pathlib import Path
 from statistics import median
 
@@ -154,26 +155,53 @@ def assess(pairs, phase):
     for key in sorted(keys):
         left, right = ([arm[i]['metrics'][key] for arm in pairs] for i in (0, 1))
         check(all(math.isfinite(x) and x > 0 for x in left + right), f'bad metric {key}')
-        deltas = [100 * (b - a) / a for a, b in zip(left, right)]
+        # Keep inclusive decimal boundaries exact through paired and median
+        # comparisons. Convert to floats only for the evidence JSON.
+        deltas = [100 * (Fraction(str(b)) / Fraction(str(a)) - 1) for a, b in zip(left, right)]
         noise = median(map(abs, deltas))
         net = median(deltas)
+        # F01 isolates instrumentation overhead. Keep the general 5% cap
+        # for baseline calibration and separately reported PostgreSQL CPU.
+        cap = 5 if aa or key == 'pgCpuUsPerRequest' else 3
         def outside(value):
-            return value < -3 if key == 'requestsPerSecond' else value > 5
+            return value < -3 if key == 'requestsPerSecond' else value > cap
         for index, value in enumerate(deltas):
             if outside(value):
                 bad[index].append(key)
         if outside(net) or (aa and noise > 5):
             reasons.append(key)
-        stats[key] = dict(leftMedian=median(left), rightMedian=median(right), deltas=deltas,
-                          medianDelta=net, medianAbsDelta=noise)
+        stats[key] = dict(leftMedian=median(left), rightMedian=median(right), deltas=list(map(float, deltas)),
+                          medianDelta=float(net), medianAbsDelta=float(noise))
     io = {}
     for key in IO:
-        # Use bytes/success, retaining even a single zero-to-nonzero transfer for review.
-        left, right = (sum(pair[i]['pgBytes'][key] for pair in pairs) /
+        # Cross-multiply to compare bytes/success at unequal request counts
+        # without rounding an exact 5% change across the boundary.
+        absolute, percent, changes = [], [], []
+        transfer = False
+        for index, (base, head) in enumerate(pairs):
+            a = base['pgBytes'][key] * head['requests']
+            b = head['pgBytes'][key] * base['requests']
+            absolute.append((b - a) / (base['requests'] * head['requests']))
+            delta = 100 * Fraction(b - a) / a if a else None
+            percent.append(float(delta) if delta is not None else None)
+            if delta is not None:
+                changes.append(delta)
+            elif b == 0:
+                changes.append(0)  # no change, no percentage assigned to 0/0
+            else:
+                transfer = True  # absolute increase from zero requires review
+            if 100 * (b - a) > 5 * a:
+                bad[index].append(key)
+        net = median(changes) if changes else None
+        noise = median(map(abs, changes)) if changes else None
+        left, right = (Fraction(sum(pair[i]['pgBytes'][key] for pair in pairs)) /
                        sum(pair[i]['requests'] for pair in pairs) for i in (0, 1))
-        io[key] = dict(left=left, right=right, absoluteDelta=right - left,
-                       percentDelta=100 * (right - left) / left if left else None)
-        if right > left * 1.05:
+        io[key] = dict(left=float(left), right=float(right), absoluteDelta=float(right - left),
+                       percentDelta=float(100 * (right - left) / left) if left else None,
+                       absoluteDeltas=absolute, percentDeltas=percent,
+                       medianPercentDelta=float(net) if net is not None else None,
+                       medianAbsPercentDelta=float(noise) if noise is not None else None)
+        if transfer or 100 * right > 105 * left or (net is not None and (net > 5 or (aa and noise > 5))):
             reasons.append(key)
     passed = sum(not b for b in bad)
     if passed < n * 0.8:
