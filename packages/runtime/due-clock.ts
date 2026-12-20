@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, PermissionDenied, digest, requireScope } from '../core/identity.js';
-import type { ObjectData } from '../ontology/schema.js';
+import type { ObjectData, ObjectRef } from '../ontology/schema.js';
 import type { workflowSchema } from './automation.js';
 import type { Objects } from './objects.js';
 import { nestedValue, propertyPathSchema } from './query-filter.js';
@@ -37,7 +37,7 @@ export async function clockTime(graph: Objects): Promise<number> {
 }
 
 // Only visible live values can arm a trigger. Missing optional timestamps remain unscheduled.
-export async function dueObservation(graph: Objects, item: ObjectData, clock: Clock, now: number): Promise<string | null> {
+export async function dueObservation(graph: Objects, item: ObjectData, clock: Clock, now: number, waiting?: ObjectRef[]): Promise<string | null> {
   if (!await graph.propertyVisible(item.ref, clock.property.split('.')[0]!))
     throw new PermissionDenied('Due-time property is unavailable');
   const value = nestedValue(item.properties, clock.property);
@@ -48,11 +48,17 @@ export async function dueObservation(graph: Objects, item: ObjectData, clock: Cl
   // Date.parse truncates fractional milliseconds. Round up so we never dispatch early.
   const roundUp = /\.\d{3}\d*[1-9]\d*(?:Z|[+-])/.test(parsed.data) ? 1 : 0;
   const due = Date.parse(parsed.data) + roundUp + clock.graceSeconds * 1000;
-  return due <= now ? digest([item.ref, due]) : null;
+  if (due <= now) return digest([item.ref, due]);
+  waiting?.push(item.ref);
+  return null;
 }
 
 // A caller's 128-character request ID cannot collide with this internal key. The request
 // identity survives upgrades, but the execution fingerprint still pins the scanned release.
+export function isClockRun(requestId: string): boolean {
+  return requestId.length > 128 && requestId.startsWith('rule:due:');
+}
+
 export function clockRun(ruleId: string, revision: number, release: string, observation: string, objectRevision: number) {
   const id = digest([ruleId, revision, observation, objectRevision]);
   const requestId = ['rule', 'due', ruleId, revision, observation, objectRevision, id].join(':');

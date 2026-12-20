@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { digest } from '../packages/core/identity.js';
+import { Scenarios } from '../packages/runtime/scenarios.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { dueObservation } from '../packages/runtime/due-clock.js';
@@ -69,7 +71,7 @@ async function setup(t: TestContext, mode: 'edit' | 'noop' | 'function' = 'edit'
   const states = async () => (await runs()).map(row => row.state);
   const restart = () => new Automation(db, metadata, runtime.actions);
   const interleave = (callback: () => Promise<void>) => { beforeCommit = callback; };
-  return { db, graph, model, access, automation, input, publish, create, runs, states, grants, step, restart, interleave };
+  return { db, graph, model, access, automation, input, publish, create, runs, states, grants, step, restart, interleave, metadata, runtime, publisher };
 }
 
 test('elapsed wall time alone triggers a published Action once, including after worker restart', async t => {
@@ -206,4 +208,83 @@ test('queued work cannot inherit a newer workflow publication', async t => {
   await automation.runOne();
   assert.deepEqual(await states(), ['canceled']);
   assert.equal((await graph.read(obj)).properties.name, 'confirmed');
+});
+
+test('online upgrade and rollback cannot strand admitted clock work or change its fingerprint', async t => {
+  const { db, model, access, automation, input, publish, metadata, runtime, publisher } = await setup(t);
+  await publish();
+  await automation.rule(access, model, input);
+  let current = model;
+  let generation = '1';
+  for (const nextRuntime of [digest('due-clock successor'), model.runtimeId]) {
+    const graph = new Objects(db, current, access);
+    const ref = { type, id: randomUUID() };
+    await graph.create(ref, { id: ref.id, name: 'confirmed', window: { endAt: past } });
+    await automation.scanObjectRules(true);
+    const queued = async () => (await db.query(
+      `SELECT id, release, request_id, digest, attempts, state FROM ${db.schema}.workflow_runs WHERE state='pending'`)).rows;
+    const original = await queued();
+    assert.equal(original.length, 1);
+    assert.equal(original[0]!.release, current.release);
+    db.setOntologyRuntimeId(model.document.id, nextRuntime);
+    const candidate = nextRuntime === model.runtimeId
+      ? await metadata.prepareRollback(model.release, runtime, publisher, undefined, undefined, { online: true })
+      : await metadata.prepare(model.document, runtime, publisher);
+    await assert.rejects(metadata.activate(candidate.release, runtime, publisher, undefined, { online: true }),
+      /drain due-time workflows on the current release/);
+    db.setOntologyRuntimeId(model.document.id, current.runtimeId);
+    assert.equal((await metadata.active()).release, current.release);
+    assert.deepEqual(await queued(), original);
+    // Leave the existing rule enabled and drain on the original runtime.
+    assert.equal(await automation.runOne(), true);
+    assert.equal((await graph.read(ref)).properties.name, 'completed');
+    assert.deepEqual(await queued(), []);
+    db.setOntologyRuntimeId(model.document.id, nextRuntime);
+    current = await db.transaction(async tx => {
+      const next = await metadata.activate(candidate.release, runtime, publisher, tx, { online: true });
+      const rebound = await automation.rebindPublishedWorkflow(access, next, {
+        id: input.workflow, revision: 1, targetType: type, expectedGeneration: generation, expectedRelease: current.release,
+      }, tx);
+      generation = rebound.generation;
+      return next;
+    });
+    assert.equal(current.runtimeId, nextRuntime);
+    await automation.scanObjectRules(true);
+    assert.deepEqual(await queued(), []);
+  }
+});
+
+test('Scenario preview catches existing deadlines and waits for new future objects through the grace period', async t => {
+  const { db, model, graph, access, automation, input, publish, create, states } = await setup(t);
+  await publish();
+  const rule = await automation.rule(access, model, { ...input, dueAt: { ...input.dueAt, graceSeconds: 3600 } });
+  const overdue = await create(past);
+  const scenarios = new Scenarios(db);
+  const draft = await scenarios.create(access, model, { requestId: randomUUID(), name: 'Clock preview' });
+  const view = await scenarios.view(access, model, draft.id);
+  const branch = new Objects(db, view, access);
+  const added = { type, id: randomUUID() };
+  await branch.create(added, { id: added.id, name: 'confirmed', window: { endAt: new Date(Date.now() + 3600_000).toISOString() } });
+  const diff = await scenarios.inspect(access, model, draft.id);
+  const preview = async (elapsedSeconds: number) => (await automation.preview(access, model, {
+    rule: rule.id, revision: rule.revision, scenarios: [{ id: draft.id, revision: diff.revision }], elapsedSeconds,
+  })).scenarios[0]!;
+  for (const seconds of [0, 5400]) {
+    const before = await preview(seconds);
+    assert.deepEqual(before.waiting, [added]);
+    assert.deepEqual(before.results.map(item => [item.object, item.status]), [[overdue, 'completed']]);
+  }
+  const after = await preview(8000);
+  assert.deepEqual(after.waiting, []);
+  assert.deepEqual(after.results.map(item => item.object.id).sort(), [overdue.id, added.id].sort());
+  assert.ok(after.results.every(item => item.status === 'completed'));
+  assert.deepEqual(await states(), []);
+  assert.equal((await db.query(`SELECT * FROM ${db.schema}.rule_matches`)).rowCount, 0);
+  assert.equal((await graph.read(overdue)).properties.name, 'confirmed');
+  assert.equal((await branch.read(added)).properties.name, 'confirmed');
+  await automation.scanObjectRules(true);
+  assert.deepEqual(await states(), ['pending']);
+  assert.deepEqual((await preview(0)).results, []);
+  await db.query(`UPDATE ${db.schema}.object_rules SET actor_owner='other-actor' WHERE id=$1`, [rule.id]);
+  await assert.rejects(preview(0), /original actor/);
 });

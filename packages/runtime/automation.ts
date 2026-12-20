@@ -1,5 +1,5 @@
 import { checkPolicy, promoteWorkflowGraphSchema, verifyImprovement, type GraphProvenance } from './workflow-graph-policy.js';
-import { clockCommitted, clockRun, clockTime, dueAtSchema, dueObservation, validateClock } from './due-clock.js';
+import { clockCommitted, clockRun, clockTime, dueAtSchema, dueObservation, isClockRun, validateClock } from './due-clock.js';
 import { publicationHistory } from './workflow-evidence.js';
 import { assertRelatedPromotion, authorizeRelated, canInspectRelated, executeRelated, rejectUnverifiedGuard, skipIfUnrelatedSchema } from './workflow-related.js';
 import { describeStructure, structuralDraft } from './workflow-structure.js';
@@ -1020,13 +1020,15 @@ export class Automation {
     requireScope(access.principal,'ontology:read');
     requireScope(access.principal,'ontology:write');
     return this.db.withOwner(owner,()=>this.db.transaction(async client=>{
-      const rule=(await this.db.query(`SELECT body,scopes,enabled,revision,effect_release FROM ${this.db.schema}.object_rules
+      const rule=(await this.db.query(`SELECT body,scopes,enabled,revision,effect_release,coalesce(actor_owner,owner) AS actor FROM ${this.db.schema}.object_rules
         WHERE id=$1 AND owner=$2 AND ontology=$3 FOR SHARE`,[input.rule,owner,model.document.id],client)).rows[0];
       if(!rule||Number(rule.revision)!==input.revision)throw new Conflict('Automation revision changed or is unavailable');
       const savedIdentity = decodePrincipal(owner, rule.scopes ?? []);
       const savedScopes = savedIdentity.scopes;
       if(!savedScopes.includes('ontology:write'))throw new PermissionDenied('Save the rule with current write permission before previewing');
       const configuration=ruleSchema.parse(rule.body);
+      if ('dueAt' in configuration && configuration.dueAt && rule.actor !== access.actorOwner)
+        throw new PermissionDenied('Preview a due-time rule as its original actor');
       if ('effect' in configuration && configuration.effect.related)
         throw new Conflict('Preview a related rule with a committed synthetic ProcessLog in an isolated database');
       if ('effect' in configuration) await this.checkDirectEffect(model,configuration,rule.effect_release,client);
@@ -1037,7 +1039,9 @@ export class Automation {
       this.authorize(access,model,definition.steps);
       const runnerPrincipal={...access.principal,scopes:access.principal.scopes.filter(scope=>savedScopes.includes(scope)),
         ...(savedIdentity.memberAccess || access.principal.memberAccess ? { memberAccess: true as const } : {})};
-      const evaluatedAt=Date.now()+input.elapsedSeconds*1000, signal=AbortSignal.timeout(15_000);
+      const clock = 'dueAt' in configuration && configuration.dueAt;
+      const evaluatedAt = (clock ? await clockTime(live) : Date.now()) + input.elapsedSeconds * 1000;
+      const signal = AbortSignal.timeout(15_000);
       const scenarios=new Scenarios(this.db), reports=[];
       const match=async(graph:Objects,query:z.output<typeof ruleQuerySchema>)=>{
         const page=await graph.query({...query,limit:100});
@@ -1045,7 +1049,7 @@ export class Automation {
         return page.items;
       };
       const baseline = new Map<string, { ref: ObjectRef; observed: string | undefined }>();
-      if ('query' in configuration) {
+      if ('query' in configuration && !configuration.dueAt) {
         for (const item of await match(live, configuration.query)) {
           baseline.set(digest(item.ref), {
             ref: item.ref,
@@ -1063,7 +1067,15 @@ export class Automation {
         const branch=await Access.load(this.db,runnerPrincipal,client), graph=new Objects(this.db,view,branch,client);
         const waiting:ObjectRef[]=[];
         let entered:ObjectRef[];
-        if('query' in configuration){
+        if ('query' in configuration && configuration.dueAt) {
+          // Time alone can make an existing object eligible. Use the read-only live
+          // planner against the Scenario and the persisted matches, without dispatch.
+          requireScope(branch.principal, 'ontology:read');
+          branch.requireWriteScope(owner);
+          const { plan } = await this.#evaluateMatches(graph, input.rule, input.revision,
+            configuration, definition, fieldMatchLimit, undefined, { evaluatedAt, waiting });
+          entered = plan.runsToInsert.map(run => run.objectRef);
+        } else if('query' in configuration){
           entered = [];
           const currentKeys = new Set<string>();
           for (const item of await match(graph, configuration.query)) {
@@ -1109,8 +1121,9 @@ export class Automation {
                   steps.push({name:item.name,action:item.action,status:'skipped'});
                   continue;
                 }
-                const result=await this.actions.apply(branch,view,item.action,bindWorkflowInput(item,object,bindings),
+                const apply = () => this.actions.apply(branch,view,item.action,bindWorkflowInput(item,object,bindings),
                   randomUUID(),undefined,undefined,signal,undefined,{client,evaluatedAt});
+                const result = await (clock ? withoutExternalDispatch(apply) : apply());
                 bindings.set(item.name,result);
                 steps.push({name:item.name,action:item.action,status:'completed'});
               }catch(error){
@@ -2601,7 +2614,8 @@ export class Automation {
     return (await this.#evaluateMatches(graph, ruleId, revision, input, body, limit, candidates)).plan;
   }
   async #evaluateMatches(graph: Objects, ruleId: string, revision: number,
-    input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, limit: number, candidates?: readonly ObjectRef[]) {
+    input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, limit: number, candidates?: readonly ObjectRef[],
+    preview?: { evaluatedAt: number; waiting: ObjectRef[] }) {
     const { access, client, model, owner } = graph;
     const matched = new Map<string, ObjectData>();
     if (candidates) {
@@ -2623,9 +2637,9 @@ export class Automation {
     // Enforce the cap on the whole query before filtering out future or undated objects.
     const observations = new Map<string, string>();
     if (input.dueAt) {
-      const now = await clockTime(graph);
+      const now = preview?.evaluatedAt ?? await clockTime(graph);
       for (const [key, item] of matched) {
-        const observed = await dueObservation(graph, item, input.dueAt, now);
+        const observed = await dueObservation(graph, item, input.dueAt, now, preview?.waiting);
         if (observed) observations.set(key, observed);
         else matched.delete(key);
       }
@@ -3043,7 +3057,7 @@ export class Automation {
       const steps = executionSteps(sourceSteps);
       const configured = await resolveQueuedWorkflowLlm(this.db, row as Parameters<typeof resolveQueuedWorkflowLlm>[1]);
       const trigger = row.process_trigger ? processTriggerSchema.parse(row.process_trigger) : undefined;
-      const due = row.request_id.length > 128 && row.request_id.startsWith('rule:due:');
+      const due = isClockRun(row.request_id);
       const triggeringObject = objectRefSchema.parse(row.object_ref);
       if (configured) await this.db.transaction(async client => {
         await guard(client);
