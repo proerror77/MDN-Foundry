@@ -397,6 +397,10 @@ export const rollbackWorkflowSchema = publishWorkflowSchema.extend({
   expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/),
   requestId: z.uuid().transform(id => id.toLowerCase()),
 });
+const rebindPublishedWorkflowSchema = publishWorkflowSchema.extend({
+  expectedGeneration: rollbackWorkflowSchema.shape.expectedGeneration,
+  expectedRelease: z.string().regex(/^[0-9a-f]{64}$/),
+});
 export const withdrawWorkflowSchema = z.strictObject({id:z.uuid(), revision:z.number().int().positive()});
 export const runPublishedWorkflowSchema = runWorkflowSchema.extend({revision:z.number().int().positive()});
 type PublishedWorkflowRow = {
@@ -1158,6 +1162,75 @@ export class Automation {
       });
       return {id:input.id,revision:input.revision,release:model.release,targetType:input.targetType};
     });
+  }
+
+  /** Internal to an engine activation. Never publish the working draft as a side effect of moving the runtime. */
+  async rebindPublishedWorkflow(access: Access, model: PublishedOntology,
+    raw: z.input<typeof rebindPublishedWorkflowSchema>, client: Sql) {
+    requireScope(access.principal, 'ontology:write');
+    const input = rebindPublishedWorkflowSchema.parse(raw);
+    const ontology = model.document.id;
+    const identity = { id: input.id, owner: access.principal.owner, ontology };
+    if (!this.db.transactionSecuritySnapshot(client) || model.scenario)
+      throw new Conflict('Workflow rebind requires the live activation transaction');
+    const live = await this.metadata.active(ontology, client, true);
+    if (live.release !== model.release || live.runtimeId !== this.db.runtimeIdForOntology(ontology))
+      throw new Conflict('Workflow rebind requires the active runtime');
+    // The active and retired rows must both have been written by this activation.
+    // A compatible ancestor, or even a committed upgrade, is not a new authorization.
+    const successor = await this.db.query(
+      `SELECT 1 FROM ${this.db.schema}.releases c JOIN ${this.db.schema}.releases p ON p.digest=c.prepared_from
+       WHERE c.digest=$1 AND c.state='active' AND p.digest=$2 AND p.state='retired'
+         AND c.xmin=pg_current_xact_id()::xid AND p.xmin=c.xmin
+         AND p.runtime_id<>c.runtime_id AND p.definition_digest=c.definition_digest AND p.body=c.body
+         AND p.projection=c.projection AND p.bindings=c.bindings`,
+      [live.release, input.expectedRelease], client);
+    if (!successor.rowCount) throw new Conflict('Workflow rebind requires an engine-only activation');
+    live.object(input.targetType);
+    const head = await lockWorkflowHead(this.db, client, identity, identity.owner);
+    const authorize = async () => {
+      await access.refresh(client);
+      access.require(ontology, 'manage_definition', ontology);
+      access.requireWriteScope(identity.owner);
+    };
+    await authorize();
+    if (!head) throw new NotFound('Workflow is unavailable');
+    if (head.publication_generation !== input.expectedGeneration || head.published_release !== input.expectedRelease ||
+        head.published_revision !== input.revision || head.published_target !== input.targetType)
+      throw new Conflict('Workflow publication changed or is unavailable');
+    const snapshot = await readWorkflowRevision(this.db, identity, input.revision, client);
+    if (!snapshot || digest(snapshot.body) !== snapshot.body_digest || digest(head.published_body) !== snapshot.body_digest)
+      throw new Conflict('Workflow publication does not match its immutable revision');
+    const definition = this.workflowInputSchema.parse(snapshot.body);
+    await this.checkWorkflowRelease(live, input.expectedRelease, input.targetType, definition, client);
+    await this.admitWorkflowPublication(access, live, client, identity.owner, input.targetType, definition);
+    await authorize();
+    const { rows: [publication] } = await this.db.query<{ generation: string }>(
+      `UPDATE ${this.db.schema}.workflows w SET published_release=$8
+       FROM ${this.db.schema}.workflow_publications p
+       JOIN ${this.db.schema}.workflow_revisions r USING (workflow_id, owner, ontology, revision)
+       WHERE w.id=$1 AND w.owner=$2 AND w.ontology=$3 AND w.publication_generation=$4
+         AND w.published_release=$5 AND w.published_target=$6 AND w.published_revision=$7
+         AND p.workflow_id=w.id AND p.owner=w.owner AND p.ontology=w.ontology
+         AND p.generation=w.publication_generation AND p.release=w.published_release
+         AND p.target_type=w.published_target AND p.revision=w.published_revision
+         AND p.body_digest=$9 AND r.body_digest=p.body_digest AND r.body=w.published_body
+         AND (p.kind='publish' OR (p.kind='rollback' AND EXISTS (
+           SELECT 1 FROM ${this.db.schema}.workflow_publications src
+           WHERE src.workflow_id=p.workflow_id AND src.owner=p.owner AND src.ontology=p.ontology
+             AND src.kind='publish' AND src.generation=p.source_generation AND src.generation<p.generation
+             AND src.revision=p.revision AND src.target_type=p.target_type AND src.body_digest=p.body_digest)))
+       RETURNING w.publication_generation::text AS generation`,
+      [identity.id, identity.owner, ontology, input.expectedGeneration, input.expectedRelease,
+        input.targetType, input.revision, live.release, snapshot.body_digest], client);
+    if (!publication) throw new Conflict('Workflow rebind requires matching publication history');
+    await recordWorkflowPublication(this.db, client, identity, {
+      kind: 'publish', actor: access.actorOwner, generation: publication.generation,
+      previousRevision: input.revision, revision: input.revision, release: live.release,
+      targetType: input.targetType, bodyDigest: snapshot.body_digest,
+    });
+    return { id: input.id, release: live.release, revision: input.revision,
+      targetType: input.targetType, generation: publication.generation };
   }
 
   async withdrawWorkflow(access: Access, model: PublishedOntology, raw: unknown) {

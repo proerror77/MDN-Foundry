@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { Conflict, NotFound, digest } from '../packages/core/identity.js';
+import { Conflict, NotFound, PermissionDenied, digest } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Actions } from '../packages/runtime/actions.js';
 import { Automation, workflowSchema } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
 import { Objects } from '../packages/runtime/objects.js';
-import { readWorkflowRevision } from '../packages/runtime/workflow-records.js';
+import { workflowEvidence } from '../packages/runtime/workflow-evidence.js';
+import { readWorkflowRevision, recordWorkflowPublication, saveWorkflowRevision } from '../packages/runtime/workflow-records.js';
 import { fixture, principal } from './platform-fixture.js';
 
 const definition = (name: string) => ({
@@ -134,4 +135,135 @@ test('withdrawing a legacy publication retains both recoverable snapshots withou
     revision: 3, body: draft, body_digest: digest(draft), saved_by: null,
   });
   assert.deepEqual((await automation.listPublishedWorkflows(access, model)).items, []);
+});
+
+const publishForRebind = async ({ automation, access, model }: Awaited<ReturnType<typeof setup>>) => {
+  const { id } = await automation.workflow(access, model, definition('original'));
+  const pin = { id, revision: 1, targetType: 'TestRecord' };
+  await automation.publishWorkflow(access, model, pin);
+  await automation.workflow(access, model, { ...definition('unpublished'), id, revision: 1 });
+  return { ...pin, expectedRelease: model.release, expectedGeneration: '1' };
+};
+
+test('engine activation rebinds only the published revision, atomically, in both directions', async t => {
+  const f = await setup();
+  t.after(f.close);
+  const { db, metadata, model, publisher, capabilities, access, automation } = f;
+  const pin = await publishForRebind(f);
+  const snapshot = async () => (await db.query(
+    `SELECT name, body, revision, published_body, published_revision, published_target
+     FROM ${db.schema}.workflows WHERE id=$1`, [pin.id])).rows[0];
+  const before = await snapshot();
+  const history = async () => (await db.query(
+    `SELECT generation::text, kind, previous_revision, revision, release, actor, body_digest FROM ${db.schema}.workflow_publications
+     WHERE workflow_id=$1 ORDER BY recorded_at, generation`, [pin.id])).rows;
+  const original = await history();
+  const readOnly = await Access.load(db, { ...principal, scopes: ['ontology:read'] });
+  db.setOntologyRuntimeId(model.document.id, digest('new engine'));
+  const candidate = await metadata.prepare(model.document, capabilities, publisher);
+  await assert.rejects(db.transaction(async tx => {
+    const active = await metadata.activate(candidate.release, capabilities, publisher, tx, { online: true });
+    await assert.rejects(automation.rebindPublishedWorkflow(readOnly, active, pin, tx), /ontology:write/);
+    for (const changed of [{ expectedGeneration: '2' }, { revision: 2 }, { expectedRelease: active.release }]) {
+      await assert.rejects(automation.rebindPublishedWorkflow(access, active, { ...pin, ...changed }, tx), Conflict);
+    }
+    await automation.rebindPublishedWorkflow(access, active, pin, tx);
+    throw new Error('Abort entire release');
+  }), /Abort entire release/);
+  assert.equal((await metadata.active()).release, model.release);
+  assert.deepEqual(await history(), original);
+  assert.deepEqual(await snapshot(), before);
+
+  let expected = pin;
+  for (const runtime of [candidate.runtimeId, model.runtimeId]) {
+    db.setOntologyRuntimeId(model.document.id, runtime);
+    const next = runtime === candidate.runtimeId ? candidate : await metadata.prepare(model.document, capabilities, publisher);
+    const generation = String(Number(expected.expectedGeneration) + 1);
+    await db.transaction(async tx => {
+      const active = await metadata.activate(next.release, capabilities, publisher, tx, { online: true });
+      const attempts = await Promise.allSettled([1, 2].map(() =>
+        automation.rebindPublishedWorkflow(access, active, expected, tx)));
+      assert.equal(attempts.filter(x => x.status === 'fulfilled').length, 1);
+      assert.ok(attempts.find(x => x.status === 'rejected')?.reason instanceof Conflict);
+      assert.deepEqual(attempts.find(x => x.status === 'fulfilled')?.value,
+        { id: pin.id, revision: 1, targetType: pin.targetType, release: next.release, generation });
+    });
+    await assert.rejects(db.transaction(tx => automation.rebindPublishedWorkflow(access, next, expected, tx)),
+      /engine-only activation/);
+    assert.deepEqual(await snapshot(), before);
+    const evidence = await db.transaction(tx => workflowEvidence(db, tx, access, next, automation, { workflowId: pin.id }));
+    assert.ok('workflows' in evidence);
+    const [current] = evidence.workflows;
+    assert.equal(current!.expectedGeneration, generation);
+    assert.equal(current!.name, 'original');
+    assert.equal(current!.attribution.status, 'verified');
+    const events = await history();
+    assert.equal(events.length, Number(generation));
+    assert.deepEqual(events.at(-1), { ...original[0], generation, previous_revision: 1, release: next.release });
+    expected = { ...pin, expectedRelease: next.release, expectedGeneration: generation };
+  }
+});
+
+test('rebind rejects changed definitions, unrelated owners, missing history and mismatched snapshots', async t => {
+  const f = await setup();
+  t.after(f.close);
+  const { db, metadata, model, publisher, capabilities, access, automation } = f;
+  const pin = await publishForRebind(f);
+  db.setOntologyRuntimeId(model.document.id, digest('new engine'));
+  const changed = await metadata.prepare({ ...model.document, version: '3' }, capabilities, publisher);
+  await assert.rejects(db.transaction(async tx => {
+    const next = await metadata.activate(changed.release, capabilities, publisher, tx);
+    await automation.rebindPublishedWorkflow(access, next, pin, tx);
+  }), /engine-only activation/);
+  const candidate = await metadata.prepare(model.document, capabilities, publisher);
+  const outsider = await Access.load(db, { ...principal, owner: 'publisher' });
+  await assert.rejects(db.transaction(async tx => {
+    const next = await metadata.activate(candidate.release, capabilities, publisher, tx);
+    await automation.rebindPublishedWorkflow(outsider, next, pin, tx);
+  }), NotFound);
+  for (const [set, message] of [
+    ['published_body=published_body', /matching publication history/],
+    ['published_body=body', /immutable revision/],
+    ["published_target='OtherRecord'", /publication changed/],
+  ] as const) {
+    await assert.rejects(db.transaction(async tx => {
+      const next = await metadata.activate(candidate.release, capabilities, publisher, tx);
+      await db.query(`UPDATE ${db.schema}.workflows SET ${set} WHERE id=$1`, [pin.id], tx);
+      await automation.rebindPublishedWorkflow(access, next, { ...pin, expectedGeneration: '2' }, tx);
+    }), message);
+  }
+  assert.equal((await metadata.active()).release, model.release);
+});
+
+test('engine changes cannot carry related guard evidence forward or bypass a revoked grant', async t => {
+  const f = await setup();
+  t.after(f.close);
+  const { db, metadata, model, publisher, capabilities, access, automation } = f;
+  const pin = await publishForRebind(f);
+  const identity = { id: randomUUID(), owner: principal.owner, ontology: model.document.id };
+  // Seed a published related guard at the storage boundary. Direct draft authoring forbids these.
+  const body = workflowSchema.parse({ name: 'Guarded', steps: [{ ...definition('guarded').steps[0],
+    skipIfUnrelated: { property: 'name', values: ['skip'], relatedType: pin.targetType, idPrefix: 'check-', maxIdLength: 80 },
+  }] });
+  await db.transaction(async tx => {
+    await saveWorkflowRevision(db, tx, { ...identity, name: body.name, body, revision: 0, savedBy: identity.owner });
+    await db.query(`UPDATE ${db.schema}.workflows SET published_body=body, published_revision=revision,
+      published_target=$2, published_release=$3 WHERE id=$1`, [identity.id, pin.targetType, model.release], tx);
+    await recordWorkflowPublication(db, tx, identity, {
+      kind: 'publish', actor: identity.owner, generation: '1', previousRevision: null, revision: 1,
+      release: model.release, targetType: pin.targetType, bodyDigest: digest(body),
+    });
+  });
+  db.setOntologyRuntimeId(model.document.id, digest('new engine'));
+  const candidate = await metadata.prepare(model.document, capabilities, publisher);
+  await assert.rejects(db.transaction(async tx => {
+    const next = await metadata.activate(candidate.release, capabilities, publisher, tx);
+    await automation.rebindPublishedWorkflow(access, next, { ...pin, id: identity.id }, tx);
+  }), /require a new trial/);
+  await setGrants(db, principal.owner, businessGrants(model));
+  await assert.rejects(db.transaction(async tx => {
+    const next = await metadata.activate(candidate.release, capabilities, publisher, tx);
+    await automation.rebindPublishedWorkflow(access, next, pin, tx);
+  }), PermissionDenied);
+  assert.equal((await metadata.active()).release, model.release);
 });
