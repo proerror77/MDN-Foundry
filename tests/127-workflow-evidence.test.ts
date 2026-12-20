@@ -114,7 +114,12 @@ test('execution evidence requires the same Action, visible result and independen
   const runId=await run(1);
   const evidence=async()=>(await inspect()).runs[0].executionEvidence;
   const unknown={effect:'unproven',consumption:'unproven'};
+  await db.query(`UPDATE ${db.schema}.workflow_steps SET read_markings='["hidden"]' WHERE run_id=$1`,[runId]);
+  await assert.rejects(label(runId,true),PermissionDenied);
+  await db.query(`UPDATE ${db.schema}.workflow_steps SET read_markings='[]' WHERE run_id=$1`,[runId]);
+  assert.deepEqual(await evidence(),{effect:'verified',consumption:'unproven'});
   await label(runId,true);
+  assert.deepEqual(await evidence(),{effect:'verified',consumption:'independent_review'});
   await db.query(`UPDATE ${db.schema}.workflow_runs SET actor_owner=$2 WHERE id=$1`,[runId,reviewer.owner]);
   assert.deepEqual(await evidence(),{effect:'verified',consumption:'unproven'});
   await db.query(`UPDATE ${db.schema}.workflow_runs SET actor_owner=$2 WHERE id=$1`,[runId,principal.owner]);
@@ -214,7 +219,11 @@ test('legacy adjudication cannot reserve graph outcomes for a participant on eit
   await assert.rejects(legacy(baseline),PermissionDenied);
   await assert.rejects(legacy(candidate),PermissionDenied);
   await legacy(baseline,reviewer);
-  await label(candidate,true,2);
+  await legacy(candidate,reviewer);
+  const fromLegacy=(await inspect()).runs[0];
+  assert.equal(fromLegacy.accepted,true);
+  assert.deepEqual(fromLegacy.executionEvidence,{effect:'verified',consumption:'unproven'});
+  await label(await run(2),true,2);
   const evidence=await inspect();
   assert.equal(evidence.previousRuns[0].reviewer,reviewer.owner);
   assert.equal(evidence.runs[0].reviewer,reviewer.owner);
@@ -274,6 +283,21 @@ test('training winner cannot be replaced after holdout failure and stale object 
 test('ordinary and cognitive publications never interpret legacy source references as graph authorization',()=>{
   for (const source_ref of [null,'regular','{not JSON'])
     assert.equal(readProvenance({source_ref,request_digest:null,request_id:null,actor:'client'}),null);
+});
+
+test('online evidence expansion never upgrades a legacy verdict to a verified review',async t=>{
+  const {db,run,label,inspect}=await setup(t);
+  const runId=await run(1);
+  await label(runId,true);
+  const upgrade=()=>upgradePublicationStorage(db,{mode:'online'});
+  await upgrade();
+  const migration='workflow-reviewed-effect-v1';
+  await db.query(`ALTER TABLE ${db.schema}.workflow_outcomes DROP COLUMN review_evidence_digest;
+    DELETE FROM ${db.schema}.schema_migrations WHERE id='${migration}'`);
+  assert.deepEqual((await upgrade()).applied,[migration]);
+  const item=(await inspect()).runs[0];
+  assert.equal(item.accepted,true);
+  assert.deepEqual(item.executionEvidence,{effect:'verified',consumption:'unproven'});
 });
 
 const revisionMigration = 'workflow-revision-provenance-v1';

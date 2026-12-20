@@ -6,6 +6,7 @@ import { executionSteps, type Automation } from './automation.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
+import { isSharedScopeOwner } from './organizations.js';
 import { canInspectRelated } from './workflow-related.js';
 import { publicationPin, readProvenance, type GraphProvenance } from './workflow-graph-policy.js';
 
@@ -86,7 +87,7 @@ async function observed(db: Database, client: Sql, graph: Objects, automation: A
   const model = graph.model, access = graph.access;
   const { rows } = await db.query(`
     SELECT r.id, r.object_ref, r.actor_owner, r.process_trigger, r.state, r.attempts,
-      r.created_at,r.updated_at,r.results,o.accepted,o.reviewer,o.adjudicated_at,o.adjudicated_at>=r.updated_at AS reviewed_after_run
+      r.created_at,r.updated_at,r.results,o.accepted,o.reviewer,o.review_evidence_digest,o.adjudicated_at,o.adjudicated_at>=r.updated_at AS reviewed_after_run
     FROM ${db.schema}.workflow_runs r
     LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=r.owner AND o.ontology=r.ontology
     WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.release=$4
@@ -126,17 +127,31 @@ async function observed(db: Database, client: Sql, graph: Objects, automation: A
         LEFT JOIN LATERAL jsonb_array_elements(c.objects) edit ON edit->'ref'=s.result
         WHERE s.run_id=$1 ORDER BY s.position`,[r.id,access.principal.owner,model.release],client);
       for (const s of steps.rows) {
+        // Only the internal adjudication projection may re-evaluate org inputs under the
+        // reviewer's own policies. Never expose the executor's frozen step details this way.
+        const requirements=runId && isSharedScopeOwner(access.principal.owner)
+          ? access.rebindCollaborativeRequirements(s.requirements) : s.requirements;
         if (!Array.isArray(s.read_markings) || !s.read_markings.every((k: string) => access.securityMarkings.includes(k))
-          || !await access.canReturn(s.requirements,client)) visible=false;
+          || !await access.canReturn(requirements,client)) visible=false;
       }
-      let executionEvidence;
+      let executionEvidence,reviewDigest:string|undefined;
       if (active && visible) {
         let effect='unproven',consumption='unproven';
         try {
           if (r.state==='completed' && r.attempts>0 && !body.proposal)
             effect=await resultEffect(graph,expanded,steps.rows,r.results);
-          if (effect==='verified' && r.accepted===true && r.reviewer && r.actor_owner
-            && r.reviewed_after_run) {
+          // Compute only from evidence visible in this transaction. A later, more privileged
+          // reader must not upgrade a legacy verdict or a review of a different mutation.
+          if (effect==='verified' && r.actor_owner && (runId || r.reviewer)) {
+            reviewDigest=digest({
+              version:1,owner:access.principal.owner,ontology:model.document.id,release:model.release,
+              workflowId,generation:publication.generation,revision:publication.revision,body:publication.bodyDigest,
+              runId:r.id,object,executor:r.actor_owner,reviewer:runId ? access.actorOwner : r.reviewer,
+              receipts:steps.rows.map(s=>({...s,completed_at:s.completed_at?.toISOString()})),
+            });
+          }
+          if (!runId && reviewDigest && r.review_evidence_digest===reviewDigest
+            && r.accepted===true && r.reviewed_after_run) {
             requireIndependentReviewer(r.reviewer,r.actor_owner,publication.actor,
               publication.kind==='publish' ? readProvenance(publication) : null);
             consumption='independent_review';
@@ -147,7 +162,7 @@ async function observed(db: Database, client: Sql, graph: Objects, automation: A
         executionEvidence={effect,consumption};
       }
       // Different reviewers cannot inherit the executor's frozen security context. Keep the visible run and suppress all step details.
-      runs.push({ ...(executionEvidence && {executionEvidence}), runId:r.id as string, object, revision:actual.revision, workflowRevision:publication.revision,
+      runs.push({ ...(runId && {reviewDigest}), ...(executionEvidence && {executionEvidence}), runId:r.id as string, object, revision:actual.revision, workflowRevision:publication.revision,
         publicationGeneration:publication.generation, state:r.state as string, attempts:r.attempts as number,
         actor:(r.actor_owner ?? access.principal.owner) as string,
         ...(guarded && visible && { skippedSteps:r.state === 'completed' && !steps.rows.length ? [guarded.name] : [] }),
@@ -195,16 +210,18 @@ export async function workflowEvidence(db:Database, client:Sql, access:Access, m
     const { current,previous,origin } = await publicationHistory(db,client,owner,model,workflowId,generation);
     const verified = generation!=='0' && current && current.revision === baseRevision && current.target === head.targetType
       && current.bodyDigest === bodyDigest;
-    const runs = verified ? await observed(db,client,graph,automation,workflowId,current,input.runLimit,target?.runId,!target) : [];
+    const runs = verified ? await observed(db,client,graph,automation,workflowId,current,input.runLimit,target?.runId,true) : [];
     if (target) {
       if (!verified || target.expectedGeneration !== generation || target.baseRevision !== baseRevision)
         throw new Conflict('Stale or unverified workflow publication');
       const run=runs[0];
       if (!run || run.state!=='completed' || !run.attempts) throw new NotFound('Completed run unavailable');
       requireIndependentReviewer(access.actorOwner,run.actor,current.actor,origin);
+      if (target.accepted && run.stepsRedacted) throw new PermissionDenied('Review requires visible workflow steps');
       await authorize();
-      const result=await db.query(`INSERT INTO ${db.schema}.workflow_outcomes(owner,ontology,run_id,accepted,reviewer)
-        VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,[owner,ontology,target.runId,target.accepted,access.actorOwner],client);
+      const result=await db.query(`INSERT INTO ${db.schema}.workflow_outcomes(owner,ontology,run_id,accepted,reviewer,review_evidence_digest)
+        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+      [owner,ontology,target.runId,target.accepted,access.actorOwner,target.accepted ? run.reviewDigest ?? null : null],client);
       if (!result.rowCount) throw new Conflict('Run already adjudicated');
       return { ...target, reviewer:access.actorOwner };
     }

@@ -1384,6 +1384,16 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   {
+    id: 'workflow-reviewed-effect-v1',
+    phase: 'expand',
+    description: 'Bind visible result mutations to independent Workflow adjudications',
+    onlineSafe: true,
+    async apply(db, opts) {
+      // Never infer the historical reviewer's visibility from a current reader.
+      await ensureColumnOnline(db, { table: 'workflow_outcomes', column: 'review_evidence_digest', definition: 'text' }, opts);
+    },
+  },
+  {
     // Separate id: upgraded sites may already have graph receipts but no revision metadata.
     id: 'workflow-revision-provenance-v1',
     phase: 'expand',

@@ -30,6 +30,13 @@ publication generation and run ID. The field is omitted for redacted steps and p
 
 A definition manager with task read access may use the HTTP-only `adjudicate_published_workflow_run`
 to record a decision for one completed visible run, including the very first publication.
+Run the online `workflow-reviewed-effect-v1` expansion before enabling the new engine on an existing
+database. This adds a nullable review digest. Older verdicts and comparison-only adjudications remain
+readable without implying a review of the underlying writes. During adjudication, shared-scope inputs
+are re-authorized against the reviewer's current grants, row and field rules, and markings. This internal
+projection does not expose the executor's frozen step details. Only visible verified result changes
+receive a digest binding the reviewer, execution and publication to the ordered Action receipts.
+
 Supply `workflowId`, `baseRevision` (the current published revision), `expectedGeneration` (a string),
 `runId` and boolean `accepted`. A separate reviewer must act. A successful run alone yields no judgment.
 
