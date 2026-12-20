@@ -128,13 +128,13 @@ async function openRlsRoleDatabase(adminDb: Database) {
   };
 }
 
-async function setupProcessFixture() {
+async function setupProcessFixture(build = buildProcessDocument) {
   const f = await fixture();
   await initializeActionUndo(f.db);
   await initializeScenarioLifecycle(f.db);
   await initializeAutomation(f.db);
   await initializeEffects(f.db);
-  const doc = buildProcessDocument(f.model.document, '1');
+  const doc = build(f.model.document, '1');
   const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
   await setGrants(f.db, principal.owner, businessGrants(model));
   const access = await Access.load(f.db, principal);
@@ -2049,7 +2049,7 @@ test('16. [R3-P0] Objects.storedSelection (objects.ts:1029) tracks security on n
 });
 
 test('frozen root watch counts 936 matches without dispatch or raising full and incremental scan limits', async t => {
-  const f = await setupProcessFixture();
+  const f = await setupProcessFixture(buildRelatedProcessDocument);
   t.after(f.close);
   const records = Array.from({ length: 936 }, (_, i) => {
     const id = 'item-' + i;
@@ -2067,6 +2067,8 @@ test('frozen root watch counts 936 matches without dispatch or raising full and 
       (SELECT count(*) FROM ${f.db.schema}.rule_matches) AS matches
      FROM ${f.db.schema}.object_rules r WHERE r.id=$1`, [rule.id])).rows[0];
   const initial = await snapshot();
+  const writeOnly = await Access.load(f.db, { ...principal, scopes: ['ontology:write'] });
+  await assert.rejects(f.automation.previewFrozenRule(writeOnly, f.model, rule), /Permission required: ontology:read/);
   const preview = await f.automation.previewFrozenRule(f.access, f.model, rule);
   assert.deepEqual(preview, {
     id: rule.id, revision: rule.revision, release: f.model.release, commit: await latestCommit(f.db, principal.owner, f.db.pool),

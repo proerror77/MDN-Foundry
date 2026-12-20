@@ -2532,8 +2532,9 @@ export class Automation {
     };
   }
   /** Internal recovery diagnostic. Never returns a plan that the dispatcher can commit. */
-  async previewFrozenRule(caller: Access, expected: PublishedOntology, pin: { id: string; revision: number }) {
+  async previewFrozenRule(caller: Access, expected: PublishedOntology, { id, revision }: { id: string; revision: number }) {
     const owner = caller.principal.owner;
+    requireScope(caller.principal, 'ontology:read');
     requireScope(caller.principal, 'ontology:write');
     return this.db.transaction(async client => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
@@ -2547,7 +2548,7 @@ export class Automation {
         `SELECT body,scopes FROM ${this.db.schema}.object_rules
          WHERE id=$1 AND revision=$2 AND owner=$3 AND ontology=$4 AND NOT enabled
            AND coalesce(actor_owner,owner)=$5`,
-        [pin.id, pin.revision, owner, model.document.id, caller.actorOwner], client)).rows[0];
+        [id, revision, owner, model.document.id, caller.actorOwner], client)).rows[0];
       if (!rule) throw new NotFound('Frozen rule unavailable');
       const input = objectRule.parse(rule.body);
       if (!input.onModified || input.onModified.watch.some(watch => watch.path.length))
@@ -2565,11 +2566,11 @@ export class Automation {
         access.readMetadata(model, type);
         validateFieldWatch(graph, type, input.onModified.watch);
       }
-      const { matchedCount, plan } = await this.#evaluateMatches(graph, pin.id, pin.revision, input, definition, objectMatchLimit);
+      const { matchedCount, plan } = await this.#evaluateMatches(graph, id, revision, input, definition, objectMatchLimit);
       await access.refresh(client);
       if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Rule visibility changed');
       return {
-        id: pin.id, revision: pin.revision, release: model.release, commit: await latestCommit(this.db, owner, client),
+        id, revision, release: model.release, commit: await latestCommit(this.db, owner, client),
         matched: matchedCount, plannedRuns: plan.runsToInsert.length, upserts: plan.matchesToUpsert.length,
         removals: plan.matchesToUnmatch.length, dispatchLimit: fieldMatchLimit, overLimit: matchedCount > fieldMatchLimit,
         canDispatch: false as const,
