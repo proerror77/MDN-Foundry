@@ -1391,6 +1391,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     onlineSafe: true,
     apply: expandWorkflowRevisionProvenance,
   },
+  {
+    id: 'index-transaction-lock-backoff',
+    phase: 'expand',
+    description: 'Defer contended index stream heads without blocking independent work',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'index_transactions', column: 'retry_at', definition: 'timestamptz' }, opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {
