@@ -1400,6 +1400,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensureColumnOnline(db, { table: 'index_transactions', column: 'retry_at', definition: 'timestamptz' }, opts);
     },
   },
+  {
+    id: 'pipeline-input-verification-v1',
+    phase: 'expand',
+    description: 'Pin upstream acquisition receipts on completed unchanged syncs',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'input_verification', definition: 'jsonb' }, opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {
