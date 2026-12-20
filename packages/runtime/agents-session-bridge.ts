@@ -1380,16 +1380,18 @@ const wakeSubjects = {
   PersonalLife: 'mdn-personal-readonly-wake',
 } as const;
 const bindingId = z.uuid().refine(id => id === id.toLowerCase());
-const bindingName = z.string().min(1).max(128).refine(id => id.trim() === id && !CONTROL_CHAR_REGEX.test(id));
+// The gateway compares the owner as an HTTP header and measures printable conversation IDs in UTF-8.
+const bindingName = z.string().min(1).max(128).refine(id => id.trim() === id);
 const wakeBindingSchema = z.strictObject({
   ontology: z.enum(['MDNCompany', 'PersonalLife']),
   source_subject: z.string(),
   tenant_id: bindingId,
-  owner: bindingName,
+  owner: bindingName.regex(/^[\x20-\x7e]+$/),
   session_id: bindingId,
   subscriptions: z.array(z.strictObject({
     id: bindingId,
-    conversation_id: bindingName,
+    conversation_id: bindingName.regex(/^[\p{L}\p{M}\p{N}\p{P}\p{S} ]+$/u)
+      .refine(id => Buffer.byteLength(id, 'utf8') <= 256),
     after: z.string().regex(/^\d{1,64}$/),
   })).min(1),
 });

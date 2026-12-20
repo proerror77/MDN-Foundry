@@ -3049,6 +3049,23 @@ test('Read-only routing requires distinct credentials and unambiguous scoped bin
   ]) invalid({ FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: JSON.stringify(bindings) });
 });
 
+test('Read-only startup checks the gateway owner and UTF-8 conversation limits with matching session maps', () => {
+  const { env, company } = wakeConfig('http://127.0.0.1:12345');
+  const configure = (owner: string, conversation_id: string) => configuredMdnAgentsSessionBridge({
+    ...env,
+    FOUNDRY_AGENTS_PERSONAL_READONLY_WAKE_TOKEN: undefined,
+    FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: JSON.stringify([{
+      ...company, owner, subscriptions: [{ ...company.subscriptions[0], conversation_id }],
+    }]),
+    FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ [owner]: { [conversation_id]: company.session_id } }),
+  });
+  const atLimit = '单'.repeat(85) + 'a';
+  assert.ok(configure('owner 1', atLimit));
+  assert.throws(() => configure('所有者', 'orders'), /Invalid read-only wake/);
+  assert.throws(() => configure('owner 1', atLimit + 'b'), /Invalid read-only wake/);
+  assert.throws(() => configure('owner 1', 'order\u200bs'), /Invalid read-only wake/);
+});
+
 test('Read-only delivery isolates domains and legacy machinery, rejects mixed batches and retries only on the bound route', async t => {
   const mock = await startMockMdnAgentsServer();
   t.after(() => mock.close());
