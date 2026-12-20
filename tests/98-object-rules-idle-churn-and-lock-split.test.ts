@@ -2093,3 +2093,75 @@ test('frozen root watch counts 936 matches without dispatch or raising full and 
   });
   await assert.rejects(f.automation.previewFrozenRule(f.access, f.model, related), /root field watch/);
 });
+
+test('frozen initialization binds ordered read-only pages to objects, workflow, scope and canceled history', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = Array.from({ length: 101 }, (_, i) => {
+    const id = 'review-' + String(i).padStart(3, '0');
+    return { ref: { type: 'TestRecord', id }, properties: { id, name: 'Sensitive-' + i, status: 'active' } };
+  });
+  await f.objects.createBatch(records);
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'Frozen watch', workflow: f.workflow.id, enabled: false, query: { type: 'TestRecord' },
+    onModified: { watch: [{ path: [], properties: ['name'] }], includeAdded: true },
+  });
+  const run = (i: number) => f.automation.run(f.access, f.model,
+    { workflow: f.workflow.id, object: records[i]!.ref, requestId: 'prior-' + i });
+  const canceled = await run(0);
+  await f.automation.cancel(f.access, f.model, canceled.id);
+  const pending = await run(100);
+  const snapshot = async () => (await f.db.query(
+    `SELECT r.*, (SELECT jsonb_agg(w ORDER BY w.id) FROM ${f.db.schema}.workflow_runs w) AS runs,
+      (SELECT count(*) FROM ${f.db.schema}.rule_matches) AS matches
+      FROM ${f.db.schema}.object_rules r WHERE r.id=$1`, [rule.id])).rows[0];
+  await f.db.query(`UPDATE ${f.db.schema}.object_rules SET match_commit=7,process_commit=4,process_cursor=9 WHERE id=$1`, [rule.id]);
+  const initial = await snapshot();
+  const first = () => f.automation.previewFrozenRuleBatch(f.access, f.model, rule);
+  type Page = Awaited<ReturnType<typeof first>>;
+  const next = (page: Page) => f.automation.previewFrozenRuleBatch(f.access, f.model, rule, page);
+  const verify = (...pages: Page[]) => f.automation.verifyFrozenRuleBatches(f.access, f.model, rule, pages);
+  const a = await first();
+  assert.equal(a.total, 101);
+  assert.equal(a.items.length, 100);
+  assert.equal(a.canDispatch, false);
+  assert.doesNotMatch(JSON.stringify(a), /Sensitive-|review-000|prior-0/);
+  await assert.rejects(next({ ...a, page: 1 }), Conflict);
+  const b = await next(a);
+  assert.equal(b.items.length, 1);
+  assert.equal(b.last, true);
+  await assert.rejects(next(a), Conflict);
+  await assert.rejects(next(b), Conflict);
+  await assert.rejects(verify(a), Conflict);
+  await assert.rejects(verify(a, a), Conflict);
+  await assert.rejects(verify(b, a), Conflict);
+  await assert.rejects(verify({ ...a, items: a.items.slice(1) }, b), Conflict);
+  const receipt = await verify(a, b);
+  assert.equal(receipt.canDispatch, false);
+  assert.equal(receipt.canceled, 1);
+  assert.equal(receipt.prior, 1);
+  assert.equal(receipt.planned, 101);
+  await assert.rejects(verify(a, b), Conflict);
+  assert.deepEqual(await snapshot(), initial);
+
+  const concurrent = await first();
+  const results = await Promise.allSettled([next(concurrent), next(concurrent)]);
+  assert.deepEqual(results.map(r => r.status).sort(), ['fulfilled', 'rejected']);
+  const timeout = await first();
+  const clock = t.mock.method(Date, 'now', () => timeout.expiresAt);
+  try { await assert.rejects(next(timeout), Conflict); } finally { clock.mock.restore(); }
+  const c = await first(), d = await next(c);
+  const beforeCancel = await first();
+  await f.automation.cancel(f.access, f.model, pending.id);
+  await assert.rejects(verify(c, d), Conflict);
+  await assert.rejects(next(beforeCancel), Conflict);
+  const drift = await first();
+  await f.objects.edit(records[100]!.ref, 1, { name: 'Updated before continuation' });
+  await assert.rejects(next(drift), Conflict);
+  const changed = await first();
+  await f.automation.workflow(f.access, f.model, { ...f.workflow, name: 'Changed definition' });
+  await assert.rejects(next(changed), Conflict);
+  const revoked = await first();
+  await setGrants(f.db, principal.owner, []);
+  await assert.rejects(next(revoked), /Permission|permission|denied|access/);
+});
