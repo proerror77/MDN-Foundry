@@ -27,8 +27,8 @@ use crate::arrow_util::{
 };
 use crate::derived::{derived_column, enrich};
 use crate::overlay::Overlay;
-use crate::predicate::{predicate, split_spatial_conjuncts, string_list};
-use crate::spatial::{check_bbox, check_distance, check_polygon, decode_geopoint};
+use crate::predicate::{fulltext_match_all, is_direct_fulltext, predicate, split_spatial_conjuncts, string_list};
+use crate::spatial::{check_bbox, check_distance, check_polygon, decode_geopoint, RowLoc};
 use crate::store::{OwnerTypeStore, Snapshot};
 use crate::types::{
   cmp_json_str, column, data_type, fallback, internal, invalid, ref_key, strings_schema, DerivedSpec, Failure, Kind,
@@ -557,7 +557,9 @@ async fn apply_post_spatial_pipeline(
   for ns in non_spatial {
     frame = frame.filter(predicate(ns, all_kinds)?).map_err(internal)?;
   }
-  if !non_spatial.is_empty() && !remaining_spatial.is_empty() {
+  if (!non_spatial.is_empty() || owner.rows.contains_key(kind) || owner.parent_filters.contains_key(kind))
+    && !remaining_spatial.is_empty()
+  {
     let schema = frame.schema().as_arrow().clone();
     let batches = frame.collect().await.map_err(internal)?;
     let filtered = batches.into_iter().filter(|b| b.num_rows() > 0).collect::<Vec<_>>();
@@ -570,9 +572,88 @@ async fn apply_post_spatial_pipeline(
   Ok(frame)
 }
 
+/// Evaluates one direct positive full-text predicate (`FullText`, `Phrase`, `Prefix`) against a clean
+/// single-scope `OwnerTypeStore` (no uncompacted delta, no Scenario overlay) using its per-column pure-Rust
+/// inverted index and direct Arrow `take_record_batch` on `(batch_idx, row_idx)`.
+fn try_direct_fulltext_take(
+  snapshot: &Snapshot,
+  owner: &Ctx,
+  kind: &str,
+  ft: &Predicate,
+  all_kinds: &HashMap<String, Kind>,
+) -> Result<Option<(String, Vec<RecordBatch>)>, Failure> {
+  let col_name = match ft {
+    Predicate::FullText { column, r#match, .. } => {
+      let _ = fulltext_match_all(r#match.as_deref())?;
+      column.as_str()
+    }
+    Predicate::Phrase { column, .. } | Predicate::Prefix { column, .. } => column.as_str(),
+    _ => return Ok(None),
+  };
+  if all_kinds.get(col_name) != Some(&Kind::String) {
+    return Err(invalid(format!("{col_name} is not a string")));
+  }
+  // Derived string columns are not in the stored-column inverted index; let DataFusion evaluate them after enrichment.
+  if snapshot.kinds.get(kind).and_then(|k| k.get(col_name)) != Some(&Kind::String) {
+    return Ok(None);
+  }
+  if owner.scenario_overlays_type(kind) {
+    return Ok(None);
+  }
+  let (scope_name, owner_store) = match single_active_owner_store(snapshot, owner, kind) {
+    Ok(Some(pair)) => pair,
+    Ok(None) => return Ok(Some((String::new(), Vec::new()))),
+    Err(()) => return Ok(None),
+  };
+  // Any uncompacted delta falls back to scalar UDF evaluation over merged live rows so edits/deletes never serve stale postings.
+  if !owner_store.changed.is_empty() {
+    return Ok(None);
+  }
+  if owner_store.base_rows == 0 {
+    return Ok(Some((scope_name.to_string(), Vec::new())));
+  }
+  let Some(col_idx) = owner_store.fulltext.column(col_name) else {
+    return Ok(None);
+  };
+  let raw_locs = match ft {
+    Predicate::FullText { value, r#match, .. } => {
+      let match_all = fulltext_match_all(r#match.as_deref())?;
+      col_idx.match_full_text(value, match_all)
+    }
+    Predicate::Phrase { value, .. } => col_idx.match_phrase(value),
+    Predicate::Prefix { value, .. } => col_idx.match_prefix(value),
+    _ => unreachable!(),
+  };
+  let locs: Vec<RowLoc> = raw_locs
+    .into_iter()
+    .map(|(batch_idx, row_idx)| RowLoc { batch_idx, row_idx })
+    .collect();
+  let batches = owner_store.take_indexed_locs(locs)?;
+  Ok(Some((scope_name.to_string(), batches)))
+}
+
+fn find_direct_fulltext_take(
+  snapshot: &Snapshot,
+  owner: &Ctx,
+  kind: &str,
+  non_spatial: &[&Predicate],
+  all_kinds: &HashMap<String, Kind>,
+) -> Result<Option<(usize, String, Vec<RecordBatch>)>, Failure> {
+  for (i, pred) in non_spatial.iter().enumerate() {
+    if !is_direct_fulltext(pred) {
+      continue;
+    }
+    if let Some((scope_name, batches)) = try_direct_fulltext_take(snapshot, owner, kind, pred, all_kinds)? {
+      return Ok(Some((i, scope_name, batches)));
+    }
+  }
+  Ok(None)
+}
+
 /// The readable rows of a type with its derived columns, under an optional filter.
-/// Accelerates spatial predicates with direct STR R-tree `(batch_idx, row_idx)` take (eliminating DataFusion's
-/// `PushDownFilter` defeating the R-tree) while preserving exact cross-CRS short-circuit semantics.
+/// Accelerates spatial predicates with direct STR R-tree `(batch_idx, row_idx)` take and
+/// full-text predicates with direct inverted-index `(batch_idx, row_idx)` take while preserving
+/// exact cross-CRS short-circuit, delta, multi-scope, and Scenario overlay semantics.
 pub async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Option<&Predicate>) -> Result<DataFrame, Failure> {
   if let Some(p) = filter {
     let all_kinds = kinds_of(snapshot, owner, kind)?;
@@ -597,6 +678,23 @@ pub async fn objects(snapshot: &Snapshot, owner: &Ctx, kind: &str, filter: Optio
         return apply_post_spatial_pipeline(snapshot, owner, kind, frame, &non_spatial, &remaining_spatial, &all_kinds)
           .await;
       }
+    }
+    if let Some((ft_idx, scope_name, batches)) = find_direct_fulltext_take(snapshot, owner, kind, &non_spatial, &all_kinds)? {
+      let type_store = snapshot.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+      let remaining_non_spatial: Vec<&Predicate> = non_spatial
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ns)| (i != ft_idx).then_some(ns))
+        .collect();
+      let table = table_of(type_store.schema.clone(), batches)?;
+      let frame = snapshot
+        .ctx
+        .read_table(table)
+        .map_err(internal)?
+        .with_column("$scope", lit(scope_name))
+        .map_err(internal)?;
+      return apply_post_spatial_pipeline(snapshot, owner, kind, frame, &remaining_non_spatial, &spatial, &all_kinds)
+        .await;
     }
   }
   objects_fallback(snapshot, owner, kind, filter).await
@@ -660,6 +758,47 @@ async fn objects_batches(
         let collected = collect_bounded(finished, maximum, COMPLETE_SET_OVERFLOW).await?;
         return Ok((Arc::new(collected), Some(scope_name)));
       }
+    }
+    if let Some((ft_idx, scope_name, batches)) = find_direct_fulltext_take(snapshot, owner, kind, &non_spatial, &all_kinds)? {
+      let remaining_non_spatial: Vec<&Predicate> = non_spatial
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ns)| (i != ft_idx).then_some(ns))
+        .collect();
+      if remaining_non_spatial.is_empty()
+        && spatial.is_empty()
+        && !owner.rows.contains_key(kind)
+        && !owner.parent_filters.contains_key(kind)
+        && !owner.derived.contains_key(kind)
+      {
+        // Pure inverted-index direct materialization: zero DataFusion planning or execution!
+        check_batch_size(&batches, maximum, COMPLETE_SET_OVERFLOW)?;
+        return Ok((Arc::new(batches), Some(scope_name)));
+      }
+      let type_store = snapshot.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
+      let table = table_of(type_store.schema.clone(), batches)?;
+      let frame = snapshot
+        .ctx
+        .read_table(table)
+        .map_err(internal)?
+        .with_column("$scope", lit(scope_name.clone()))
+        .map_err(internal)?;
+      let mut finished = apply_post_spatial_pipeline(
+        snapshot,
+        owner,
+        kind,
+        frame,
+        &remaining_non_spatial,
+        &spatial,
+        &all_kinds,
+      )
+      .await?;
+      if let Some(cols) = projected_cols {
+        let exprs: Vec<Expr> = cols.iter().map(|c| column(c)).collect();
+        finished = finished.select(exprs).map_err(internal)?;
+      }
+      let collected = collect_bounded(finished, maximum, COMPLETE_SET_OVERFLOW).await?;
+      return Ok((Arc::new(collected), Some(scope_name)));
     }
   } else if !owner.rows.contains_key(kind)
     && !owner.parent_filters.contains_key(kind)

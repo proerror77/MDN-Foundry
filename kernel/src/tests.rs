@@ -2211,3 +2211,564 @@ fn timeseries_limit_applied_after_spatial_filter_and_windowing() {
   assert_eq!(combo_buckets[0]["count"], json!(3));
   assert_eq!(combo_buckets[0]["value"], json!(30.0));
 }
+
+#[test]
+fn fulltext_tokenizer_unicode_and_index_bm25_semantics() {
+  use crate::fulltext::{
+    eval_bm25_single, eval_full_text, eval_phrase, eval_prefix, tokenize, ColumnIndex, FullTextIndex,
+    DEFAULT_BM25_B, DEFAULT_BM25_K1,
+  };
+
+  // 1. Tokenizer: ASCII, punctuation/underscore splitting, Unicode scripts, fullwidth NFKC folding, empty inputs.
+  assert_eq!(tokenize("Hello, WORLD! 2026"), vec!["hello", "world", "2026"]);
+  assert_eq!(tokenize("foo-bar_baz.qux/42"), vec!["foo", "bar", "baz", "qux", "42"]);
+  assert_eq!(tokenize("Café NAÏVE 東京 42"), vec!["café", "naïve", "東京", "42"]);
+  assert_eq!(tokenize("Привет Мир Δέλτα"), vec!["привет", "мир", "δέλτα"]);
+  assert_eq!(tokenize("Ｆｏｕｎｄｒｙ１２３"), vec!["foundry123"]);
+  assert!(tokenize("").is_empty());
+  assert!(tokenize("   --- !!! ??? _ ").is_empty());
+
+  // 2. ColumnIndex: postings, fullText (all/any), phrase adjacency (including repeated tokens), prefix BTreeMap range scan, BM25 ranking.
+  let docs: Vec<((u32, u32), &str)> = vec![
+    ((0, 0), "Rust full-text search engine with BM25 ranking"),
+    ((0, 1), "Rust engine engine fast rust"),
+    ((0, 2), "Python search library for quick prototyping"),
+    ((1, 0), "Go go gadget rocket propulsion engineering"),
+    ((1, 1), "Go gadget strength cafe café"),
+    ((1, 2), "Rust search engine overview in a very long verbose document containing many extra filler words to increase length"),
+  ];
+  let mut col = ColumnIndex::new();
+  for &((b, r), text) in &docs {
+    col.index_doc(b, r, text);
+  }
+  assert_eq!(col.doc_count, docs.len() as u32);
+  assert_eq!(col.doc_lens.len(), docs.len());
+  assert!(col.avgdl() > 0.0);
+
+  // FullText 'all' vs 'any' + empty query
+  assert_eq!(col.match_full_text("rust engine", true), vec![(0, 0), (0, 1), (1, 2)]);
+  assert_eq!(col.match_full_text("rust python", false), vec![(0, 0), (0, 1), (0, 2), (1, 2)]);
+  assert!(col.match_full_text("   ---  ", true).is_empty());
+  assert!(col.match_full_text("", false).is_empty());
+
+  // Phrase adjacency (consecutive tokens only, handles repeated tokens!)
+  assert_eq!(col.match_phrase("full text search"), vec![(0, 0)]);
+  assert_eq!(col.match_phrase("go go gadget"), vec![(1, 0)]);
+  assert_eq!(col.match_phrase("go gadget rocket"), vec![(1, 0)]);
+  assert_eq!(col.match_phrase("rust search"), vec![(1, 2)]);
+  assert!(col.match_phrase("go rocket").is_empty());
+  assert!(col.match_phrase("go go rocket").is_empty());
+  assert!(col.match_phrase("!!!").is_empty());
+
+  // Prefix BTreeMap range scan: matches prefixes only (never mid-word substrings like "strength" for "eng")
+  assert_eq!(col.match_prefix("eng"), vec![(0, 0), (0, 1), (1, 0), (1, 2)]);
+  assert_eq!(col.match_prefix("ru eng"), vec![(0, 0), (0, 1), (1, 2)]);
+  assert_eq!(col.match_prefix("caf"), vec![(1, 1)]);
+  assert!(col.match_prefix("xyz").is_empty());
+  assert!(col.match_prefix("").is_empty());
+
+  // Parity between ColumnIndex and standalone evaluators for every document & query!
+  for &(query_str, match_all) in &[("rust engine", true), ("rust python", false), ("missing", true), ("", true)] {
+    let idx_hits = col.match_full_text(query_str, match_all);
+    let eval_hits: Vec<(u32, u32)> = docs
+      .iter()
+      .filter(|&&(_, text)| eval_full_text(text, query_str, match_all))
+      .map(|&(loc, _)| loc)
+      .collect();
+    assert_eq!(idx_hits, eval_hits, "fullText parity failed for {query_str:?}");
+  }
+  for query_str in ["full text search", "go go gadget", "rust search", "go gadget", ""] {
+    let idx_hits = col.match_phrase(query_str);
+    let eval_hits: Vec<(u32, u32)> = docs
+      .iter()
+      .filter(|&&(_, text)| eval_phrase(text, query_str))
+      .map(|&(loc, _)| loc)
+      .collect();
+    assert_eq!(idx_hits, eval_hits, "phrase parity failed for {query_str:?}");
+  }
+  for query_str in ["eng", "ru eng", "caf", "prop rock", ""] {
+    let idx_hits = col.match_prefix(query_str);
+    let eval_hits: Vec<(u32, u32)> = docs
+      .iter()
+      .filter(|&&(_, text)| eval_prefix(text, query_str))
+      .map(|&(loc, _)| loc)
+      .collect();
+    assert_eq!(idx_hits, eval_hits, "prefix parity failed for {query_str:?}");
+  }
+
+  // BM25 ranking order:
+  // 1) Shorter doc (0, 0) vs much longer doc (1, 2) for "rust search engine" (both match all 3 terms with tf=1)
+  let s_short = col.bm25_score(0, "rust search engine");
+  let s_long = col.bm25_score(5, "rust search engine");
+  assert!(s_short > s_long && s_long > 0.0, "shorter field must outrank longer field: {s_short} vs {s_long}");
+
+  // 2) Higher TF doc (0, 1) ("rust engine engine fast rust", tf=2 for both) vs doc (0, 0) (tf=1 for both) for "rust engine"
+  let s_high_tf = col.bm25_score(1, "rust engine");
+  let s_low_tf = col.bm25_score(0, "rust engine");
+  assert!(s_high_tf > s_low_tf, "higher TF + shorter doc must outrank lower TF: {s_high_tf} vs {s_low_tf}");
+
+  // 3) Rare term ("bm25", df=1) has higher IDF contribution than common term ("engine", df=3) in same doc (0, 0)
+  let s_rare = col.bm25_score(0, "bm25");
+  let s_common = col.bm25_score(0, "engine");
+  assert!(s_rare > s_common && s_common > 0.0, "rare term IDF must exceed common term IDF: {s_rare} vs {s_common}");
+
+  // 4) Non-matching / empty query returns 0.0
+  assert_eq!(col.bm25_score(2, "bm25"), 0.0);
+  assert_eq!(col.bm25_score(0, ""), 0.0);
+  assert_eq!(col.bm25_score(999, "rust"), 0.0);
+
+  // 5) rank_bm25 returns descending scores with exact doc locations
+  let ranked = col.rank_bm25("rust engine", DEFAULT_BM25_K1, DEFAULT_BM25_B);
+  assert_eq!(ranked.len(), 3);
+  assert_eq!(ranked[0].1, (0, 1));
+  assert!(ranked[0].2 > ranked[1].2 && ranked[1].2 > ranked[2].2);
+
+  // 6) Standalone eval_bm25_single ranking invariants
+  assert_eq!(eval_bm25_single("rust engine", ""), 0.0);
+  assert_eq!(eval_bm25_single("rust engine", "python"), 0.0);
+  assert!(eval_bm25_single("rust engine", "rust engine") > eval_bm25_single("rust compiler", "rust engine"));
+  assert!(eval_bm25_single("rust rust code", "rust") > eval_bm25_single("rust other code", "rust"));
+  assert!(eval_bm25_single("rust", "rust") > eval_bm25_single("rust programming language systems guide", "rust"));
+
+  // 7) Serde wire format round-trip for Predicate::FullText / Phrase / Prefix
+  let p_ft: Predicate = serde_json::from_value(json!({ "op": "fullText", "column": "body", "value": "rust" })).unwrap();
+  assert!(matches!(p_ft, Predicate::FullText { ref column, ref value, r#match: None } if column == "body" && value == "rust"));
+  let p_any: Predicate = serde_json::from_value(json!({ "op": "fullText", "column": "body", "value": "rust", "match": "any" })).unwrap();
+  assert!(matches!(p_any, Predicate::FullText { r#match: Some(ref m), .. } if m == "any"));
+  let p_ph: Predicate = serde_json::from_value(json!({ "op": "phrase", "column": "body", "value": "rust engine" })).unwrap();
+  assert!(matches!(p_ph, Predicate::Phrase { ref column, ref value } if column == "body" && value == "rust engine"));
+  let p_pf: Predicate = serde_json::from_value(json!({ "op": "prefix", "column": "body", "value": "eng" })).unwrap();
+  assert!(matches!(p_pf, Predicate::Prefix { ref column, ref value } if column == "body" && value == "eng"));
+  assert!(FullTextIndex::new().is_empty());
+}
+
+#[tokio::test]
+async fn fulltext_query_parity_across_base_delta_compaction_checkpoint_multiscope_and_scenario_overlay() {
+  let doc_def = TypeDef {
+    name: "Doc".into(),
+    columns: vec![
+      ColumnDef { name: "id".into(), kind: Kind::String },
+      ColumnDef { name: "title".into(), kind: Kind::String },
+      ColumnDef { name: "body".into(), kind: Kind::String },
+      ColumnDef { name: "region".into(), kind: Kind::String },
+      ColumnDef { name: "priority".into(), kind: Kind::Integer },
+    ],
+    classification: Some("cls".into()),
+    classified_fields: vec![],
+  };
+  let ranks = HashMap::from([("PUBLIC".into(), 1), ("SECRET".into(), 3)]);
+  let schema = object_schema(&doc_def);
+
+  // Build 2 base batches for alice (including a row with NULL body).
+  let mut b0 = ObjectBuilder::new(&doc_def);
+  b0.push(&doc_def, "d1", &json!({"id":"d1","title":"Rust Search Engine","body":"Fast full-text BM25 inverted index","region":"US","priority":1,"cls":{"sensitivity":"PUBLIC","compartments":["A"]}}), &ranks);
+  b0.push(&doc_def, "d2", &json!({"id":"d2","title":"Arrow Query Planner","body":"DataFusion vectorized execution engine","region":"EU","priority":2,"cls":{"sensitivity":"SECRET","compartments":["B"]}}), &ranks);
+  let mut b1 = ObjectBuilder::new(&doc_def);
+  b1.push(&doc_def, "d3", &json!({"id":"d3","title":"Rocket Propulsion Guide","body":"Go go gadget launch sequence","region":"US","priority":3,"cls":{"sensitivity":"PUBLIC","compartments":["A"]}}), &ranks);
+  b1.push(&doc_def, "d4", &json!({"id":"d4","title":"Null Body Doc","body":null,"region":"US","priority":4,"cls":{"sensitivity":"PUBLIC","compartments":["A"]}}), &ranks);
+  b1.push(&doc_def, "shared-1", &json!({"id":"shared-1","title":"Alice Override Weather","body":"Sunny skies today","region":"US","priority":5,"cls":{"sensitivity":"PUBLIC","compartments":["A"]}}), &ranks);
+
+  let alice_store = OwnerTypeStore::from_base_batches(
+    &doc_def,
+    schema.clone(),
+    vec![b0.finish(schema.clone()).unwrap(), b1.finish(schema.clone()).unwrap()],
+  )
+  .unwrap();
+
+  // Build org:acme partition with a shadowed `shared-1` (containing "rocket") and an org-only `org-1`.
+  let mut bo = ObjectBuilder::new(&doc_def);
+  bo.push(&doc_def, "shared-1", &json!({"id":"shared-1","title":"Org Shadowed Rocket","body":"Secret rocket fuel","region":"US","priority":1,"cls":{"sensitivity":"PUBLIC","compartments":["A"]}}), &ranks);
+  bo.push(&doc_def, "org-1", &json!({"id":"org-1","title":"Org Engineering Manual","body":"Shared engineering handbook","region":"EU","priority":2,"cls":{"sensitivity":"PUBLIC","compartments":["A"]}}), &ranks);
+  let org_store = OwnerTypeStore::from_base_batches(&doc_def, schema.clone(), vec![bo.finish(schema.clone()).unwrap()]).unwrap();
+
+  let mut snap = Snapshot {
+    ctx: SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2)),
+    request: Arc::new(LoadRequest {
+      database: "postgres://unused".into(),
+      schema: "public".into(),
+      projection: "p-ft".into(),
+      release: None,
+      definition_digest: None,
+      types: vec![doc_def.clone()],
+      links: vec![],
+      ranks: ranks.clone(),
+      process_logs: vec![],
+    }),
+    kinds: HashMap::from([(
+      "Doc".into(),
+      doc_def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect(),
+    )]),
+    classified: HashSet::from(["Doc".into()]),
+    classified_fields: HashSet::new(),
+    process_logs: vec![],
+    links: vec![],
+    types: HashMap::from([(
+      "Doc".into(),
+      Arc::new(TypeStore {
+        def: Arc::new(doc_def.clone()),
+        empty: empty_table(schema.clone()).unwrap(),
+        schema: schema.clone(),
+        owners: HashMap::from([("alice".into(), alice_store), ("org:acme".into(), org_store)]),
+      }),
+    )]),
+    edges: HashMap::new(),
+    applied: HashMap::from([("alice".into(), 1), ("org:acme".into(), 1)]),
+    storage_identity: Some("ft-test".into()),
+    rls_restricted: false,
+    loaded_scopes: HashSet::from(["alice".into(), "org:acme".into()]),
+    objects: 7,
+    edge_count: 0,
+    bytes: 4096,
+  };
+
+  let run_ids = |s: &Snapshot, scopes: Vec<&str>, filter: Predicate, rows: HashMap<String, Predicate>, overlay: Option<Arc<Overlay>>| {
+    let s = s.clone();
+    let scopes: Vec<String> = scopes.into_iter().map(str::to_string).collect();
+    let owner_name = scopes[0].clone();
+    async move {
+      let res = query(
+        &s,
+        QueryRequest {
+          owner: owner_name,
+          scopes,
+          type_scopes: HashMap::new(),
+          set: SetNode::Scan { r#type: "Doc".into(), filter: Some(filter), candidates: false },
+          set_bounds: None,
+          output: Output::Page { offset: 0, limit: 100 },
+          members: vec![MemberSpec { r#type: "Doc".into(), track: true, markings: None, classified_fields: vec![] }],
+          rows,
+          parent_filters: HashMap::new(),
+          derived: HashMap::new(),
+          projection: None,
+          min_commit: None,
+          min_commits: HashMap::new(),
+          wait_ms: None,
+          scenario: overlay.as_ref().map(|o| ScenarioRequest {
+            id: "scn-ft".into(),
+            owner: Some(o.owner.clone()),
+            revision: o.revision,
+            single: HashMap::new(),
+          }),
+          hydrate: true,
+        },
+        overlay,
+      )
+      .await?;
+      let mut ids: Vec<String> = res["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+      ids.sort();
+      Ok::<(Vec<String>, Value), crate::types::Failure>((ids, res))
+    }
+  };
+
+  // 1. Clean single-scope inverted-index fast path (multi-batch base, no delta, no overlay):
+  let (ids, res) = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "rust engine".into(), r#match: None }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d1"]);
+  assert_eq!(res["hydrated"][0]["properties"]["title"], json!("Rust Search Engine"));
+  assert_eq!(res["reads"][0]["rank"], json!(1));
+
+  // match: "any" across title
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "rust arrow".into(), r#match: Some("any".into()) }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d1", "d2"]);
+
+  // Phrase adjacency
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::Phrase { column: "body".into(), value: "go go gadget".into() }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d3"]);
+
+  // Prefix scan
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::Prefix { column: "body".into(), value: "vect exec".into() }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d2"]);
+
+  // Two distinct full-text predicates on the SAME column (verifies DataFusion CSE safety!)
+  let (ids, _) = run_ids(
+    &snap,
+    vec!["alice"],
+    Predicate::All {
+      predicates: vec![
+        Predicate::FullText { column: "body".into(), value: "engine".into(), r#match: None },
+        Predicate::FullText { column: "body".into(), value: "vectorized".into(), r#match: None },
+      ],
+    },
+    HashMap::new(),
+    None,
+  ).await.unwrap();
+  assert_eq!(ids, vec!["d2"]);
+
+  // NULL cell semantics: FullText(NULL) == false, Not(FullText(NULL)) == true!
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::Not { predicate: Box::new(Predicate::FullText { column: "body".into(), value: "engine".into(), r#match: None }) }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d1", "d3", "d4", "shared-1"]);
+
+  // RLS row predicate + CBAC enforcement on inverted-index fast path:
+  // `Prefix("eng")` matches d1 ("Engine") in title or d2 ("engine") in body; with RLS `region == "US"`, d2 (EU, SECRET) must be excluded!
+  let (ids, res_rls) = run_ids(
+    &snap,
+    vec!["alice"],
+    Predicate::Prefix { column: "body".into(), value: "bm25".into() },
+    HashMap::from([("Doc".into(), Predicate::Eq { column: "region".into(), value: json!("EU") })]),
+    None,
+  ).await.unwrap();
+  assert!(ids.is_empty());
+  assert_eq!(res_rls["reads"], json!([]));
+
+  // Invalid column type and invalid match mode fail closed with 400 Bad Request
+  let bad_col = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "priority".into(), value: "1".into(), r#match: None }, HashMap::new(), None).await.unwrap_err();
+  assert_eq!(bad_col.0, axum::http::StatusCode::BAD_REQUEST);
+  let bad_mode = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "rust".into(), r#match: Some("fuzzy".into()) }, HashMap::new(), None).await.unwrap_err();
+  assert_eq!(bad_mode.0, axum::http::StatusCode::BAD_REQUEST);
+
+  // 2. Multi-scope precedence: alice's `shared-1` ("Weather") shadows org:acme's `shared-1` ("Rocket")!
+  let (ids, _) = run_ids(&snap, vec!["alice", "org:acme"], Predicate::FullText { column: "title".into(), value: "rocket".into(), r#match: None }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d3"], "shadowed org:acme shared-1 must NEVER leak through multi-scope full-text query");
+  let (ids, _) = run_ids(&snap, vec!["alice", "org:acme"], Predicate::Prefix { column: "title".into(), value: "eng".into() }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d1", "org-1"]);
+
+  // 3. Scenario overlay: edit d1 to remove "Rust", delete d3, insert d5 with "Rust rocket"!
+  let scn_changed = RecordBatch::try_new(
+    strings_schema(&["$sid"]),
+    vec![Arc::new(StringArray::from(vec!["d1", "d3", "d5"])) as ArrayRef],
+  ).unwrap();
+  let mut scn_builder = ObjectBuilder::new(&doc_def);
+  scn_builder.push(&doc_def, "d1", &json!({"id":"d1","title":"Changed Title Only","body":"No match anymore","region":"US","priority":1}), &ranks);
+  scn_builder.push(&doc_def, "d5", &json!({"id":"d5","title":"Rust Rocket Staged","body":"Brand new rocket engine","region":"US","priority":9}), &ranks);
+  let scn_live = scn_builder.finish(schema.clone()).unwrap();
+  let overlay = Arc::new(Overlay {
+    owner: "alice".into(),
+    revision: 1,
+    objects: HashMap::from([(
+      "Doc".into(),
+      (
+        Arc::new(MemTable::try_new(scn_changed.schema(), vec![vec![scn_changed]]).unwrap()),
+        Arc::new(MemTable::try_new(schema.clone(), vec![vec![scn_live]]).unwrap()),
+      ),
+    )]),
+    links: HashMap::new(),
+    bytes: 512,
+  });
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "rust".into(), r#match: None }, HashMap::new(), Some(overlay.clone())).await.unwrap();
+  assert_eq!(ids, vec!["d5"], "scenario edit on d1 must hide stale base posting and surface staged d5");
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "rocket".into(), r#match: None }, HashMap::new(), Some(overlay)).await.unwrap();
+  assert_eq!(ids, vec!["d5"], "scenario delete on d3 must hide stale base posting");
+
+  // 4. Incremental delta mutations (edit d1, delete d3, insert d6) -> MUST NOT serve stale base postings!
+  {
+    let store = Arc::make_mut(snap.types.get_mut("Doc").unwrap());
+    let alice = store.owners.get_mut("alice").unwrap();
+    let changed = Arc::make_mut(&mut alice.changed);
+    changed.insert("d1".into(), Some(ChangedRow::new(2, json!({"id":"d1","title":"Rewritten Python Doc","body":"Totally new text","region":"US","priority":1}), None)));
+    changed.insert("d3".into(), None);
+    changed.insert("d6".into(), Some(ChangedRow::new(1, json!({"id":"d6","title":"Fresh Rust Engine","body":"Go go gadget delta","region":"US","priority":6}), None)));
+    alice.refresh(&doc_def, &schema, &ranks).unwrap();
+  }
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "rust engine".into(), r#match: None }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d6"]);
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::Phrase { column: "body".into(), value: "go go gadget".into() }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d6"], "deleted base row d3 must not match; inserted delta row d6 must match");
+
+  // 5. Targeted compaction folds delta and rebuilds FullTextIndex cleanly; fast path re-engages with exact results!
+  compact_type_owner(&mut snap, "Doc", "alice", true).await.unwrap();
+  assert!(snap.types["Doc"].owners["alice"].changed.is_empty());
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "rust engine".into(), r#match: None }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d6"]);
+  let (ids, _) = run_ids(&snap, vec!["alice"], Predicate::FullText { column: "title".into(), value: "python".into(), r#match: None }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d1"]);
+
+  // 6. Checkpoint write + restore rebuilds FullTextIndex cleanly!
+  let dir = std::env::temp_dir().join(format!("eigos-kernel-ft-ckpt-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  write_checkpoint_files(&snap, &dir, vec![Position { owner: "alice".into(), commit: 2, xact: "200".into() }], Instant::now()).await.unwrap();
+  let (ckpt_dir, manifest) = read_matching_manifest(&snap.request, &dir).unwrap();
+  let restored = restore_from_dir(&snap.request, &ckpt_dir, manifest).await.unwrap().unwrap();
+  let (ids, _) = run_ids(&restored, vec!["alice"], Predicate::Phrase { column: "body".into(), value: "go go gadget".into() }, HashMap::new(), None).await.unwrap();
+  assert_eq!(ids, vec!["d6"]);
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sql_fulltext_udfs_bm25_ranking_and_cell_masking_zero_leak() {
+  use crate::sql::{execute_sql_query, SqlColumnSpec, SqlObjectTypeSpec, SqlQueryRequest};
+
+  let article_def = TypeDef {
+    name: "Article".into(),
+    columns: vec![
+      ColumnDef { name: "id".into(), kind: Kind::String },
+      ColumnDef { name: "title".into(), kind: Kind::String },
+      ColumnDef { name: "secretNote".into(), kind: Kind::String },
+      ColumnDef { name: "region".into(), kind: Kind::String },
+      ColumnDef { name: "tierNote".into(), kind: Kind::String },
+    ],
+    classification: None,
+    classified_fields: vec![],
+  };
+  let ranks = HashMap::new();
+  let schema = object_schema(&article_def);
+  let mut b = ObjectBuilder::new(&article_def);
+  b.push(&article_def, "a1", &json!({"id":"a1","title":"Rust engine","secretNote":"TOP secret launch","region":"US","tierNote":"gold briefing"}), &ranks);
+  b.push(&article_def, "a2", &json!({"id":"a2","title":"Rust rust engine","secretNote":"TOP secret code","region":"EU","tierNote":"classified briefing"}), &ranks);
+  b.push(&article_def, "a3", &json!({"id":"a3","title":"Rust systems programming language guide with extra padding words","secretNote":"TOP hidden","region":"US","tierNote":"silver"}), &ranks);
+  b.push(&article_def, "a4", &json!({"id":"a4","title":"Python web framework","secretNote":"TOP other","region":"US","tierNote":null}), &ranks);
+  let owner_store = OwnerTypeStore::from_base_batches(&article_def, schema.clone(), vec![b.finish(schema.clone()).unwrap()]).unwrap();
+
+  let snap = Snapshot {
+    ctx: SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2)),
+    request: Arc::new(LoadRequest {
+      database: "postgres://unused".into(),
+      schema: "public".into(),
+      projection: "p-sql-ft".into(),
+      release: None,
+      definition_digest: None,
+      types: vec![article_def.clone()],
+      links: vec![],
+      ranks,
+      process_logs: vec![],
+    }),
+    kinds: HashMap::from([(
+      "Article".into(),
+      article_def.columns.iter().map(|c| (c.name.clone(), c.kind)).collect(),
+    )]),
+    classified: HashSet::new(),
+    classified_fields: HashSet::new(),
+    process_logs: vec![],
+    links: vec![],
+    types: HashMap::from([(
+      "Article".into(),
+      Arc::new(TypeStore {
+        def: Arc::new(article_def),
+        empty: empty_table(schema.clone()).unwrap(),
+        schema,
+        owners: HashMap::from([("alice".into(), owner_store)]),
+      }),
+    )]),
+    edges: HashMap::new(),
+    applied: HashMap::from([("alice".into(), 1)]),
+    storage_identity: None,
+    rls_restricted: false,
+    loaded_scopes: HashSet::from(["alice".into()]),
+    objects: 4,
+    edge_count: 0,
+    bytes: 2048,
+  };
+
+  let article_spec = || vec![SqlObjectTypeSpec {
+    name: "Article".into(),
+    columns: vec![
+      SqlColumnSpec { name: "id".into(), kind: Kind::String, source: None, hidden: false, policy: None },
+      SqlColumnSpec { name: "title".into(), kind: Kind::String, source: None, hidden: false, policy: None },
+      SqlColumnSpec { name: "secretNote".into(), kind: Kind::String, source: None, hidden: true, policy: None },
+      SqlColumnSpec { name: "region".into(), kind: Kind::String, source: None, hidden: false, policy: None },
+      SqlColumnSpec {
+        name: "tierNote".into(),
+        kind: Kind::String,
+        source: None,
+        hidden: false,
+        policy: Some(Predicate::Eq { column: "region".into(), value: json!("US") }),
+      },
+    ],
+    denied: false,
+  }];
+
+  let run_sql = |sql: &str| {
+    let snap = snap.clone();
+    let sql = sql.to_string();
+    let specs = article_spec();
+    async move {
+      execute_sql_query(
+        &snap,
+        SqlQueryRequest {
+          owner: "alice".into(),
+          scopes: vec!["alice".into()],
+          type_scopes: HashMap::new(),
+          sql,
+          parameters: HashMap::new(),
+          object_types: specs,
+          interfaces: vec![],
+          link_types: vec![],
+          members: vec![],
+          rows: HashMap::new(),
+          derived: HashMap::new(),
+          parent_filters: HashMap::new(),
+          projection: None,
+          min_commit: None,
+          min_commits: HashMap::new(),
+          wait_ms: None,
+          scenario: None,
+          max_rows: Some(100),
+          timeout_ms: Some(5000),
+          explain: false,
+        },
+        None,
+      )
+      .await
+      .unwrap()
+    }
+  };
+
+  // 1. ft_match (2-arg default 'all', plus 3-arg 'any' / 'phrase' / 'prefix') & ft_score ranking order
+  let r_rank = run_sql(
+    r#"SELECT "id", ft_score("title", 'rust engine') AS s
+       FROM "Article"
+       WHERE ft_match("title", 'rust engine', 'any')
+       ORDER BY s DESC, "id" ASC"#,
+  ).await;
+  let ranked_ids: Vec<&str> = r_rank["rows"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+  // a2 ("Rust rust engine": multi-term + higher TF) > a1 ("Rust engine": multi-term) > a3 (single-term + long field)!
+  assert_eq!(ranked_ids, vec!["a2", "a1", "a3"]);
+  let s2 = r_rank["rows"][0]["s"].as_f64().unwrap();
+  let s1 = r_rank["rows"][1]["s"].as_f64().unwrap();
+  let s3 = r_rank["rows"][2]["s"].as_f64().unwrap();
+  assert!(s2 > s1 && s1 > s3 && s3 > 0.0, "expected strict BM25 ranking s2={s2} > s1={s1} > s3={s3} > 0");
+
+  // 2-arg ft_match requires all tokens ('a1', 'a2' only)
+  let r_all = run_sql(r#"SELECT "id" FROM "Article" WHERE ft_match("title", 'rust engine') ORDER BY "id""#).await;
+  assert_eq!(r_all["rows"], json!([{ "id": "a1" }, { "id": "a2" }]));
+
+  // 3-arg phrase and prefix modes
+  let r_phrase = run_sql(r#"SELECT "id" FROM "Article" WHERE ft_match("title", 'systems programming', 'phrase')"#).await;
+  assert_eq!(r_phrase["rows"], json!([{ "id": "a3" }]));
+  let r_prefix = run_sql(r#"SELECT "id" FROM "Article" WHERE ft_match("title", 'pyth frame', 'prefix')"#).await;
+  assert_eq!(r_prefix["rows"], json!([{ "id": "a4" }]));
+
+  // 2. Hidden column pre-query cell masking: WHERE ft_match("secretNote", 'TOP') -> 0 rows; SELECT returns NULL!
+  let r_hidden_where = run_sql(r#"SELECT "id" FROM "Article" WHERE ft_match("secretNote", 'TOP')"#).await;
+  assert_eq!(r_hidden_where["rowCount"], json!(0));
+  let r_hidden_sel = run_sql(r#"SELECT "id", ft_match("secretNote", 'TOP') AS m, ft_score("secretNote", 'TOP') AS s FROM "Article" WHERE "id" = 'a1'"#).await;
+  assert_eq!(r_hidden_sel["rows"], json!([{ "id": "a1", "m": null, "s": null }]));
+
+  // 3. Conditional cell policy masking (`tierNote` masked on EU row a2):
+  let r_policy_where = run_sql(r#"SELECT "id" FROM "Article" WHERE ft_match("tierNote", 'classified')"#).await;
+  assert_eq!(r_policy_where["rowCount"], json!(0), "masked cell on EU row must never leak through ft_match WHERE");
+  let r_policy_sel = run_sql(r#"SELECT "id", ft_match("tierNote", 'briefing') AS m, ft_score("tierNote", 'briefing') AS s FROM "Article" WHERE "id" IN ('a1', 'a2') ORDER BY "id""#).await;
+  assert_eq!(r_policy_sel["rows"][0]["id"], json!("a1"));
+  assert_eq!(r_policy_sel["rows"][0]["m"], json!(true));
+  assert!(r_policy_sel["rows"][0]["s"].as_f64().unwrap() > 0.0);
+  assert_eq!(r_policy_sel["rows"][1]["id"], json!("a2"));
+  assert_eq!(r_policy_sel["rows"][1]["m"], Value::Null);
+  assert_eq!(r_policy_sel["rows"][1]["s"], Value::Null);
+
+  // 4. Scalar NULL propagation (both bare SQL NULL and typed NULL) & empty query semantics
+  let r_nulls = run_sql(
+    r#"SELECT
+         ft_match(NULL, 'foo') AS raw_a,
+         ft_match('foo', NULL) AS raw_b,
+         ft_score(NULL, 'foo') AS raw_c,
+         ft_score('foo', NULL) AS raw_d,
+         ft_match(CAST(NULL AS VARCHAR), 'foo') AS a,
+         ft_match('foo', CAST(NULL AS VARCHAR)) AS b,
+         ft_score(CAST(NULL AS VARCHAR), 'foo') AS c,
+         ft_score('foo', CAST(NULL AS VARCHAR)) AS d,
+         ft_score('foo', '') AS e,
+         ft_match('foo', '') AS f,
+         ft_score('foo', 'bar') AS g"#,
+  ).await;
+  assert_eq!(
+    r_nulls["rows"],
+    json!([{
+      "raw_a": null, "raw_b": null, "raw_c": null, "raw_d": null,
+      "a": null, "b": null, "c": null, "d": null,
+      "e": 0.0, "f": false, "g": 0.0
+    }])
+  );
+}

@@ -20,8 +20,8 @@ use crate::arrow_util::{empty_table, req_str_at, table_of};
 use crate::pg::{PgOpError, PgPool};
 use crate::server::{AppState, Shared};
 use crate::store::{
-  build_spatial_from_batches, check_budget, compute_base_read_meta, max_bytes, resolve_process_logs, LinkStore,
-  OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
+  build_fulltext_from_batches, build_spatial_from_batches, check_budget, compute_base_read_meta, max_bytes,
+  resolve_process_logs, LinkStore, OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
 };
 use crate::types::{
   checkpoint_edge_schema, checkpoint_object_schema, edge_schema, internal, invalid, kernel_env_os,
@@ -431,6 +431,7 @@ pub async fn restore_from_dir_with_budget(
     for (owner, (owner_batches, base_rows, base_bytes)) in partitioned {
       objects += base_rows;
       let spatial = build_spatial_from_batches(def, &owner_batches)?;
+      let fulltext = build_fulltext_from_batches(def, &owner_batches)?;
       let base_meta = compute_base_read_meta(def, &owner_batches)?;
       let base_batches = Arc::new(owner_batches);
       owner_stores.insert(owner, OwnerTypeStore {
@@ -444,6 +445,7 @@ pub async fn restore_from_dir_with_budget(
         overlay_live: None,
         overlay_bytes: 0,
         spatial,
+        fulltext,
       });
     }
     if def.classification.is_some() { classified.insert(def.name.clone()); }

@@ -1038,3 +1038,12 @@ export async function analyzeMachinery(db: Database, access: Access, model: Publ
     customMetrics(db, access, model, analysis.metrics, analysis.cases, analysis.summary));
   return { ...analysis.result, ...(metrics ? { metrics } : {}) };
 }
+
+export {
+  mineOcpm,
+  ocpmMineSchema,
+  discoverOcpmFromCases,
+  evaluateTokenReplayConformance,
+  type OcpmMineInput,
+  type OcpmMineResult,
+} from './machinery-ocpm.js';

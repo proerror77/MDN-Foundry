@@ -7,6 +7,7 @@
 mod arrow_util;
 mod checkpoint;
 mod derived;
+mod fulltext;
 mod funnel;
 mod overlay;
 mod pg;

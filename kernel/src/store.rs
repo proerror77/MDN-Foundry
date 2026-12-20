@@ -17,6 +17,7 @@ use crate::arrow_util::{
   collect_string_list_cell, empty_table, i64_at, req_str_at, str_at, strings_table, table_of, ObjectBuilder,
   BUILDER_BASE_OVERHEAD,
 };
+use crate::fulltext::FullTextIndex;
 use crate::pg::{PgOpError, PgPool};
 use crate::server::AppState;
 use crate::spatial::{decode_geopoint, IndexedSpatialPoint, RowLoc, SpatialTree};
@@ -112,6 +113,12 @@ pub fn build_spatial_from_batches(def: &TypeDef, batches: &[RecordBatch]) -> Res
   )
 }
 
+/// Builds per-column pure-Rust inverted BM25 full-text indexes from one owner's Arrow batches
+/// for every `Kind::String` column (parallel to `build_spatial_from_batches`).
+pub fn build_fulltext_from_batches(def: &TypeDef, batches: &[RecordBatch]) -> Result<Arc<FullTextIndex>, Failure> {
+  Ok(Arc::new(FullTextIndex::build_from_batches(def, batches)?))
+}
+
 /// Precomputed base-partition security metadata for O(1) `read_stats` on unfiltered base scans.
 #[derive(Clone, Default, Debug)]
 pub struct BaseReadMeta {
@@ -198,6 +205,8 @@ pub struct OwnerTypeStore {
   pub overlay_bytes: usize,
   /// Pure-Rust STR R-tree spatial index per `Kind::Geopoint` column over `base_batches` (or `overlay_live` when `base_rows == 0`).
   pub spatial: HashMap<String, Arc<SpatialTree>>,
+  /// Pure-Rust inverted BM25 full-text index per `Kind::String` column over `base_batches` (or `overlay_live` when `base_rows == 0`).
+  pub fulltext: Arc<FullTextIndex>,
 }
 
 impl OwnerTypeStore {
@@ -213,14 +222,16 @@ impl OwnerTypeStore {
       overlay_live: None,
       overlay_bytes: 0,
       spatial: HashMap::new(),
+      fulltext: Arc::default(),
     }
   }
 
-  /// Constructs an `OwnerTypeStore` from finalized base Arrow batches, building spatial indexes and `BaseReadMeta`.
+  /// Constructs an `OwnerTypeStore` from finalized base Arrow batches, building spatial + full-text indexes and `BaseReadMeta`.
   pub fn from_base_batches(def: &TypeDef, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<Self, Failure> {
     let base_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     let base_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     let spatial = build_spatial_from_batches(def, &batches)?;
+    let fulltext = build_fulltext_from_batches(def, &batches)?;
     let base_meta = compute_base_read_meta(def, &batches)?;
     let base_batches = Arc::new(batches);
     let base = table_of(schema, base_batches.as_ref().clone())?;
@@ -235,6 +246,7 @@ impl OwnerTypeStore {
       overlay_live: None,
       overlay_bytes: 0,
       spatial,
+      fulltext,
     })
   }
 
@@ -278,7 +290,10 @@ impl OwnerTypeStore {
       self.overlay = None;
       self.overlay_live = None;
       self.overlay_bytes = 0;
-      if self.base_rows == 0 { self.spatial.clear(); }
+      if self.base_rows == 0 {
+        self.spatial.clear();
+        self.fulltext = Arc::default();
+      }
       return Ok(());
     }
     let mut ids = StringBuilder::new();
@@ -298,6 +313,7 @@ impl OwnerTypeStore {
     let live_table = Arc::new(MemTable::try_new(schema.clone(), vec![vec![live.clone()]]).map_err(internal)?);
     if self.base_rows == 0 {
       self.spatial = build_spatial_from_batches(def, std::slice::from_ref(&live))?;
+      self.fulltext = build_fulltext_from_batches(def, std::slice::from_ref(&live))?;
     }
     self.overlay = Some((keys_table, live_table));
     self.overlay_live = Some(live);
@@ -702,6 +718,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
       }
       if base_rows > 0 {
         let spatial = build_spatial_from_batches(self.def, &batches)?;
+        let fulltext = build_fulltext_from_batches(self.def, &batches)?;
         let base_meta = compute_base_read_meta(self.def, &batches)?;
         let base_batches = Arc::new(batches);
         owner_stores.insert(owner, OwnerTypeStore {
@@ -715,6 +732,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
           overlay_live: None,
           overlay_bytes: 0,
           spatial,
+          fulltext,
         });
       }
     }

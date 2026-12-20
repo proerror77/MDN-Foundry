@@ -1,7 +1,15 @@
 import { adjudicatePublishedRunSchema, inspectWorkflowEvidenceSchema, workflowEvidence } from './workflow-evidence.js';
 import { promoteWorkflowGraphSchema } from './workflow-graph-policy.js';
 import { evolveBranchSchema, prepareEvolveBranch } from './evolve-ontology-branch.js';
-import { installedSolutionViews, objectSyncStatus, saveWorkshopView, saveWorkshopViewSchema } from './solution-views.js';
+import {
+  installedSolutionViews,
+  listWorkshopApps,
+  objectSyncStatus,
+  saveWorkshopApp,
+  saveWorkshopView,
+  saveWorkshopViewSchema,
+  workshopAppSchema,
+} from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
@@ -40,6 +48,7 @@ import {
 } from './model-egress.js';
 import { WorkflowTrials, trialWorkflowStepSchema, getTrialWorkflowReceiptSchema, listTrialWorkflowReceiptsSchema } from './workflow-trials.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
+import { mineOcpm, ocpmMineSchema } from './machinery-ocpm.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
 import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js';
 import { processStatusSchema } from './process-automation.js';
@@ -70,7 +79,7 @@ import { machineryModelSchema, objectRefSchema, ontologyName } from '../ontology
 import { MachineryExecution, machineryNextActionsInput, machineryReplanInput } from './machinery-execution.js';
 import { Access } from './access.js';
 import { Database } from './database.js';
-import { Metadata } from './metadata.js';
+import { Metadata, type PublishedOntology } from './metadata.js';
 import { evaluationEvidenceIds, evaluationSuiteRef, solutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import { getWorkflowGraphReceipt, graphReceiptSchema, trialWorkflowGraph, trialWorkflowGraphSchema } from './workflow-graph-trial.js';
 import { ScenarioEvaluations, compareScenariosSchema, trialScenariosSchema, saveEvaluationSuiteSchema, runEvaluationSuiteSchema, promoteEvaluationSchema, evaluationCasesFromSetSchema } from './scenario-evaluation.js';
@@ -162,6 +171,9 @@ import {
   recordComputeOutcomeSchema,
   listComputeOutcomesSchema,
   summarizeComputeOutcomesSchema,
+  setEndpointTrafficSplitSchema,
+  compareCanaryOutcomesSchema,
+  computeModuleControlSchema,
 } from './compute-registry.js';
 import {
   SolutionInstaller,
@@ -256,6 +268,38 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
   return extended;
 }
 
+export interface DatasetsServiceLike {
+  createDataset(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listDatasets(access: Access, model: PublishedOntology, raw?: unknown): Promise<unknown>;
+  getDataset(access: Access, model: PublishedOntology, datasetId: string): Promise<unknown>;
+  createBranch(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listBranches(access: Access, model: PublishedOntology, datasetId: string): Promise<unknown>;
+  mergeBranch(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  openTransaction(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  commitTransaction(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  abortTransaction(access: Access, model: PublishedOntology, transactionId: string): Promise<unknown>;
+  listTransactions(access: Access, model: PublishedOntology, datasetId: string, branch?: string): Promise<unknown>;
+  readBranchView(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  previewRows(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  diffSchemas(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+}
+
+export interface MediaSetsServiceLike {
+  createMediaSet(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listMediaSets(access: Access, model: PublishedOntology, raw?: unknown): Promise<unknown>;
+  getMediaSet(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  uploadMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  commitMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  getMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listMediaItems(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  deleteMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+}
+
+export interface FullTextSearchServiceLike {
+  search(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  reindex?(access: Access, model: PublishedOntology, raw?: unknown): Promise<unknown>;
+}
+
 export interface OntologyServicesOptions {
   listenerSecrets?: ListenerSecretResolver;
   dataConnections?: DataConnectionOptions;
@@ -266,6 +310,9 @@ export interface OntologyServicesOptions {
   verifyResidentApproval?: (scope: ResidentSuccessor) => Promise<unknown>;
   verifyAlignmentMigrationApproval?: (scope: AlignmentMigration) => Promise<unknown>;
   stagedSql?: StagedOntologySqlServiceOptions;
+  datasets?: DatasetsServiceLike;
+  mediaSets?: MediaSetsServiceLike;
+  fullTextSearch?: FullTextSearchServiceLike;
 }
 
 export type OntologyService = {
@@ -769,6 +816,10 @@ export function ontologyServices(
     emptyObjectSchema, false, async a => installedSolutionViews(db, a, await active()));
   register('save_workshop_view', 'Install or update a validated Workshop SolutionView bundle in the active scope.',
     saveWorkshopViewSchema, true, async (a, input) => saveWorkshopView(db, a, await active(), input));
+  register('save_workshop_app', 'Install or update a validated reactive WorkshopApp definition with DAG-checked variables and widgets in the active scope.',
+    workshopAppSchema, true, async (a, input) => saveWorkshopApp(db, a, await active(), input));
+  register('list_workshop_apps', 'List authorized reactive WorkshopApp definitions in the active scope with CBAC and property/action redaction.',
+    emptyObjectSchema, false, async a => listWorkshopApps(db, a, await active()));
   register('get_object_sync_status', 'Read captured and business-visible observation times for pipelines supplying an installed object view.',
     z.strictObject({ installationId: z.uuid(), objectType: z.string().min(1).max(120) }), false,
     async (a, input) => objectSyncStatus(db, a, await active(), input));
@@ -1612,6 +1663,8 @@ export function ontologyServices(
     machineryReplanInput,false,async(a,input)=>new MachineryExecution(db,actions).replan(await active(),a,input), { mcpOperatorRead: true });
   register('machinery_analysis', 'Mine authorized process paths, compare observed transitions with a reference, and analyze dwell time.',
     machineryAnalysisSchema, false, async (a, input) => analyzeMachinery(db, a, await active(), input), { mcpOperatorRead: true });
+  register('ocpm_mine', 'Mine multi-object Object-Centric Process Mining (OCPM) graphs across linked ObjectTypes with AND/XOR gateway discovery, token-replay conformance fitness/precision, and p50/p90/p99 dwell bottlenecks.',
+    ocpmMineSchema, false, async (a, input) => mineOcpm(db, a, await active(), input), { mcpOperatorRead: true });
   register('ingest_machinery_history','Import idempotent observed transitions for an authorized history source.',
     machineryHistorySchema,true,async(a,input)=>ingestMachineryHistory(db,a,await active(),input));
   register('save_machinery_cases','Save the authorized matches of a Machinery filter as an Object Set: static keeps today\'s cases, dynamic analyzes again on each read.',
@@ -2158,6 +2211,34 @@ export function ontologyServices(
     async (a, input) => computeRegistry.summarizeComputeOutcomes(a, await active(), input),
   );
   register(
+    'set_endpoint_traffic_split',
+    'Configure deterministic primary/canary weighted traffic splitting and optional async shadow evaluation across immutable ModelArtifacts on a ComputeRegistry endpoint.',
+    setEndpointTrafficSplitSchema,
+    true,
+    async (a, input) => computeRegistry.setEndpointTrafficSplit(a, await active(), input),
+  );
+  register(
+    'compare_canary_outcomes',
+    'Compare primary, canary, and shadow invocation latency, error rates, output parity, and prediction outcome metrics with automated regression verdict.',
+    compareCanaryOutcomesSchema,
+    false,
+    async (a, input) => computeRegistry.compareCanaryOutcomes(a, await active(), input),
+  );
+  register(
+    'get_compute_module_status',
+    'Inspect the live lifecycle, concurrency, and health state of a registered compute_module endpoint.',
+    computeModuleControlSchema,
+    false,
+    async (a, input) => computeRegistry.getComputeModuleStatus(a, await active(), input.endpointId),
+  );
+  register(
+    'stop_compute_module',
+    'Gracefully stop a running compute_module endpoint via the configured ComputeModuleRunner.',
+    computeModuleControlSchema,
+    true,
+    async (a, input) => computeRegistry.stopComputeModule(a, await active(), input.endpointId),
+  );
+  register(
     'analyze_change_impact',
     'Compute the cross-layer blast radius of changing upstream source fields, pipelines, Ontology properties, interfaces, functions, or actions across derived properties, interfaces, functions, actions, agents, processes, decision policies, automation rules, and canonical MDN RIDs.',
     analyzeImpactServiceSchema,
@@ -2528,5 +2609,186 @@ export function ontologyServices(
     async (a, input) => dataHealth.recordAlertDeliveryOutcome(a, await active(), input),
     { httpOnly: true, requiredScopes: [DATA_HEALTH_DELIVERY_WRITE_SCOPE] },
   );
+  // Wave 2 Optional Service Hooks: Versioned Datasets, Media Sets, Full-Text Search
+  const passthroughObjectSchema = z.object({}).passthrough();
+  if (serviceOptions?.datasets) {
+    const datasets = serviceOptions.datasets;
+    const datasetIdSchema = z.strictObject({ datasetId: z.string().min(1).max(200) });
+    const datasetTxIdSchema = z.strictObject({ transactionId: z.string().min(1).max(200) });
+    const datasetTxListSchema = z.strictObject({
+      datasetId: z.string().min(1).max(200),
+      branch: z.string().min(1).max(120).optional(),
+    });
+    register(
+      'create_dataset',
+      'Create a versioned tabular Dataset with schema, primary key, classification, and default branch.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.createDataset(a, await active(), input),
+    );
+    register(
+      'list_datasets',
+      'List authorized versioned Datasets in the active scope.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.listDatasets(a, await active(), input),
+    );
+    register(
+      'get_dataset',
+      'Read metadata and schema for an authorized Dataset by datasetId.',
+      datasetIdSchema,
+      false,
+      async (a, input) => datasets.getDataset(a, await active(), input.datasetId),
+    );
+    register(
+      'create_dataset_branch',
+      'Create a new branch on a versioned Dataset from an existing branch head.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.createBranch(a, await active(), input),
+    );
+    register(
+      'list_dataset_branches',
+      'List branches and head transactions for an authorized Dataset.',
+      datasetIdSchema,
+      false,
+      async (a, input) => datasets.listBranches(a, await active(), input.datasetId),
+    );
+    register(
+      'merge_dataset_branch',
+      'Fast-forward or merge a source Dataset branch into a target branch with schema compatibility checks.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.mergeBranch(a, await active(), input),
+    );
+    register(
+      'open_dataset_transaction',
+      'Open an uncommitted Dataset transaction (SNAPSHOT, APPEND, UPDATE, or DELETE) on a branch.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.openTransaction(a, await active(), input),
+    );
+    register(
+      'commit_dataset_transaction',
+      'Commit a Dataset transaction (SNAPSHOT, APPEND, UPDATE, or DELETE) atomically advancing the branch head.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.commitTransaction(a, await active(), input),
+    );
+    register(
+      'abort_dataset_transaction',
+      'Abort an open Dataset transaction without modifying the branch head.',
+      datasetTxIdSchema,
+      true,
+      async (a, input) => datasets.abortTransaction(a, await active(), input.transactionId),
+    );
+    register(
+      'list_dataset_transactions',
+      'List transactions for an authorized Dataset, optionally filtered by branch.',
+      datasetTxListSchema,
+      false,
+      async (a, input) => datasets.listTransactions(a, await active(), input.datasetId, input.branch),
+    );
+    register(
+      'read_dataset_view',
+      'Resolve the materialized tabular view of a Dataset branch at head or a specified transaction.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.readBranchView(a, await active(), input),
+    );
+    register(
+      'preview_dataset_rows',
+      'Preview bounded rows from an authorized Dataset branch view.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.previewRows(a, await active(), input),
+    );
+    register(
+      'diff_dataset_schemas',
+      'Compute a structured schema diff (added, removed, changed columns) across two Dataset branches or transactions.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.diffSchemas(a, await active(), input),
+    );
+  }
+  if (serviceOptions?.mediaSets) {
+    const mediaSets = serviceOptions.mediaSets;
+    register(
+      'create_media_set',
+      'Create a governed MediaSet for binary artifacts with classification and MIME constraints.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.createMediaSet(a, await active(), input),
+    );
+    register(
+      'list_media_sets',
+      'List authorized MediaSets in the active scope.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.listMediaSets(a, await active(), input),
+    );
+    register(
+      'get_media_set',
+      'Read metadata for an authorized MediaSet.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.getMediaSet(a, await active(), input),
+    );
+    register(
+      'upload_media_item',
+      'Upload binary media content into an authorized MediaSet and receive a staged content digest.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.uploadMediaItem(a, await active(), input),
+    );
+    register(
+      'commit_media_item',
+      'Commit a staged MediaItem into an authorized MediaSet making it immutable and queryable.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.commitMediaItem(a, await active(), input),
+    );
+    register(
+      'get_media_item',
+      'Read metadata and authorized content reference for a MediaItem.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.getMediaItem(a, await active(), input),
+    );
+    register(
+      'list_media_items',
+      'List authorized MediaItems in a MediaSet.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.listMediaItems(a, await active(), input),
+    );
+    register(
+      'delete_media_item',
+      'Delete an authorized MediaItem from a MediaSet.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.deleteMediaItem(a, await active(), input),
+    );
+  }
+  if (serviceOptions?.fullTextSearch) {
+    const fullTextSearch = serviceOptions.fullTextSearch;
+    register(
+      'full_text_search',
+      'Execute a ranked BM25/FTS full-text search across authorized Ontology objects under row/column/CBAC security.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => fullTextSearch.search(a, await active(), input),
+    );
+    if (fullTextSearch.reindex) {
+      const reindexFn = fullTextSearch.reindex.bind(fullTextSearch);
+      register(
+        'reindex_full_text_search',
+        'Rebuild or refresh the full-text search index for authorized objects in the active Ontology.',
+        passthroughObjectSchema,
+        true,
+        async (a, input) => reindexFn(a, await active(), input),
+      );
+    }
+  }
   return services;
 }
