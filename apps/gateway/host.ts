@@ -356,41 +356,58 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
           [model.document.id],
         )).rows;
         if (rows.length > 0) {
+          const extractManifestProvenance = (manifest: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+            if (!manifest) return undefined;
+            const candidate = manifest._evolveProvenance ?? manifest.evolve_provenance ?? manifest.evolveProvenance;
+            return candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+              ? (candidate as Record<string, unknown>)
+              : undefined;
+          };
           const appliedComponents = rows.map(row => {
             const manifest = row.manifest && typeof row.manifest === 'object' ? row.manifest : undefined;
-            const computedOverlayDigest =
-              row.kind === 'overlay' && manifest && 'overlay' in manifest && manifest.overlay !== undefined
-                ? digest(manifest.overlay)
+            const explicitOverlayDigest =
+              manifest && typeof manifest._overlayDigest === 'string' && manifest._overlayDigest.trim()
+                ? manifest._overlayDigest.trim()
                 : undefined;
+            const computedOverlayDigest =
+              explicitOverlayDigest
+              ?? (row.kind === 'overlay' && manifest && 'overlay' in manifest && manifest.overlay !== undefined
+                ? digest(manifest.overlay)
+                : undefined);
             const overlayConfigDigest =
               manifest && typeof manifest.overlayConfigDigest === 'string' && manifest.overlayConfigDigest.trim()
                 ? manifest.overlayConfigDigest.trim()
-                : undefined;
+                : manifest && typeof manifest._overlayConfigDigest === 'string' && manifest._overlayConfigDigest.trim()
+                  ? manifest._overlayConfigDigest.trim()
+                  : undefined;
+            const evolveProvenance = extractManifestProvenance(manifest);
             return {
               kind: row.kind,
               product: row.product,
               version: row.version,
               packageDigest: row.package_digest,
               archiveDigest: row.archive_digest,
+              ...(explicitOverlayDigest ? { _explicitOverlayDigest: explicitOverlayDigest } : {}),
               ...(computedOverlayDigest ? { overlayDigest: computedOverlayDigest } : {}),
               ...(overlayConfigDigest ? { overlayConfigDigest } : {}),
+              ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
             };
           });
-          out.appliedComponents = appliedComponents;
+          out.appliedComponents = appliedComponents.map(({ _explicitOverlayDigest: _unused, ...item }) => item);
           const latestOverlay = appliedComponents.find(c => c.kind === 'overlay');
           if (latestOverlay) {
-            const overlayDigestVal = latestOverlay.archiveDigest ?? latestOverlay.overlayDigest ?? latestOverlay.packageDigest;
+            const overlayDigestVal =
+              latestOverlay._explicitOverlayDigest
+              ?? latestOverlay.archiveDigest
+              ?? latestOverlay.overlayDigest
+              ?? latestOverlay.packageDigest;
             if (overlayDigestVal) out.overlayDigest = overlayDigestVal;
             if (latestOverlay.overlayConfigDigest) out.overlayConfigDigest = latestOverlay.overlayConfigDigest;
           }
           // Extract genuine evolve_provenance identifiers only when explicitly persisted on applied manifests (never fabricated).
           for (const row of rows) {
             const manifest = row.manifest && typeof row.manifest === 'object' ? row.manifest : undefined;
-            const rawProv = manifest && typeof manifest.evolve_provenance === 'object' && manifest.evolve_provenance !== null
-              ? (manifest.evolve_provenance as Record<string, unknown>)
-              : manifest && typeof manifest.evolveProvenance === 'object' && manifest.evolveProvenance !== null
-                ? (manifest.evolveProvenance as Record<string, unknown>)
-                : undefined;
+            const rawProv = extractManifestProvenance(manifest);
             if (!rawProv) continue;
             const cand = typeof rawProv.candidate_digest === 'string' ? rawProv.candidate_digest : typeof rawProv.candidateDigest === 'string' ? rawProv.candidateDigest : undefined;
             const propId = typeof rawProv.proposal_id === 'string' ? rawProv.proposal_id : typeof rawProv.proposalId === 'string' ? rawProv.proposalId : undefined;
