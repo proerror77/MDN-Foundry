@@ -21,6 +21,7 @@ import {
   validateSemanticIndexes,
 } from './semantic-publication.js';
 import { migrateProjectionState } from './projection-migration.js';
+import { isClockRun } from './due-clock.js';
 import { checkSavedObjectSets } from './object-set-compatibility.js';
 import { advanceReviewedDwellQueue, type ReviewedDwellContinuity } from './reviewed-dwell.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
@@ -1215,8 +1216,8 @@ export class Metadata {
     if (visibility?.restricted !== false)
       throw new Conflict('Online activation requires visibility of all Workflow owners and step receipts');
     const { rows: locked } = await db.query<{
-      id: string; release: string; body: unknown; target: string; trigger: unknown; untouched: boolean; awaitingReview: boolean;
-    }>(`SELECT id, release, body, object_ref->>'type' AS target, process_trigger AS trigger,
+      id: string; request_id: string; release: string; body: unknown; target: string; trigger: unknown; untouched: boolean; awaitingReview: boolean;
+    }>(`SELECT id, request_id, release, body, object_ref->>'type' AS target, process_trigger AS trigger,
         (state='waiting-approval' AND jsonb_typeof(body->'proposal')='object'
           AND proposal_task IS NOT NULL AND proposal_scenario IS NOT NULL AND proposal_deadline IS NOT NULL
           AND token IS NULL AND lease_until IS NULL AND error IS NULL
@@ -1232,6 +1233,10 @@ export class Metadata {
       throw error;
     });
     if (!locked.length) return;
+    // Both forward activation and rollback would invalidate the release-bound clock
+    // fingerprint while the persisted match still suppresses another admission.
+    if (locked.some(row => isClockRun(row.request_id)))
+      throw new Conflict('Quiesce incoming changes and drain due-time workflows on the current release before online activation or rollback');
     const blocked = () => new Conflict('Complete or cancel unfinished workflows before changing their publication; drain incompatible or started runs before online activation');
     // Review APIs are scoped to the live release. Never strand a current approval.
     // migrateCompatibleTasksAndWorkflows checks their dependencies in this transaction.
