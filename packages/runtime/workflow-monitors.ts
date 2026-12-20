@@ -3,10 +3,13 @@ import { publicationHistory, requireIndependentReviewer } from './workflow-evide
 import { checkPolicy } from './workflow-graph-policy.js';
 import type { Automation } from './automation.js';
 import { z } from 'zod';
-import { Conflict, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
+import { Conflict, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import { objectRefSchema } from '../ontology/schema.js';
 import { Access, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata } from './metadata.js';
+import { Objects } from './objects.js';
+import { isSharedScopeOwner } from './organizations.js';
 import { inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
 
 const id = z.uuid().transform(s => s.toLowerCase());
@@ -68,7 +71,7 @@ export class WorkflowMonitors {
   constructor(private db: Database, private metadata: Metadata, private ontology: string, private automation?: Automation) {}
 
   private async scope(access: Access, client: Sql, write = false) {
-    await this.db.setOwner(client, access.principal.owner);
+    await this.db.setOwner(client, access.actorOwner);
     await access.refresh(client);
     authorize(access, this.ontology, write);
     return access.principal.owner;
@@ -82,8 +85,12 @@ export class WorkflowMonitors {
       // Hold the publication lock through insertion, including on re-publication of the same revision.
       const report = await inspectWorkflowAdoption(db, this.metadata, this.ontology, access, target, client);
       if (!report.baseline || !report.candidate) throw new Conflict('Requires adjacent verified publications');
-      const { rows: [run] } = await db.query(`
-        SELECT coalesce(r.actor_owner,r.owner) AS executor,p.actor AS publisher
+      const { rows: [run] } = await db.query<{
+        executor: string;
+        publisher: string;
+        objectRef: unknown;
+      }>(`
+        SELECT coalesce(r.actor_owner,r.owner) AS executor,p.actor AS publisher,r.object_ref AS "objectRef"
         FROM ${db.schema}.workflow_runs r
         JOIN ${db.schema}.workflow_publications p ON p.workflow_id=r.workflow_id AND p.owner=r.owner
           AND p.ontology=r.ontology AND p.release=r.release AND p.generation=r.publication_generation
@@ -95,11 +102,29 @@ export class WorkflowMonitors {
           AND r.state='completed' AND r.attempts>0 AND p.kind IN ('publish','rollback') FOR SHARE OF r`,
       [owner, this.ontology, target.workflowId, runId, report.baseline.generation, report.candidate.generation, report.release], client);
       if (!run) throw new NotFound('Completed published run unavailable');
-      // Match adoption's exclusion rules for both arms of a graph comparison.
-      // Ordinary legacy comparisons retain their existing reviewer contract.
       const model = await this.metadata.active(this.ontology,client,true);
       const { origin } = await publicationHistory(db,client,owner,model,target.workflowId,target.expectedGeneration);
-      if (origin) requireIndependentReviewer(access.actorOwner,run.executor,run.publisher,origin);
+      requireIndependentReviewer(access.actorOwner,run.executor,run.publisher,origin);
+      const graph = new Objects(db, model, access, client);
+      const object = objectRefSchema.parse(run.objectRef);
+      await graph.read(object);
+      const steps = await db.query<{ requirements: Parameters<Access['canReturn']>[0]; read_markings: unknown }>(
+        `SELECT requirements, read_markings FROM ${db.schema}.workflow_steps WHERE run_id=$1 ORDER BY position`,
+        [runId], client,
+      );
+      for (const step of steps.rows) {
+        const requirements = isSharedScopeOwner(access.principal.owner)
+          ? access.rebindCollaborativeRequirements(step.requirements) : step.requirements;
+        if (!Array.isArray(step.read_markings)
+          || !step.read_markings.every((k: string) => access.securityMarkings.includes(k))
+          || !await access.canReturn(requirements, client)) {
+          throw new PermissionDenied('Review requires visible workflow steps');
+        }
+      }
+      await this.scope(access, client, true);
+      if (!await access.canReturn(access.dataRequirements(), client)) {
+        throw new PermissionDenied('Review permissions changed');
+      }
       const saved = await db.query(`INSERT INTO ${db.schema}.workflow_outcomes(owner,ontology,run_id,accepted,reviewer)
         VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [owner, this.ontology, runId, accepted, access.actorOwner], client);
       if (!saved.rowCount) throw new Conflict('Run already adjudicated');
@@ -173,7 +198,7 @@ export class WorkflowMonitors {
       owner,actor:access.actorOwner,workflowId:target.workflowId,baseRevision:target.baseRevision,
       expectedGeneration:previous.generation,candidateBodyDigest:current.bodyDigest,
     },this.automation.workflowInputSchema.parse(previous.body),this.automation.workflowInputSchema.parse(current.body));
-    if (digest(policy)!==origin.policyDigest || !policy.autoRollback) return false;
+    if (!origin.policyDigest || !policy.autoRollback || policy.approvedBy === origin.proposer) return false;
     await this.automation.rollbackWorkflow(access,model,{
       id:target.workflowId,revision:previous.revision,targetType:previous.target,
       expectedGeneration:current.generation,requestId:randomUUID(),
@@ -196,8 +221,8 @@ export class WorkflowMonitors {
       await db.query('SAVEPOINT monitor_observation', [], client);
       try {
         if (principal.owner !== owner) throw new PermissionDenied('Invalid monitor owner');
-        await db.setOwner(client, owner);
         const access = await Access.load(db, principal, client);
+        await db.setOwner(client, access.actorOwner);
         const report = await inspectWorkflowAdoption(db, this.metadata, this.ontology, access, target, client);
         if (report.status === 'stale_publication') stopped = report.status;
         await db.query(`INSERT INTO ${db.schema}.workflow_monitor_reports(owner,ontology,workflow_id,generation,report)

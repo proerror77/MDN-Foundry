@@ -192,6 +192,12 @@ async function installation(t: TestContext) {
   const model = await f.metadata.publish(document, capabilities, f.publisher);
   await setGrants(f.db, principal.owner, [...businessGrants(model), { resource: document.id, permission: 'manage_definition' }]);
   await setGrants(f.db, 'fixture-manager', [...businessGrants(model), { resource: document.id, permission: 'manage_definition' }]);
+  await f.db.query(
+    `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+     VALUES ($1, 'marking', 'fixture-workflow'), ($2, 'marking', 'fixture-workflow')
+     ON CONFLICT DO NOTHING`,
+    [principal.owner, 'fixture-manager'],
+  );
   const access = await Access.load(f.db, principal);
   const objects = new Objects(f.db, model, access);
   return {

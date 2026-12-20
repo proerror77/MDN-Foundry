@@ -1,9 +1,9 @@
 import { readProvenance } from './workflow-graph-policy.js';
 import { z } from 'zod';
-import { digest, NotFound, requireScope } from '../core/identity.js';
+import { digest, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
 import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { Metadata } from './metadata.js';
+import type { Metadata, PublishedOntology } from './metadata.js';
 
 const revision = z.number().int().positive().max(2_147_483_647);
 export const inspectWorkflowAdoptionSchema = z.strictObject({
@@ -41,7 +41,21 @@ type Selection = { workflowId: string; owner: string; ontology: string; release:
 
 // Only post-upgrade runs have an admission pin. A draft or prior publication may have
 // identical JSON, the same revision number and even an overlapping execution window.
-async function measure(db: Database, client: Sql, scope: Selection, publication: Publication, exclude: string[] | null) {
+async function measure(
+  db: Database,
+  client: Sql,
+  scope: Selection,
+  model: PublishedOntology,
+  access: Access,
+  publication: Publication,
+  exclude: string[] | null,
+) {
+  const values: unknown[] = [
+    scope.owner, scope.ontology, scope.workflowId, scope.release,
+    publication.generation, publication.revision, publication.body, publication.target,
+    exclude, publication.actor, model.projection, access.readableScopes,
+  ];
+  const rowPolicy = access.rowSql(model, publication.target, values, 'obj.properties');
   const { rows } = await db.query<Counts>(`
     SELECT count(*)::int AS queued,
            count(*) FILTER (WHERE r.attempts > 0)::int AS started,
@@ -55,8 +69,10 @@ async function measure(db: Database, client: Sql, scope: Selection, publication:
            count(cost.usd)::int AS priced, avg(cost.usd)::float8 AS "meanCostUsd"
     FROM ${db.schema}.workflow_runs r
     LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=r.owner AND o.ontology=r.ontology
-      AND ($9::text[] IS NULL OR (NOT (o.reviewer=ANY($9)) AND o.reviewer<>coalesce(r.actor_owner,r.owner)
-      AND o.reviewer<>$10 AND o.adjudicated_at>=r.updated_at))
+      AND o.reviewer<>coalesce(r.actor_owner,r.owner)
+      AND o.reviewer<>$10
+      AND o.adjudicated_at>=r.updated_at
+      AND ($9::text[] IS NULL OR NOT (o.reviewer=ANY($9)))
     LEFT JOIN LATERAL (
       SELECT sum((e.event->>'actualCostMicrousd')::numeric)/1000000 AS usd
       FROM ${db.schema}.execution_trace e
@@ -69,9 +85,14 @@ async function measure(db: Database, client: Sql, scope: Selection, publication:
     ) cost ON r.state='completed' AND r.attempts > 0
     WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.release=$4
       AND r.publication_generation=$5 AND r.workflow_revision=$6 AND r.body=$7::jsonb
-      AND r.object_ref->>'type'=$8`,
-  [scope.owner, scope.ontology, scope.workflowId, scope.release,
-    publication.generation, publication.revision, publication.body, publication.target, exclude, publication.actor], client);
+      AND r.object_ref->>'type'=$8
+      AND EXISTS (
+        SELECT 1 FROM ${db.schema}.objects obj
+        WHERE obj.projection=$11 AND obj.owner=ANY($12::text[])
+          AND obj.type=r.object_ref->>'type' AND obj.id=r.object_ref->>'id'
+          AND (${rowPolicy})
+      )`,
+  values, client);
   const counts = rows[0]!;
   const outcomes = counts.completed + counts.failed;
   return {
@@ -89,10 +110,12 @@ const minOutcomes = 3;
 function regressions(base: Metrics, candidate: Metrics) {
   const reasons: string[] = [];
   if (Math.min(base.adjudicated, candidate.adjudicated) >= minOutcomes
-      && (base.accepted * candidate.adjudicated - candidate.accepted * base.adjudicated) * 10
-        >= base.adjudicated * candidate.adjudicated)
+      && (BigInt(base.accepted) * BigInt(candidate.adjudicated) - BigInt(candidate.accepted) * BigInt(base.adjudicated)) * 10n
+        >= BigInt(base.adjudicated) * BigInt(candidate.adjudicated))
     reasons.push('business_acceptance');
-  if (base.failureRate !== null && candidate.failureRate !== null && candidate.failureRate >= base.failureRate + 0.1)
+  if (base.outcomes > 0 && candidate.outcomes > 0
+      && (BigInt(candidate.failed) * BigInt(base.outcomes) - BigInt(base.failed) * BigInt(candidate.outcomes)) * 10n
+        >= BigInt(base.outcomes) * BigInt(candidate.outcomes))
     reasons.push('failure_rate');
   if (Math.min(base.completed, candidate.completed) >= minOutcomes) {
     if (base.meanLatencyMs !== null && candidate.meanLatencyMs !== null
@@ -113,8 +136,9 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
   access.require(ontology, 'manage_definition', ontology, true);
   access.requireWriteScope(owner);
   const inspect = async (client: Sql) => {
-    await db.setOwner(client, owner);
-    const { release } = await metadata.active(ontology, client, true);
+    await db.setOwner(client, access.actorOwner);
+    const model = await metadata.active(ontology, client, true);
+    const { release } = model;
     const scope = { workflowId, owner, ontology, release };
     const { rows: [head] } = await db.query<{
       generation: string; revision: number | null; target: string | null; release: string | null; body: unknown;
@@ -135,6 +159,7 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
     if (head.revision !== candidateRevision || head.release !== release || !head.target
         || (input.expectedGeneration && head.generation !== input.expectedGeneration))
       return { ...report, status: 'stale_publication' };
+    access.readMetadata(model, head.target);
     const { rows } = await db.query<Publication>(`
       SELECT p.generation::text, p.kind, p.revision, p.actor, r.source_ref,p.request_id,p.request_digest, p.previous_revision AS previous,
              p.target_type AS target, r.body, r.body_digest AS "bodyDigest"
@@ -153,15 +178,16 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
     if (!current || current.generation !== head.generation || current.revision !== candidateRevision
         || current.bodyDigest !== digest(current.body) || current.bodyDigest !== digest(head.body))
       return { ...report, status: 'insufficient_evidence' };
-    // Legacy labels remain visible, but may not authorize corrective action on a graph deployment.
     const source = current.kind === 'publish' ? readProvenance(current) : null;
     const excluded = source ? [source.proposer,source.publisher,source.approvedBy] : null;
-    const candidate = await measure(db, client, scope, current, excluded);
+    const candidate = await measure(db, client, scope, model, access, current, excluded);
     const baseline = current.kind === 'publish' && current.previous === baseRevision
       && previous?.revision === baseRevision && previous.bodyDigest === digest(previous.body)
-      ? await measure(db, client, scope, previous, excluded) : null;
+      ? await measure(db, client, scope, model, access, previous, excluded) : null;
     await access.refresh(client);
     access.requireWriteScope(owner);
+    if (!await access.canReturn(access.dataRequirements(), client))
+      throw new PermissionDenied('Workflow adoption permissions changed');
     if (!candidate.started) return { ...report, candidate, baseline, status: 'published' };
     if (!baseline || Math.min(baseline.outcomes, candidate.outcomes) < minOutcomes)
       return { ...report, candidate, baseline, status: 'insufficient_evidence' };

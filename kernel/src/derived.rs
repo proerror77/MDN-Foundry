@@ -171,12 +171,19 @@ fn derived_expr<'a>(
   })
 }
 
-/// The value a linked aggregation reads on each readable row of `kind`: (`$vid`, `$v`, `$verr`).
+/// The value a linked aggregation reads on each readable row of `kind`: (`$vid`, `$vscope`, `$v`, `$verr`).
 async fn value_frame(snapshot: &Snapshot, owner: &Ctx, kind: &str, value: &Derived) -> Result<DataFrame, Failure> {
   let mut frame = base(snapshot, owner, kind).await?;
   let mut joined = 0usize;
   let (v, failed) = derived_expr(snapshot, owner, kind, value, &mut frame, &mut joined).await?;
-  frame.select(vec![column("$id").alias("$vid"), v.alias("$v"), failed.alias("$verr")]).map_err(internal)
+  frame
+    .select(vec![
+      column("$id").alias("$vid"),
+      column("$scope").alias("$vscope"),
+      v.alias("$v"),
+      failed.alias("$verr"),
+    ])
+    .map_err(internal)
 }
 
 /// One row per readable source row (`$src`, `$agg`, `$aerr`): the aggregation over the distinct visible objects the path
@@ -189,8 +196,18 @@ async fn linked_frame(
   aggregate: &str,
   value: Option<&Derived>,
 ) -> Result<DataFrame, Failure> {
-  let sources = base(snapshot, owner, kind).await?.select(vec![column("$id").alias("$src")]).map_err(internal)?;
-  let mut reach = sources.clone().select(vec![column("$src"), column("$src").alias("$node")]).map_err(internal)?;
+  let sources = base(snapshot, owner, kind)
+    .await?
+    .select(vec![column("$id").alias("$src"), column("$scope").alias("$src_scope")])
+    .map_err(internal)?;
+  let mut reach = sources
+    .clone()
+    .select(vec![
+      column("$src"),
+      column("$src").alias("$node"),
+      column("$src_scope").alias("$node_scope"),
+    ])
+    .map_err(internal)?;
   let mut crowded: Option<DataFrame> = None;
   let mut target = kind.to_string();
   for step in steps {
@@ -199,17 +216,45 @@ async fn linked_frame(
       break;
     }
     if !snapshot.links.contains(&step.link) { return Err(invalid(format!("Link {} is not loaded", step.link))); }
-    let (from, to) = if step.forward { ("from_id", "to_id") } else { ("to_id", "from_id") };
+    let (from, from_scope, to, to_scope) = if step.forward {
+      ("from_id", "from_scope", "to_id", "to_scope")
+    } else {
+      ("to_id", "to_scope", "from_id", "from_scope")
+    };
     let link_edges = edges(snapshot, owner, &step.link)?
-      .select(vec![column(from).alias("$efrom"), column(to).alias("$eto")])
+      .select(vec![
+        column(from).alias("$efrom"),
+        column(from_scope).alias("$efrom_scope"),
+        column(to).alias("$eto"),
+        column(to_scope).alias("$eto_scope"),
+      ])
       .map_err(internal)?;
-    let visible = base(snapshot, owner, &step.target).await?.select(vec![column("$id").alias("$visible")]).map_err(internal)?;
+    let visible = base(snapshot, owner, &step.target)
+      .await?
+      .select(vec![column("$id").alias("$visible"), column("$scope").alias("$visible_scope")])
+      .map_err(internal)?;
     reach = reach
-      .join(link_edges, JoinType::Inner, &["$node"], &["$efrom"], None)
+      .join(
+        link_edges,
+        JoinType::Inner,
+        &["$node", "$node_scope"],
+        &["$efrom", "$efrom_scope"],
+        None,
+      )
       .map_err(internal)?
-      .select(vec![column("$src"), column("$eto").alias("$node")])
+      .select(vec![
+        column("$src"),
+        column("$eto").alias("$node"),
+        column("$eto_scope").alias("$node_scope"),
+      ])
       .map_err(internal)?
-      .join(visible, JoinType::LeftSemi, &["$node"], &["$visible"], None)
+      .join(
+        visible,
+        JoinType::LeftSemi,
+        &["$node", "$node_scope"],
+        &["$visible", "$visible_scope"],
+        None,
+      )
       .map_err(internal)?
       .distinct()
       .map_err(internal)?;
@@ -242,7 +287,7 @@ async fn linked_frame(
       other => return Err(invalid(format!("Unknown linked aggregate {other}"))),
     };
     let grouped = reach
-      .join(values, JoinType::Left, &["$node"], &["$vid"], None)
+      .join(values, JoinType::Left, &["$node", "$node_scope"], &["$vid", "$vscope"], None)
       .map_err(internal)?
       .aggregate(
         vec![column("$src")],
@@ -262,7 +307,11 @@ async fn linked_frame(
       .select(vec![column("$src").alias("$gsrc"), lit(ScalarValue::Float64(None)).alias("$gagg"), lit(false).alias("$gerr")])
       .map_err(internal)?
   };
-  let mut result = sources.join(grouped, JoinType::Left, &["$src"], &["$gsrc"], None).map_err(internal)?;
+  let mut result = sources
+    .select(vec![column("$src")])
+    .map_err(internal)?
+    .join(grouped, JoinType::Left, &["$src"], &["$gsrc"], None)
+    .map_err(internal)?;
   let mut failed = flag(column("$gerr"));
   if let Some(over) = crowded {
     result = result.join(over.distinct().map_err(internal)?, JoinType::Left, &["$src"], &["$over"], None).map_err(internal)?;
@@ -358,29 +407,49 @@ fn expression_reads<'a>(
         expression_reads(snapshot, owner, kind, right, ids).await
       }
       Derived::Linked { steps, aggregate, value } => {
-        let mut frontier = ids;
+        let mut frontier = base(snapshot, owner, kind)
+          .await?
+          .join(
+            ids.select(vec![column("$id").alias("$eid")]).map_err(internal)?,
+            JoinType::LeftSemi,
+            &["$id"],
+            &["$eid"],
+            None,
+          )
+          .map_err(internal)?
+          .select(vec![column("$id"), column("$scope")])
+          .map_err(internal)?;
         let mut target = kind;
         for step in steps {
           if !step.visible { return Ok(()); }
-          let (from, to) = if step.forward { ("from_id", "to_id") } else { ("to_id", "from_id") };
-          let sources = frontier.select(vec![column("$id").alias("$fid")]).map_err(internal)?;
+          let (from, from_scope, to, to_scope) = if step.forward {
+            ("from_id", "from_scope", "to_id", "to_scope")
+          } else {
+            ("to_id", "to_scope", "from_id", "from_scope")
+          };
+          let sources = frontier
+            .select(vec![column("$id").alias("$fid"), column("$scope").alias("$fscope")])
+            .map_err(internal)?;
           let link_edges = edges(snapshot, owner, &step.link)?
-            .join(sources, JoinType::LeftSemi, &[from], &["$fid"], None)
+            .join(sources, JoinType::LeftSemi, &[from, from_scope], &["$fid", "$fscope"], None)
             .map_err(internal)?
-            .select(vec![column(to).alias("$tid")])
+            .select(vec![column(to).alias("$tid"), column(to_scope).alias("$tscope")])
             .map_err(internal)?;
           frontier = base(snapshot, owner, &step.target)
             .await?
-            .join(link_edges, JoinType::LeftSemi, &["$id"], &["$tid"], None)
+            .join(link_edges, JoinType::LeftSemi, &["$id", "$scope"], &["$tid", "$tscope"], None)
             .map_err(internal)?
-            .select(vec![column("$id")])
+            .select(vec![column("$id"), column("$scope")])
             .map_err(internal)?;
           owner.read(&step.target, frontier.clone(), false)?;
           target = &step.target;
         }
         match (aggregate.as_str(), value.as_deref()) {
           ("count", _) | (_, None) => Ok(()),
-          (_, Some(value)) => expression_reads(snapshot, owner, target, value, frontier).await,
+          (_, Some(value)) => {
+            let next_ids = frontier.select(vec![column("$id")]).map_err(internal)?;
+            expression_reads(snapshot, owner, target, value, next_ids).await
+          }
         }
       }
     }

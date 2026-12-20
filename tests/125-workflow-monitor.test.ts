@@ -5,6 +5,7 @@ import { Conflict, NotFound, PermissionDenied } from '../packages/core/identity.
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Automation } from '../packages/runtime/automation.js';
 import { Objects } from '../packages/runtime/objects.js';
+import { Organizations } from '../packages/runtime/organizations.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { WorkflowMonitors } from '../packages/runtime/workflow-monitors.js';
 import { Worker } from '../apps/worker/worker.js';
@@ -12,6 +13,8 @@ import { Tasks } from '../packages/runtime/tasks.js';
 import { fixture, principal } from './platform-fixture.js';
 
 const targetType = 'TestRecord';
+const org = 'monitor-team';
+const reviewer = { ...principal, owner: 'independent-monitor-reviewer' };
 const definition = (candidate: boolean) => ({
   name: candidate ? 'Copy v2' : 'Copy v1',
   steps: [{ name: 'Copy', action: 'CopyRecord', input: { id: { property: 'name' } } }],
@@ -35,7 +38,11 @@ async function setup(t: TestContext) {
   const model = await metadata.publish(document, capabilities, publisher);
   const grants = [...businessGrants(model), { resource:document.id, permission:'manage_definition' as const }];
   await setGrants(db, principal.owner, grants);
-  const access = await Access.load(db, principal);
+  await setGrants(db, reviewer.owner, grants);
+  await new Organizations(db).create(await Access.load(db, principal), {
+    id: org, displayName: 'Monitor Team', members: [{ memberOwner: reviewer.owner, role: 'admin' }],
+  });
+  const access = (await Access.load(db, principal)).forOrganization(org);
   const automation = new Automation(db, metadata, capabilities.actions);
   const { id } = await automation.workflow(access, model, definition(false));
   const publish = (revision: number) => automation.publishWorkflow(access, model, { id, revision, targetType });
@@ -54,10 +61,11 @@ async function setup(t: TestContext) {
   };
   const services = ontologyServices(db, metadata, { ...capabilities, projectTaskResult: result => result }, capabilities.functions,
     capabilities.effects, capabilities.actions, document.id);
-  const configure = (enabled: boolean) => services.get('configure_workflow_monitor')!.invoke(principal, { ...input, enabled });
-  const inspect = (who = principal): Promise<any> => services.get('inspect_workflow_monitor')!.invoke(who, input);
-  const label = (runId: string, accepted: boolean, target = input) => services.get('adjudicate_workflow_outcome')!
-    .invoke(principal, { ...target, runId, accepted });
+  const configure = (enabled: boolean) => services.get('configure_workflow_monitor')!.invoke(principal, { ...input, enabled }, org);
+  const inspect = (who = principal, organization: string | null = org): Promise<any> =>
+    services.get('inspect_workflow_monitor')!.invoke(who, input, organization ?? undefined);
+  const label = (runId: string, accepted: boolean, target = input, who = reviewer) => services.get('adjudicate_workflow_outcome')!
+    .invoke(who, { ...target, runId, accepted }, org);
   const worker = () => new Worker(new Tasks(db, metadata), { async run() { throw new Error('Unexpected model execution'); } },
     undefined, undefined, undefined, undefined, new WorkflowMonitors(db, metadata, document.id));
   const due = () => db.query(`UPDATE ${db.schema}.workflow_monitor_schedule SET due_at=now() WHERE workflow_id=$1`, [id]);
@@ -150,9 +158,10 @@ test('Human judgments require the displayed pair and exclude older runs of the s
   await assert.rejects(label(baseline, true), Conflict);
   await assert.rejects(label(current, true, { ...pair, baseRevision:4 }), Conflict);
   await assert.rejects(label(prior, true, pair), NotFound);
+  await assert.rejects(label(baseline, true, pair, principal), PermissionDenied);
   assert.deepEqual(await label(baseline, true, pair), {
     workflowId:id, baseRevision:1, candidateRevision:2, expectedGeneration:'3',
-    runId:baseline, accepted:true, reviewer:principal.owner,
+    runId:baseline, accepted:true, reviewer:reviewer.owner,
   });
   await publish(2);
   await assert.rejects(label(current, true, pair), Conflict);
@@ -166,7 +175,7 @@ test('Workers retry transient failures without stale recommendations and stop af
   await tick();
   assert.equal((await inspect()).report.status, 'published');
   await setGrants(db, 'other', grants);
-  await assert.rejects(inspect({ ...principal, owner:'other' }), NotFound);
+  await assert.rejects(inspect({ ...principal, owner:'other' }, null), NotFound);
   await assert.rejects(inspect({ ...principal, scopes:['ontology:read'] }), PermissionDenied);
   await db.query(`ALTER TABLE ${db.schema}.workflow_outcomes RENAME TO outcomes_unavailable`);
   await due();

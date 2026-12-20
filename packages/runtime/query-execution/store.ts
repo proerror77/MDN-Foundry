@@ -209,7 +209,7 @@ export class QueryExecutionStore {
     const input = acceptQuerySchema.parse(raw);
     const fingerprint = digest(input);
     const scopeValues = this.scopeValues(scope, context.access.principal.owner);
-    return this.db.withOwner(context.access.principal.owner, () => this.db.transaction(async client => {
+    return this.db.withOwner(context.access.actorOwner, () => this.db.transaction(async client => {
       await this.authorizeSnapshot(context, input.input, client);
       const { rows: [inserted] } = await this.db.query<JobRow>(`
         INSERT INTO ${this.db.schema}.query_jobs
@@ -240,7 +240,7 @@ export class QueryExecutionStore {
   }
 
   async #withLockedJob<T>(scope: QueryScope, dataOwner: string, jobId: string, action: (job: JobRow, client: Sql) => Promise<T>) {
-    return this.db.withOwner(dataOwner, () => this.db.transaction(async client => {
+    return this.db.withOwner(scope.actorId, () => this.db.transaction(async client => {
       const { rows: [job] } = await this.db.query<JobRow>(`
         SELECT ${jobFields} FROM ${this.db.schema}.query_jobs
         WHERE (installation,tenant,ontology,actor,data_owner,id)=($1,$2,$3,$4,$5,$6) FOR UPDATE
@@ -331,6 +331,9 @@ export class QueryExecutionStore {
         }
       }
       if (job.state !== 'accepted') return null;
+      if (budget && budget.lease_expires_at_unix_ms <= Date.now()) {
+        throw new Conflict('Query job or budget lease has expired, or the budget attempt was already used');
+      }
       if (dispatch && dispatch.inputDigest !== this.jobDispatchDigest(job)) {
         throw new Conflict('Ballista dispatch input differs from the accepted job');
       }

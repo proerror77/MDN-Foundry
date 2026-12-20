@@ -57,6 +57,17 @@ fn build_snapshot(
   rows_by_owner: HashMap<&str, Vec<(&str, Value)>>,
   edges_by_owner: HashMap<&str, Vec<(&str, &str)>>,
 ) -> Snapshot {
+  let scoped_edges = edges_by_owner
+    .into_iter()
+    .map(|(owner, list)| (owner, list.into_iter().map(|(f, t)| (f, t, owner, owner)).collect()))
+    .collect();
+  build_snapshot_with_edge_scopes(rows_by_owner, scoped_edges)
+}
+
+fn build_snapshot_with_edge_scopes(
+  rows_by_owner: HashMap<&str, Vec<(&str, Value)>>,
+  edges_by_owner: HashMap<&str, Vec<(&str, &str, &str, &str)>>,
+) -> Snapshot {
   let def = sample_def();
   let empty_t = empty_def();
   let mut ranks = HashMap::new();
@@ -68,6 +79,8 @@ fn build_snapshot(
     database: "postgres://unused".into(),
     schema: "eigos".into(),
     projection: "proj-test".into(),
+    release: None,
+    definition_digest: None,
     types: vec![def.clone(), empty_t.clone()],
     links: vec!["Rel".into(), "EmptyRel".into()],
     ranks: ranks.clone(),
@@ -121,11 +134,26 @@ fn build_snapshot(
   let mut link_owners = HashMap::new();
   let mut edge_count = 0usize;
   for (owner, list) in edges_by_owner {
-    let (mut froms, mut tos) = (StringBuilder::new(), StringBuilder::new());
-    for (f, t) in list { froms.append_value(f); tos.append_value(t); }
+    let (mut froms, mut tos, mut from_scopes, mut to_scopes) = (
+      StringBuilder::new(),
+      StringBuilder::new(),
+      StringBuilder::new(),
+      StringBuilder::new(),
+    );
+    for (f, t, fs, ts) in list {
+      froms.append_value(f);
+      tos.append_value(t);
+      from_scopes.append_value(fs);
+      to_scopes.append_value(ts);
+    }
     let batch = RecordBatch::try_new(
       e_schema.clone(),
-      vec![Arc::new(froms.finish()) as ArrayRef, Arc::new(tos.finish())],
+      vec![
+        Arc::new(froms.finish()) as ArrayRef,
+        Arc::new(tos.finish()),
+        Arc::new(from_scopes.finish()),
+        Arc::new(to_scopes.finish()),
+      ],
     )
     .unwrap();
     let n = batch.num_rows();
@@ -327,8 +355,8 @@ async fn owner_partition_isolation_delta_and_targeted_compaction() {
     let store = Arc::make_mut(snap.edges.get_mut("Rel").unwrap());
     let alice = store.owners.get_mut("alice").unwrap();
     let changed = Arc::make_mut(&mut alice.changed);
-    changed.insert(("a1".into(), "a2".into()), false);
-    changed.insert(("a1".into(), "a3".into()), true);
+    changed.insert(("a1".into(), "a2".into()), None);
+    changed.insert(("a1".into(), "a3".into()), Some(("alice".into(), "alice".into())));
     alice.refresh().unwrap();
   }
   compact_link_owner(&mut snap, "Rel", "alice", true).await.unwrap();
@@ -386,6 +414,8 @@ async fn checkpoint_format_2_roundtrip_and_format_1_fallback() {
     format: 1,
     schema: snap.request.schema.clone(),
     projection: snap.request.projection.clone(),
+    release: snap.request.release.clone(),
+    definition_digest: snap.request.definition_digest.clone(),
     storage_identity: None,
     rls_restricted: false,
     types: snap.request.types.clone(),
@@ -565,6 +595,8 @@ async fn scenario_overlay_and_budget_guard() {
     vec![
       Arc::new(StringArray::from(vec!["a1"])) as ArrayRef,
       Arc::new(StringArray::from(vec!["a3"])),
+      Arc::new(StringArray::from(vec!["alice"])),
+      Arc::new(StringArray::from(vec!["alice"])),
       Arc::new(BooleanArray::from(vec![false])),
     ],
   )
@@ -745,7 +777,7 @@ async fn incremental_multi_owner_load_and_restore_enforce_memory_budget_before_b
     for r in 0..5usize {
       let from_id = format!("from-{o:04}-{r:04}-{}", "a".repeat(64));
       let to_id = format!("to-{o:04}-{r:04}-{}", "b".repeat(64));
-      if let Err(err) = link_acc.push("Rel", &owner, &from_id, &to_id, &mut link_committed, budget) {
+      if let Err(err) = link_acc.push("Rel", &owner, &from_id, &to_id, &owner, &owner, &mut link_committed, budget) {
         assert_eq!(err.0, axum::http::StatusCode::INSUFFICIENT_STORAGE);
         link_failed_at = Some(link_acc.edges);
         break 'outer_link;
@@ -812,7 +844,7 @@ fn timeseries_iso_parse_and_sparse_range_windowing() {
 
 #[tokio::test]
 async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
-  let snap = build_snapshot(
+  let snap = build_snapshot_with_edge_scopes(
     HashMap::from([
       ("user-a", vec![("trip-a", json!({"name": "Alice Trip", "score": 10})), ("dup-1", json!({"name": "Private Override", "score": 999}))]),
       ("user-b", vec![("trip-b", json!({"name": "Bob Trip", "score": 20}))]),
@@ -820,8 +852,8 @@ async fn multi_scope_precedence_cross_scope_links_and_private_isolation() {
       ("shared:public", vec![("venue-1", json!({"name": "Public Airport", "score": 1}))]),
     ]),
     HashMap::from([
-      ("user-a", vec![("trip-a", "place-1")]),
-      ("org:acme", vec![("place-1", "venue-1")]),
+      ("user-a", vec![("trip-a", "place-1", "user-a", "org:acme")]),
+      ("org:acme", vec![("place-1", "venue-1", "org:acme", "shared:public")]),
     ]),
   );
 
@@ -1240,6 +1272,8 @@ async fn spatial_rtree_direct_take_parity_across_base_delta_overlay_and_crs_edge
       database: "postgres://unused".into(),
       schema: "public".into(),
       projection: "p-geo".into(),
+      release: None,
+      definition_digest: None,
       types: vec![asset_def.clone()],
       links: vec![],
       ranks: ranks.clone(),
@@ -1644,4 +1678,536 @@ async fn stored_bounds_enforce_complete_limits_when_hop_scope_is_empty() {
   let agg_res = query(&snap, make_req(under_limit(), SetBounds::StoredAggregate, agg_output()), None).await.unwrap();
   assert_eq!(agg_res["count"], json!(0));
   assert_eq!(agg_res["items"], json!([{ "group": {}, "metrics": { "members": 0 } }]));
+}
+
+#[test]
+fn kernel_env_precedence_prefers_foundry_then_mdn_then_eigos() {
+  use crate::types::kernel_env_from;
+
+  let lookup = |entries: &[(&str, &str)]| {
+    let map: HashMap<String, String> = entries
+      .iter()
+      .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+      .collect();
+    move |key: &str| map.get(key).cloned()
+  };
+
+  assert_eq!(
+    kernel_env_from("PORT", lookup(&[("EIGOS_KERNEL_PORT", "8001")])),
+    Some("8001".into())
+  );
+  assert_eq!(
+    kernel_env_from(
+      "PORT",
+      lookup(&[("EIGOS_KERNEL_PORT", "8001"), ("MDN_FOUNDRY_KERNEL_PORT", "8002")])
+    ),
+    Some("8002".into())
+  );
+  assert_eq!(
+    kernel_env_from(
+      "PORT",
+      lookup(&[
+        ("EIGOS_KERNEL_PORT", "8001"),
+        ("MDN_FOUNDRY_KERNEL_PORT", "8002"),
+        ("FOUNDRY_KERNEL_PORT", "8003"),
+      ])
+    ),
+    Some("8003".into())
+  );
+  // Empty higher-precedence env falls through cleanly.
+  assert_eq!(
+    kernel_env_from(
+      "PORT",
+      lookup(&[
+        ("EIGOS_KERNEL_PORT", "8001"),
+        ("MDN_FOUNDRY_KERNEL_PORT", ""),
+        ("FOUNDRY_KERNEL_PORT", ""),
+      ])
+    ),
+    Some("8001".into())
+  );
+  assert_eq!(kernel_env_from("PORT", lookup(&[])), None);
+}
+
+#[tokio::test]
+async fn health_exposes_release_and_digest_and_checkpoint_validates_and_upgrades_edges() {
+  use crate::server::{router, AppState};
+  use crate::types::legacy_checkpoint_edge_schema;
+  use datafusion::parquet::arrow::ArrowWriter;
+  use std::net::SocketAddr;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let mut snap = build_snapshot(
+    HashMap::from([("alice", vec![("a1", json!({"name": "A1", "score": 1})), ("a2", json!({"name": "A2", "score": 2}))])]),
+    HashMap::from([("alice", vec![("a1", "a2")])]),
+  );
+  let mut req = (*snap.request).clone();
+  req.release = Some("rel-v1".into());
+  req.definition_digest = Some("dig-aaa".into());
+  snap.request = Arc::new(req);
+
+  // 1. /health exposes release & definitionDigest when loaded.
+  let state = AppState::with_auth(None, None);
+  *state.snapshot.write().await = Some(Arc::new(snap.clone()));
+  let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let srv = tokio::spawn(async move {
+    let _ = axum::serve(listener, router(state)).await;
+  });
+  let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+  stream.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+  let mut raw = String::new();
+  stream.read_to_string(&mut raw).await.unwrap();
+  srv.abort();
+  let body = raw.split("\r\n\r\n").nth(1).expect("http body");
+  let health: Value = serde_json::from_str(body).unwrap();
+  assert_eq!(health["loaded"], json!(true));
+  assert_eq!(health["projection"], json!("proj-test"));
+  assert_eq!(health["release"], json!("rel-v1"));
+  assert_eq!(health["definitionDigest"], json!("dig-aaa"));
+
+  // 2. Checkpoint manifest enforces release and definitionDigest match.
+  let dir = std::env::temp_dir().join(format!("eigos-kernel-release-ckpt-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  write_checkpoint_files(&snap, &dir, vec![Position { owner: "alice".into(), commit: 1, xact: "1".into() }], Instant::now())
+    .await
+    .unwrap();
+  let (ckpt_dir, manifest) = read_matching_manifest(&snap.request, &dir).expect("matching release & digest must match");
+  assert_eq!(manifest.release.as_deref(), Some("rel-v1"));
+  assert_eq!(manifest.definition_digest.as_deref(), Some("dig-aaa"));
+
+  let mut req_new_rel = (*snap.request).clone();
+  req_new_rel.release = Some("rel-v2".into());
+  assert!(read_matching_manifest(&req_new_rel, &dir).is_none(), "mismatched release must reject checkpoint");
+
+  let mut req_new_dig = (*snap.request).clone();
+  req_new_dig.definition_digest = Some("dig-bbb".into());
+  assert!(read_matching_manifest(&req_new_dig, &dir).is_none(), "mismatched definition_digest must reject checkpoint");
+
+  // 3. Legacy 3-column edge Parquet checkpoint ($owner, from_id, to_id) upgrades from_scope/to_scope from $owner.
+  let leg_edge_schema = legacy_checkpoint_edge_schema();
+  let leg_batch = RecordBatch::try_new(
+    leg_edge_schema.clone(),
+    vec![
+      Arc::new(StringArray::from(vec!["alice"])) as ArrayRef,
+      Arc::new(StringArray::from(vec!["a1"])),
+      Arc::new(StringArray::from(vec!["a2"])),
+    ],
+  )
+  .unwrap();
+  {
+    let f = std::fs::File::create(ckpt_dir.join("e0.parquet")).unwrap();
+    let mut writer = ArrowWriter::try_new(f, leg_edge_schema, None).unwrap();
+    writer.write(&leg_batch).unwrap();
+    writer.close().unwrap();
+  }
+  let (_, leg_manifest) = read_matching_manifest(&snap.request, &dir).unwrap();
+  let restored = restore_from_dir(&snap.request, &ckpt_dir, leg_manifest).await.unwrap().expect("legacy edge parquet must restore");
+  let trav = query(
+    &restored,
+    QueryRequest {
+      owner: "alice".into(),
+      scopes: vec!["alice".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Traverse {
+        set: Box::new(SetNode::Refs { refs: vec![crate::types::Reference { r#type: "Item".into(), id: "a1".into() }], enrich: false }),
+        steps: vec![vec![Move { source: "Item".into(), link: "Rel".into(), forward: true, target: "Item".into(), filter: None, candidates: false }]],
+      },
+      set_bounds: None,
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      hydrate: false,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(trav["refs"], json!([{ "type": "Item", "id": "a2" }]));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn edge_endpoint_scopes_prevent_cross_scope_id_collision_in_traverse_and_derived() {
+  use crate::types::{Derived, DerivedSpec, LinkStep};
+
+  // org:a has Item("shared-tgt", score=100) shadowing org:b's Item("shared-tgt", score=200).
+  // org:b also has Item("org-b-only", score=77).
+  // user-a has Item("src-1") with edges:
+  //   - ("src-1", "shared-tgt", from_scope="user-a", to_scope="org:b") -> points to org:b's shadowed target, MUST NOT match org:a's!
+  //   - ("src-1", "org-b-only", from_scope="user-a", to_scope="org:b") -> matches org:b's visible target!
+  //   - ("src-1", "shared-tgt", from_scope="org:a", to_scope="org:a")  -> wrong from_scope (user-a != org:a), MUST NOT match!
+  let snap = build_snapshot_with_edge_scopes(
+    HashMap::from([
+      ("user-a", vec![("src-1", json!({"name": "Src", "score": 1}))]),
+      ("org:a", vec![("shared-tgt", json!({"name": "OrgA-Target", "score": 100}))]),
+      (
+        "org:b",
+        vec![
+          ("shared-tgt", json!({"name": "OrgB-Target", "score": 200})),
+          ("org-b-only", json!({"name": "OrgB-Only", "score": 77})),
+        ],
+      ),
+    ]),
+    HashMap::from([(
+      "user-a",
+      vec![
+        ("src-1", "shared-tgt", "user-a", "org:b"),
+        ("src-1", "org-b-only", "user-a", "org:b"),
+        ("src-1", "shared-tgt", "org:a", "org:a"),
+      ],
+    )]),
+  );
+
+  // 1. Traverse from user-a's src-1 across scopes ["user-a", "org:a", "org:b"]:
+  //    ONLY "org-b-only" matches; "shared-tgt" in org:a is NOT erroneously hit by the org:b or wrong-from_scope edges.
+  let trav = query(
+    &snap,
+    QueryRequest {
+      owner: "user-a".into(),
+      scopes: vec!["user-a".into(), "org:a".into(), "org:b".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Traverse {
+        set: Box::new(SetNode::Refs { refs: vec![crate::types::Reference { r#type: "Item".into(), id: "src-1".into() }], enrich: false }),
+        steps: vec![vec![Move { source: "Item".into(), link: "Rel".into(), forward: true, target: "Item".into(), filter: None, candidates: false }]],
+      },
+      set_bounds: None,
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      hydrate: false,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(trav["refs"], json!([{ "type": "Item", "id": "org-b-only" }]));
+
+  // 2. Derived linked sum over Rel from src-1: must equal 77 (ONLY org-b-only), NOT 177!
+  let derived_res = query(
+    &snap,
+    QueryRequest {
+      owner: "user-a".into(),
+      scopes: vec!["user-a".into(), "org:a".into(), "org:b".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Scan {
+        r#type: "Item".into(),
+        filter: Some(Predicate::Eq { column: "name".into(), value: json!("Src") }),
+        candidates: false,
+      },
+      set_bounds: None,
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::from([(
+        "Item".into(),
+        vec![DerivedSpec {
+          column: "linkedSum".into(),
+          kind: Kind::Integer,
+          expr: Derived::Linked {
+            steps: vec![LinkStep { link: "Rel".into(), forward: true, target: "Item".into(), visible: true }],
+            aggregate: "sum".into(),
+            value: Some(Box::new(Derived::Field { column: "score".into(), hidden: false, policy: None })),
+          },
+          hidden: false,
+          policy: None,
+          minimum: None,
+          maximum: None,
+          exclusive_minimum: None,
+          exclusive_maximum: None,
+        }],
+      )]),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: None,
+      hydrate: true,
+    },
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(derived_res["hydrated"][0]["derived"]["linkedSum"], json!(77));
+}
+
+#[tokio::test]
+async fn scenario_overlay_precedence_applies_deletes_only_to_scenario_scope_and_preserves_link_deltas() {
+  let snap = build_snapshot_with_edge_scopes(
+    HashMap::from([
+      ("user-a", vec![("dup-1", json!({"name": "Private", "score": 100})), ("t1", json!({"name": "T1", "score": 1}))]),
+      ("org:acme", vec![("dup-1", json!({"name": "Org", "score": 50})), ("t2", json!({"name": "T2", "score": 2}))]),
+    ]),
+    HashMap::from([
+      ("user-a", vec![("dup-1", "t1", "user-a", "user-a")]),
+      ("org:acme", vec![("dup-1", "t2", "org:acme", "org:acme")]),
+    ]),
+  );
+  let def = sample_def();
+  let schema = object_schema(&def);
+
+  // Scenario owned by user-a deletes "dup-1" (in changed, absent from live).
+  // Under scopes ["user-a", "org:acme"], deleting user-a's override MUST reveal org:acme's "dup-1" (score=50)!
+  let changed = RecordBatch::try_new(
+    strings_schema(&["$sid"]),
+    vec![Arc::new(StringArray::from(vec!["dup-1"])) as ArrayRef],
+  )
+  .unwrap();
+  let empty_live = empty_table(schema.clone()).unwrap();
+  let link_batch = RecordBatch::try_new(
+    scenario_link_schema(),
+    vec![
+      Arc::new(StringArray::from(vec!["dup-1", "dup-1"])) as ArrayRef,
+      Arc::new(StringArray::from(vec!["t1", "t2"])),
+      Arc::new(StringArray::from(vec!["user-a", "org:acme"])),
+      Arc::new(StringArray::from(vec!["user-a", "org:acme"])),
+      Arc::new(BooleanArray::from(vec![true, true])),
+    ],
+  )
+  .unwrap();
+  let overlay_user = Arc::new(Overlay {
+    owner: "user-a".into(),
+    revision: 1,
+    objects: HashMap::from([(
+      "Item".into(),
+      (Arc::new(MemTable::try_new(changed.schema(), vec![vec![changed.clone()]]).unwrap()), empty_live.clone()),
+    )]),
+    links: HashMap::from([("Rel".into(), Arc::new(MemTable::try_new(scenario_link_schema(), vec![vec![link_batch]]).unwrap()))]),
+    bytes: 512,
+  });
+
+  let res_user_del = query(
+    &snap,
+    QueryRequest {
+      owner: "user-a".into(),
+      scopes: vec!["user-a".into(), "org:acme".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Refs {
+        refs: vec![crate::types::Reference { r#type: "Item".into(), id: "dup-1".into() }],
+        enrich: false,
+      },
+      set_bounds: None,
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: Some(ScenarioRequest { id: "scn-u".into(), owner: Some("user-a".into()), revision: 1, single: HashMap::new() }),
+      hydrate: true,
+    },
+    Some(overlay_user.clone()),
+  )
+  .await
+  .unwrap();
+  assert_eq!(res_user_del["total"], json!(1));
+  assert_eq!(res_user_del["hydrated"][0]["properties"]["name"], json!("Org"));
+  assert_eq!(res_user_del["hydrated"][0]["properties"]["score"], json!(50));
+
+  // Traversing from revealed org:acme's dup-1: user-a's Scenario link delete MUST NOT wipe org:acme's link (dup-1 -> t2)!
+  let trav_org = query(
+    &snap,
+    QueryRequest {
+      owner: "user-a".into(),
+      scopes: vec!["user-a".into(), "org:acme".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Traverse {
+        set: Box::new(SetNode::Refs { refs: vec![crate::types::Reference { r#type: "Item".into(), id: "dup-1".into() }], enrich: false }),
+        steps: vec![vec![Move { source: "Item".into(), link: "Rel".into(), forward: true, target: "Item".into(), filter: None, candidates: false }]],
+      },
+      set_bounds: None,
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: Some(ScenarioRequest { id: "scn-u".into(), owner: Some("user-a".into()), revision: 1, single: HashMap::new() }),
+      hydrate: false,
+    },
+    Some(overlay_user),
+  )
+  .await
+  .unwrap();
+  assert_eq!(trav_org["refs"], json!([{ "type": "Item", "id": "t2" }]));
+
+  // Conversely, a Scenario owned by org:acme deleting "dup-1" MUST NOT delete user-a's higher-precedence "dup-1"!
+  let overlay_org = Arc::new(Overlay {
+    owner: "org:acme".into(),
+    revision: 1,
+    objects: HashMap::from([(
+      "Item".into(),
+      (Arc::new(MemTable::try_new(changed.schema(), vec![vec![changed]]).unwrap()), empty_live),
+    )]),
+    links: HashMap::new(),
+    bytes: 256,
+  });
+  let res_org_del = query(
+    &snap,
+    QueryRequest {
+      owner: "user-a".into(),
+      scopes: vec!["user-a".into(), "org:acme".into()],
+      type_scopes: HashMap::new(),
+      set: SetNode::Refs {
+        refs: vec![crate::types::Reference { r#type: "Item".into(), id: "dup-1".into() }],
+        enrich: false,
+      },
+      set_bounds: None,
+      output: Output::Page { offset: 0, limit: 10 },
+      members: vec![MemberSpec { r#type: "Item".into(), track: false, markings: None, classified_fields: vec![] }],
+      rows: HashMap::new(),
+      parent_filters: HashMap::new(),
+      derived: HashMap::new(),
+      projection: None,
+      min_commit: None,
+      min_commits: HashMap::new(),
+      wait_ms: None,
+      scenario: Some(ScenarioRequest { id: "scn-o".into(), owner: Some("org:acme".into()), revision: 1, single: HashMap::new() }),
+      hydrate: true,
+    },
+    Some(overlay_org),
+  )
+  .await
+  .unwrap();
+  assert_eq!(res_org_del["total"], json!(1));
+  assert_eq!(res_org_del["hydrated"][0]["properties"]["name"], json!("Private"));
+  assert_eq!(res_org_del["hydrated"][0]["properties"]["score"], json!(100));
+}
+
+#[test]
+fn timeseries_limit_applied_after_spatial_filter_and_windowing() {
+  use crate::timeseries::{process_timeseries_rows, RawTimeSeriesRow, SpatialFilter, WindowSpec};
+
+  let base_ms: i64 = 1_700_000_000_000;
+  let hour_ms: i64 = 3_600_000;
+  let start_ms: i64 = (base_ms / hour_ms) * hour_ms;
+
+  // 10 rows: first 5 outside bbox (lat=0, lng=0), next 5 inside bbox (lat=35.1, lng=125.1).
+  let rows: Vec<RawTimeSeriesRow> = (0..10i64)
+    .map(|i| {
+      let inside = i >= 5;
+      RawTimeSeriesRow {
+        ts_ms: start_ms + i * 60_000,
+        value: Some((i + 1) as f64),
+        value_str: None,
+        lat: Some(if inside { 35.1 } else { 0.0 }),
+        lng: Some(if inside { 125.1 } else { 0.0 }),
+        altitude: None,
+        speed: None,
+        crs: Some("WGS84".into()),
+        obs_ms: start_ms + i * 60_000,
+      }
+    })
+    .collect();
+
+  // 1. Spatial filter + LIMIT 3 must return 3 matching rows (values 6, 7, 8), NOT 0!
+  let spatial_res = process_timeseries_rows(
+    rows.clone(),
+    Some(&SpatialFilter::WithinBBox {
+      crs: "WGS84".into(),
+      min_lat: 35.0,
+      min_lng: 125.0,
+      max_lat: 36.0,
+      max_lng: 126.0,
+    }),
+    None,
+    None,
+    None,
+    "none",
+    3,
+  )
+  .unwrap();
+  let pts = spatial_res["points"].as_array().unwrap();
+  assert_eq!(pts.len(), 3);
+  assert_eq!(pts[0]["value"], json!(6.0));
+  assert_eq!(pts[1]["value"], json!(7.0));
+  assert_eq!(pts[2]["value"], json!(8.0));
+
+  // 2. Windowing + LIMIT 1 across two 1h buckets (5 rows in hour 0, 5 rows in hour 1):
+  //    MUST aggregate ALL 5 rows of hour 0 before truncating to 1 bucket!
+  let windowed_rows: Vec<RawTimeSeriesRow> = (0..10i64)
+    .map(|i| {
+      let ts = start_ms + if i < 5 { i * 60_000 } else { hour_ms + (i - 5) * 60_000 };
+      RawTimeSeriesRow {
+        ts_ms: ts,
+        value: Some(10.0),
+        value_str: None,
+        lat: Some(if i % 2 == 0 { 35.1 } else { 0.0 }),
+        lng: Some(if i % 2 == 0 { 125.1 } else { 0.0 }),
+        altitude: None,
+        speed: None,
+        crs: Some("WGS84".into()),
+        obs_ms: ts,
+      }
+    })
+    .collect();
+
+  let win_res = process_timeseries_rows(
+    windowed_rows.clone(),
+    None,
+    Some(&WindowSpec {
+      kind: "tumbling".into(),
+      size_ms: hour_ms,
+      step_ms: None,
+      aggregate: "count".into(),
+    }),
+    None,
+    None,
+    "none",
+    1,
+  )
+  .unwrap();
+  let buckets = win_res["buckets"].as_array().unwrap();
+  assert_eq!(buckets.len(), 1);
+  assert_eq!(buckets[0]["count"], json!(5));
+  assert_eq!(buckets[0]["value"], json!(5.0));
+
+  // 3. Combined spatial filter + windowing + LIMIT 1: hour 0 has 3 matching rows (i = 0, 2, 4).
+  let combo_res = process_timeseries_rows(
+    windowed_rows,
+    Some(&SpatialFilter::WithinBBox {
+      crs: "WGS84".into(),
+      min_lat: 35.0,
+      min_lng: 125.0,
+      max_lat: 36.0,
+      max_lng: 126.0,
+    }),
+    Some(&WindowSpec {
+      kind: "tumbling".into(),
+      size_ms: hour_ms,
+      step_ms: None,
+      aggregate: "sum".into(),
+    }),
+    None,
+    None,
+    "none",
+    1,
+  )
+  .unwrap();
+  let combo_buckets = combo_res["buckets"].as_array().unwrap();
+  assert_eq!(combo_buckets.len(), 1);
+  assert_eq!(combo_buckets[0]["count"], json!(3));
+  assert_eq!(combo_buckets[0]["value"], json!(30.0));
 }

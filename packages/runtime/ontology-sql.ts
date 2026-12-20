@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { Conflict, InvalidInput, ServiceUnavailable } from '../core/identity.js';
+import { combineClassification, type Classification } from '../ontology/classification.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import { parseOntologySql, type Ontology, type SqlParamValue } from '../ontology/model.js';
 import { processLogTarget } from '../ontology/process-definition.js';
@@ -97,6 +98,12 @@ const constant = (value: boolean): KernelPredicate => ({ op: 'const', value });
 const conjunction = (parts: KernelPredicate[]): KernelPredicate | undefined =>
   parts.length === 0 ? undefined : parts.length === 1 ? parts[0] : { op: 'all', predicates: parts };
 
+function canSeeClassification(access: Access, label?: Classification): boolean {
+  if (!label) return true;
+  if (label.compartments.some(tag => !access.securityMarkings.includes(tag))) return false;
+  return access.canSeeModelData(label);
+}
+
 const matchesKind = (kind: KernelKind, value: SqlParamValue) =>
   value === null
     || (kind === 'string'
@@ -156,11 +163,17 @@ class SqlSecurityCompiler {
     }
   }
 
+  isCellVisible(type: string, propName: string): { visible: false } | { visible: true; policy?: PolicyExpr } {
+    const prop = this.model.object(type).properties[propName];
+    if (!canSeeClassification(this.access, prop?.classification)) return { visible: false };
+    return this.access.cellVisibility(this.model, type, propName);
+  }
+
   private classifiedFieldsFor(type: string, rule: Extract<RowRule, { kind: 'rows' }>): KernelClassifiedField[] {
     const fields: KernelClassifiedField[] = [];
     for (const [name, property] of Object.entries(this.model.object(type).properties)) {
       if (property.derived || !property.classification) continue;
-      const cell = this.access.cellVisibility(this.model, type, name);
+      const cell = this.isCellVisible(type, name);
       if (!cell.visible) continue;
       if (cell.policy) {
         const policy = this.compilePolicyExpr(type, cell.policy, rule);
@@ -216,6 +229,13 @@ class SqlSecurityCompiler {
       if (columnKind(this.model, type, rule.markingsProperty) !== 'strings') return undefined;
       parts.push({ op: 'subset', column: rule.markingsProperty, values: rule.markings });
     }
+    const classificationProperty =
+      (rule as { classificationProperty?: string }).classificationProperty
+      ?? rule.clearance?.classificationProperty
+      ?? this.model.object(type).classificationProperty;
+    if (classificationProperty) {
+      parts.push({ op: 'subset', column: '$compartments', values: rule.markings });
+    }
     if (rule.clearance) {
       if (rule.clearance.classificationProperty) {
         parts.push({
@@ -247,10 +267,21 @@ class SqlSecurityCompiler {
     }
     this.registerTypeScopes(type);
 
+    const combinedTypeLabel = combineClassification(
+      this.model.document.classification,
+      this.model.object(type).classification,
+    );
+    if (!canSeeClassification(this.access, combinedTypeLabel)) {
+      const deny: RowRule = { kind: 'deny' };
+      this.rules.set(type, deny);
+      this.describe(type, deny);
+      return deny;
+    }
+
     const log = processLogTarget(this.model, type);
     if (type === documentChunkType) {
       const own = this.access.ownRowRule(this.model, type);
-      if (own.kind === 'deny') { this.rules.set(type, own); return own; }
+      if (own.kind === 'deny') { this.rules.set(type, own); this.describe(type, own); return own; }
       if (own.kind !== 'rows') throw new Conflict(`Row policy for ${type} is not supported in Ontology SQL`);
       const pred = this.rowPredicate(type, own);
       if (pred === undefined) throw new Conflict(`Row policy for ${type} is not supported in Ontology SQL`);
@@ -258,21 +289,24 @@ class SqlSecurityCompiler {
       if (!this.access.canRead(this.model, documentType)) {
         const deny: RowRule = { kind: 'deny' };
         this.rules.set(type, deny);
+        this.describe(type, deny);
         return deny;
       }
       this.access.read(this.model, documentType);
       const docRule = this.compileRule(documentType);
-      if (docRule.kind === 'deny') { this.rules.set(type, docRule); return docRule; }
-      const extracted = this.access.cellVisibility(this.model, documentType, 'extractedText');
+      if (docRule.kind === 'deny') { this.rules.set(type, docRule); this.describe(type, docRule); return docRule; }
+      const extracted = this.isCellVisible(documentType, 'extractedText');
       if (!extracted.visible) {
         const deny: RowRule = { kind: 'deny' };
         this.rules.set(type, deny);
+        this.describe(type, deny);
         return deny;
       }
       const parentPred = extracted.policy && docRule.kind === 'rows'
         ? this.compilePolicyExpr(documentType, extracted.policy, docRule)
         : undefined;
       if (extracted.policy && !parentPred) throw new Conflict(`Cell policy for ${documentType}.extractedText is not supported in Ontology SQL`);
+      this.access.observeClassification(combinedTypeLabel);
       this.parentFilters[type] = { keyColumn: 'documentId', parentType: documentType, ...(parentPred ? { parentPredicate: parentPred } : {}) };
       this.parentFields.set(type, { parentType: documentType, field: 'extractedText' });
       this.rules.set(type, own);
@@ -306,7 +340,7 @@ class SqlSecurityCompiler {
       ) {
         throw new Conflict(`ProcessLog ${type} requires dynamic parent visibility checks unsupported in Ontology SQL`);
       }
-      const parentCell = this.access.cellVisibility(this.model, log.objectType, log.property);
+      const parentCell = this.isCellVisible(log.objectType, log.property);
       if (!parentCell.visible) {
         const deny: RowRule = { kind: 'deny' };
         this.rules.set(type, deny);
@@ -316,6 +350,7 @@ class SqlSecurityCompiler {
       if (parentCell.policy) {
         throw new Conflict(`ProcessLog ${type} parent property ${log.objectType}.${log.property} has a conditional cell policy unsupported in Ontology SQL`);
       }
+      this.access.observeClassification(combinedTypeLabel);
       this.parentFilters[type] = { keyColumn: 'processId', parentType: log.objectType };
       this.parentFields.set(type, { parentType: log.objectType, field: log.property });
       this.rules.set(type, own);
@@ -329,6 +364,7 @@ class SqlSecurityCompiler {
       throw new Conflict(`Row security rule for ${type} is not supported in Ontology SQL`);
     }
     if (rule.kind === 'rows') {
+      this.access.observeClassification(combinedTypeLabel);
       const pred = this.rowPredicate(type, rule);
       if (pred === undefined) throw new Conflict(`Row security predicate for ${type} is not supported in Ontology SQL`);
       if (pred) this.rows[type] = pred;
@@ -340,30 +376,43 @@ class SqlSecurityCompiler {
   buildColumns(type: string, rule: RowRule): SqlColumnSpec[] {
     const def = this.model.object(type);
     const columns: SqlColumnSpec[] = [];
+    const denied = rule.kind === 'deny';
     for (const [propName, prop] of Object.entries(def.properties)) {
       if (prop.derived) {
         // Include derived scalar columns if compilable
         const kind = schemaKernelKind(prop.schema);
         if (!kind || kind === 'strings') continue;
+        if (denied) {
+          if (this.canCompileDerived(type, propName, rule)) {
+            columns.push({ name: propName, kind, hidden: true });
+          }
+          continue;
+        }
+        const cell = this.isCellVisible(type, propName);
+        if (!cell.visible) {
+          if (this.canCompileDerived(type, propName, rule)) {
+            columns.push({ name: propName, kind, hidden: true });
+          }
+          continue;
+        }
         const spec = this.compileSimpleDerived(type, propName, kind, rule);
         if (!spec) continue;
-        const cell = this.access.cellVisibility(this.model, type, propName);
-        if (!cell.visible) {
-          columns.push({ name: propName, kind, hidden: true });
-        } else {
-          this.access.property(this.model, type, propName);
-          if (prop.classification) this.access.observeClassification(prop.classification);
-          const policy = cell.policy && rule.kind === 'rows'
-            ? this.compilePolicyExpr(type, cell.policy, rule)
-            : undefined;
-          if (cell.policy && !policy) throw new Conflict(`Cell policy on ${type}.${propName} is not supported in Ontology SQL`);
-          columns.push({ name: propName, kind, ...(policy ? { policy } : {}) });
-        }
+        this.access.property(this.model, type, propName);
+        if (prop.classification) this.access.observeClassification(prop.classification);
+        const policy = cell.policy && rule.kind === 'rows'
+          ? this.compilePolicyExpr(type, cell.policy, rule)
+          : undefined;
+        if (cell.policy && !policy) throw new Conflict(`Cell policy on ${type}.${propName} is not supported in Ontology SQL`);
+        columns.push({ name: propName, kind, ...(policy ? { policy } : {}) });
         continue;
       }
       const kind = columnKind(this.model, type, propName);
       if (!kind) continue;
-      const cell = this.access.cellVisibility(this.model, type, propName);
+      if (denied) {
+        columns.push({ name: propName, kind, hidden: true });
+        continue;
+      }
+      const cell = this.isCellVisible(type, propName);
       if (!cell.visible) {
         columns.push({ name: propName, kind, hidden: true });
       } else {
@@ -379,7 +428,32 @@ class SqlSecurityCompiler {
     return columns;
   }
 
-  private compileSimpleDerived(
+  private canCompileDerivedExpr(
+    type: string,
+    expr: NonNullable<Ontology['objects'] extends ReadonlyMap<string, infer T> ? T extends { properties: Record<string, { derived?: infer D }> } ? D : never : never>,
+    rule: RowRule,
+  ): boolean {
+    if (expr.op === 'literal') return true;
+    if (expr.op === 'property') {
+      const p = this.model.object(type).properties[expr.property];
+      if (!p || p.derived) return false;
+      const cell = this.isCellVisible(type, expr.property);
+      if (!cell.visible) return true;
+      if (cell.policy && rule.kind === 'rows' && !this.compilePolicyExpr(type, cell.policy, rule)) return false;
+      return true;
+    }
+    if (expr.op === 'add' || expr.op === 'subtract' || expr.op === 'multiply' || expr.op === 'divide') {
+      return this.canCompileDerivedExpr(type, expr.left, rule) && this.canCompileDerivedExpr(type, expr.right, rule);
+    }
+    return false;
+  }
+
+  private canCompileDerived(type: string, propName: string, rule: RowRule): boolean {
+    const expr = this.model.object(type).properties[propName]?.derived;
+    return Boolean(expr && this.canCompileDerivedExpr(type, expr, rule));
+  }
+
+  compileSimpleDerived(
     type: string,
     propName: string,
     kind: Exclude<KernelKind, 'strings'>,
@@ -388,7 +462,7 @@ class SqlSecurityCompiler {
     const existing = this.derived[type]?.find(d => d.column === propName);
     if (existing) return existing;
     const expr = this.model.object(type).properties[propName]?.derived;
-    if (!expr) return undefined;
+    if (!expr || !this.canCompileDerivedExpr(type, expr, rule)) return undefined;
     const compiled = this.compileDerivedExpr(type, expr, rule);
     if (!compiled) return undefined;
     const spec: KernelDerivedSpec = { column: propName, kind, expr: compiled };
@@ -405,10 +479,12 @@ class SqlSecurityCompiler {
     if (expr.op === 'property') {
       const p = this.model.object(type).properties[expr.property];
       if (!p || p.derived) return undefined;
-      const cell = this.access.cellVisibility(this.model, type, expr.property);
+      const cell = this.isCellVisible(type, expr.property);
       if (!cell.visible) return { op: 'field', column: expr.property, hidden: true };
       const policy = cell.policy && rule.kind === 'rows' ? this.compilePolicyExpr(type, cell.policy, rule) : undefined;
       if (cell.policy && !policy) return undefined;
+      this.access.property(this.model, type, expr.property);
+      if (p.classification) this.access.observeClassification(p.classification);
       return { op: 'field', column: expr.property, ...(policy ? { policy } : {}) };
     }
     if (expr.op === 'add' || expr.op === 'subtract' || expr.op === 'multiply' || expr.op === 'divide') {
@@ -496,8 +572,9 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
   for (const ifaceName of parsed.interfaces) {
     access.definition(model, 'interface', ifaceName);
     const contract = model.interfaces.get(ifaceName)!;
-    const ifaceVisible = access.canSeeModelData(contract.classification);
-    if (ifaceVisible) access.observeClassification(contract.classification);
+    const ifaceLabel = combineClassification(model.document.classification, contract.classification);
+    const ifaceVisible = canSeeClassification(access, ifaceLabel);
+    if (ifaceVisible) access.observeClassification(ifaceLabel);
 
     const colKinds = new Map<string, KernelKind>();
     for (const [propName, propDef] of Object.entries(contract.properties)) {
@@ -521,12 +598,13 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
       for (const [propName, ifaceProp] of Object.entries(contract.properties)) {
         const ifaceKind = colKinds.get(propName);
         if (!ifaceKind) continue;
-        const ifacePropVisible = access.canSeeModelData(ifaceProp.classification);
-        if (ifacePropVisible && ifaceProp.classification) {
-          access.observeClassification(ifaceProp.classification);
+        const ifacePropVisible = canSeeClassification(access, ifaceProp.classification);
+        if (!ifacePropVisible) {
+          implCols.push({ name: propName, kind: ifaceKind, hidden: true });
+          continue;
         }
         const local = model.propertyName(objType, ifaceName, propName);
-        if (!local || !ifacePropVisible) {
+        if (!local) {
           implCols.push({ name: propName, kind: ifaceKind, hidden: true });
           continue;
         }
@@ -536,22 +614,34 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
           implCols.push({ name: propName, kind: ifaceKind, hidden: true });
           continue;
         }
-        colKinds.set(propName, mergeSqlKinds(ifaceKind, localKind));
-        if (localDef?.derived && localKind !== 'strings') {
-          compiler.buildColumns(objType, rule);
-        }
-        const cell = access.cellVisibility(model, objType, local);
+        const cell = compiler.isCellVisible(objType, local);
         if (!cell.visible) {
+          colKinds.set(propName, mergeSqlKinds(ifaceKind, localKind));
           implCols.push({ name: propName, kind: localKind, source: local, hidden: true });
-        } else {
-          access.property(model, objType, local);
-          if (localDef?.classification) access.observeClassification(localDef.classification);
-          const policy = cell.policy && rule.kind === 'rows'
-            ? compiler.compilePolicyExpr(objType, cell.policy, rule)
-            : undefined;
-          if (cell.policy && !policy) throw new Conflict(`Cell policy on ${objType}.${local} is not supported in Ontology SQL`);
-          implCols.push({ name: propName, kind: localKind, source: local, ...(policy ? { policy } : {}) });
+          continue;
         }
+        if (localDef?.derived) {
+          if (localKind === 'strings') {
+            implCols.push({ name: propName, kind: ifaceKind, hidden: true });
+            continue;
+          }
+          const compiled = compiler.compileSimpleDerived(objType, local, localKind, rule);
+          if (!compiled) {
+            implCols.push({ name: propName, kind: ifaceKind, hidden: true });
+            continue;
+          }
+        }
+        colKinds.set(propName, mergeSqlKinds(ifaceKind, localKind));
+        if (ifaceProp.classification) {
+          access.observeClassification(ifaceProp.classification);
+        }
+        access.property(model, objType, local);
+        if (localDef?.classification) access.observeClassification(localDef.classification);
+        const policy = cell.policy && rule.kind === 'rows'
+          ? compiler.compilePolicyExpr(objType, cell.policy, rule)
+          : undefined;
+        if (cell.policy && !policy) throw new Conflict(`Cell policy on ${objType}.${local} is not supported in Ontology SQL`);
+        implCols.push({ name: propName, kind: localKind, source: local, ...(policy ? { policy } : {}) });
       }
       implementations.push({ objectType: objType, columns: implCols });
     }
@@ -565,8 +655,9 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     const link = model.links.get(linkName)!;
     access.read(model, link.from.type);
     access.read(model, link.to.type);
-    const visible = access.canSeeModelData(link.classification);
-    if (visible) access.observeClassification(link.classification);
+    const linkLabel = combineClassification(model.document.classification, link.classification);
+    const visible = canSeeClassification(access, linkLabel);
+    if (visible) access.observeClassification(linkLabel);
     const fromRule = compiler.compileRule(link.from.type);
     const toRule = compiler.compileRule(link.to.type);
     linkSpecs.push({

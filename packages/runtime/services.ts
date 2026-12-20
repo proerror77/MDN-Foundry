@@ -65,7 +65,7 @@ import { Tasks, publicTask, type TaskResultProjection } from './tasks.js';
 import type { Actions } from './actions.js';
 import { z } from 'zod';
 import type { Principal } from '../core/identity.js';
-import { Conflict, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
 import { machineryModelSchema, objectRefSchema, ontologyName } from '../ontology/schema.js';
 import { MachineryExecution, machineryNextActionsInput, machineryReplanInput } from './machinery-execution.js';
 import { Access } from './access.js';
@@ -165,18 +165,31 @@ import {
 } from './compute-registry.js';
 import {
   SolutionInstaller,
+  alignmentMigrationSchema,
   alignSolutionInstallationSchema,
   prepareSolutionRollbackSchema,
   getSolutionInstallation,
   listSolutionInstallJobs,
   listSolutionInstallations,
   resolveSolutionForCustomer,
+  type AlignmentMigration,
 } from './solution-packages.js';
+import { residentSuccessor, type ResidentSuccessor } from './resident-alignment.js';
 import {
+  ComponentPackageApplier,
+  applyComponentPackageSchema,
   listAppliedComponentPackages,
   registerFunctionComponent,
   registerFunctionComponentSchema,
 } from './component-packages.js';
+import {
+  StagedOntologySqlService,
+  cancelStagedSqlJobSchema,
+  getStagedSqlJobSchema,
+  readStagedSqlResultSchema,
+  submitStagedSqlQuerySchema,
+  type StagedOntologySqlServiceOptions,
+} from './query-execution/staged-sql.js';
 import { listAppliedSchemaMigrations } from './online-migration.js';
 import {
   DATA_HEALTH_DELIVERY_WRITE_SCOPE,
@@ -249,6 +262,10 @@ export interface OntologyServicesOptions {
   computeRegistry?: ComputeRegistry;
   workflowLlmDriver?: WorkflowLlmDriver;
   modelEgress?: ModelEgressGateway;
+  componentApplier?: ComponentPackageApplier;
+  verifyResidentApproval?: (scope: ResidentSuccessor) => Promise<unknown>;
+  verifyAlignmentMigrationApproval?: (scope: AlignmentMigration) => Promise<unknown>;
+  stagedSql?: StagedOntologySqlServiceOptions;
 }
 
 export type OntologyService = {
@@ -567,20 +584,24 @@ export function ontologyServices(
     lineage = new Lineage(db);
   const connOpts = serviceOptions?.dataConnections;
   const dataConnections = new DataConnections(db, {
+    ...(connOpts ?? {}),
     allowedInputRoots: connOpts?.allowedInputRoots ?? [],
-    snapshotStorageRoot: connOpts?.snapshotStorageRoot,
-    maxUploadBytes: connOpts?.maxUploadBytes,
-    secrets: connOpts?.secrets,
-    allowLocalHttp: connOpts?.allowLocalHttp,
-    httpFetch: connOpts?.httpFetch,
-    dnsLookup: connOpts?.dnsLookup,
   });
   const inputSnapshots = connOpts ? new InputSnapshots(db, connOpts) : undefined;
   const pipelines = connOpts ? new Pipelines(db, { ...connOpts, functions }) : undefined;
   const pipelineSync = connOpts ? new PipelineSyncScheduler(db, { ...connOpts, functions }) : undefined;
-  const solutionInstaller = connOpts
-    ? new SolutionInstaller(db, { dataConnections: connOpts, pipelines: { ...connOpts, functions } })
-    : undefined;
+  const solutionInstaller = new SolutionInstaller(
+    db,
+    connOpts
+      ? { dataConnections: connOpts, pipelines: { ...connOpts, functions } }
+      : {},
+  );
+  const componentApplier = serviceOptions?.componentApplier ?? new ComponentPackageApplier(db, {
+    componentFunctions: functions.componentHost,
+    dataConnections: connOpts,
+    allowOfflineArtifactStore: !functions.componentHost,
+  });
+  const stagedSql = new StagedOntologySqlService(db, serviceOptions?.stagedSql);
   const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
   const activeModelEgress = serviceOptions?.modelEgress ?? configuredModelEgress(db, { resilience: functions.providerResilience });
   const computeRegistry = serviceOptions?.computeRegistry ?? new ComputeRegistry(db, {
@@ -622,12 +643,7 @@ export function ontologyServices(
     }
     return pipelineSync;
   };
-  const requireSolutionInstaller = () => {
-    if (!solutionInstaller) {
-      throw new Conflict('Solution installer is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
-    }
-    return solutionInstaller;
-  };
+  const requireSolutionInstaller = () => solutionInstaller;
   const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
   const services: OntologyServiceMap = new Map();
   const register = <S extends z.ZodType>(
@@ -2220,6 +2236,49 @@ export function ontologyServices(
     async (a, input) => ({ alignment: await requireSolutionInstaller().getAlignment(a, metadata, input.installationId) ?? null }),
   );
   register(
+    'align_resident_successor',
+    'Maintenance-only: append an authenticated resident Solution alignment successor without retiring an upgrade or republishing an Ontology.',
+    residentSuccessor,
+    true,
+    async (a, input) => {
+      if (!serviceOptions?.verifyResidentApproval) {
+        throw new Conflict('Resident successor alignment requires a configured trusted approval verifier');
+      }
+      const targetMeta = input.ontology === ontologyId ? metadata : new Metadata(db, input.ontology);
+      return requireSolutionInstaller().alignResidentSuccessor(
+        a,
+        targetMeta,
+        bindings,
+        a,
+        input,
+        serviceOptions.verifyResidentApproval,
+      );
+    },
+    { httpOnly: true },
+  );
+  register(
+    'migrate_prepared_alignment',
+    'Maintenance-only: advance an aligned installation across a runtime-only release chain while retiring the superseded prepared upgrade under verified independent approval.',
+    alignmentMigrationSchema,
+    true,
+    async (a, input) => {
+      if (!serviceOptions?.verifyAlignmentMigrationApproval) {
+        throw new Conflict('Prepared alignment migration requires a configured trusted approval verifier');
+      }
+      const resolved = resolveSolutionForCustomer(input.package, input.overlay);
+      const targetMeta = resolved.resolvedDocument.id === ontologyId ? metadata : new Metadata(db, resolved.resolvedDocument.id);
+      return requireSolutionInstaller().migratePreparedAlignment(
+        a,
+        targetMeta,
+        bindings,
+        a,
+        input,
+        serviceOptions.verifyAlignmentMigrationApproval,
+      );
+    },
+    { httpOnly: true },
+  );
+  register(
     'prepare_solution_rollback',
     'Prepare a guarded, lossless successor of this active upgrade using its original baseline. Evaluate and activate the returned installation through the normal Solution gate.',
     prepareSolutionRollbackSchema,
@@ -2239,8 +2298,13 @@ export function ontologyServices(
         installation: result.installation,
         preparedRelease: result.preparedModel.release,
         bundleDigest: result.bundle.bundleDigest,
-        connections: result.connections.map(c => c.name),
-        pipelines: Object.keys(result.pipelines),
+        connections: result.installation.details.connectionNames,
+        pipelines: [
+          ...new Set([
+            ...Object.keys(result.pipelines),
+            ...(result.installation.details.stagedPipelines ?? []).map(p => p.alias),
+          ]),
+        ],
         solutionConfigDigest: result.resolved.solutionConfigDigest,
       };
     },
@@ -2299,6 +2363,70 @@ export function ontologyServices(
       a.require(ontologyId, 'view_definition', ontologyId);
       return { items: await listAppliedComponentPackages(db, ontologyId, input) };
     },
+  );
+  register(
+    'apply_component',
+    'Hot-apply a verified WASM Function (`mdn-function-v1`) or Customer Overlay (`mdn-overlay-v1`) component package in-place with zero process restarts.',
+    applyComponentPackageSchema,
+    true,
+    async (a, input) => {
+      const targetOntology = typeof input.manifest.ontology === 'string' && input.manifest.ontology
+        ? input.manifest.ontology
+        : ontologyId;
+      const targetMeta = targetOntology === ontologyId ? metadata : new Metadata(db, targetOntology);
+      if (input.kind === 'function') {
+        if (!input.wasmBase64) {
+          throw new InvalidInput('wasmBase64 is required when applying a function component package');
+        }
+        const wasmBytes = Buffer.from(input.wasmBase64, 'base64');
+        const receipt = await componentApplier.applyFunctionPackage(targetMeta, bindings, a, {
+          manifest: input.manifest,
+          wasmBytes,
+          archiveDigest: input.archiveDigest,
+          expectedBundleDigest: input.expectedBundleDigest,
+          evolve_provenance: input.evolve_provenance,
+        });
+        return { ok: true, receipt, ...receipt };
+      }
+      const receipt = await componentApplier.applyOverlayPackage(targetMeta, bindings, a, {
+        manifest: input.manifest,
+        archiveDigest: input.archiveDigest,
+        expectedBundleDigest: input.expectedBundleDigest,
+        evolve_provenance: input.evolve_provenance,
+      });
+      return { ok: true, receipt, ...receipt };
+    },
+  );
+  register(
+    'submit_staged_sql_query',
+    'Submit (and optionally execute immediately) an authorized read-only staged Ontology SQL query via QueryExecutionStore and the DataFusion Query Kernel.',
+    submitStagedSqlQuerySchema,
+    false,
+    async (a, input) => {
+      const model = await active();
+      return stagedSql.submit(a, model, new Objects(db, model, a), input);
+    },
+  );
+  register(
+    'get_staged_sql_job',
+    'Read the durable status and metadata of a staged Ontology SQL query job in the active scope.',
+    getStagedSqlJobSchema,
+    false,
+    async (a, input) => stagedSql.getJob(a, await active(), input),
+  );
+  register(
+    'read_staged_sql_result',
+    'Read a bounded page of results from a completed staged Ontology SQL query job after re-verifying scope and visibility policy.',
+    readStagedSqlResultSchema,
+    false,
+    async (a, input) => stagedSql.readResult(a, await active(), input),
+  );
+  register(
+    'cancel_staged_sql_query',
+    'Request cancellation of a staged Ontology SQL query job in the active scope.',
+    cancelStagedSqlJobSchema,
+    false,
+    async (a, input) => stagedSql.cancel(a, await active(), input),
   );
   register(
     'register_function_component',

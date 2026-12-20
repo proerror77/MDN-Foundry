@@ -10,7 +10,9 @@ import {
 import type { Access } from './access.js';
 import {
   CandidateBundles,
+  apolloEvolveProvenanceSchema,
   requireBundleEvaluation,
+  type ApolloEvolveProvenance,
   type RequiredComponentBinding,
   type RequiredPolicySpec,
 } from './candidate-bundles.js';
@@ -131,7 +133,20 @@ export interface AppliedComponentPackageRecord {
   manifest: Record<string, unknown>;
   appliedBy: string;
   appliedAt: string;
+  overlayDigest?: string;
+  wasmSha256?: string | null;
+  evolve_provenance?: ApolloEvolveProvenance;
 }
+
+export const applyComponentPackageSchema = z.strictObject({
+  kind: z.enum(['function', 'overlay']),
+  manifest: z.record(z.string(), z.unknown()),
+  wasmBase64: z.string().min(1).max(32 * 1024 * 1024).optional(),
+  archiveDigest: sha256Schema.optional(),
+  expectedBundleDigest: sha256Schema.optional(),
+  evolve_provenance: apolloEvolveProvenanceSchema.optional(),
+});
+export type ApplyComponentPackageInput = z.infer<typeof applyComponentPackageSchema>;
 
 function computeFunctionPackageDigest(payload: Omit<FunctionPackageManifest, 'packageDigest'>): string {
   return digest({
@@ -284,6 +299,13 @@ export async function initializeComponentPackages(db: Database, client?: Sql): P
 }
 
 function mapAppliedComponentRow(row: Record<string, unknown>): AppliedComponentPackageRecord {
+  const manifest = (row.manifest ?? {}) as Record<string, unknown>;
+  const rawProv = manifest._evolveProvenance;
+  const parsedProv = rawProv ? apolloEvolveProvenanceSchema.safeParse(rawProv) : undefined;
+  const overlayDigest = typeof manifest._overlayDigest === 'string'
+    ? manifest._overlayDigest
+    : (manifest.overlay && typeof manifest.overlay === 'object' ? digest(manifest.overlay) : undefined);
+  const wasmSha256 = typeof manifest.wasmSha256 === 'string' ? manifest.wasmSha256 : undefined;
   return {
     ontology: String(row.ontology),
     kind: row.kind as 'function' | 'overlay',
@@ -293,9 +315,12 @@ function mapAppliedComponentRow(row: Record<string, unknown>): AppliedComponentP
     archiveDigest: row.archive_digest ? String(row.archive_digest) : null,
     activeRelease: String(row.active_release),
     previousRelease: row.previous_release ? String(row.previous_release) : null,
-    manifest: (row.manifest ?? {}) as Record<string, unknown>,
+    manifest,
     appliedBy: String(row.applied_by),
     appliedAt: new Date(String(row.applied_at)).toISOString(),
+    ...(overlayDigest ? { overlayDigest } : {}),
+    ...(wasmSha256 ? { wasmSha256 } : {}),
+    ...(parsedProv?.success ? { evolve_provenance: parsedProv.data } : {}),
   };
 }
 
@@ -1074,6 +1099,7 @@ export interface ComponentApplyReceipt {
   bundleDigest?: string;
   wasmSha256?: string;
   overlayDigest?: string;
+  evolve_provenance?: ApolloEvolveProvenance;
 }
 
 export interface PreparedComponentPackage {
@@ -1344,7 +1370,7 @@ export class ComponentPackageApplier {
     bindings: Bindings,
     access: Access,
     prepared: PreparedComponentPackage,
-    options?: { expectedBundleDigest?: string },
+    options?: { expectedBundleDigest?: string; evolve_provenance?: ApolloEvolveProvenance },
   ): Promise<ComponentApplyReceipt> {
     access.require(prepared.ontology, 'manage_definition', prepared.ontology);
     await initializeComponentPackages(this.db);
@@ -1386,6 +1412,7 @@ export class ComponentPackageApplier {
         const verified = await requireBundleEvaluation(this.db, client, active, projFp, {
           expectedBundleDigest: options?.expectedBundleDigest,
           requiredComponent,
+          owner: access.principal.owner,
         });
         return {
           idempotent: true as const,
@@ -1393,6 +1420,7 @@ export class ComponentPackageApplier {
           previousRelease: existing.previousRelease ?? active.release,
           archiveDigest: prepared.archiveDigest ?? existing.archiveDigest,
           bundleDigest: verified?.bundleDigest ?? (typeof existing.manifest._bundleDigest === 'string' ? existing.manifest._bundleDigest : undefined),
+          evolveProvenance: options?.evolve_provenance ?? existing.evolve_provenance,
         };
       }
 
@@ -1404,6 +1432,7 @@ export class ComponentPackageApplier {
         const verified = await requireBundleEvaluation(this.db, client, targetModel, projFp, {
           expectedBundleDigest: options?.expectedBundleDigest,
           requiredComponent,
+          owner: access.principal.owner,
         });
         verifiedBundleDigest = verified?.bundleDigest;
       } else {
@@ -1551,6 +1580,8 @@ export class ComponentPackageApplier {
         ...(prepared.manifest as unknown as Record<string, unknown>),
         _rollbackState: mergedRollback,
         ...(verifiedBundleDigest ? { _bundleDigest: verifiedBundleDigest } : {}),
+        ...(prepared.overlayDigest ? { _overlayDigest: prepared.overlayDigest } : {}),
+        ...(options?.evolve_provenance ? { _evolveProvenance: options.evolve_provenance } : {}),
         ...(nextHistory.length > 0 ? { _previousVersions: nextHistory } : {}),
       };
       await this.recordApplication(
@@ -1574,6 +1605,7 @@ export class ComponentPackageApplier {
         previousRelease: baselinePreviousRelease,
         archiveDigest: prepared.archiveDigest,
         bundleDigest: verifiedBundleDigest,
+        evolveProvenance: options?.evolve_provenance,
       };
     });
 
@@ -1593,6 +1625,7 @@ export class ComponentPackageApplier {
       ...(txOutcome.bundleDigest ? { bundleDigest: txOutcome.bundleDigest } : {}),
       ...(prepared.wasmSha256 ? { wasmSha256: prepared.wasmSha256 } : {}),
       ...(prepared.overlayDigest ? { overlayDigest: prepared.overlayDigest } : {}),
+      ...(txOutcome.evolveProvenance ? { evolve_provenance: txOutcome.evolveProvenance } : {}),
     };
   }
 
@@ -1605,11 +1638,13 @@ export class ComponentPackageApplier {
       wasmBytes: Buffer;
       archiveDigest?: string;
       expectedBundleDigest?: string;
+      evolve_provenance?: ApolloEvolveProvenance;
     },
   ): Promise<ComponentApplyReceipt> {
     const prepared = await this.prepareFunctionPackage(metadata, bindings, access, input);
     return this.activatePreparedComponent(metadata, bindings, access, prepared, {
       expectedBundleDigest: input.expectedBundleDigest,
+      evolve_provenance: input.evolve_provenance,
     });
   }
 
@@ -1621,11 +1656,13 @@ export class ComponentPackageApplier {
       manifest: unknown;
       archiveDigest?: string;
       expectedBundleDigest?: string;
+      evolve_provenance?: ApolloEvolveProvenance;
     },
   ): Promise<ComponentApplyReceipt> {
     const prepared = await this.prepareOverlayPackage(metadata, bindings, access, input);
     return this.activatePreparedComponent(metadata, bindings, access, prepared, {
       expectedBundleDigest: input.expectedBundleDigest,
+      evolve_provenance: input.evolve_provenance,
     });
   }
 
@@ -1813,7 +1850,10 @@ export class ComponentPackageApplier {
         }
         if (revertedModel.digest === current.digest) {
           const projFp = await resolveReleaseProjectionFingerprint(this.db, current, client);
-          await requireBundleEvaluation(this.db, client, current, projFp, input.expectedBundleDigest);
+          await requireBundleEvaluation(this.db, client, current, projFp, {
+            expectedBundleDigest: input.expectedBundleDigest,
+            owner: access.principal.owner,
+          });
           rolledBack = current;
         } else {
           const prepared = await metadata.prepare(revertedDoc, bindings, access, undefined, undefined, { client }, client);

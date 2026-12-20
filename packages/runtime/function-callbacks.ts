@@ -100,7 +100,7 @@ function checkDependencies(session: Session) {
     return candidateTypesFor(query.type);
   };
 
-  const checkSet = async (expr: SetExpression): Promise<string[]> => {
+  const checkSet = async (expr: SetExpression, visited = new Set<string>()): Promise<string[]> => {
     switch (expr.op) {
       case 'query':
         return checkQuery(querySchema.parse(expr.query));
@@ -116,17 +116,17 @@ function checkDependencies(session: Session) {
       case 'intersection': {
         const types = new Set<string>();
         for (const child of expr.sets) {
-          for (const t of await checkSet(child)) types.add(t);
+          for (const t of await checkSet(child, visited)) types.add(t);
         }
         return [...types];
       }
       case 'difference': {
-        const left = await checkSet(expr.left);
-        await checkSet(expr.right);
+        const left = await checkSet(expr.left, visited);
+        await checkSet(expr.right, visited);
         return left;
       }
       case 'traverse': {
-        let current = await checkSet(expr.set);
+        let current = await checkSet(expr.set, visited);
         for (const hop of expr.path) {
           if (hop.as) requireTypeOrInterface(hop.as);
           const next = new Set<string>();
@@ -145,13 +145,27 @@ function checkDependencies(session: Session) {
         return current;
       }
       case 'saved': {
-        const row = (await session.db.query<{ expression: unknown }>(
-          `SELECT expression FROM ${session.db.schema}.object_sets WHERE id=$1 AND ontology=$2`,
-          [expr.id, model.document.id],
-          clientOf(session),
-        )).rows[0];
-        if (row?.expression) {
-          return checkSet(setExpressionSchema.parse(row.expression));
+        if (visited.has(expr.id)) throw new Conflict('Object set references form a cycle');
+        const access = session.context.objects.access;
+        const actor = access.actorOwner;
+        const scopes = access.readableScopes;
+        const client = clientOf(session);
+        const txClient = client && client !== session.db.pool && client !== session.db.queryPool ? client : undefined;
+        const querySaved = () => session.db.query<{ expression: unknown }>(
+          `SELECT expression FROM ${session.db.schema}.object_sets
+            WHERE id=$1 AND ontology=$2
+              AND (owner=$3 OR owner=ANY($4::text[]) OR (readers ? $3 AND (owner NOT LIKE 'org:%' OR owner=ANY($4::text[]))))`,
+          [expr.id, model.document.id, actor, scopes],
+          txClient,
+        );
+        const row = (await (txClient
+          ? session.db.withTransactionOwner(txClient, actor, querySaved)
+          : session.db.withOwner(actor, querySaved))).rows[0];
+        if (!row) throw new NotFound('Object set is unavailable');
+        if (row.expression) {
+          const nextVisited = new Set(visited);
+          nextVisited.add(expr.id);
+          return checkSet(setExpressionSchema.parse(row.expression), nextVisited);
         }
         return [];
       }
@@ -187,8 +201,13 @@ const target = (value: unknown) => {
   const { revision, ...ref } = z.strictObject({ type: z.string(), id: z.string(), revision: z.number().int().positive().optional() }).parse(value);
   return { ref: objectRefSchema.parse(ref), revision };
 };
-const edge = (input: Record<string, unknown>) => ({ type: ontologyName.parse(input.type), from: objectRefSchema.parse(input.from), to: objectRefSchema.parse(input.to) });
 const properties = z.record(z.string(), z.unknown());
+const edge = (input: Record<string, unknown>) => ({
+  type: ontologyName.parse(input.type),
+  from: objectRefSchema.parse(input.from),
+  to: objectRefSchema.parse(input.to),
+  ...(input.properties !== undefined ? { properties: properties.parse(input.properties) } : {}),
+});
 /** The writer of an edit session, counting its edits; read-only Functions edit nothing. */
 function writer(session: Session) {
   if (!session.writer) throw new Conflict('Edits need an edit Function that an Action runs');
@@ -255,7 +274,7 @@ const operations: Record<string, (session: Session, input: Record<string, unknow
     }
     const { access, model } = session.context.objects;
     const kernels = Objects.kernels();
-    const kernel = !session.writer && !model.scenario && kernels.mode !== 'off' && session.db.readsAsOwner(access.principal.owner)
+    const kernel = !session.writer && !model.scenario && kernels.mode !== 'off' && session.db.readsAsOwner(access.actorOwner)
       ? await kernels.registry.kernelFor(session.db, model, false)
       : undefined;
     return new TimeSeriesSync(session.db).read(access, model, input, kernel, session.context.objects);

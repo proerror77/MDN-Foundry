@@ -16,7 +16,7 @@ import { defaultKernels, kernelMode, type KernelMode, type KernelRegistry } from
  */
 
 /** Where evaluations find their kernels: the process's registry, or a stand-in for one. */
-export type KernelSource = Pick<KernelRegistry, 'kernelFor'> & Partial<Pick<KernelRegistry, 'reload' | 'lost'>>;
+export type KernelSource = Pick<KernelRegistry, 'kernelFor'> & Partial<Pick<KernelRegistry, 'reload' | 'lost' | 'invalidateProjection'>>;
 /** How an evaluation uses the query kernel: its mode and where it finds its kernels. */
 export type KernelUse = { mode: KernelMode; registry: KernelSource };
 /** The process's kernel use, from EIGOS_KERNEL and the process's kernels. */
