@@ -37,7 +37,7 @@ function setup(t: TestContext) {
       adapters, baseDigest, tokenizerDigest, engineDigest };
     const releaseDigest = write('manifest.json', manifest);
     const authorizations = adapters.map(({ digest, file: _, ...a }) => ({
-      ...a, active: true, orgId: scope.orgId, appId: scope.appId, adapterDigest: digest,
+      ...a, tokenizerDigest, engineDigest, active: true, orgId: scope.orgId, appId: scope.appId, adapterDigest: digest,
     }));
     return { manifest, releaseDigest, input: { ...scope, engineDigest, directory, authorizations } };
   }
@@ -52,7 +52,8 @@ test('bind exact releases, trace outputs, reject stale activation, mixed tasks a
   assert.deepEqual(registerBundle(one.input), { releaseDigest: one.releaseDigest });
   const tokenizerDigest = write('tokenizer.json', { tokens: ['three', 'two'] });
   write('manifest.json', { ...one.manifest, tokenizerDigest });
-  assert.throws(() => registerBundle(one.input), /immutable/);
+  const rebound = one.input.authorizations.map(g => ({ ...g, tokenizerDigest }));
+  assert.throws(() => registerBundle({ ...one.input, authorizations: rebound }), /immutable/);
   write('tokenizer.json', { tokens: ['one', 'two'] });
   const request = { ...scope, task: 'triage' };
   assert.throws(() => resolveAdapter(request), /inactive/);
@@ -87,6 +88,20 @@ test('bind exact releases, trace outputs, reject stale activation, mixed tasks a
   assert.throws(() => activateBundle({ ...next, expectedActiveDigest: one.releaseDigest }), /revoked/);
   assert.deepEqual(readInference({ ...scope, id: response.id }), receipt);
   assert.throws(() => readInference({ ...scope, orgId: 'other', id: response.id }), /Unknown/);
+});
+
+test('fresh nodes reject a changed tokenizer or engine despite consistent bundle digests', t => {
+  const { version, write } = setup(t);
+  const { input, manifest } = version(1);
+  const unpinned = input.authorizations.map(({ tokenizerDigest: _, engineDigest: __, ...grant }) => grant);
+  assert.throws(() => registerBundle({ ...input, authorizations: unpinned }), /tokenizerDigest/);
+  const tokenizerDigest = write('tokenizer.json', { tokens: ['two', 'one'] });
+  write('manifest.json', { ...manifest, tokenizerDigest });
+  assert.throws(() => registerBundle(input), /mismatched authorization/);
+  write('tokenizer.json', { tokens: ['one', 'two'] });
+  const engineDigest = hash('new-engine');
+  write('manifest.json', { ...manifest, engineDigest });
+  assert.throws(() => registerBundle({ ...input, engineDigest }), /mismatched authorization/);
 });
 
 test('reject foreign lineage, malformed models, oversized files and invalid authorizations', t => {

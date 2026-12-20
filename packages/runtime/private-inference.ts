@@ -23,7 +23,7 @@ const manifestSchema = z.strictObject({
 });
 const grantSchema = z.strictObject({
   ...provenance, orgId: identity, appId: identity, adapterDigest: digest,
-  active: z.literal(true), expiresAt: z.iso.datetime().optional(),
+  tokenizerDigest: digest, engineDigest: digest, active: z.literal(true), expiresAt: z.iso.datetime().optional(),
 });
 const scalar = z.number().refine(x => Number.isFinite(Math.fround(x)));
 const responseSchema = z.strictObject({
@@ -121,7 +121,11 @@ function transaction<T>(scope: Scope, fn: (db: DatabaseSync, key: string) => T):
   } finally { db.close(); } // SQLite rolls back an uncommitted transaction on close.
 }
 
-function checkGrant(db: DatabaseSync, key: string, grant: Grant) {
+function checkGrant(db: DatabaseSync, key: string, grant: Grant, manifest: Bundle['manifest']) {
+  // Recheck persisted grants too. Older records without independent pins cannot authorize serving.
+  if (grant.tokenizerDigest !== manifest.tokenizerDigest || grant.engineDigest !== manifest.engineDigest) {
+    throw new Error('Missing or mismatched authorization for tokenizer or engine');
+  }
   if ((grant.expiresAt && Date.parse(grant.expiresAt) <= Date.now()) ||
       db.prepare('SELECT 1 FROM pi_revoked WHERE scope=? AND id=?').get(key, grant.authorizationId)) {
     throw new Error('Authorization revoked or expired');
@@ -132,9 +136,8 @@ export function registerBundle(input: Registration) {
   const bundle = validate(input);
   return transaction(input, (db, key) => {
     for (const { grant } of bundle.bindings) {
-      checkGrant(db, key, grant);
-      const payload = JSON.stringify({ grant, tokenizerDigest: bundle.manifest.tokenizerDigest,
-        engineDigest: bundle.manifest.engineDigest });
+      checkGrant(db, key, grant, bundle.manifest);
+      const payload = JSON.stringify(grant);
       db.prepare('INSERT OR IGNORE INTO pi_grant VALUES(?,?,?)').run(key, grant.authorizationId, payload);
       if (db.prepare('SELECT payload FROM pi_grant WHERE scope=? AND id=?').get(key, grant.authorizationId)?.payload !== payload) {
         throw new Error('Authorization ID is immutable');
@@ -154,7 +157,7 @@ function authorized(db: DatabaseSync, key: string, releaseDigest?: string): Bund
   const row = releaseDigest && db.prepare('SELECT bundle FROM pi_release WHERE scope=? AND digest=?').get(key, releaseDigest);
   if (!row) throw new Error('Unknown or inactive release');
   const bundle: Bundle = JSON.parse(row.bundle as string);
-  for (const { grant } of bundle.bindings) checkGrant(db, key, grant);
+  for (const { grant } of bundle.bindings) checkGrant(db, key, grant, bundle.manifest);
   return bundle;
 }
 
