@@ -1,9 +1,17 @@
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound } from '../core/identity.js';
+import { Conflict, InvalidInput, LimitExceededError, NotFound, PermissionDenied } from '../core/identity.js';
+import {
+  classificationSchema,
+  combineClassification,
+  isProtected,
+  marksClassification,
+  type Classification,
+} from '../ontology/classification.js';
 import {
   assertSameCrs,
   crsSchema,
   geoshapePolygonInputSchema,
+  geotemporalSeriesRefFormat,
   geotemporalSeriesRefSchema,
   pointMatchesBBox,
   pointMatchesDistance,
@@ -12,10 +20,10 @@ import {
   type GeoPolygonInput,
 } from '../ontology/geospatial.js';
 import { objectRefSchema } from '../ontology/schema.js';
-import { timeSeriesRefSchema } from '../ontology/time-series.js';
+import { timeSeriesRefFormat, timeSeriesRefSchema } from '../ontology/time-series.js';
 import type { Access, Permission } from './access.js';
 import { latestCommit } from './change-feed.js';
-import type { Database } from './database.js';
+import type { Database, Sql } from './database.js';
 import type { KernelClient } from './kernel/client.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
@@ -55,6 +63,9 @@ export const ingestTimeSeriesSchema = z.strictObject({
   sync: z.string().min(1).max(80),
   seriesId: z.string().min(1).max(200),
   datasource: z.string().min(1).max(80).optional(),
+  object: objectRefSchema.optional(),
+  classification: classificationSchema.optional(),
+  markings: z.array(z.string().min(1).max(120)).max(50).optional(),
   points: z.array(timeSeriesPointInputSchema).min(1).max(10_000),
 });
 
@@ -148,8 +159,75 @@ export async function initializeTimeSeries(db: Database) {
       recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
       commit_seq bigint NOT NULL DEFAULT 0,
       PRIMARY KEY (owner, projection, sync, series_id, ts));
+    ALTER TABLE ${db.schema}.time_series_points ADD COLUMN IF NOT EXISTS object_type text;
+    ALTER TABLE ${db.schema}.time_series_points ADD COLUMN IF NOT EXISTS object_id text;
+    ALTER TABLE ${db.schema}.time_series_points ADD COLUMN IF NOT EXISTS classification jsonb;
+    ALTER TABLE ${db.schema}.time_series_points ADD COLUMN IF NOT EXISTS markings jsonb;
     CREATE INDEX IF NOT EXISTS time_series_points_range
       ON ${db.schema}.time_series_points(owner, projection, sync, series_id, ts DESC);`);
+}
+
+const MAX_TIME_SERIES_SCAN_ROWS = 250_000;
+
+function canonicalTimestamptzMicros(iso: string): bigint {
+  const match = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|z|([+-])(\d{2}):(\d{2}))$/.exec(iso.trim());
+  if (!match) {
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? BigInt(Math.trunc(ms)) * 1000n : 0n;
+  }
+  const [, y, mo, d, h, mi, s, fracRaw, tz, sign, tzh, tzm] = match;
+  const baseMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
+  let micros = 0n;
+  if (fracRaw) {
+    const padded = fracRaw.padEnd(7, '0');
+    micros = BigInt(padded.slice(0, 6));
+    if (Number(padded[6]) >= 5) micros += 1n;
+  }
+  let offsetMicros = 0n;
+  if (tz && tz !== 'Z' && tz !== 'z') {
+    const offsetMins = BigInt(Number(tzh) * 60 + Number(tzm));
+    offsetMicros = offsetMins * 60_000_000n * (sign === '+' ? 1n : -1n);
+  }
+  return BigInt(baseMs) * 1000n + micros - offsetMicros;
+}
+
+function normalizeMarkings(markings: readonly string[] | null | undefined): string[] | undefined {
+  if (!markings || !markings.length) return undefined;
+  return [...new Set(markings)].sort();
+}
+
+function timeSeriesRefColumns(model: PublishedOntology): { type: string; prop: string }[] {
+  const pairs: { type: string; prop: string }[] = [];
+  for (const [typeName, def] of model.objects) {
+    if (typeName === 'OntologyScenario') continue;
+    for (const [propName, prop] of Object.entries(def.properties)) {
+      if (prop.derived) continue;
+      const schema = prop.schema as Record<string, unknown> | undefined;
+      if (!schema) continue;
+      const fmt = schema.format;
+      const props = schema.properties as Record<string, unknown> | undefined;
+      if (
+        fmt === timeSeriesRefFormat ||
+        fmt === geotemporalSeriesRefFormat ||
+        (schema.type === 'object' && (!props || (Object.hasOwn(props, 'sync') && Object.hasOwn(props, 'seriesId')))) ||
+        schema.type === undefined
+      ) {
+        pairs.push({ type: typeName, prop: propName });
+      }
+    }
+  }
+  return pairs;
+}
+
+function extractObjectClassification(model: PublishedOntology, type: string, properties: Record<string, unknown>): Classification | undefined {
+  const def = model.objects.get(type);
+  const clsProp = def?.classificationProperty;
+  const dynamic = clsProp && properties[clsProp] != null ? classificationSchema.safeParse(properties[clsProp]) : undefined;
+  return combineClassification(
+    model.document.classification,
+    def?.classification,
+    dynamic?.success ? dynamic.data : undefined,
+  );
 }
 
 function aggregateValues(values: number[], op: z.output<typeof timeSeriesWindowSchema>['aggregate']): number | null {
@@ -243,17 +321,28 @@ function computeWindows(
       }
     }
   } else if (interpolation === 'linear') {
-    for (let i = 0; i < rawBuckets.length; i++) {
-      if (rawBuckets[i]!.value !== null) continue;
-      let left = i - 1;
-      while (left >= 0 && rawBuckets[left]!.value === null) left--;
-      let right = i + 1;
-      while (right < rawBuckets.length && rawBuckets[right]!.value === null) right++;
-      if (left >= 0 && right < rawBuckets.length) {
-        const ratio = (i - left) / (right - left);
-        rawBuckets[i]!.value = rawBuckets[left]!.value! + ratio * (rawBuckets[right]!.value! - rawBuckets[left]!.value!);
-        rawBuckets[i]!.interpolated = true;
+    let left = -1;
+    let i = 0;
+    const n = rawBuckets.length;
+    while (i < n) {
+      if (rawBuckets[i]!.value !== null) {
+        left = i;
+        i++;
+        continue;
       }
+      let right = i + 1;
+      while (right < n && rawBuckets[right]!.value === null) right++;
+      if (left >= 0 && right < n) {
+        const leftVal = rawBuckets[left]!.value!;
+        const span = right - left;
+        const delta = rawBuckets[right]!.value! - leftVal;
+        for (let k = i; k < right; k++) {
+          rawBuckets[k]!.value = leftVal + ((k - left) / span) * delta;
+          rawBuckets[k]!.interpolated = true;
+        }
+      }
+      left = right;
+      i = right + 1;
     }
   }
 
@@ -293,6 +382,49 @@ export class TimeSeriesSync {
     return list.includes(model.projection) ? list : [model.projection, ...list];
   }
 
+  private async findSeriesReferrers(
+    model: PublishedOntology,
+    owner: string,
+    sync: string,
+    seriesId: string,
+    client?: Sql,
+    exclude?: { type: string; id: string },
+  ): Promise<{ type: string; id: string; prop: string; properties: Record<string, unknown> }[]> {
+    const columns = timeSeriesRefColumns(model);
+    if (!columns.length) return [];
+    const values: unknown[] = [model.projection, owner, JSON.stringify(columns), sync, seriesId];
+    const excludeClause = exclude
+      ? (() => {
+          values.push(exclude.type, exclude.id);
+          return ` AND NOT (o.type=$${values.length - 1} AND o.id=$${values.length})`;
+        })()
+      : '';
+    const { rows } = await this.db.query<{ type: string; id: string; prop: string; properties: Record<string, unknown> }>(
+      `SELECT o.type, o.id, r.prop, o.properties
+       FROM ${this.db.schema}.objects o
+       JOIN jsonb_to_recordset($3::jsonb) AS r(type text, prop text) ON r.type=o.type
+       WHERE o.projection=$1 AND o.owner=$2
+         AND jsonb_typeof(o.properties->r.prop)='object'
+         AND o.properties->r.prop->>'sync'=$4
+         AND o.properties->r.prop->>'seriesId'=$5${excludeClause}`,
+      values,
+      client,
+    );
+    return rows;
+  }
+
+  private assertMarkingsAuthorized(access: Access, markings: readonly string[]) {
+    for (const marking of markings) {
+      if (!access.securityMarkings.includes(marking)) {
+        throw new PermissionDenied('Required time series markings are unavailable');
+      }
+    }
+    if (markings.length) {
+      access.useModelData(marksClassification([...markings]));
+      access.observeReadMarkings(markings);
+    }
+  }
+
   async ingest(access: Access, model: PublishedOntology, raw: unknown) {
     if (model.scenario) throw new Conflict('Time series ingestion requires a live publication');
     const input = ingestTimeSeriesSchema.parse(raw);
@@ -307,6 +439,13 @@ export class TimeSeriesSync {
       if (provider) access.source(model, provider);
     } else {
       access.require(model.document.id, 'ingest_source' as Permission, `${model.document.id}/timeseries/${input.sync}`);
+    }
+    const inputMarkings = normalizeMarkings(input.markings);
+    if (input.classification) {
+      access.requireDataClassification(input.classification);
+    }
+    if (inputMarkings) {
+      this.assertMarkingsAuthorized(access, inputMarkings);
     }
     const crsSet = new Set(input.points.flatMap(p => (p.crs ? [p.crs] : [])));
     if (crsSet.size > 1) throw new Conflict('Cross-CRS geotemporal series points are forbidden within one batch');
@@ -335,8 +474,8 @@ export class TimeSeriesSync {
         await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
           this.db.lockKey('time-series-crs', targetOwner, model.document.id, input.sync, input.seriesId),
         ], client);
+        const projections = await this.projectionLineage(model, client);
         if (incomingCrs) {
-          const projections = await this.projectionLineage(model, client);
           const priorCrs = (
             await this.db.query<{ crs: string }>(
               `SELECT crs FROM ${this.db.schema}.time_series_points
@@ -349,31 +488,169 @@ export class TimeSeriesSync {
             throw new Conflict(`Cross-CRS geotemporal series points are forbidden: stored ${priorCrs} vs incoming ${incomingCrs}`);
           }
         }
+
+        // Resolve & enforce series ownership, classification, and markings across lineage.
+        const priorBinding = (
+          await this.db.query<{
+            bound_object: { type: string; id: string } | null;
+            prior_classification: unknown;
+            prior_markings: unknown;
+          }>(
+            `SELECT
+              (SELECT jsonb_build_object('type', object_type, 'id', object_id)
+               FROM ${this.db.schema}.time_series_points
+               WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4
+                 AND object_type IS NOT NULL AND object_id IS NOT NULL
+               ORDER BY recorded_at DESC LIMIT 1) AS bound_object,
+              (SELECT classification
+               FROM ${this.db.schema}.time_series_points
+               WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4
+                 AND classification IS NOT NULL
+               ORDER BY recorded_at DESC LIMIT 1) AS prior_classification,
+              (SELECT markings
+               FROM ${this.db.schema}.time_series_points
+               WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4
+                 AND markings IS NOT NULL
+               ORDER BY recorded_at DESC LIMIT 1) AS prior_markings`,
+            [targetOwner, projections, input.sync, input.seriesId],
+            client,
+          )
+        ).rows[0];
+
+        const priorClassificationParsed = priorBinding?.prior_classification != null
+          ? classificationSchema.safeParse(priorBinding.prior_classification)
+          : undefined;
+        const priorClassification = priorClassificationParsed?.success ? priorClassificationParsed.data : undefined;
+        if (priorClassification) {
+          access.requireDataClassification(priorClassification);
+        }
+        const priorMarkingsParsed = priorBinding?.prior_markings != null
+          ? z.array(z.string()).safeParse(priorBinding.prior_markings)
+          : undefined;
+        const priorMarkings = normalizeMarkings(priorMarkingsParsed?.success ? priorMarkingsParsed.data : undefined);
+        if (priorMarkings) {
+          this.assertMarkingsAuthorized(access, priorMarkings);
+        }
+
+        const boundObject = priorBinding?.bound_object ?? null;
+        let boundObjectType: string | null = boundObject?.type ?? null;
+        let boundObjectId: string | null = boundObject?.id ?? null;
+        let autoClassification: Classification | undefined;
+
+        if (input.object) {
+          if (boundObject && (boundObject.type !== input.object.type || boundObject.id !== input.object.id)) {
+            throw new Conflict('Time series is already bound to another object');
+          }
+          const graph = new Objects(this.db, model, access, client);
+          await graph.read(input.object);
+          const objOwner = await graph.readScopeOwner(input.object);
+          if (objOwner !== targetOwner) {
+            throw new Conflict('Time series target scope differs from bound object scope');
+          }
+          boundObjectType = input.object.type;
+          boundObjectId = input.object.id;
+        } else if (boundObject) {
+          if (model.objects.has(boundObject.type) && access.canRead(model, boundObject.type)) {
+            const graph = new Objects(this.db, model, access, client);
+            await graph.read(boundObject).catch(err => {
+              if (err instanceof NotFound) return;
+              throw err;
+            });
+          }
+        } else {
+          const referrers = await this.findSeriesReferrers(model, targetOwner, input.sync, input.seriesId, client);
+          const uniqueObjects = [...new Map(referrers.map(r => [`${r.type}\0${r.id}`, r])).values()];
+          if (uniqueObjects.length === 1) {
+            const ownerObj = uniqueObjects[0]!;
+            boundObjectType = ownerObj.type;
+            boundObjectId = ownerObj.id;
+            const objCls = extractObjectClassification(model, ownerObj.type, ownerObj.properties);
+            if (objCls && isProtected(objCls)) {
+              autoClassification = objCls;
+            }
+          }
+        }
+
+        const effectiveClassification =
+          priorClassification || input.classification || autoClassification
+            ? combineClassification(priorClassification, input.classification, autoClassification)
+            : null;
+        const effectiveMarkings = normalizeMarkings([...(priorMarkings ?? []), ...(inputMarkings ?? [])]) ?? null;
+
         const commitSeq = await latestCommit(this.db, targetOwner, client);
         const now = new Date().toISOString();
-        const rows = input.points.map(p => ({
-          ts: p.ts,
-          value_num: p.value ?? null,
-          value_str: p.valueStr ?? null,
-          lat: p.lat ?? null,
-          lng: p.lng ?? null,
-          altitude: p.altitude ?? null,
-          speed: p.speed ?? null,
-          crs: p.crs ?? null,
-          observed_at: p.observedAt ?? now,
-        }));
+        // Deduplicate equal timestamps within a single batch (keeping the latest observedAt / last occurrence)
+        // so PostgreSQL ON CONFLICT DO UPDATE never raises SQLSTATE 21000.
+        const deduped = new Map<
+          bigint,
+          {
+            obsMicros: bigint;
+            row: {
+              ts: string;
+              value_num: number | null;
+              value_str: string | null;
+              lat: number | null;
+              lng: number | null;
+              altitude: number | null;
+              speed: number | null;
+              crs: Crs | null;
+              observed_at: string;
+            };
+          }
+        >();
+        for (const p of input.points) {
+          const observedAt = p.observedAt ?? now;
+          const tsKey = canonicalTimestamptzMicros(p.ts);
+          const obsMicros = canonicalTimestamptzMicros(observedAt);
+          const existing = deduped.get(tsKey);
+          if (!existing || obsMicros >= existing.obsMicros) {
+            deduped.set(tsKey, {
+              obsMicros,
+              row: {
+                ts: p.ts,
+                value_num: p.value ?? null,
+                value_str: p.valueStr ?? null,
+                lat: p.lat ?? null,
+                lng: p.lng ?? null,
+                altitude: p.altitude ?? null,
+                speed: p.speed ?? null,
+                crs: p.crs ?? null,
+                observed_at: observedAt,
+              },
+            });
+          }
+        }
+        const rows = [...deduped.values()].map(entry => entry.row);
         await this.db.query(
           `INSERT INTO ${this.db.schema}.time_series_points(
-              owner,projection,sync,series_id,ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at,commit_seq)
-            SELECT $1,$2,$3,$4,r.ts,r.value_num,r.value_str,r.lat,r.lng,r.altitude,r.speed,r.crs,r.observed_at,$5::bigint
+              owner,projection,sync,series_id,ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at,commit_seq,
+              object_type,object_id,classification,markings)
+            SELECT $1,$2,$3,$4,r.ts,r.value_num,r.value_str,r.lat,r.lng,r.altitude,r.speed,r.crs,r.observed_at,$5::bigint,
+              $7::text,$8::text,$9::jsonb,$10::jsonb
             FROM jsonb_to_recordset($6::jsonb) AS r(
               ts timestamptz,value_num double precision,value_str text,lat double precision,lng double precision,
               altitude double precision,speed double precision,crs text,observed_at timestamptz)
             ON CONFLICT (owner,projection,sync,series_id,ts) DO UPDATE SET
               value_num=excluded.value_num,value_str=excluded.value_str,lat=excluded.lat,lng=excluded.lng,
               altitude=excluded.altitude,speed=excluded.speed,crs=excluded.crs,
-              observed_at=excluded.observed_at,recorded_at=clock_timestamp(),commit_seq=excluded.commit_seq`,
-          [targetOwner, model.projection, input.sync, input.seriesId, commitSeq, JSON.stringify(rows)],
+              observed_at=excluded.observed_at,recorded_at=clock_timestamp(),commit_seq=excluded.commit_seq,
+              object_type=COALESCE(excluded.object_type, ${this.db.schema}.time_series_points.object_type),
+              object_id=COALESCE(excluded.object_id, ${this.db.schema}.time_series_points.object_id),
+              classification=COALESCE(excluded.classification, ${this.db.schema}.time_series_points.classification),
+              markings=COALESCE(excluded.markings, ${this.db.schema}.time_series_points.markings)
+            WHERE excluded.observed_at >= ${this.db.schema}.time_series_points.observed_at`,
+          [
+            targetOwner,
+            model.projection,
+            input.sync,
+            input.seriesId,
+            commitSeq,
+            JSON.stringify(rows),
+            boundObjectType,
+            boundObjectId,
+            effectiveClassification ? JSON.stringify(effectiveClassification) : null,
+            effectiveMarkings ? JSON.stringify(effectiveMarkings) : null,
+          ],
           client,
         );
         this.db.recordTouchedScope(client, targetOwner);
@@ -416,10 +693,59 @@ export class TimeSeriesSync {
         ? await graph.readScopeOwner(input.object).catch(() => access.principal.owner)
         : access.principal.owner;
     const projections = await this.projectionLineage(model, txClient);
+    const allowKernel = Boolean(kernel && this.db.readsAsOwner(actorOwner) && (await kernel.supports(4)));
 
-    // Prefer Rust DataFusion kernel (Protocol >= 4, which supports multi-projection lineage + actorOwner) when available!
-    if (kernel && this.db.readsAsOwner(actorOwner) && (await kernel.supports(4))) {
-      const kernelRes = await kernel.queryTimeSeries({
+    const runWithOwner = <T>(fn: () => Promise<T>) =>
+      txClient ? fn() : this.db.withOwner(actorOwner, fn);
+
+    // Confused-deputy verification: verify ownership binding and ensure no restricted sibling object
+    // owns this (sync, seriesId) in the same scope before touching DataFusion or PostgreSQL points.
+    const { hasPointSecurity } = await runWithOwner(async () => {
+      const bindingMeta = (
+        await this.db.query<{ foreign_bound: boolean | null; has_point_security: boolean | null }>(
+          `SELECT
+             bool_or(object_type IS NOT NULL AND (object_type <> $5 OR object_id <> $6)) AS foreign_bound,
+             bool_or(classification IS NOT NULL OR markings IS NOT NULL) AS has_point_security
+           FROM ${this.db.schema}.time_series_points
+           WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4`,
+          [seriesOwner, projections, sync, seriesId, input.object.type, input.object.id],
+          txClient,
+        )
+      ).rows[0];
+      if (bindingMeta?.foreign_bound) {
+        throw new PermissionDenied('Time series is bound to another object');
+      }
+      const otherReferrers = await this.findSeriesReferrers(
+        model,
+        seriesOwner,
+        sync,
+        seriesId,
+        txClient,
+        input.object,
+      );
+      for (const other of otherReferrers) {
+        if (!access.canRead(model, other.type)) {
+          throw new PermissionDenied('Time series is bound to an unauthorized object');
+        }
+        if (!access.rowAllowed(model, other.type, other.properties)) {
+          throw new PermissionDenied('Time series is bound to a restricted object');
+        }
+        const otherCls = extractObjectClassification(model, other.type, other.properties);
+        if (otherCls && isProtected(otherCls)) {
+          access.requireDataClassification(otherCls);
+        }
+        if (!access.cell(model, other.type, other.prop, other.properties)) {
+          throw new PermissionDenied('Time series property on owning object is restricted');
+        }
+        access.observeRowClassification(model, other.type, other.properties);
+      }
+      return { hasPointSecurity: Boolean(bindingMeta?.has_point_security) };
+    });
+
+    // Prefer Rust DataFusion kernel (Protocol >= 4, which supports multi-projection lineage + actorOwner) when available
+    // and no per-point classification/markings filtering is needed!
+    if (allowKernel && !hasPointSecurity) {
+      const kernelRes = await kernel!.queryTimeSeries({
         owner: seriesOwner,
         ...(actorOwner !== seriesOwner ? { actorOwner } : {}),
         projection: model.projection,
@@ -448,11 +774,23 @@ export class TimeSeriesSync {
     // Exact PostgreSQL + TypeScript reference fallback across release/projection lineage.
     // Reuse active transaction client when inside an edit/Scenario tx; otherwise enter `withOwner` for RLS!
     const runFallback = async () => {
+      const needsPostLimit = Boolean(input.spatialFilter || input.window);
+      const sqlLimit = needsPostLimit ? MAX_TIME_SERIES_SCAN_ROWS + 1 : input.limit;
       let sql: string;
       let values: unknown[];
       if (projections.length === 1) {
-        const clauses = ['owner=$1', 'projection=$2', 'sync=$3', 'series_id=$4'];
-        values = [seriesOwner, projections[0]!, sync, seriesId];
+        values = [seriesOwner, projections[0]!, sync, seriesId, input.object.type, input.object.id];
+        const clauses = [
+          'owner=$1',
+          'projection=$2',
+          'sync=$3',
+          'series_id=$4',
+          '(object_type IS NULL OR (object_type=$5 AND object_id=$6))',
+        ];
+        const clsPred = access.dataClassificationSql(values, 'classification');
+        clauses.push(`(classification IS NULL OR ${clsPred})`);
+        values.push(JSON.stringify(access.securityMarkings));
+        clauses.push(`(markings IS NULL OR COALESCE(NULLIF(markings,'null'::jsonb),'[]'::jsonb) <@ $${values.length}::jsonb)`);
         if (input.from) {
           values.push(input.from);
           clauses.push(`ts>=$${values.length}::timestamptz`);
@@ -461,33 +799,43 @@ export class TimeSeriesSync {
           values.push(input.to);
           clauses.push(`ts<$${values.length}::timestamptz`);
         }
-        values.push(input.limit);
-        sql = `SELECT ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at
+        values.push(sqlLimit);
+        sql = `SELECT ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at,object_type,object_id,classification,markings
           FROM ${this.db.schema}.time_series_points
           WHERE ${clauses.join(' AND ')}
           ORDER BY ts ASC LIMIT $${values.length}`;
       } else {
-        const rangeClauses: string[] = [];
         values = [seriesOwner, projections, sync, seriesId];
+        const innerClauses: string[] = [];
         if (input.from) {
           values.push(input.from);
-          rangeClauses.push(`t.ts>=$${values.length}::timestamptz`);
+          innerClauses.push(`t.ts>=$${values.length}::timestamptz`);
         }
         if (input.to) {
           values.push(input.to);
-          rangeClauses.push(`t.ts<$${values.length}::timestamptz`);
+          innerClauses.push(`t.ts<$${values.length}::timestamptz`);
         }
-        values.push(input.limit);
-        const extraWhere = rangeClauses.length ? `WHERE ${rangeClauses.join(' AND ')}` : '';
-        sql = `SELECT ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at FROM (
+        const innerWhere = innerClauses.length ? `WHERE ${innerClauses.join(' AND ')}` : '';
+        values.push(input.object.type, input.object.id);
+        const typeParam = `$${values.length - 1}`;
+        const idParam = `$${values.length}`;
+        const clsPred = access.dataClassificationSql(values, 'merged.classification');
+        values.push(JSON.stringify(access.securityMarkings));
+        const markingsParam = `$${values.length}`;
+        values.push(sqlLimit);
+        sql = `SELECT ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at,object_type,object_id,classification,markings FROM (
             SELECT DISTINCT ON (t.ts)
-              t.ts,t.value_num,t.value_str,t.lat,t.lng,t.altitude,t.speed,t.crs,t.observed_at
+              t.ts,t.value_num,t.value_str,t.lat,t.lng,t.altitude,t.speed,t.crs,t.observed_at,
+              t.object_type,t.object_id,t.classification,t.markings
             FROM unnest($2::text[]) WITH ORDINALITY AS p(proj, ord)
             JOIN ${this.db.schema}.time_series_points t
               ON t.owner=$1 AND t.projection=p.proj AND t.sync=$3 AND t.series_id=$4
-            ${extraWhere}
+            ${innerWhere}
             ORDER BY t.ts ASC, p.ord ASC
           ) merged
+          WHERE (merged.object_type IS NULL OR (merged.object_type=${typeParam} AND merged.object_id=${idParam}))
+            AND (merged.classification IS NULL OR ${clsPred})
+            AND (merged.markings IS NULL OR COALESCE(NULLIF(merged.markings,'null'::jsonb),'[]'::jsonb) <@ ${markingsParam}::jsonb)
           ORDER BY ts ASC LIMIT $${values.length}`;
       }
       const { rows } = await this.db.query<{
@@ -500,18 +848,56 @@ export class TimeSeriesSync {
         speed: number | null;
         crs: Crs | null;
         observed_at: Date;
+        object_type: string | null;
+        object_id: string | null;
+        classification: unknown;
+        markings: unknown;
       }>(sql, values, txClient);
-      let points: TimeSeriesPoint[] = rows.map(r => ({
-        ts: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
-        ...(r.value_num !== null ? { value: Number(r.value_num) } : {}),
-        ...(r.value_str !== null ? { valueStr: r.value_str } : {}),
-        ...(r.lat !== null ? { lat: Number(r.lat) } : {}),
-        ...(r.lng !== null ? { lng: Number(r.lng) } : {}),
-        ...(r.altitude !== null ? { altitude: Number(r.altitude) } : {}),
-        ...(r.speed !== null ? { speed: Number(r.speed) } : {}),
-        ...(r.crs !== null ? { crs: r.crs } : {}),
-        observedAt: r.observed_at instanceof Date ? r.observed_at.toISOString() : String(r.observed_at),
-      }));
+      if (needsPostLimit && rows.length > MAX_TIME_SERIES_SCAN_ROWS) {
+        throw new LimitExceededError(
+          `Time series query exceeds maximum scanned points (${MAX_TIME_SERIES_SCAN_ROWS}); narrow from/to time range`,
+          { details: { limit: MAX_TIME_SERIES_SCAN_ROWS } },
+        );
+      }
+      const authorizedPoints: TimeSeriesPoint[] = [];
+      for (const r of rows) {
+        if (r.object_type != null && (r.object_type !== input.object.type || r.object_id !== input.object.id)) {
+          continue;
+        }
+        if (r.classification != null) {
+          const parsedCls = classificationSchema.safeParse(r.classification);
+          if (!parsedCls.success) continue;
+          if (!access.canSeeModelData(parsedCls.data)) continue;
+          try {
+            access.requireDataClassification(parsedCls.data);
+          } catch (err) {
+            if (err instanceof PermissionDenied) continue;
+            throw err;
+          }
+        }
+        if (r.markings != null) {
+          const parsedMarks = z.array(z.string()).safeParse(r.markings);
+          if (!parsedMarks.success) continue;
+          if (!parsedMarks.data.every(m => access.securityMarkings.includes(m))) continue;
+          if (parsedMarks.data.length) {
+            if (!access.canSeeModelData(marksClassification(parsedMarks.data))) continue;
+            access.observeClassification(marksClassification(parsedMarks.data));
+            access.observeReadMarkings(parsedMarks.data);
+          }
+        }
+        authorizedPoints.push({
+          ts: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
+          ...(r.value_num !== null ? { value: Number(r.value_num) } : {}),
+          ...(r.value_str !== null ? { valueStr: r.value_str } : {}),
+          ...(r.lat !== null ? { lat: Number(r.lat) } : {}),
+          ...(r.lng !== null ? { lng: Number(r.lng) } : {}),
+          ...(r.altitude !== null ? { altitude: Number(r.altitude) } : {}),
+          ...(r.speed !== null ? { speed: Number(r.speed) } : {}),
+          ...(r.crs !== null ? { crs: r.crs } : {}),
+          observedAt: r.observed_at instanceof Date ? r.observed_at.toISOString() : String(r.observed_at),
+        });
+      }
+      let points = authorizedPoints;
       if (input.spatialFilter) {
         points = applySpatialFilter(points, input.spatialFilter, seriesCrs);
       }
@@ -522,11 +908,11 @@ export class TimeSeriesSync {
           input.interpolation,
           input.from ? Date.parse(input.from) : undefined,
           input.to ? Date.parse(input.to) : undefined,
-        );
+        ).slice(0, input.limit);
         return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres' as const, buckets };
       }
-      return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres' as const, points };
+      return { sync, seriesId, ...(seriesCrs ? { crs: seriesCrs } : {}), engine: 'postgres' as const, points: points.slice(0, input.limit) };
     };
-    return txClient ? runFallback() : this.db.withOwner(actorOwner, runFallback);
+    return runWithOwner(runFallback);
   }
 }

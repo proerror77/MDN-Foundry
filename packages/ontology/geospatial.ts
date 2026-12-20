@@ -111,30 +111,201 @@ export const geotemporalSeriesRefJsonSchema = {
 };
 
 type GeoField = { path: (string | '*')[]; kind: 'point' | 'shape' | 'gtsr' };
+type GeoIssue = { path: (string | number)[]; message: string };
+
+const isPlainSchema = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const isCompatibleGeoType = (type: unknown): boolean =>
+  type === 'object'
+  || (Array.isArray(type) && type.includes('object') && type.every(item => item === 'object' || item === 'null'));
+
+const allowsArrayType = (type: unknown): boolean =>
+  type === undefined || type === 'array' || (Array.isArray(type) && type.includes('array'));
+
+const geoFieldSchemas = new WeakMap<GeoField[], Record<string, unknown>>();
+const geoBranchValidators = new WeakMap<Record<string, unknown>, z.ZodType>();
+
+function branchValidator(schema: Record<string, unknown>): z.ZodType {
+  let cached = geoBranchValidators.get(schema);
+  if (!cached) {
+    cached = z.fromJSONSchema(schema);
+    geoBranchValidators.set(schema, cached);
+  }
+  return cached;
+}
 
 export function geospatialFields(schema: unknown, path: GeoField['path'] = []): GeoField[] {
-  if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) return [];
-  const { type, format, properties, items } = schema as Record<string, unknown>;
-  if (format === geopointFormat) {
-    if (type !== 'object') throw new Error('Geopoint format requires object type');
-    return [{ path, kind: 'point' }];
+  if (!isPlainSchema(schema)) return [];
+  const collected: GeoField[] = [];
+  const seen = new Set<string>();
+  const add = (field: GeoField) => {
+    const key = JSON.stringify([field.path, field.kind]);
+    if (!seen.has(key)) {
+      seen.add(key);
+      collected.push(field);
+    }
+  };
+  const walk = (node: unknown, currentPath: GeoField['path']) => {
+    if (!isPlainSchema(node)) return;
+    const {
+      type,
+      format,
+      properties,
+      patternProperties,
+      additionalProperties,
+      items,
+      prefixItems,
+      allOf,
+      anyOf,
+      oneOf,
+    } = node;
+    if (format === geopointFormat) {
+      if (!isCompatibleGeoType(type)) throw new Error('Geopoint format requires object type');
+      add({ path: currentPath, kind: 'point' });
+    } else if (format === geoshapeFormat) {
+      if (!isCompatibleGeoType(type)) throw new Error('Geoshape format requires object type');
+      add({ path: currentPath, kind: 'shape' });
+    } else if (format === geotemporalSeriesRefFormat) {
+      if (!isCompatibleGeoType(type)) throw new Error('Geotemporal series ref format requires object type');
+      add({ path: currentPath, kind: 'gtsr' });
+    }
+    if (isPlainSchema(properties)) {
+      for (const [key, child] of Object.entries(properties)) walk(child, [...currentPath, key]);
+    }
+    if (isPlainSchema(patternProperties)) {
+      for (const child of Object.values(patternProperties)) walk(child, [...currentPath, '*']);
+    }
+    if (isPlainSchema(additionalProperties)) {
+      walk(additionalProperties, [...currentPath, '*']);
+    }
+    if (allowsArrayType(type)) {
+      if (Array.isArray(prefixItems)) {
+        prefixItems.forEach((child, index) => walk(child, [...currentPath, String(index)]));
+      }
+      if (isPlainSchema(items)) walk(items, [...currentPath, '*']);
+    }
+    for (const branches of [allOf, anyOf, oneOf]) {
+      if (Array.isArray(branches)) {
+        for (const branch of branches) walk(branch, currentPath);
+      }
+    }
+  };
+  walk(schema, path);
+  if (collected.length) geoFieldSchemas.set(collected, schema);
+  return collected;
+}
+
+function validateGeoNode(node: unknown, value: unknown, path: (string | number)[]): GeoIssue[] {
+  if (value === undefined || value === null || !isPlainSchema(node)) return [];
+  const issues: GeoIssue[] = [];
+  const {
+    format,
+    properties,
+    patternProperties,
+    additionalProperties,
+    items,
+    prefixItems,
+    allOf,
+    anyOf,
+    oneOf,
+  } = node;
+  if (format === geopointFormat || format === geoshapeFormat || format === geotemporalSeriesRefFormat) {
+    const parsed =
+      format === geopointFormat
+        ? geopointSchema.safeParse(value)
+        : format === geoshapeFormat
+          ? geoshapeSchema.safeParse(value)
+          : geotemporalSeriesRefSchema.safeParse(value);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        issues.push({ path: [...path, ...issue.path.map(segment => typeof segment === 'symbol' ? String(segment) : segment)], message: issue.message });
+      }
+    }
   }
-  if (format === geoshapeFormat) {
-    if (type !== 'object') throw new Error('Geoshape format requires object type');
-    return [{ path, kind: 'shape' }];
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    const declared = isPlainSchema(properties) ? properties : undefined;
+    const patterns: [RegExp, unknown][] = [];
+    if (isPlainSchema(patternProperties)) {
+      for (const [pattern, child] of Object.entries(patternProperties)) {
+        try { patterns.push([new RegExp(pattern), child]); } catch { /* ignore invalid regex */ }
+      }
+    }
+    if (declared) {
+      for (const [key, child] of Object.entries(declared)) {
+        if (Object.hasOwn(record, key)) issues.push(...validateGeoNode(child, record[key], [...path, key]));
+      }
+    }
+    if (patterns.length) {
+      for (const [key, childVal] of Object.entries(record)) {
+        for (const [re, childSchema] of patterns) {
+          if (re.test(key)) issues.push(...validateGeoNode(childSchema, childVal, [...path, key]));
+        }
+      }
+    }
+    if (isPlainSchema(additionalProperties)) {
+      for (const [key, childVal] of Object.entries(record)) {
+        if (declared && Object.hasOwn(declared, key)) continue;
+        if (patterns.some(([re]) => re.test(key))) continue;
+        issues.push(...validateGeoNode(additionalProperties, childVal, [...path, key]));
+      }
+    }
   }
-  if (format === geotemporalSeriesRefFormat) {
-    if (type !== 'object') throw new Error('Geotemporal series ref format requires object type');
-    return [{ path, kind: 'gtsr' }];
+  if (Array.isArray(value)) {
+    const prefix = Array.isArray(prefixItems) ? prefixItems : [];
+    for (let index = 0; index < value.length; index++) {
+      if (index < prefix.length) {
+        issues.push(...validateGeoNode(prefix[index], value[index], [...path, index]));
+      } else if (isPlainSchema(items)) {
+        issues.push(...validateGeoNode(items, value[index], [...path, index]));
+      }
+    }
   }
-  if (properties && typeof properties === 'object' && !Array.isArray(properties)) {
-    return Object.entries(properties).flatMap(([key, child]) => geospatialFields(child, [...path, key]));
+  if (Array.isArray(allOf)) {
+    for (const branch of allOf) issues.push(...validateGeoNode(branch, value, path));
   }
-  if (type === 'array' && items) return geospatialFields(items, [...path, '*']);
-  return [];
+  const evaluateBranch = (branch: unknown): { ok: boolean; structural: boolean; issues: GeoIssue[] } => {
+    if (branch === false) return { ok: false, structural: false, issues: [] };
+    if (branch === true || !isPlainSchema(branch)) return { ok: true, structural: true, issues: [] };
+    if (!branchValidator(branch).safeParse(value).success) return { ok: false, structural: false, issues: [] };
+    const branchIssues = validateGeoNode(branch, value, path);
+    return { ok: branchIssues.length === 0, structural: true, issues: branchIssues };
+  };
+  if (Array.isArray(anyOf)) {
+    const results = anyOf.map(evaluateBranch);
+    if (!results.some(result => result.ok)) {
+      const semantic = results.filter(result => result.structural).flatMap(result => result.issues);
+      if (semantic.length) issues.push(...semantic);
+      else issues.push({ path, message: 'Value does not satisfy any geospatial schema branch' });
+    }
+  }
+  if (Array.isArray(oneOf)) {
+    const results = oneOf.map(evaluateBranch);
+    const passed = results.filter(result => result.ok).length;
+    if (passed === 0) {
+      const semantic = results.filter(result => result.structural).flatMap(result => result.issues);
+      if (semantic.length) issues.push(...semantic);
+      else issues.push({ path, message: 'Value does not satisfy any geospatial oneOf schema branch' });
+    } else if (passed > 1) {
+      issues.push({ path, message: 'Value matches more than one geospatial oneOf schema branch' });
+    }
+  }
+  return issues;
 }
 
 export function validateGeospatialFields(fields: GeoField[], data: unknown, context: z.RefinementCtx) {
+  const rootSchema = geoFieldSchemas.get(fields);
+  if (rootSchema) {
+    const seen = new Set<string>();
+    for (const issue of validateGeoNode(rootSchema, data, [])) {
+      const key = JSON.stringify([issue.path, issue.message]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      context.addIssue({ code: 'custom', message: issue.message, path: issue.path });
+    }
+    return;
+  }
   function validate(value: unknown, selectors: GeoField['path'], kind: GeoField['kind'], path: (string | number)[]) {
     if (value === undefined || value === null) return;
     const [key, ...rest] = selectors;
@@ -152,6 +323,11 @@ export function validateGeospatialFields(fields: GeoField[], data: unknown, cont
       }
     } else if (key === '*') {
       if (Array.isArray(value)) value.forEach((item, index) => validate(item, rest, kind, [...path, index]));
+      else if (typeof value === 'object') {
+        for (const [childKey, childVal] of Object.entries(value as Record<string, unknown>)) {
+          validate(childVal, rest, kind, [...path, childKey]);
+        }
+      }
     } else if (typeof value === 'object') {
       validate((value as Record<string, unknown>)[key], rest, kind, [...path, key]);
     }

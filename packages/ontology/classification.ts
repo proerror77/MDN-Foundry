@@ -21,7 +21,7 @@ export function combineClassification(...labels: (Classification | undefined)[])
   return { sensitivity, compartments: [...compartments].sort() };
 }
 
-export function marksClassification(markings: string[]): Classification {
+export function marksClassification(markings: readonly string[]): Classification {
   return combineClassification(...markings.map((mark): Classification => {
     const named = sensitivitySchema.safeParse(mark);
     return named.success ? { sensitivity: named.data, compartments: [] } : { sensitivity: 'PUBLIC', compartments: [mark] };

@@ -1435,6 +1435,45 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'input_verification', definition: 'jsonb' }, opts);
     },
   },
+  {
+    id: 'link-history-scopes-and-valid-time-v1',
+    phase: 'expand',
+    description: 'Add from_scope, to_scope, valid_from, and valid_to columns to link_history and cross-scope link cardinality indexes',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'link_history', column: 'valid_from', definition: 'timestamptz' }, opts);
+      await ensureColumnOnline(db, { table: 'link_history', column: 'valid_to', definition: 'timestamptz' }, opts);
+      await ensureColumnOnline(db, { table: 'link_history', column: 'from_scope', definition: 'text' }, opts);
+      await ensureColumnOnline(db, { table: 'link_history', column: 'to_scope', definition: 'text' }, opts);
+      await ensureColumnOnline(db, { table: 'scenario_approvals', column: 'reviewer_member_access', definition: 'boolean NOT NULL DEFAULT false' }, opts);
+      const hasTable = async (name: string) => Boolean((await db.query<{ r: string | null }>('SELECT to_regclass($1) AS r', [`${db.schema}.${name}`])).rows[0]?.r);
+      if (await hasTable('time_series_points')) {
+        await ensureColumnOnline(db, { table: 'time_series_points', column: 'object_type', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'time_series_points', column: 'object_id', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'time_series_points', column: 'classification', definition: 'jsonb' }, opts);
+        await ensureColumnOnline(db, { table: 'time_series_points', column: 'markings', definition: 'jsonb' }, opts);
+      }
+      if (await hasTable('scheduled_actions')) {
+        await ensureColumnOnline(db, { table: 'scheduled_actions', column: 'trigger_depth', definition: 'integer' }, opts);
+        await ensureColumnOnline(db, { table: 'scheduled_actions', column: 'parent_workflow_run_id', definition: 'uuid' }, opts);
+      }
+      if (await hasTable('materialized_links')) {
+        await ensureColumnOnline(db, { table: 'materialized_links', column: 'properties', definition: 'jsonb' }, opts);
+      }
+      await createIndexConcurrently(db, {
+        name: 'links_single_from_shared',
+        table: 'links',
+        unique: true,
+        definition: `(projection,type,from_owner,from_type,from_id) WHERE single_from AND (from_owner = 'shared:public' OR from_owner LIKE 'org:%')`,
+      }, opts);
+      await createIndexConcurrently(db, {
+        name: 'links_single_to_shared',
+        table: 'links',
+        unique: true,
+        definition: `(projection,type,to_owner,to_type,to_id) WHERE single_to AND (to_owner = 'shared:public' OR to_owner LIKE 'org:%')`,
+      }, opts);
+    },
+  },
   residentAlignmentStep,
 ];
 

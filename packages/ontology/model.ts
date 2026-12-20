@@ -12,6 +12,9 @@ import { compileMachineryExecution, processLogTarget, validateMachineryModel } f
 import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from './decision-definition.js';
 import { digest, InvalidInput, NotFound } from '../core/identity.js';
 import { ontologySchema, type OntologyDocument, type ObjectRef } from './schema.js';
+import { parseOntologySql, type ParsedOntologySql, type SqlParamValue } from './sql.js';
+
+export { parseOntologySql, type ParsedOntologySql, type SqlParamValue };
 
 const validators = new WeakMap<object, z.ZodType>();
 export function validator(schema: Record<string, unknown>): z.ZodType {
@@ -57,6 +60,7 @@ export class Ontology {
   readonly actions: ReadonlyMap<string, OntologyDocument['actionTypes'][number]>;
   readonly sources: ReadonlyMap<string, OntologyDocument['dataSources'][number]>;
   readonly decisionPolicies: ReadonlyMap<string, NonNullable<OntologyDocument['decisionPolicies']>[number]>;
+  readonly sharedPropertyProvenance: ReadonlyMap<string, ReadonlyMap<string, string>>;
   private readonly objectValidators = new Map<string, z.ZodType>();
   private readonly linkValidators = new Map<string, z.ZodType>();
 
@@ -72,6 +76,23 @@ export class Ontology {
     this.actions = unique(this.resolvedDocument.actionTypes);
     this.sources = unique(this.resolvedDocument.dataSources);
     this.decisionPolicies = unique(this.resolvedDocument.decisionPolicies ?? []);
+    const provenance = new Map<string, Map<string, string>>();
+    const recordProvenance = (
+      typeName: string,
+      props: Record<string, { sharedProperty?: string }> | undefined,
+      skipExisting = false,
+    ) => {
+      if (!props || (skipExisting && provenance.has(typeName))) return;
+      const entries = new Map<string, string>();
+      for (const [propName, prop] of Object.entries(props)) {
+        if (prop.sharedProperty) entries.set(propName, prop.sharedProperty);
+      }
+      if (entries.size) provenance.set(typeName, entries);
+    };
+    for (const type of this.objects.values()) recordProvenance(type.apiName, type.properties);
+    for (const iface of this.interfaces.values()) recordProvenance(iface.apiName, iface.properties);
+    for (const link of this.links.values()) recordProvenance(link.apiName, link.properties, true);
+    this.sharedPropertyProvenance = provenance;
     for (const profile of unique(this.resolvedDocument.agentProfiles ?? []).values()) {
       for (const name of profile.objects ?? []) required(this.objects, name);
       for (const name of profile.interfaces ?? []) required(this.interfaces, name);
@@ -119,11 +140,14 @@ export class Ontology {
       const contract = required(this.interfaces, name);
       for (const [alias, property] of Object.entries(contract.properties)) {
         const local = mapping.properties[alias];
-        if (!local && contract.optionalProperties.includes(alias)) continue;
-        if (!local || !type.properties[local] || !compatible(type.properties[local]!.schema, property.schema)) throw new Error(`Invalid property mapping ${type.apiName}.${alias}`);
+        if (!local && contract.optionalProperties.includes(alias) && !property.required) continue;
+        if (!local || !Object.hasOwn(type.properties, local) || !compatible(type.properties[local]!.schema, property.schema)) throw new Error(`Invalid property mapping ${type.apiName}.${alias}`);
+        if (property.required && !type.properties[local]!.required) throw new Error(`Required Interface property ${name}.${alias} must map to a required property on ${type.apiName}`);
         if (property.derived && !type.properties[local]!.derived) throw new Error('Derived Interface properties require a derived implementation');
       }
-      if (Object.keys(mapping.properties).some(name => !contract.properties[name])) throw new Error('Unknown interface property');
+      if (Object.keys(mapping.properties).some(alias => !Object.hasOwn(contract.properties, alias))) throw new Error('Unknown interface property');
+      if (Object.keys(mapping.links).some(alias => !Object.hasOwn(contract.links, alias))) throw new Error('Unknown interface link');
+      if (Object.keys(mapping.actions).some(alias => !Object.hasOwn(contract.actions, alias))) throw new Error('Unknown interface action');
       for (const [alias, constraint] of Object.entries(contract.links)) {
         const local = mapping.links[alias];
         if (!local && !constraint.required) continue;
@@ -190,16 +214,95 @@ export class Ontology {
       for (const criterion of action.submissionCriteria) acceptedVersion(action.apiName, required(this.functions, criterion.function), criterion.functionVersion);
       if (action.function && !acceptedVersion(action.apiName, required(this.functions, action.function), action.functionVersion).edits)
         throw new Error('Function-backed Actions require an ontology edit Function');
+      const structsByName = new Map((this.resolvedDocument.structTypes ?? []).map(item => [item.apiName, item]));
+      const actionParamProps =
+        action.parameters.properties && typeof action.parameters.properties === 'object' && !Array.isArray(action.parameters.properties)
+          ? (action.parameters.properties as Record<string, unknown>)
+          : undefined;
+      const resolveRuleTargets = (ruleObject: { parameter: string; path?: string[] }, op: string) => {
+        if (ruleObject.path?.length || !Object.hasOwn(action.objectParameters, ruleObject.parameter)) {
+          throw new Error(`Action ${action.apiName} ${op} requires an objectParameter for ${ruleObject.parameter}`);
+        }
+        if (actionParamProps && !Object.hasOwn(actionParamProps, ruleObject.parameter)) {
+          throw new Error(`Action ${action.apiName} ${op} references undeclared parameter ${ruleObject.parameter}`);
+        }
+        const targetType = action.objectParameters[ruleObject.parameter]!;
+        if (this.objects.has(targetType)) return [this.object(targetType)];
+        const concrete = this.concreteTypes(targetType).map(typeName => this.object(typeName));
+        if (concrete.length) return concrete;
+        const iface = this.interfaces.get(targetType);
+        return iface ? [iface] : [];
+      };
       for (const rule of action.rules ?? []) {
         if (rule.op === 'createObject') {
           const object = this.object(rule.object.type);
-          if (Object.keys(rule.properties).some(name => !object.properties[name])) throw new Error('Action writes an undeclared property');
+          for (const propName of Object.keys(rule.properties)) {
+            if (!Object.hasOwn(object.properties, propName)) throw new Error('Action writes an undeclared property');
+            if (object.properties[propName]!.derived)
+              throw new Error(`Action ${action.apiName} createObject cannot write derived property ${object.apiName}.${propName}`);
+          }
+          if (!options.published) {
+            for (const [propName, prop] of Object.entries(object.properties)) {
+              if (prop.required && !prop.derived && !Object.hasOwn(rule.properties, propName))
+                throw new Error(`Action ${action.apiName} createObject lacks required property ${object.apiName}.${propName}`);
+            }
+          }
+        }
+        if (rule.op === 'editObject') {
+          const targets = resolveRuleTargets(rule.object, 'editObject');
+          for (const target of targets) {
+            for (const propName of Object.keys(rule.properties)) {
+              if (!Object.hasOwn(target.properties, propName))
+                throw new Error(`Action ${action.apiName} editObject writes an undeclared property ${target.apiName}.${propName}`);
+              if (target.properties[propName]!.derived)
+                throw new Error(`Action ${action.apiName} editObject cannot write derived property ${target.apiName}.${propName}`);
+            }
+          }
+        }
+        if (rule.op === 'deleteObject') {
+          resolveRuleTargets(rule.object, 'deleteObject');
+        }
+        if (rule.op === 'editStruct') {
+          const targets = resolveRuleTargets(rule.object, 'editStruct');
+          for (const target of targets) {
+            const prop = Object.hasOwn(target.properties, rule.property) ? target.properties[rule.property] : undefined;
+            if (!prop) throw new Error(`Action ${action.apiName} editStruct references unknown property ${target.apiName}.${rule.property}`);
+            if (prop.derived) throw new Error(`Action ${action.apiName} editStruct cannot edit derived property ${target.apiName}.${rule.property}`);
+            if (!prop.struct || prop.struct.array)
+              throw new Error(`Action ${action.apiName} editStruct requires a non-array struct property on ${target.apiName}.${rule.property}`);
+            const structDef = structsByName.get(prop.struct.type);
+            if (!structDef) throw new Error(`Unknown Struct Type ${prop.struct.type}`);
+            for (const fieldName of Object.keys(rule.fields)) {
+              if (!Object.hasOwn(structDef.fields, fieldName))
+                throw new Error(`Action ${action.apiName} editStruct writes unknown struct field ${structDef.apiName}.${fieldName}`);
+            }
+          }
         }
         if (rule.op === 'applyScenario') { for(const name of rule.objectTypes)this.object(name);for(const name of rule.linkTypes)required(this.links,name); }
         if (rule.op === 'reviewScenario') this.object('OntologyScenario');
         if (rule.op === 'addLink' || rule.op === 'removeLink') {
           const link = required(this.links, rule.link);
           if (rule.from.type !== link.from.type || rule.to.type !== link.to.type) throw new Error('Action link endpoints differ from the Link Type');
+          if (rule.op === 'addLink') {
+            const linkProps = link.properties;
+            if (rule.properties !== undefined) {
+              if (!linkProps || Object.keys(linkProps).length === 0) {
+                throw new Error(`Action ${action.apiName} addLink supplies properties for Link Type ${link.apiName} which declares none`);
+              }
+              for (const propName of Object.keys(rule.properties)) {
+                if (!Object.hasOwn(linkProps, propName)) {
+                  throw new Error(`Action ${action.apiName} addLink writes an undeclared link property ${link.apiName}.${propName}`);
+                }
+              }
+            }
+            if (!options.published && linkProps) {
+              for (const [propName, prop] of Object.entries(linkProps)) {
+                if (prop.required && (!rule.properties || !Object.hasOwn(rule.properties, propName))) {
+                  throw new Error(`Action ${action.apiName} addLink lacks required link property ${link.apiName}.${propName}`);
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -289,6 +392,15 @@ export class Ontology {
     if (!mapping || !Object.hasOwn(required(this.interfaces, view).properties, property)) throw new InvalidInput('Unknown interface property ' + view + '.' + property);
     return Object.hasOwn(mapping.properties, property) ? mapping.properties[property] : undefined;
   }
+  sharedPropertyOf(type: string, property: string): string | undefined {
+    const direct = this.sharedPropertyProvenance.get(type)?.get(property);
+    if (direct !== undefined) return direct;
+    return (
+      this.objects.get(type)?.properties[property]?.sharedProperty ??
+      this.interfaces.get(type)?.properties[property]?.sharedProperty ??
+      this.links.get(type)?.properties?.[property]?.sharedProperty
+    );
+  }
   propertyPath(view: string, path: string): Record<string, unknown> {
     const [name, ...fields] = propertyPathSchema.parse(path).split('.');
     const definitions = this.interfaces.get(view)?.properties ?? this.object(view).properties;
@@ -348,463 +460,3 @@ export class Ontology {
   }
 }
 
-
-export type SqlParamValue = string | number | boolean | null;
-
-export interface ParsedOntologySql {
-  sql: string;
-  objectTypes: string[];
-  interfaces: string[];
-  linkTypes: string[];
-  declaredDefaults: Record<string, SqlParamValue>;
-  parameterNames: string[];
-}
-
-type SqlTokenKind = 'word' | 'dquote' | 'bquote' | 'string' | 'param' | 'number' | 'punct' | 'other';
-interface SqlToken {
-  kind: SqlTokenKind;
-  raw: string;
-  value: string;
-  upper: string;
-}
-
-const FORBIDDEN_SQL_KEYWORDS = new Set([
-  'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'CREATE', 'DROP', 'ALTER', 'TRUNCATE',
-  'COPY', 'GRANT', 'REVOKE', 'SET', 'RESET', 'SHOW', 'PRAGMA', 'ATTACH', 'DETACH',
-  'CALL', 'EXEC', 'EXECUTE', 'EXPLAIN', 'VACUUM', 'ANALYZE', 'LOAD', 'INSTALL', 'INTO',
-]);
-
-const FORBIDDEN_SQL_SCHEMAS = new Set([
-  'information_schema', 'pg_catalog', 'pg_toast', 'datafusion', 'sys',
-]);
-
-const TABLE_CLAUSE_STOP_WORDS = new Set([
-  'WHERE', 'GROUP', 'ORDER', 'HAVING', 'LIMIT', 'OFFSET', 'FETCH', 'UNION',
-  'INTERSECT', 'EXCEPT', 'ON', 'USING', 'INNER', 'LEFT', 'RIGHT', 'FULL',
-  'CROSS', 'NATURAL', 'JOIN', 'OUTER', 'SET', 'VALUES', 'WINDOW', 'QUALIFY',
-]);
-
-function tokenizeOntologySql(input: string): SqlToken[] {
-  const tokens: SqlToken[] = [];
-  let i = 0;
-  const n = input.length;
-  while (i < n) {
-    const ch = input[i]!;
-    if (/\s/.test(ch)) { i++; continue; }
-    // Line comment --
-    if (ch === '-' && input[i + 1] === '-') {
-      i += 2;
-      while (i < n && input[i] !== '\n') i++;
-      continue;
-    }
-    // Block comment /* ... */
-    if (ch === '/' && input[i + 1] === '*') {
-      const end = input.indexOf('*/', i + 2);
-      if (end === -1) throw new InvalidInput('Unterminated SQL block comment');
-      i = end + 2;
-      continue;
-    }
-    // Single-quoted string literal
-    if (ch === "'") {
-      let j = i + 1;
-      let val = '';
-      while (j < n) {
-        if (input[j] === "'") {
-          if (input[j + 1] === "'") { val += "'"; j += 2; continue; }
-          break;
-        }
-        val += input[j]!;
-        j++;
-      }
-      if (j >= n || input[j] !== "'") throw new InvalidInput('Unterminated SQL string literal');
-      const raw = input.slice(i, j + 1);
-      tokens.push({ kind: 'string', raw, value: val, upper: '' });
-      i = j + 1;
-      continue;
-    }
-    // Double-quoted identifier
-    if (ch === '"') {
-      let j = i + 1;
-      let val = '';
-      while (j < n) {
-        if (input[j] === '"') {
-          if (input[j + 1] === '"') { val += '"'; j += 2; continue; }
-          break;
-        }
-        val += input[j]!;
-        j++;
-      }
-      if (j >= n || input[j] !== '"') throw new InvalidInput('Unterminated double-quoted SQL identifier');
-      const raw = input.slice(i, j + 1);
-      tokens.push({ kind: 'dquote', raw, value: val, upper: val.toUpperCase() });
-      i = j + 1;
-      continue;
-    }
-    // Backtick-quoted identifier
-    if (ch === '`') {
-      let j = i + 1;
-      let val = '';
-      while (j < n) {
-        if (input[j] === '`') {
-          if (input[j + 1] === '`') { val += '`'; j += 2; continue; }
-          break;
-        }
-        val += input[j]!;
-        j++;
-      }
-      if (j >= n || input[j] !== '`') throw new InvalidInput('Unterminated backtick SQL identifier');
-      const raw = '"' + val.replaceAll('"', '""') + '"';
-      tokens.push({ kind: 'bquote', raw, value: val, upper: val.toUpperCase() });
-      i = j + 1;
-      continue;
-    }
-    // Named parameter @name or $name
-    if ((ch === '@' || ch === '$') && i + 1 < n && /[A-Za-z_]/.test(input[i + 1]!)) {
-      let j = i + 2;
-      while (j < n && /[A-Za-z0-9_]/.test(input[j]!)) j++;
-      const name = input.slice(i + 1, j);
-      tokens.push({ kind: 'param', raw: '$' + name, value: name, upper: name.toUpperCase() });
-      i = j;
-      continue;
-    }
-    // Number literal
-    if (/[0-9]/.test(ch)) {
-      let j = i + 1;
-      while (j < n && /[0-9._eE+-]/.test(input[j]!)) {
-        if ((input[j] === '+' || input[j] === '-') && input[j - 1] !== 'e' && input[j - 1] !== 'E') break;
-        j++;
-      }
-      const raw = input.slice(i, j);
-      tokens.push({ kind: 'number', raw, value: raw, upper: raw });
-      i = j;
-      continue;
-    }
-    // Word / unquoted identifier
-    if (/[A-Za-z_]/.test(ch)) {
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_$]/.test(input[j]!)) j++;
-      const raw = input.slice(i, j);
-      tokens.push({ kind: 'word', raw, value: raw, upper: raw.toUpperCase() });
-      i = j;
-      continue;
-    }
-    // Multi-char operators or single punct
-    const two = input.slice(i, i + 2);
-    if (['<=', '>=', '<>', '!=', '||', '::'].includes(two)) {
-      tokens.push({ kind: 'other', raw: two, value: two, upper: two });
-      i += 2;
-      continue;
-    }
-    if ('(),.;'.includes(ch)) {
-      tokens.push({ kind: 'punct', raw: ch, value: ch, upper: ch });
-    } else {
-      tokens.push({ kind: 'other', raw: ch, value: ch, upper: ch });
-    }
-    i++;
-  }
-  return tokens;
-}
-
-function quoteIdent(name: string): string {
-  return '"' + name.replaceAll('"', '""') + '"';
-}
-
-function isIdentToken(tok: SqlToken | undefined): tok is SqlToken {
-  return Boolean(tok && (tok.kind === 'word' || tok.kind === 'dquote' || tok.kind === 'bquote'));
-}
-
-function parseDeclareLiteral(tokens: SqlToken[], start: number): { value: SqlParamValue; next: number } {
-  const tok = tokens[start];
-  if (!tok) throw new InvalidInput('Missing default value in DECLARE statement');
-  if (tok.kind === 'string') return { value: tok.value, next: start + 1 };
-  if (tok.kind === 'number') {
-    const num = Number(tok.value);
-    if (!Number.isFinite(num)) throw new InvalidInput(`Invalid numeric default in DECLARE: ${tok.raw}`);
-    return { value: num, next: start + 1 };
-  }
-  if (tok.kind === 'other' && (tok.raw === '-' || tok.raw === '+') && tokens[start + 1]?.kind === 'number') {
-    const num = Number((tok.raw === '-' ? '-' : '') + tokens[start + 1]!.value);
-    if (!Number.isFinite(num)) throw new InvalidInput(`Invalid numeric default in DECLARE`);
-    return { value: num, next: start + 2 };
-  }
-  if (tok.kind === 'word' && tok.upper === 'TRUE') return { value: true, next: start + 1 };
-  if (tok.kind === 'word' && tok.upper === 'FALSE') return { value: false, next: start + 1 };
-  if (tok.kind === 'word' && tok.upper === 'NULL') return { value: null, next: start + 1 };
-  throw new InvalidInput(`Unsupported DECLARE default literal: ${tok.raw}`);
-}
-
-/**
- * Parses, validates, and normalizes read-only Ontology SQL:
- * - Rejects DDL, DML, system catalogs (`information_schema`, `pg_catalog`), and multi-statement queries.
- * - Extracts leading `DECLARE @param TYPE [= default];` statements and normalizes `@param` -> `$param`.
- * - Normalizes backtick identifiers and `<Ontology>.<Type>` prefixes to double-quoted exact API names.
- * - Extracts referenced ObjectTypes, Interfaces, and LinkTypes (`"links"."<LinkType>"`).
- */
-export function parseOntologySql(
-  rawSql: string,
-  model: Pick<Ontology, 'document' | 'objects' | 'interfaces' | 'links'>,
-): ParsedOntologySql {
-  if (!rawSql || !rawSql.trim()) throw new InvalidInput('SQL query must not be empty');
-  const allTokens = tokenizeOntologySql(rawSql);
-  if (!allTokens.length) throw new InvalidInput('SQL query must not be empty');
-
-  // 1. Parse optional leading DECLARE @param TYPE [= default]; statements
-  const declaredDefaults: Record<string, SqlParamValue> = {};
-  let pos = 0;
-  while (pos < allTokens.length && allTokens[pos]!.kind === 'word' && allTokens[pos]!.upper === 'DECLARE') {
-    pos++;
-    const paramTok = allTokens[pos];
-    if (!paramTok || paramTok.kind !== 'param') {
-      throw new InvalidInput('DECLARE requires a parameter name such as @param');
-    }
-    const paramName = paramTok.value;
-    pos++;
-    // Skip SQL type specification (e.g. INT, VARCHAR(64), DOUBLE PRECISION) until '=' or ';'
-    let typeTokens = 0;
-    while (pos < allTokens.length) {
-      const t = allTokens[pos]!;
-      if (t.raw === '=' || t.raw === ';') break;
-      if (t.raw === '(') {
-        let depth = 1;
-        pos++;
-        while (pos < allTokens.length && depth > 0) {
-          if (allTokens[pos]!.raw === '(') depth++;
-          else if (allTokens[pos]!.raw === ')') depth--;
-          pos++;
-        }
-        typeTokens++;
-        continue;
-      }
-      typeTokens++;
-      pos++;
-    }
-    if (typeTokens === 0) throw new InvalidInput(`DECLARE @${paramName} is missing a type`);
-    if (allTokens[pos]?.raw === '=') {
-      pos++;
-      const lit = parseDeclareLiteral(allTokens, pos);
-      declaredDefaults[paramName] = lit.value;
-      pos = lit.next;
-    }
-    if (allTokens[pos]?.raw !== ';') {
-      throw new InvalidInput(`DECLARE @${paramName} must end with a semicolon`);
-    }
-    pos++;
-  }
-
-  // Strip optional trailing semicolon
-  let end = allTokens.length;
-  if (end > pos && allTokens[end - 1]!.raw === ';') end--;
-  const tokens = allTokens.slice(pos, end);
-  if (!tokens.length) throw new InvalidInput('SQL query must contain a SELECT statement');
-
-  // 2. Enforce single read-only SELECT / WITH statement
-  const first = tokens[0]!;
-  if (first.kind !== 'word' || (first.upper !== 'SELECT' && first.upper !== 'WITH')) {
-    throw new InvalidInput('Ontology SQL only allows read-only SELECT or WITH queries');
-  }
-  const parameterNames = new Set<string>();
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!;
-    if (tok.kind === 'punct' && tok.raw === ';') {
-      throw new InvalidInput('Multiple SQL statements are not allowed');
-    }
-    if (tok.kind === 'word' && FORBIDDEN_SQL_KEYWORDS.has(tok.upper)) {
-      throw new InvalidInput(`Forbidden SQL keyword: ${tok.upper}`);
-    }
-    if ((tok.kind === 'word' || tok.kind === 'dquote' || tok.kind === 'bquote')
-      && FORBIDDEN_SQL_SCHEMAS.has(tok.value.toLowerCase())
-      && tokens[i + 1]?.raw === '.') {
-      throw new InvalidInput(`Access to system schema "${tok.value}" is forbidden`);
-    }
-    if (tok.kind === 'param') {
-      parameterNames.add(tok.value);
-    }
-  }
-
-  // 3. Collect CTE names from WITH clauses
-  const cteNames = new Set<string>();
-  if (first.upper === 'WITH') {
-    let i = 1;
-    if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'RECURSIVE') i++;
-    while (i < tokens.length) {
-      const nameTok = tokens[i];
-      if (!isIdentToken(nameTok)) break;
-      cteNames.add(nameTok.value.toLowerCase());
-      i++;
-      // Optional column list (c1, c2)
-      if (tokens[i]?.raw === '(') {
-        let depth = 1;
-        i++;
-        while (i < tokens.length && depth > 0) {
-          if (tokens[i]!.raw === '(') depth++;
-          else if (tokens[i]!.raw === ')') depth--;
-          i++;
-        }
-      }
-      if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'AS') {
-        i++;
-        // Optional MATERIALIZED / NOT MATERIALIZED
-        if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'NOT') i++;
-        if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'MATERIALIZED') i++;
-        if (tokens[i]?.raw === '(') {
-          let depth = 1;
-          i++;
-          while (i < tokens.length && depth > 0) {
-            if (tokens[i]!.raw === '(') depth++;
-            else if (tokens[i]!.raw === ')') depth--;
-            i++;
-          }
-        }
-      }
-      if (tokens[i]?.raw === ',') { i++; continue; }
-      break;
-    }
-  }
-
-  // Case-insensitive lookup maps for unquoted identifiers
-  const objectByLower = new Map<string, string>();
-  for (const name of model.objects.keys()) objectByLower.set(name.toLowerCase(), name);
-  const ifaceByLower = new Map<string, string>();
-  for (const name of model.interfaces.keys()) ifaceByLower.set(name.toLowerCase(), name);
-  const linkByLower = new Map<string, string>();
-  for (const name of model.links.keys()) linkByLower.set(name.toLowerCase(), name);
-
-  const objectTypes = new Set<string>();
-  const interfaces = new Set<string>();
-  const linkTypes = new Set<string>();
-
-  const resolveObjectOrInterface = (tok: SqlToken): string => {
-    const exact = tok.value;
-    if (model.objects.has(exact)) { objectTypes.add(exact); return exact; }
-    if (model.interfaces.has(exact)) { interfaces.add(exact); return exact; }
-    if (tok.kind === 'word') {
-      const lower = exact.toLowerCase();
-      const obj = objectByLower.get(lower);
-      if (obj) { objectTypes.add(obj); return obj; }
-      const iface = ifaceByLower.get(lower);
-      if (iface) { interfaces.add(iface); return iface; }
-    }
-    throw new InvalidInput(`Unknown Ontology table: ${tok.value}`);
-  };
-
-  const resolveLink = (tok: SqlToken): string => {
-    const exact = tok.value;
-    if (model.links.has(exact)) { linkTypes.add(exact); return exact; }
-    if (tok.kind === 'word') {
-      const link = linkByLower.get(exact.toLowerCase());
-      if (link) { linkTypes.add(link); return link; }
-    }
-    throw new InvalidInput(`Unknown Ontology link type: ${tok.value}`);
-  };
-
-  // 4. Scan FROM / JOIN table references and build normalized token stream
-  const EXPR_FROM_FUNCTIONS = new Set(['EXTRACT', 'TRIM', 'SUBSTRING', 'OVERLAY', 'POSITION']);
-  const out: string[] = [];
-  const parenStack: string[] = [];
-  const expectTableAfter = (idx: number): boolean => {
-    const prev = tokens[idx];
-    if (!prev || prev.kind !== 'word') return false;
-    if (prev.upper === 'JOIN') return true;
-    if (prev.upper === 'FROM') {
-      const enclosing = parenStack[parenStack.length - 1];
-      if (enclosing && EXPR_FROM_FUNCTIONS.has(enclosing)) return false;
-      return true;
-    }
-    return false;
-  };
-
-  let i = 0;
-  while (i < tokens.length) {
-    const tok = tokens[i]!;
-    if (tok.raw === '(') {
-      const prevTok = i > 0 ? tokens[i - 1] : undefined;
-      parenStack.push(prevTok?.kind === 'word' ? prevTok.upper : '');
-    } else if (tok.raw === ')' && parenStack.length > 0) {
-      parenStack.pop();
-    }
-    out.push(tok.raw);
-    if (expectTableAfter(i)) {
-      // Parse one or more comma-separated table references (only comma-join after FROM)
-      const allowComma = tok.upper === 'FROM';
-      i++;
-      while (i < tokens.length) {
-        const cur = tokens[i]!;
-        if (cur.raw === '(') {
-          // Subquery in FROM/JOIN; stop table-ref parsing here and let outer loop scan inside
-          break;
-        }
-        if (!isIdentToken(cur)) break;
-        if (cur.kind === 'word' && TABLE_CLAUSE_STOP_WORDS.has(cur.upper)) break;
-
-        // Check for qualified name: schema.table
-        if (tokens[i + 1]?.raw === '.' && isIdentToken(tokens[i + 2])) {
-          const schemaTok = cur;
-          const tableTok = tokens[i + 2]!;
-          const schemaLower = schemaTok.value.toLowerCase();
-          if (FORBIDDEN_SQL_SCHEMAS.has(schemaLower)) {
-            throw new InvalidInput(`Access to system schema "${schemaTok.value}" is forbidden`);
-          }
-          if (schemaLower === 'links') {
-            const linkName = resolveLink(tableTok);
-            out.push('"links"', '.', quoteIdent(linkName));
-          } else if (schemaLower === model.document.id.toLowerCase()) {
-            const typeName = resolveObjectOrInterface(tableTok);
-            out.push(quoteIdent(typeName));
-          } else {
-            throw new InvalidInput(`Unsupported SQL schema qualifier: ${schemaTok.value}`);
-          }
-          i += 3;
-        } else {
-          // Unqualified table or CTE
-          if (cteNames.has(cur.value.toLowerCase())) {
-            out.push(cur.raw);
-          } else {
-            const typeName = resolveObjectOrInterface(cur);
-            out.push(quoteIdent(typeName));
-          }
-          i++;
-        }
-
-        // Optional table alias: [AS] alias
-        if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'AS' && isIdentToken(tokens[i + 1])) {
-          out.push(tokens[i]!.raw, tokens[i + 1]!.raw);
-          i += 2;
-        } else if (isIdentToken(tokens[i]) && !(tokens[i]!.kind === 'word' && TABLE_CLAUSE_STOP_WORDS.has(tokens[i]!.upper))) {
-          out.push(tokens[i]!.raw);
-          i++;
-        }
-
-        if (allowComma && tokens[i]?.raw === ',') {
-          out.push(',');
-          i++;
-          continue;
-        }
-        break;
-      }
-      continue;
-    }
-    i++;
-  }
-
-  // Join tokens with spacing (avoiding spaces around '.' and '(' / ')' where harmless)
-  let normalized = '';
-  for (let k = 0; k < out.length; k++) {
-    const part = out[k]!;
-    if (k === 0) {
-      normalized = part;
-    } else if (part === '.' || out[k - 1] === '.' || part === ',' || part === ')' || out[k - 1] === '(') {
-      normalized += part;
-    } else {
-      normalized += ' ' + part;
-    }
-  }
-
-  return {
-    sql: normalized,
-    objectTypes: [...objectTypes].sort(),
-    interfaces: [...interfaces].sort(),
-    linkTypes: [...linkTypes].sort(),
-    declaredDefaults,
-    parameterNames: [...parameterNames].sort(),
-  };
-}

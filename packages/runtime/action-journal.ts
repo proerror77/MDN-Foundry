@@ -1,3 +1,4 @@
+import { combineClassification } from '../ontology/classification.js';
 import { HotEditBuffer } from './hot-edit-buffer.js';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import type { LinkData, ObjectRef } from '../ontology/schema.js';
@@ -14,8 +15,21 @@ export interface ObjectChange {
 }
 export interface LinkChange {
   edge: LinkData;
+  owner?: string;
+  fromScope?: string | null;
+  toScope?: string | null;
   before: boolean;
   after: boolean;
+  beforeProperties?: Record<string, unknown> | null;
+  afterProperties?: Record<string, unknown> | null;
+}
+
+function bareEdge(edge: LinkData): LinkData {
+  return { type: edge.type, from: edge.from, to: edge.to };
+}
+
+function edgeKey(edge: LinkData, owner: string): string {
+  return digest({ owner, ...bareEdge(edge) });
 }
 
 export async function initializeActionUndo(db: Database) {
@@ -30,7 +44,17 @@ export async function initializeActionUndo(db: Database) {
 /** Records only touched objects and links on the Action's existing transaction. */
 export class JournalObjects extends Objects {
   private readonly beforeObjects = new Map<string, { ref: ObjectRef; before: Snapshot }>();
-  private readonly beforeLinks = new Map<string, { edge: LinkData; before: boolean }>();
+  private readonly beforeLinks = new Map<
+    string,
+    {
+      owner: string;
+      edge: LinkData;
+      fromScope?: string | null;
+      toScope?: string | null;
+      before: boolean;
+      beforeProperties: Record<string, unknown> | null;
+    }
+  >();
   private async snapshot(ref: ObjectRef): Promise<Snapshot> {
     const buffered=HotEditBuffer.for(this.client,this.model,this.owner,ref);
     if (buffered) return buffered.snapshot();
@@ -47,28 +71,31 @@ export class JournalObjects extends Objects {
     const key = digest(ref);
     if (!this.beforeObjects.has(key)) this.beforeObjects.set(key, { ref, before: await this.snapshot(ref) });
   }
-  private async linkPresent(edge: LinkData) {
-    return (
-      (
-        await this.db.query(
-          `SELECT 1 FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
-          [
-            this.model.projection,
-            this.owner,
-            edge.type,
-            edge.from.type,
-            edge.from.id,
-            edge.to.type,
-            edge.to.id,
-          ],
-          this.client,
-        )
-      ).rowCount! > 0
-    );
+  private async linkSnapshot(edge: LinkData, owner = this.owner): Promise<{ present: boolean; properties: Record<string, unknown> | null }> {
+    const row = (
+      await this.db.query<{ properties: Record<string, unknown> | null }>(
+        `SELECT properties FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+        [
+          this.model.projection,
+          owner,
+          edge.type,
+          edge.from.type,
+          edge.from.id,
+          edge.to.type,
+          edge.to.id,
+        ],
+        this.client,
+      )
+    ).rows[0];
+    return row ? { present: true, properties: row.properties ?? null } : { present: false, properties: null };
   }
-  private async rememberLink(edge: LinkData) {
-    const key = digest(edge);
-    if (!this.beforeLinks.has(key)) this.beforeLinks.set(key, { edge, before: await this.linkPresent(edge) });
+  private async rememberLink(edge: LinkData, owner = this.owner) {
+    const bare = bareEdge(edge);
+    const key = edgeKey(bare, owner);
+    if (!this.beforeLinks.has(key)) {
+      const snap = await this.linkSnapshot(bare, owner);
+      this.beforeLinks.set(key, { owner, edge: bare, before: snap.present, beforeProperties: snap.properties });
+    }
   }
   protected override onObjectsCreated(refs: readonly ObjectRef[]) {
     for (const ref of refs) {
@@ -76,10 +103,49 @@ export class JournalObjects extends Objects {
       if (!this.beforeObjects.has(key)) this.beforeObjects.set(key, { ref, before: null });
     }
   }
-  protected override onLinksAdded(edges: readonly LinkData[]) {
-    for (const edge of edges) {
-      const key = digest(edge);
-      if (!this.beforeLinks.has(key)) this.beforeLinks.set(key, { edge, before: false });
+  protected override onLinksAdded(
+    entries: readonly {
+      edge: LinkData;
+      existed: boolean;
+      beforeProperties: Record<string, unknown> | null;
+      afterProperties: Record<string, unknown> | null;
+    }[],
+  ) {
+    for (const entry of entries) {
+      const bare = bareEdge(entry.edge);
+      const key = edgeKey(bare, this.owner);
+      if (!this.beforeLinks.has(key)) {
+        this.beforeLinks.set(key, {
+          owner: this.owner,
+          edge: bare,
+          before: entry.existed,
+          beforeProperties: entry.existed ? entry.beforeProperties : null,
+        });
+      }
+    }
+  }
+  protected override onLinksRemoved(
+    removed: readonly {
+      owner: string;
+      edge: LinkData;
+      fromScope: string | null;
+      toScope: string | null;
+      properties: Record<string, unknown> | null;
+    }[],
+  ) {
+    for (const item of removed) {
+      const bare = bareEdge(item.edge);
+      const key = edgeKey(bare, item.owner);
+      if (!this.beforeLinks.has(key)) {
+        this.beforeLinks.set(key, {
+          owner: item.owner,
+          edge: bare,
+          fromScope: item.fromScope,
+          toScope: item.toScope,
+          before: true,
+          beforeProperties: item.properties ?? null,
+        });
+      }
     }
   }
   override async create(ref: ObjectRef, properties: Record<string, unknown>) {
@@ -128,31 +194,57 @@ export class JournalObjects extends Objects {
     }
     return super.ingestBatch(rows, source, observedAt);
   }
-  private async liveLinks(edges: readonly LinkData[]) {
-    if (!edges.length) return new Set<string>();
-    const { rows } = await this.db.query<{ type: string; from_type: string; from_id: string; to_type: string; to_id: string }>(`
-      SELECT l.type,l.from_type,l.from_id,l.to_type,l.to_id FROM ${this.db.schema}.links l
+  private async liveLinks(edges: readonly LinkData[], owner = this.owner) {
+    const found = new Map<string, Record<string, unknown> | null>();
+    if (!edges.length) return found;
+    const { rows } = await this.db.query<{
+      type: string;
+      from_type: string;
+      from_id: string;
+      to_type: string;
+      to_id: string;
+      properties: Record<string, unknown> | null;
+    }>(`
+      SELECT l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.properties FROM ${this.db.schema}.links l
       JOIN jsonb_to_recordset($3::jsonb) AS e(type text,from_type text,from_id text,to_type text,to_id text)
         ON (l.type,l.from_type,l.from_id,l.to_type,l.to_id)=(e.type,e.from_type,e.from_id,e.to_type,e.to_id)
-      WHERE l.projection=$1 AND l.owner=$2`, [this.model.projection, this.owner, JSON.stringify(edges.map(edge => ({
+      WHERE l.projection=$1 AND l.owner=$2`, [this.model.projection, owner, JSON.stringify(edges.map(edge => ({
         type: edge.type, from_type: edge.from.type, from_id: edge.from.id, to_type: edge.to.type, to_id: edge.to.id,
       })))], this.client);
-    return new Set(rows.map(row => digest({ type: row.type, from: { type: row.from_type, id: row.from_id },
-      to: { type: row.to_type, id: row.to_id } })));
+    for (const row of rows) {
+      const edge: LinkData = {
+        type: row.type,
+        from: { type: row.from_type, id: row.from_id },
+        to: { type: row.to_type, id: row.to_id },
+      };
+      found.set(edgeKey(edge, owner), row.properties ?? null);
+    }
+    return found;
+  }
+  private async rememberLinksBatch(edges: readonly LinkData[], owner = this.owner) {
+    if (!edges.length) return;
+    const unseen = edges.map(bareEdge).filter(edge => !this.beforeLinks.has(edgeKey(edge, owner)));
+    if (!unseen.length) return;
+    const before = await this.liveLinks(unseen, owner);
+    for (const edge of unseen) {
+      const key = edgeKey(edge, owner);
+      if (this.beforeLinks.has(key)) continue;
+      this.beforeLinks.set(key, {
+        owner,
+        edge,
+        before: before.has(key),
+        beforeProperties: before.has(key) ? (before.get(key) ?? null) : null,
+      });
+    }
   }
   private async rememberScenarioLinks(edges: readonly LinkData[]) {
     if (!edges.length) return;
     this.requireExclusive('Scenario link writes');
     await this.lockWrites();
-    const unseen = edges.filter(edge => !this.beforeLinks.has(digest(edge)));
-    const before = await this.liveLinks(unseen);
-    for (const edge of unseen) {
-      const key = digest(edge);
-      this.beforeLinks.set(key, { edge, before: before.has(key) });
-    }
+    await this.rememberLinksBatch(edges, this.owner);
   }
-  override async linkBatch(edges: readonly LinkData[], scenarioMerge = false) {
-    return super.linkBatch(edges, scenarioMerge);
+  override async linkBatch(edges: readonly LinkData[], scenarioMerge = false, replaceProperties = scenarioMerge) {
+    return super.linkBatch(edges, scenarioMerge, replaceProperties);
   }
   override async unlinkScenarioLinks(edges: readonly LinkData[]) {
     await this.rememberScenarioLinks(edges);
@@ -190,25 +282,51 @@ export class JournalObjects extends Objects {
         objects.push({ ...item, afterLinks: incident });
         coveredObjects.add(key);
         for (const raw of incident as { type: string; from_type: string; from_id: string; to_type: string; to_id: string }[]) {
-          coveredLinkKeys.add(digest({
+          coveredLinkKeys.add(edgeKey({
             type: raw.type,
             from: { type: raw.from_type, id: raw.from_id },
             to: { type: raw.to_type, id: raw.to_id },
-          }));
+          }, this.owner));
         }
       }
     }
-    const uncovered: LinkData[] = [];
+    const needsLiveProbe = (item: { owner: string; edge: LinkData }) => {
+      if (item.owner !== this.owner) return true;
+      const linkProps = this.model.links.get(item.edge.type)?.properties;
+      if (linkProps && Object.keys(linkProps).length > 0) return true;
+      return !coveredObjects.has(digest(item.edge.from)) && !coveredObjects.has(digest(item.edge.to));
+    };
+    const byOwner = new Map<string, LinkData[]>();
     for (const item of this.beforeLinks.values()) {
-      if (!coveredObjects.has(digest(item.edge.from)) && !coveredObjects.has(digest(item.edge.to))) {
-        uncovered.push(item.edge);
-      }
+      if (!needsLiveProbe(item)) continue;
+      const list = byOwner.get(item.owner) ?? [];
+      list.push(item.edge);
+      byOwner.set(item.owner, list);
     }
-    const extraPresent = await this.liveLinks(uncovered);
+    const liveByOwner = new Map<string, Map<string, Record<string, unknown> | null>>();
+    for (const [owner, ownerEdges] of byOwner) {
+      liveByOwner.set(owner, await this.liveLinks(ownerEdges, owner));
+    }
     for (const [key, item] of this.beforeLinks) {
-      const covered = coveredObjects.has(digest(item.edge.from)) || coveredObjects.has(digest(item.edge.to));
-      const after = covered ? coveredLinkKeys.has(key) : extraPresent.has(key);
-      if (item.before !== after) links.push({ ...item, after });
+      const probed = needsLiveProbe(item);
+      const liveMap = probed ? liveByOwner.get(item.owner)! : undefined;
+      const after = probed ? liveMap!.has(key) : coveredLinkKeys.has(key);
+      const afterProperties = probed && after ? (liveMap!.get(key) ?? null) : null;
+      const changed =
+        item.before !== after ||
+        digest({ value: item.beforeProperties }) !== digest({ value: afterProperties });
+      if (changed) {
+        links.push({
+          edge: item.edge,
+          ...(item.owner !== this.owner ? { owner: item.owner } : {}),
+          ...(item.fromScope !== undefined ? { fromScope: item.fromScope } : {}),
+          ...(item.toScope !== undefined ? { toScope: item.toScope } : {}),
+          before: item.before,
+          after,
+          beforeProperties: item.beforeProperties,
+          afterProperties,
+        });
+      }
     }
     return { objects, links };
   }
@@ -259,25 +377,46 @@ export async function compensate(graph: Objects, objects: ObjectChange[], links:
   }
   for (const change of links) {
     graph.access.definition(graph.model, 'link', change.edge.type);
-    const present =
-      (
-        await graph.db.query(
-          `SELECT 1 FROM ${graph.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
-          [
-            graph.model.projection,
-            graph.owner,
-            change.edge.type,
-            change.edge.from.type,
-            change.edge.from.id,
-            change.edge.to.type,
-            change.edge.to.id,
-          ],
-          graph.client,
-        )
-      ).rowCount! > 0;
+    const linkOwner = change.owner ?? graph.owner;
+    if (change.owner && change.owner !== graph.owner && !graph.access.canWriteScope(linkOwner, graph.model.document.id)) {
+      throw new Conflict('Undo requires write access to the affected cross-scope relationship');
+    }
+    const row = (
+      await graph.db.query<{ properties: Record<string, unknown> | null }>(
+        `SELECT properties FROM ${graph.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+        [
+          graph.model.projection,
+          linkOwner,
+          change.edge.type,
+          change.edge.from.type,
+          change.edge.from.id,
+          change.edge.to.type,
+          change.edge.to.id,
+        ],
+        graph.client,
+      )
+    ).rows[0];
+    const present = row !== undefined;
     if (present !== change.after) throw new Conflict('A relationship changed after this Action');
+    if (present && change.afterProperties !== undefined && !equal(row.properties ?? null, change.afterProperties ?? null)) {
+      throw new Conflict('A relationship changed after this Action');
+    }
+    if (change.before) {
+      const linkDef = graph.model.links.get(change.edge.type);
+      const declared = linkDef?.properties ?? {};
+      const beforeProps = change.beforeProperties ?? {};
+      const afterProps = change.afterProperties ?? {};
+      const linkBaseLabel = combineClassification(graph.model.document.classification, linkDef?.classification);
+      for (const [propName, propDef] of Object.entries(declared)) {
+        if (equal(beforeProps[propName], afterProps[propName])) continue;
+        const propLabel = combineClassification(linkBaseLabel, propDef.classification);
+        if (!graph.access.canSeeModelData(propLabel)) {
+          throw new Conflict('Undo would restore a hidden link property');
+        }
+      }
+    }
   }
-  for (const change of links) if (!change.before) await graph.unlink(change.edge);
+  for (const change of links) if (!change.before && change.after) await graph.unlink(bareEdge(change.edge));
   for (const change of objects) {
     if (!change.before) continue;
     if (!change.after) await graph.create(change.ref, change.before.properties);
@@ -292,5 +431,12 @@ export async function compensate(graph: Objects, objects: ObjectChange[], links:
   }
   for (const change of objects)
     if (!change.before && change.after) await graph.remove(change.ref, change.after.revision);
-  for (const change of links) if (change.before) await graph.link(change.edge);
+  for (const change of links) {
+    if (!change.before) continue;
+    const restoredEdge: LinkData = {
+      ...bareEdge(change.edge),
+      ...(change.beforeProperties ? { properties: change.beforeProperties } : {}),
+    };
+    await graph.linkBatch([restoredEdge], false, true);
+  }
 }

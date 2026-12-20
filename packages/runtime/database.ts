@@ -53,7 +53,20 @@ import { initializeScenarioEvaluations } from './scenario-evaluation.js';
 import { initializeMachineryHistory } from './machinery-history.js';
 import { initializeExecutionTrace } from './execution-trace.js';
 import { initializeAccounts } from './accounts.js';
-import { initializeOrganizations } from './organizations.js';
+import { initializeOrganizations, memberCollaborationOrgPrefixes } from './organizations.js';
+
+export interface OwnerSessionOptions {
+  memberAccess?: boolean;
+  memberCollabPrefixes?: readonly string[];
+  ontology?: string;
+}
+
+interface OwnerSessionState {
+  owner: string;
+  memberAccess: boolean;
+  memberCollabPrefixes: readonly string[];
+  ontology?: string;
+}
 
 export type Sql = Pick<pg.Pool, 'query'> | Pick<PoolClient, 'query'>;
 /** Thrown inside an object-scoped commit whose conflicts object locks cannot bound; the commit reruns exclusively. */
@@ -140,8 +153,8 @@ export class Database {
   readonly schema: string;
   readonly queryPool?: pg.Pool;
   queries = 0;
-  private readonly ownerContext = new AsyncLocalStorage<string>();
-  private readonly transactionOwners = new WeakMap<Sql, string>();
+  private readonly ownerContext = new AsyncLocalStorage<OwnerSessionState>();
+  private readonly transactionOwners = new WeakMap<Sql, OwnerSessionState>();
   private readonly transactionMutated = new WeakSet<Sql>();
   private readonly transactionTouchedOwners = new WeakMap<Sql, Set<string>>();
   private readonly transactionSecurity = new WeakMap<Sql, { id: number; repeatableRead: boolean; securityVersion: number }>();
@@ -310,7 +323,7 @@ export class Database {
         txSecurity.repeatableRead = true;
       }
       if (isWrite && client === this.pool) {
-        this.recordWriteWatermark(null, this.ownerIsolation ? this.ownerContext.getStore() : undefined);
+        this.recordWriteWatermark(null, this.ownerIsolation ? this.ownerContext.getStore()?.owner : undefined);
       }
       if (isCommitMutation && client === this.pool) {
         this.commitWatermarkWriteSeq++;
@@ -339,14 +352,34 @@ export class Database {
   lockKey(namespace: string, ...parts: string[]): string {
     return JSON.stringify([this.schema, namespace, ...parts]);
   }
-  withOwner<T>(owner: string, operation: () => T): T {
-    return this.ownerIsolation ? this.ownerContext.run(owner, operation) : operation();
+  private ownerSessionSql(session: OwnerSessionState): string {
+    const parts = [
+      `SET LOCAL eigos.owner TO ${pg.escapeLiteral(session.owner)}`,
+      `SET LOCAL eigos.member_access TO ${pg.escapeLiteral(session.memberAccess ? 'true' : '')}`,
+      `SET LOCAL eigos.member_collab_prefixes TO ${pg.escapeLiteral(JSON.stringify(session.memberCollabPrefixes))}`,
+      `SET LOCAL eigos.ontology TO ${pg.escapeLiteral(session.ontology ?? '')}`,
+    ];
+    return parts.join('; ');
+  }
+  private resolveOwnerSession(owner: string, options?: OwnerSessionOptions): OwnerSessionState {
+    const outer = this.ownerContext.getStore();
+    const inheritOuter = Boolean(outer && outer.owner === owner && options === undefined);
+    const memberAccess = inheritOuter ? outer!.memberAccess : Boolean(options?.memberAccess);
+    const memberCollabPrefixes = inheritOuter
+      ? outer!.memberCollabPrefixes
+      : (options?.memberCollabPrefixes ? [...options.memberCollabPrefixes] : [...memberCollaborationOrgPrefixes()]);
+    const ontology = inheritOuter ? outer!.ontology : options?.ontology;
+    return { owner, memberAccess, memberCollabPrefixes, ...(ontology ? { ontology } : {}) };
+  }
+  withOwner<T>(owner: string, operation: () => T, options?: OwnerSessionOptions): T {
+    if (!this.ownerIsolation) return operation();
+    return this.ownerContext.run(this.resolveOwnerSession(owner, options), operation);
   }
   /**
    * Whether row security lets this context read the owner's rows: owner isolation is off, or the operation runs in
    * the owner's context. Readers that bypass row security, such as the query kernel, answer only where this holds.
    */
-  readsAsOwner(owner: string) { return !this.ownerIsolation || this.ownerContext.getStore() === owner; }
+  readsAsOwner(owner: string) { return !this.ownerIsolation || this.ownerContext.getStore()?.owner === owner; }
   private recordTouchedOwner(client: Sql, owner: string) {
     if (!owner) return;
     let touched = this.transactionTouchedOwners.get(client);
@@ -358,28 +391,61 @@ export class Database {
   }
   recordTouchedScope(client: Sql, owner: string) {
     if (!this.ownerIsolation) return;
-    const actor = this.ownerContext.getStore();
+    const actor = this.ownerContext.getStore()?.owner;
     this.recordTouchedOwner(client, actor && actor !== owner ? GLOBAL_WATERMARK_KEY : owner);
   }
-  async setOwner(client: Sql, owner: string) {
+  async setOwner(client: Sql, owner: string, options?: OwnerSessionOptions) {
     if (!this.ownerIsolation) return;
     if (client === this.pool || client === this.queryPool) throw new Error('Owner context requires a database transaction');
-    await this.query(`SET LOCAL eigos.owner TO ${pg.escapeLiteral(owner)}`, [], client);
-    this.transactionOwners.set(client, owner);
+    const prior = this.transactionOwners.get(client);
+    const session: OwnerSessionState = options
+      ? this.resolveOwnerSession(owner, options)
+      : (prior && prior.owner === owner
+        ? prior
+        : {
+          owner,
+          memberAccess: Boolean(owner !== '' && this.ownerContext.getStore()?.owner === owner && this.ownerContext.getStore()?.memberAccess),
+          memberCollabPrefixes: [...memberCollaborationOrgPrefixes()],
+          ...(this.ownerContext.getStore()?.owner === owner && this.ownerContext.getStore()?.ontology
+            ? { ontology: this.ownerContext.getStore()!.ontology }
+            : {}),
+        });
+    await this.query(this.ownerSessionSql(session), [], client);
+    this.transactionOwners.set(client, session);
     this.recordTouchedOwner(client, owner);
   }
-  async withTransactionOwner<T>(client: Sql, owner: string, operation: () => Promise<T>): Promise<T> {
+  async withTransactionOwner<T>(client: Sql, owner: string, operation: () => Promise<T>, options?: OwnerSessionOptions): Promise<T> {
     if (!this.ownerIsolation) return operation();
-    const prior = this.transactionOwners.get(client) ?? '';
-    if (owner === prior) return operation();
-    await this.setOwner(client, owner);
+    const prior = this.transactionOwners.get(client);
+    const next = this.resolveOwnerSession(owner, options);
+    const same = Boolean(
+      prior
+      && prior.owner === next.owner
+      && prior.memberAccess === next.memberAccess
+      && (prior.ontology ?? '') === (next.ontology ?? '')
+      && JSON.stringify(prior.memberCollabPrefixes) === JSON.stringify(next.memberCollabPrefixes),
+    );
+    if (same) return operation();
+    await this.query(this.ownerSessionSql(next), [], client);
+    this.transactionOwners.set(client, next);
+    this.recordTouchedOwner(client, next.owner);
+    const restore = async () => {
+      const target: OwnerSessionState = prior ?? {
+        owner: '',
+        memberAccess: false,
+        memberCollabPrefixes: [...memberCollaborationOrgPrefixes()],
+      };
+      await this.query(this.ownerSessionSql(target), [], client);
+      if (prior) this.transactionOwners.set(client, prior);
+      else this.transactionOwners.delete(client);
+    };
     let result: T;
     try { result = await operation(); }
     catch (error) {
-      await this.setOwner(client, prior).catch(() => {});
+      await restore().catch(() => {});
       throw error;
     }
-    await this.setOwner(client, prior);
+    await restore();
     return result;
   }
   measureQueries<T>(operation: (count: () => number) => Promise<T>) {
@@ -767,11 +833,11 @@ export class Database {
   async transaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     try {
-      const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
-      if (owner) {
-        await this.query(`BEGIN; SET LOCAL eigos.owner TO ${pg.escapeLiteral(owner)}`, [], client);
-        this.transactionOwners.set(client, owner);
-        this.recordTouchedOwner(client, owner);
+      const session = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
+      if (session) {
+        await this.query(`BEGIN; ${this.ownerSessionSql(session)}`, [], client);
+        this.transactionOwners.set(client, session);
+        this.recordTouchedOwner(client, session.owner);
       } else {
         await this.query('BEGIN', [], client);
       }
@@ -819,10 +885,10 @@ export class Database {
   private async readTransaction<T extends QueryResultRow>(pool: pg.Pool, text: string, values: unknown[], authority?: { id: string; position?: string }): Promise<{ result?: pg.QueryResult<T>; fallback?: 'identity_mismatch' | 'replica_lag' }> {
     const connection = await pool.connect();
     try {
-      const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
-      if (owner) {
-        await connection.query(`BEGIN READ ONLY; SET LOCAL eigos.owner TO ${pg.escapeLiteral(owner)}`);
-        this.transactionOwners.set(connection, owner);
+      const session = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
+      if (session) {
+        await connection.query(`BEGIN READ ONLY; ${this.ownerSessionSql(session)}`);
+        this.transactionOwners.set(connection, session);
       } else {
         await connection.query('BEGIN READ ONLY');
       }
@@ -876,7 +942,7 @@ export class Database {
   async readQuery<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool, options?: ReadQueryOptions) {
     if (!this.queryPool || client !== this.pool) return this.query<T>(text, values, client);
     const consistency = options?.consistency ?? this.readReplicaConsistency;
-    const owner = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
+    const owner = this.ownerIsolation ? this.ownerContext.getStore()?.owner : undefined;
     let expectedId: string;
     let requiredLsn: string | undefined = options?.minLsn;
 
@@ -1030,6 +1096,10 @@ export class Database {
       CREATE INDEX IF NOT EXISTS links_to_owner_fk ON ${s}.links(projection,to_owner,to_type,to_id);
       CREATE UNIQUE INDEX IF NOT EXISTS links_single_from ON ${s}.links(projection,owner,type,from_type,from_id) WHERE single_from;
       CREATE UNIQUE INDEX IF NOT EXISTS links_single_to ON ${s}.links(projection,owner,type,to_type,to_id) WHERE single_to;
+      CREATE UNIQUE INDEX IF NOT EXISTS links_single_from_shared ON ${s}.links(projection,type,from_owner,from_type,from_id)
+        WHERE single_from AND (from_owner = 'shared:public' OR from_owner LIKE 'org:%');
+      CREATE UNIQUE INDEX IF NOT EXISTS links_single_to_shared ON ${s}.links(projection,type,to_owner,to_type,to_id)
+        WHERE single_to AND (to_owner = 'shared:public' OR to_owner LIKE 'org:%');
       CREATE TABLE IF NOT EXISTS ${s}.actions (owner text NOT NULL, request_id text NOT NULL, digest text NOT NULL, action text NOT NULL, release text NOT NULL REFERENCES ${s}.releases(digest), result jsonb NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner,request_id));
       CREATE INDEX IF NOT EXISTS actions_log_order ON ${s}.actions(owner,release,applied_at DESC,request_id DESC);
       ALTER TABLE ${s}.actions ADD COLUMN IF NOT EXISTS executor_kind text;

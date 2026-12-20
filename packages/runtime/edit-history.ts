@@ -146,6 +146,8 @@ async function initializeChangeJournal(db: Database) {
     ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS valid_from timestamptz;
     ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS valid_to timestamptz;
     ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS supersedes_sequence bigint;
+    ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS from_scope text;
+    ALTER TABLE ${s}.link_history ADD COLUMN IF NOT EXISTS to_scope text;
     CREATE INDEX IF NOT EXISTS link_history_from ON ${s}.link_history(owner,from_type,from_id,sequence);
     CREATE INDEX IF NOT EXISTS link_history_to ON ${s}.link_history(owner,to_type,to_id,sequence);
     CREATE INDEX IF NOT EXISTS link_history_commit ON ${s}.link_history(xact,type);
@@ -170,6 +172,45 @@ async function initializeChangeJournal(db: Database) {
       PERFORM set_config('eigos.owner', coalesce(prior, ''), true);
       RETURN NULL;
     END $journal$;
+    CREATE OR REPLACE FUNCTION ${s}.journal_cascaded_object_links() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $cascade$
+    DECLARE
+      cascade_release text;
+      cascade_actor text := COALESCE(nullif(pg_catalog.current_setting('eigos.owner', true), ''), OLD.owner);
+      ts timestamptz := pg_catalog.clock_timestamp();
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM ${s}.links l
+        WHERE l.projection = OLD.projection
+          AND ((l.from_owner = OLD.owner AND l.from_type = OLD.type AND l.from_id = OLD.id)
+            OR (l.to_owner = OLD.owner AND l.to_type = OLD.type AND l.to_id = OLD.id))
+        LIMIT 1
+      ) THEN
+        RETURN OLD;
+      END IF;
+      SELECT r.digest INTO cascade_release
+      FROM ${s}.releases r
+      WHERE r.projection = OLD.projection
+      ORDER BY CASE WHEN r.state = 'active' THEN 0 ELSE 1 END, r.created_at DESC
+      LIMIT 1;
+      IF cascade_release IS NOT NULL THEN
+        WITH deleted_links AS (
+          DELETE FROM ${s}.links l
+          WHERE l.projection = OLD.projection
+            AND ((l.from_owner = OLD.owner AND l.from_type = OLD.type AND l.from_id = OLD.id)
+              OR (l.to_owner = OLD.owner AND l.to_type = OLD.type AND l.to_id = OLD.id))
+          RETURNING l.owner, l.type, l.from_type, l.from_id, l.to_type, l.to_id, l.from_scope, l.to_scope
+        )
+        INSERT INTO ${s}.link_history(
+          projection, release, owner, type, from_type, from_id, to_type, to_id,
+          operation, actor, valid_from, valid_to, from_scope, to_scope
+        )
+        SELECT OLD.projection, cascade_release, dl.owner, dl.type, dl.from_type, dl.from_id, dl.to_type, dl.to_id,
+          'unlink', cascade_actor, ts, NULL, dl.from_scope, dl.to_scope
+        FROM deleted_links dl;
+      END IF;
+      RETURN OLD;
+    END $cascade$;
     DO $install$ BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=${relation('edit_history')}::regclass AND tgname='record_edit_commit') THEN
         CREATE CONSTRAINT TRIGGER record_edit_commit AFTER INSERT ON ${s}.edit_history DEFERRABLE INITIALLY DEFERRED
@@ -179,6 +220,10 @@ async function initializeChangeJournal(db: Database) {
         CREATE CONSTRAINT TRIGGER record_link_commit AFTER INSERT ON ${s}.link_history DEFERRABLE INITIALLY DEFERRED
           FOR EACH ROW EXECUTE FUNCTION ${s}.record_change_commit();
       END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=${relation('objects')}::regclass AND tgname='journal_cascaded_object_links') THEN
+        CREATE TRIGGER journal_cascaded_object_links BEFORE DELETE ON ${s}.objects
+          FOR EACH ROW EXECUTE FUNCTION ${s}.journal_cascaded_object_links();
+      END IF;
     END $install$;`);
 }
 
@@ -187,14 +232,16 @@ async function initializeChangeJournal(db: Database) {
  * graph's change identity. Appends its parameters to `values`; `projection` and `owner` are placeholders already bound.
  */
 export function journalLinks(graph: Objects, operation: 'link' | 'unlink', rows: string, projection: string, owner: string,
-  values: unknown[], source: string | null = null) {
+  values: unknown[], source: string | null = null, validFrom: string | null = null, validTo: string | null = null) {
   const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
   const { change } = graph;
+  const validFromExpr = validFrom !== null ? `${bind(validFrom)}::timestamptz` : 'clock_timestamp()';
+  const validToExpr = validTo !== null ? `${bind(validTo)}::timestamptz` : 'NULL::timestamptz';
   return `INSERT INTO ${graph.db.schema}.link_history(projection,release,owner,type,from_type,from_id,to_type,to_id,
-      operation,source,actor,action,request_id,task_id,executor_kind,executor_id)
+      operation,source,actor,action,request_id,task_id,executor_kind,executor_id,valid_from,valid_to,from_scope,to_scope)
     SELECT ${projection},${bind(graph.model.release)},${owner},type,from_type,from_id,to_type,to_id,${bind(operation)},${bind(source)},
-      ${bind(graph.access.principal.owner)},${bind(change?.action ?? null)},${bind(change?.requestId ?? null)},${bind(change?.taskId ?? null)},
-      ${bind(change?.executor?.kind ?? null)},${bind(change?.executor?.id ?? null)} FROM ${rows}`;
+      ${bind(graph.access.actorOwner)},${bind(change?.action ?? null)},${bind(change?.requestId ?? null)},${bind(change?.taskId ?? null)},
+      ${bind(change?.executor?.kind ?? null)},${bind(change?.executor?.id ?? null)},${validFromExpr},${validToExpr},from_scope,to_scope FROM ${rows}`;
 }
 
 export async function setConflictPolicy(
@@ -316,12 +363,12 @@ export async function recordObjectEdits(graph: Objects, edits: readonly ObjectEd
     )
     INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,
       actor,action,request_id,task_id,executor_kind,executor_id,valid_from)
-    SELECT $1,$2,i.type,i.id,$4,i.operation,i.before_values,i.after_values,$2,$5,$6,$7,$8,$9,
+    SELECT $1,$2,i.type,i.id,$4,i.operation,i.before_values,i.after_values,$10,$5,$6,$7,$8,$9,
       CASE WHEN i.bitemporal THEN ts.raw_at ELSE NULL END
     FROM input i CROSS JOIN ts
     ORDER BY i.ordinal`,
   [model.projection, owner, JSON.stringify(rows), model.release, change?.action ?? null, change?.requestId ?? null,
-    change?.taskId ?? null, change?.executor?.kind ?? null, change?.executor?.id ?? null], client);
+    change?.taskId ?? null, change?.executor?.kind ?? null, change?.executor?.id ?? null, graph.access.actorOwner], client);
 }
 
 /** One source observation of an object, with the stored value it may replace. */
@@ -466,7 +513,7 @@ export async function resolveSourceEdits(graph: Objects, observations: readonly 
   if (history.length) await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,source,before_values,after_values,actor,action,request_id,task_id,observed_at,executor_kind,executor_id,index_tx,winning_sources,valid_from,valid_to,supersedes_sequence)
     SELECT $1,$2,h.type,h.id,$3,h.operation,$4,h.before_values,h.after_values,$5,$6,$7,$8,h.observed_at,$9,$10,h.index_tx,h.winning_sources,h.valid_from,h.valid_to,h.supersedes_sequence::bigint
     FROM jsonb_to_recordset($11::jsonb) AS h(position integer,type text,id text,operation text,before_values jsonb,after_values jsonb,observed_at timestamptz,index_tx text,winning_sources jsonb,valid_from timestamptz,valid_to timestamptz,supersedes_sequence text) ORDER BY h.position`,
-    [...scope, model.release, source, graph.access.principal.owner, change?.action ?? null, change?.requestId ?? null, change?.taskId ?? null,
+    [...scope, model.release, source, graph.access.actorOwner, change?.action ?? null, change?.requestId ?? null, change?.taskId ?? null,
       change?.executor?.kind ?? null, change?.executor?.id ?? null, JSON.stringify(history)], client);
   return results;
 }
@@ -480,19 +527,26 @@ export class EditHistory {
   constructor(private readonly db: Database, private readonly archive = configuredArchive()) {}
   async read(graph: Objects, ref: ObjectRef, after = '0', limit = 100) {
     z.string().regex(/^\d+$/).parse(after); z.number().int().min(1).max(100).parse(limit);
+    const scopes = graph.readScopesForTypes([ref.type]);
+    let historyOwner: string | undefined;
     let deleted = false;
     try {
       await graph.read(ref);
+      historyOwner = graph.lastReadOwnerFor(ref) ?? await graph.readScopeOwner(ref);
     } catch (error) {
       if (!(error instanceof NotFound)) throw error;
       if (ref.type === documentChunkType || processLogTarget(graph.model, ref.type)) throw error;
       graph.access.read(graph.model, ref.type);
-      const tombstone = (await this.db.query(`SELECT h.operation,h.before_values,h.after_values
-        FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
-        WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4 AND h.operation<>'bitemporal_backfill'
-        ORDER BY h.sequence DESC LIMIT 1`,
-        [graph.model.document.id, graph.owner, ref.type, ref.id], graph.client)).rows[0];
+      if (!scopes.length) throw error;
+      const tombstone = (await this.db.query<{ owner: string; operation: string; before_values: Properties | null; after_values: Properties | null }>(
+        `SELECT DISTINCT ON (h.owner) h.owner,h.operation,h.before_values,h.after_values
+          FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
+          WHERE r.body->>'id'=$1 AND h.owner=ANY($2::text[]) AND h.type=$3 AND h.id=$4 AND h.operation<>'bitemporal_backfill'
+          ORDER BY h.owner, h.sequence DESC`,
+        [graph.model.document.id, scopes, ref.type, ref.id], graph.client)).rows
+        .sort((a, b) => scopes.indexOf(a.owner) - scopes.indexOf(b.owner))[0];
       if (!tombstone || tombstone.after_values !== null) throw error;
+      historyOwner = tombstone.owner;
       let lastProperties = tombstone.before_values as Properties | null;
       if (!lastProperties) {
         const prior = (await this.db.query(`SELECT COALESCE(h.after_values,h.before_values) AS snapshot
@@ -500,7 +554,7 @@ export class EditHistory {
           WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4 AND h.operation<>'bitemporal_backfill'
             AND (h.after_values IS NOT NULL OR h.before_values IS NOT NULL)
           ORDER BY h.sequence DESC LIMIT 1`,
-          [graph.model.document.id, graph.owner, ref.type, ref.id], graph.client)).rows[0];
+          [graph.model.document.id, historyOwner, ref.type, ref.id], graph.client)).rows[0];
         lastProperties = (prior?.snapshot as Properties | null) ?? null;
       }
       if (lastProperties) {
@@ -513,10 +567,11 @@ export class EditHistory {
       }
       deleted = true;
     }
+    const targetOwner = historyOwner ?? graph.owner;
     const live = (await this.db.query<HistoryRow>(`SELECT h.sequence::text,h.operation,h.source,h.before_values,h.after_values,h.actor,h.happened_at,h.release,h.action,h.request_id,h.task_id,h.observed_at,h.executor_kind,h.executor_id,h.index_tx,h.winning_sources
       FROM ${this.db.schema}.edit_history h JOIN ${this.db.schema}.releases r ON r.digest=h.release
-      WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4 AND h.sequence>$5::bigint ORDER BY h.sequence LIMIT $6`,[graph.model.document.id,graph.owner,ref.type,ref.id,after,limit+1],graph.client)).rows;
-    const { rows: archived, unavailable } = await this.archived(graph, ref, after, limit + 1);
+      WHERE r.body->>'id'=$1 AND h.owner=$2 AND h.type=$3 AND h.id=$4 AND h.sequence>$5::bigint ORDER BY h.sequence LIMIT $6`,[graph.model.document.id,targetOwner,ref.type,ref.id,after,limit+1],graph.client)).rows;
+    const { rows: archived, unavailable } = await this.archived(graph, targetOwner, ref, after, limit + 1);
     // Archived and kept rows can interleave at a month's edge, so the page takes the lowest sequences of both.
     const rows = [...archived, ...live].sort((a, b) => Number(BigInt(a.sequence) - BigInt(b.sequence))).slice(0, limit + 1);
     const mask = (properties: Properties | null) => properties
@@ -532,13 +587,13 @@ export class EditHistory {
   }
 
   /** The object's archived history after `after`, in this ontology's releases, as the tables would return it. */
-  private async archived(graph: Objects, ref: ObjectRef, after: string, take: number): Promise<{ rows: HistoryRow[]; unavailable?: true }> {
+  private async archived(graph: Objects, targetOwner: string, ref: ObjectRef, after: string, take: number): Promise<{ rows: HistoryRow[]; unavailable?: true }> {
     const s = this.db.schema;
     const files = (await this.db.query<{ path: string }>(`SELECT path FROM ${s}.log_archives
-      WHERE owner=$1 AND table_name='edit_history' AND last_key>$2::bigint ORDER BY month`, [graph.owner, after], graph.client)).rows;
+      WHERE owner=$1 AND table_name='edit_history' AND last_key>$2::bigint ORDER BY month`, [targetOwner, after], graph.client)).rows;
     if (!files.length) return { rows: [] };
     if (!this.archive) return { rows: [], unavailable: true };
-    const found = await this.archive.codec.read('edit_history', { owner: graph.owner, type: ref.type, id: ref.id, after, limit: String(take) },
+    const found = await this.archive.codec.read('edit_history', { owner: targetOwner, type: ref.type, id: ref.id, after, limit: String(take) },
       files.map(file => join(this.archive!.dir, file.path)));
     const releases = new Set((await this.db.query<{ digest: string }>(`SELECT digest FROM ${s}.releases WHERE body->>'id'=$1 AND digest=ANY($2::text[])`,
       [graph.model.document.id, [...new Set(found.map(row => row.release!))]], graph.client)).rows.map(row => row.digest));

@@ -37,7 +37,7 @@ export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'm
 export type Permission = z.infer<typeof permissionSchema>;
 export const grantSchema = z.strictObject({ resource: z.string().min(1).max(300), permission: permissionSchema });
 export type Grant = z.infer<typeof grantSchema>;
-export interface RowRequirement { projection: string; type: string; id: string; fields: string[]; scenario?: string }
+export interface RowRequirement { projection: string; type: string; id: string; fields: string[]; scenario?: string; classificationProperty?: string }
 export interface CapturedObjectRead {
   ontology: string;
   type: string;
@@ -168,6 +168,7 @@ interface AccessSnapshot {
   securityDigests: Map<string, string>;
   organizations: ReadonlyMap<string, OrganizationRole>;
   canWriteSharedCatalog: boolean;
+  sharedCatalogWriteOntologies: ReadonlySet<string>;
 }
 
 interface AccessSnapshotCache {
@@ -211,7 +212,7 @@ function touchAccessSnapshot(cache: AccessSnapshotCache, key: string, snapshot: 
 export type RowRule =
   | { kind: 'deny' }
   | { kind: 'unsupported' }
-  | { kind: 'rows'; policy?: ObjectPolicy['read']; markingsProperty?: string; tracked: boolean; markings: string[]; subject: string; groups: string[];
+  | { kind: 'rows'; policy?: ObjectPolicy['read']; markingsProperty?: string; classificationProperty?: string; tracked: boolean; markings: string[]; subject: string; groups: string[];
       clearance?: { rank: number; compartments: string[]; availableMarks: string[]; classificationProperty?: string } };
 
 /** Resource grants and object/property visibility, independent of OAuth transport scopes. */
@@ -221,6 +222,7 @@ export class Access {
   private securityDigests = new Map<string, string>();
   private orgMemberships: ReadonlyMap<string, OrganizationRole> = new Map();
   private canWriteCatalog = false;
+  private sharedCatalogWriteOntologies: ReadonlySet<string> = new Set();
   private ontologyScope?: Set<string>;
   private readMarkings = new Set<string>();
   private grants = new Set<string>();
@@ -290,15 +292,25 @@ export class Access {
       SHARED_PUBLIC_SCOPE,
     ];
   }
+  canWriteSharedCatalogFor(ontology?: string): boolean {
+    if (this.principal.memberAccess) return false;
+    if (ontology !== undefined) return this.sharedCatalogWriteOntologies.has(ontology);
+    if (this.ontologyScope?.size === 1) {
+      const only = [...this.ontologyScope][0]!;
+      return this.sharedCatalogWriteOntologies.has(only);
+    }
+    return this.canWriteCatalog;
+  }
   get writableScopes(): readonly string[] {
+    const sharedWritable = this.canWriteSharedCatalogFor();
     if (this.principal.owner === SHARED_PUBLIC_SCOPE) {
-      return this.canWriteCatalog ? [SHARED_PUBLIC_SCOPE] : [];
+      return sharedWritable ? [SHARED_PUBLIC_SCOPE] : [];
     }
     const scopedOrg = parseOrgScopeOwner(this.principal.owner);
     if (scopedOrg) {
       const writable: string[] = [];
       if (roleAllowsWrite(this.orgMemberships.get(scopedOrg))) writable.push(this.principal.owner);
-      if (this.canWriteCatalog) writable.push(SHARED_PUBLIC_SCOPE);
+      if (sharedWritable) writable.push(SHARED_PUBLIC_SCOPE);
       return writable;
     }
     return [
@@ -306,13 +318,16 @@ export class Access {
       ...[...this.orgMemberships.entries()]
         .filter(([, role]) => roleAllowsWrite(role))
         .map(([id]) => orgScopeOwner(id)),
-      ...(this.canWriteCatalog ? [SHARED_PUBLIC_SCOPE] : []),
+      ...(sharedWritable ? [SHARED_PUBLIC_SCOPE] : []),
     ];
   }
   canReadScope(scopeOwner: string): boolean {
     return this.readableScopes.includes(scopeOwner);
   }
-  canWriteScope(scopeOwner: string): boolean {
+  canWriteScope(scopeOwner: string, ontology?: string): boolean {
+    if (scopeOwner === SHARED_PUBLIC_SCOPE && ontology !== undefined) {
+      return this.canWriteSharedCatalogFor(ontology);
+    }
     return this.writableScopes.includes(scopeOwner);
   }
   requireReadScope(scopeOwner: string): void {
@@ -320,8 +335,8 @@ export class Access {
       throw new PermissionDenied(`Read access denied for scope ${scopeOwner}`);
     }
   }
-  requireWriteScope(scopeOwner: string): void {
-    if (!this.canWriteScope(scopeOwner)) {
+  requireWriteScope(scopeOwner: string, ontology?: string): void {
+    if (!this.canWriteScope(scopeOwner, ontology)) {
       throw new PermissionDenied(`Write access denied for scope ${scopeOwner}`);
     }
   }
@@ -373,7 +388,7 @@ export class Access {
     } else {
       target = this.principal.owner;
     }
-    this.requireWriteScope(target);
+    this.requireWriteScope(target, model.document.id);
     return target;
   }
   /** Returns a scoped Access view bound to an Organization (`org:<organizationId>`) while retaining the verified member's clearances and markings. */
@@ -395,6 +410,7 @@ export class Access {
     scoped.securityDigests = new Map(this.securityDigests);
     scoped.orgMemberships = this.orgMemberships;
     scoped.canWriteCatalog = this.canWriteCatalog;
+    scoped.sharedCatalogWriteOntologies = this.sharedCatalogWriteOntologies;
     return scoped;
   }
   /** Returns a scoped Access view bound to the shared read-only / operator-writable `shared:public` catalog. */
@@ -412,7 +428,22 @@ export class Access {
     scoped.securityDigests = new Map(this.securityDigests);
     scoped.orgMemberships = this.orgMemberships;
     scoped.canWriteCatalog = this.canWriteCatalog;
+    scoped.sharedCatalogWriteOntologies = this.sharedCatalogWriteOntologies;
     return scoped;
+  }
+  /** Forks this Access bound to its verified `actorOwner` while preserving `memberAccess`, `memberAudience`, and `modelClearance`. */
+  async asActor(client?: Sql): Promise<Access> {
+    const actorPrincipal: ScopedPrincipal = {
+      owner: this.actorOwner,
+      scopes: [...this.principal.scopes],
+      ...(this.principal.clientId ? { clientId: this.principal.clientId } : {}),
+      ...(this.principal.issuedAt !== undefined ? { issuedAt: this.principal.issuedAt } : {}),
+      ...(this.principal.memberAudience ? { memberAudience: this.principal.memberAudience } : {}),
+      ...(this.principal.memberAccess ? { memberAccess: true } : {}),
+    };
+    const child = new Access(this.db, actorPrincipal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
+    await child.refresh(client);
+    return child;
   }
   private securityDigestFor(ontology: string): string {
     let cached = this.securityDigests.get(ontology);
@@ -561,18 +592,25 @@ export class Access {
       entry.fields.sort();
     }
   }
+  hasClassificationCompartments(label?: Classification): boolean {
+    return !label || label.compartments.every(tag => this.security.markings.includes(tag));
+  }
   canSeeModelData(label?: Classification): boolean {
+    if (!label) return true;
+    if (!this.hasClassificationCompartments(label)) return false;
     const clearance = this.modelClearance();
-    return !clearance || !label || allowsClassification(clearance, label);
+    return !clearance || allowsClassification(clearance, label);
   }
   useModelData(label?: Classification) {
-    if (!this.canSeeModelData(label)) throw new ModelEgressDenied();
+    if (!label) return;
+    if (!this.hasClassificationCompartments(label)) {
+      throw new PermissionDenied('Required data classification markings are unavailable');
+    }
+    const clearance = this.modelClearance();
+    if (clearance && !allowsClassification(clearance, label)) throw new ModelEgressDenied();
     this.observeClassification(label);
   }
   requireDataClassification(label: Classification) {
-    if (label.compartments.some(tag => !this.security.markings.includes(tag))) {
-      throw new PermissionDenied('Required data classification markings are unavailable');
-    }
     this.useModelData(label);
   }
   /**
@@ -611,7 +649,9 @@ export class Access {
   }
   private rowClassification(model: Ontology, type: string, properties: Record<string, unknown>) {
     const definition = model.object(type), key = definition.classificationProperty;
-    const dynamic = key && properties[key] !== undefined ? classificationSchema.parse(properties[key]) : undefined;
+    const dynamic = key && properties[key] !== undefined && properties[key] !== null
+      ? classificationSchema.parse(properties[key])
+      : undefined;
     const markings = markingsOf(this.policies.get(model.document.id + '/' + type), properties);
     return combineClassification(model.document.classification, definition.classification, dynamic, marksClassification(markings));
   }
@@ -619,23 +659,38 @@ export class Access {
     this.observeClassification(this.rowClassification(model, type, properties));
   }
   private rowModelSql(model: Ontology, type: string, values: unknown[], column: string, markingsProperty?: string) {
-    const clearance = this.modelClearance();
-    if (!clearance) return 'TRUE';
     const definition = model.object(type);
-    if (!allowsClassification(clearance, combineClassification(model.document.classification, definition.classification))) return 'FALSE';
-    const rank = sensitivityRank[clearance.sensitivity];
-    const available = Object.entries(sensitivityRank).flatMap(([label, level]) => level <= rank ? [label] : []);
+    const staticLabel = combineClassification(model.document.classification, definition.classification);
+    if (!this.canSeeModelData(staticLabel)) return 'FALSE';
+    const clearance = this.modelClearance();
     const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
     const clauses: string[] = [];
     if (definition.classificationProperty) {
-      const label = `${column}->${bind(definition.classificationProperty)}::text`;
-      clauses.push(`(${label} IS NULL OR ((${label}->>'sensitivity')=ANY(${bind(available)}::text[])
-        AND COALESCE(${label}->'compartments','[]'::jsonb)<@${bind(JSON.stringify(clearance.compartments))}::jsonb))`);
+      const raw = `${column}->${bind(definition.classificationProperty)}::text`;
+      const label = `NULLIF(${raw}, 'null'::jsonb)`;
+      const comps = `COALESCE(NULLIF(${label}->'compartments', 'null'::jsonb), '[]'::jsonb)`;
+      const inner: string[] = [
+        `jsonb_typeof(${label})='object'`,
+        `jsonb_typeof(${comps})='array'`,
+        `${comps}<@${bind(JSON.stringify(this.security.markings))}::jsonb`,
+      ];
+      if (clearance) {
+        const rank = sensitivityRank[clearance.sensitivity];
+        const available = Object.entries(sensitivityRank).flatMap(([name, level]) => level <= rank ? [name] : []);
+        inner.push(
+          `(${label}->>'sensitivity')=ANY(${bind(available)}::text[])`,
+          `${comps}<@${bind(JSON.stringify(clearance.compartments))}::jsonb`,
+        );
+      }
+      clauses.push(`(${label} IS NULL OR (${inner.join(' AND ')}))`);
     }
-    if (markingsProperty) {
+    if (clearance && markingsProperty) {
+      const rank = sensitivityRank[clearance.sensitivity];
+      const available = Object.entries(sensitivityRank).flatMap(([name, level]) => level <= rank ? [name] : []);
       const markings = `${column}->${bind(markingsProperty)}::text`;
+      const normalized = `COALESCE(NULLIF(${markings},'null'::jsonb),'[]'::jsonb)`;
       const availableMarks = [...available, ...clearance.compartments.filter(name => !Object.hasOwn(sensitivityRank, name))];
-      clauses.push(`COALESCE(NULLIF(${markings},'null'::jsonb),'[]'::jsonb)<@${bind(JSON.stringify(availableMarks))}::jsonb`);
+      clauses.push(`(jsonb_typeof(${normalized})='array' AND ${normalized}<@${bind(JSON.stringify(availableMarks))}::jsonb)`);
     }
     return clauses.join(' AND ') || 'TRUE';
   }
@@ -694,6 +749,7 @@ export class Access {
       access.securityDigests = new Map(previous.securityDigests);
       access.orgMemberships = previous.orgMemberships;
       access.canWriteCatalog = previous.canWriteCatalog;
+      access.sharedCatalogWriteOntologies = previous.sharedCatalogWriteOntologies;
       access.recordTxRefresh(client, cacheKey, cache.generation);
       access.checkRequired();
     }
@@ -713,6 +769,7 @@ export class Access {
     this.securityDigests = new Map(snapshot.securityDigests);
     this.orgMemberships = snapshot.organizations;
     this.canWriteCatalog = snapshot.canWriteSharedCatalog;
+    this.sharedCatalogWriteOntologies = snapshot.sharedCatalogWriteOntologies;
   }
   private resolveScope(ontologies?: readonly string[]) {
     if (this.ontologyScope && ontologies?.length) {
@@ -872,9 +929,19 @@ export class Access {
       : rawOrganizations
     ).map(entry => [entry.id, entry.role] as const);
     const orgMap = new Map<string, OrganizationRole>(orgEntries);
-    const canWriteSharedCatalog = !isMemberAccess && [...grantSet].some(
-      key => key.startsWith('edit_definition:') || key.startsWith('manage_definition:') || key.startsWith('ingest_source:'),
-    );
+    const sharedCatalogWriteOntologies = new Set<string>();
+    if (!isMemberAccess) {
+      for (const key of grantSet) {
+        const colon = key.indexOf(':');
+        if (colon <= 0) continue;
+        const perm = key.slice(0, colon);
+        if (perm === 'edit_definition' || perm === 'manage_definition' || perm === 'ingest_source') {
+          const ont = key.slice(colon + 1).split('/')[0];
+          if (ont) sharedCatalogWriteOntologies.add(ont);
+        }
+      }
+    }
+    const canWriteSharedCatalog = sharedCatalogWriteOntologies.size > 0;
     const snapshot: AccessSnapshot = {
       epoch: String(row.security_epoch ?? ''),
       grants: grantSet,
@@ -884,6 +951,7 @@ export class Access {
       securityDigests: new Map(),
       organizations: orgMap,
       canWriteSharedCatalog,
+      sharedCatalogWriteOntologies,
     };
     if (row.cacheable === true && snapshot.epoch) {
       storeAccessSnapshot(cache, cacheKey, snapshot);
@@ -900,7 +968,14 @@ export class Access {
   }
   allows({ permission, resource: target, ontology, security }: Requirement): boolean {
     if (security && security !== this.securityDigestFor(ontology)) return false;
-    if (permission === 'view_property' && !this.properties.has(target)) return true;
+    if (permission === 'view_property') {
+      if (!this.properties.has(target)) {
+        const sharedPrefix = `${ontology}/sharedProperty/`;
+        if (!target.startsWith(sharedPrefix) || !this.properties.has(`${ontology}/property/sharedProperty/${target.slice(sharedPrefix.length)}`)) {
+          return true;
+        }
+      }
+    }
     const permissions: Permission[] = permission === 'view_definition' ? ['view_definition', 'edit_definition', 'manage_definition']
       : permission === 'edit_definition' ? ['edit_definition', 'manage_definition'] : [permission];
     return permissions.some(p => this.grants.has(`${p}:${target}`) || permission.endsWith('_definition') && this.grants.has(`${p}:${ontology}`));
@@ -924,11 +999,9 @@ export class Access {
       const link = model.links.get(name)!;
       this.require(model.document.id, 'view_definition', resource(model.document.id, 'object', link.from.type), data);
       this.require(model.document.id, 'view_definition', resource(model.document.id, 'object', link.to.type), data);
-      this.useModelData(link.classification);
       return;
     }
     this.require(model.document.id, 'view_definition', resource(model.document.id, kind, name), data);
-    if (kind === 'link') this.useModelData(model.links.get(name)?.classification);
   }
   /**
    * Everything this principal's object and property visibility depends on besides the objects themselves: resource
@@ -970,16 +1043,24 @@ export class Access {
    */
   ownRowRule(model: Ontology, type: string): RowRule {
     this.trackSecurity(model, type);
-    const definitionLabel = model.object(type).classification;
-    if (!this.canSeeModelData(definitionLabel)) return { kind: 'deny' };
-    this.observeClassification(definitionLabel);
+    const definition = model.object(type);
+    const staticLabel = combineClassification(model.document.classification, definition.classification);
+    if (!this.canSeeModelData(staticLabel)) return { kind: 'deny' };
+    this.observeClassification(staticLabel);
     const key = model.document.id + '/' + type, policy = this.policies.get(key);
-    const rule: Extract<RowRule, { kind: 'rows' }> = { kind: 'rows', policy: normalizeExpression(policy?.read), markingsProperty: policy?.markingsProperty,
-      tracked: this.policies.has(key), markings: [...this.security.markings], subject: this.security.subject, groups: [...this.security.groups] };
+    const rule: Extract<RowRule, { kind: 'rows' }> = {
+      kind: 'rows',
+      policy: normalizeExpression(policy?.read),
+      markingsProperty: policy?.markingsProperty,
+      ...(definition.classificationProperty ? { classificationProperty: definition.classificationProperty } : {}),
+      tracked: this.policies.has(key) || Boolean(definition.classificationProperty),
+      markings: [...this.security.markings],
+      subject: this.security.subject,
+      groups: [...this.security.groups],
+    };
     const clearance = this.modelClearance();
     if (clearance) {
-      const definition = model.object(type);
-      if (!allowsClassification(clearance, combineClassification(model.document.classification, definition.classification))) return { kind: 'deny' };
+      if (!allowsClassification(clearance, staticLabel)) return { kind: 'deny' };
       const rank = sensitivityRank[clearance.sensitivity];
       const available = Object.entries(sensitivityRank).flatMap(([label, level]) => level <= rank ? [label] : []);
       rule.clearance = { rank, compartments: [...clearance.compartments], classificationProperty: definition.classificationProperty,
@@ -990,17 +1071,50 @@ export class Access {
   rowRule(model: Ontology, type: string): RowRule {
     if (type === documentChunkType || processLogTarget(model, type)) {
       this.trackSecurity(model, type);
-      const definitionLabel = model.object(type).classification;
-      if (!this.canSeeModelData(definitionLabel)) return { kind: 'deny' };
-      this.observeClassification(definitionLabel);
+      const staticLabel = combineClassification(model.document.classification, model.object(type).classification);
+      if (!this.canSeeModelData(staticLabel)) return { kind: 'deny' };
+      this.observeClassification(staticLabel);
       return { kind: 'unsupported' };
     }
     return this.ownRowRule(model, type);
+  }
+  private sharedPropertyNames(model: Ontology, type: string, field: string): string[] {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const withProvenance = model as Ontology & { sharedPropertyOf?: (objectType: string, prop: string) => string | undefined };
+    let current = withProvenance.sharedPropertyOf?.(type, field) ?? model.objects.get(type)?.properties[field]?.sharedProperty;
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      names.push(current);
+      current = model.document.sharedProperties?.find(sp => sp.apiName === current)?.sharedProperty;
+    }
+    return names;
   }
   private propertyPolicy(ontology: string, type: string, field: string): ObjectPolicy['read'] {
     const properties = this.policies.get(ontology + '/' + type)?.properties;
     if (!properties || typeof properties !== 'object' || !Object.hasOwn(properties, field)) return undefined;
     return normalizeExpression(properties[field]);
+  }
+  private propertyPoliciesFor(model: Ontology, type: string, field: string): NonNullable<ObjectPolicy['read']>[] {
+    const result: NonNullable<ObjectPolicy['read']>[] = [];
+    const concrete = this.propertyPolicy(model.document.id, type, field);
+    if (concrete) result.push(concrete);
+    for (const sp of this.sharedPropertyNames(model, type, field)) {
+      const inherited = this.propertyPolicy(model.document.id, 'sharedProperty', sp);
+      if (inherited) result.push(inherited);
+    }
+    return result;
+  }
+  private mergedPropertyPolicy(model: Ontology, type: string, field: string): ObjectPolicy['read'] {
+    const policies = this.propertyPoliciesFor(model, type, field);
+    if (!policies.length) return undefined;
+    if (policies.length === 1) return policies[0];
+    const all = policies.flatMap(expr => expr.all ?? []);
+    const anyLists = policies.map(expr => expr.any ?? []).filter(list => list.length > 0);
+    if (anyLists.length <= 1) {
+      return { all, any: anyLists[0] ?? [] };
+    }
+    return { all, any: anyLists[0]! };
   }
   private rowPolicyDigestPayload(model: Ontology, type: string): Record<string, unknown> {
     const policy = this.policies.get(model.document.id + '/' + type);
@@ -1025,7 +1139,7 @@ export class Access {
   private propertyPolicyDigestPayload(model: Ontology, type: string, field: string): Record<string, unknown> {
     return {
       kind: 'property',
-      policy: canonicalPolicyExpression(this.propertyPolicy(model.document.id, type, field)),
+      policy: canonicalPolicyExpression(this.mergedPropertyPolicy(model, type, field)),
     };
   }
   rowPolicySummary(model: Ontology, type: string): PolicyRuleSummary {
@@ -1048,23 +1162,47 @@ export class Access {
   }
   propertyPolicySummary(model: Ontology, type: string, field: string): PolicyRuleSummary {
     return {
-      ...summarizePolicyExpression(this.propertyPolicy(model.document.id, type, field), false),
+      ...summarizePolicyExpression(this.mergedPropertyPolicy(model, type, field), false),
       policyDigest: jcsDigest(this.propertyPolicyDigestPayload(model, type, field)),
     };
+  }
+  private sharedPropertyAllowed(model: Ontology, type: string, field: string, record: boolean): boolean {
+    const ontology = model.document.id;
+    const concreteTarget = resource(ontology, 'property', `${type}/${field}`);
+    for (const sp of this.sharedPropertyNames(model, type, field)) {
+      const spSecKey = resource(ontology, 'property', `sharedProperty/${sp}`);
+      if (!this.properties.has(spSecKey)) continue;
+      const spGrantTarget = resource(ontology, 'sharedProperty', sp);
+      if (this.allows({ ontology, permission: 'view_property', resource: spGrantTarget })) {
+        if (record) this.require(ontology, 'view_property', spGrantTarget, true);
+        continue;
+      }
+      if (this.allows({ ontology, permission: 'view_property', resource: spSecKey })) {
+        if (record) this.require(ontology, 'view_property', spSecKey, true);
+        continue;
+      }
+      if (this.grants.has(`view_property:${concreteTarget}`)) {
+        if (record) this.require(ontology, 'view_property', concreteTarget, true);
+        continue;
+      }
+      return false;
+    }
+    return true;
   }
   /** A cell's visibility as `cellRule` decides it, without recording the check. */
   cellVisibility(model: Ontology, type: string, field: string): { visible: false } | { visible: true; policy?: ObjectPolicy['read'] } {
     const classification = model.object(type).properties[field]?.classification;
     const target = resource(model.document.id, 'property', `${type}/${field}`);
-    if (!this.canSeeModelData(classification) || !this.allows({ ontology: model.document.id, permission: 'view_property', resource: target })) return { visible: false };
-    return { visible: true, policy: this.propertyPolicy(model.document.id, type, field) };
+    if (!this.canSeeModelData(classification) || !this.allows({ ontology: model.document.id, permission: 'view_property', resource: target })
+        || !this.sharedPropertyAllowed(model, type, field, false)) return { visible: false };
+    return { visible: true, policy: this.mergedPropertyPolicy(model, type, field) };
   }
   /** A cell's visibility for this principal as `cellSql` evaluates it, with the same effects. */
   cellRule(model: Ontology, type: string, field: string): { visible: false } | { visible: true; policy?: ObjectPolicy['read'] } {
     const classification = model.object(type).properties[field]?.classification;
     if (!this.canSeeModelData(classification) || !this.property(model, type, field)) return { visible: false };
     this.observeClassification(classification);
-    return { visible: true, policy: this.propertyPolicy(model.document.id, type, field) };
+    return { visible: true, policy: this.mergedPropertyPolicy(model, type, field) };
   }
   /** Records the row dependencies the reference records for every row of a policy-bound type it reads. */
   trackRows(model: Ontology, type: string, ids: readonly string[], force = false, field?: string) {
@@ -1074,7 +1212,10 @@ export class Access {
   /** Records the markings of rows read elsewhere, as reading each row does. */
   observeReadMarkings(markings: readonly string[]) { for (const marking of markings) this.readMarkings.add(marking); }
   /** Whether a property's cells are subject to property security, so its visibility can differ per object. */
-  hasPropertySecurity(model: Ontology, type: string, property: string) { return this.properties.has(`${model.document.id}/property/${type}/${property}`); }
+  hasPropertySecurity(model: Ontology, type: string, property: string) {
+    if (this.properties.has(`${model.document.id}/property/${type}/${property}`)) return true;
+    return this.sharedPropertyNames(model, type, property).some(sp => this.properties.has(`${model.document.id}/property/sharedProperty/${sp}`));
+  }
   hasObjectPolicy(model: Ontology, type: string) { return type === documentChunkType || Boolean(model.object(type).classificationProperty) || this.policies.has(model.document.id + '/' + type); }
   workbenchRole(ontology: string): 'admin' | 'editor' | 'member' {
     if (this.allows({ontology, resource:ontology, permission:'manage_definition'})) return 'admin';
@@ -1091,12 +1232,13 @@ export class Access {
   /** Authorizes type-level metadata reads (schema views, lineage, unbound lookups) with policy context evidence. */
   readMetadata(model: Ontology, type: string) {
     this.read(model, type);
-    this.useModelData(model.objects.get(type)?.classification);
+    this.useModelData(combineClassification(model.document.classification, model.objects.get(type)?.classification));
     this.trackSecurity(model, type);
   }
   property(model: Ontology, type: string, property: string): boolean {
     const target = resource(model.document.id, 'property', `${type}/${property}`);
     if (!this.allows({ ontology: model.document.id, permission: 'view_property', resource: target })) return false;
+    if (!this.sharedPropertyAllowed(model, type, property, true)) return false;
     this.require(model.document.id, 'view_property', target, true); return true;
   }
   private mergeCapturedProvenance(other: Access, throwOnOverflow: boolean): void {
@@ -1216,14 +1358,22 @@ export class Access {
     // Virtual, immutable log rows inherit a recorded dependency on their business object.
     if (processLogTarget(model,type)) return;
     const publication = model as Ontology & { projection?: string; scenario?: string };
-    if (!force && !this.policies.has(model.document.id+'/'+type) && !publication.scenario && type!=='OntologyScenario') return;
+    const clsProp = model.object(type).classificationProperty;
+    if (!force && !this.policies.has(model.document.id+'/'+type) && !clsProp && !publication.scenario && type!=='OntologyScenario') return;
     const rawId = properties[model.object(type).primaryKey];
     const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (!publication.projection || typeof id !== 'string') throw new PermissionDenied('A published object identity is required for policy evaluation');
     const key = 'row:' + digest([model.document.id, publication.projection, publication.scenario, type, id]);
     const previous = this.data.get(key)?.row;
     const fields = [...new Set([...(previous?.fields ?? []), ...(field ? [field] : [])])];
-    const row: RowRequirement = { projection: publication.projection, type, id, fields, ...(publication.scenario ? { scenario: publication.scenario } : {}) };
+    const row: RowRequirement = {
+      projection: publication.projection,
+      type,
+      id,
+      fields,
+      ...(publication.scenario ? { scenario: publication.scenario } : {}),
+      ...(clsProp ? { classificationProperty: clsProp } : {}),
+    };
     const requirement: Requirement = { ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id, 'object', type), row };
     this.recordData(key, requirement);
   }
@@ -1257,7 +1407,7 @@ export class Access {
       LEFT JOIN LATERAL (
         SELECT d.properties, true AS found FROM ${this.db.schema}.scenario_objects d
         WHERE input.scenario IS NOT NULL AND d.scenario_id=input.scenario
-          AND d.owner=ANY($2::text[])
+          AND (d.owner=scenario.owner OR d.owner=ANY($2::text[]))
           AND d.type=input.type AND d.id=input.id
         ORDER BY CASE WHEN d.owner=scenario.owner THEN 0 ELSE array_position($2::text[], d.owner) END
         LIMIT 1
@@ -1269,6 +1419,11 @@ export class Access {
       const policy = this.policies.get(requirement.ontology + '/' + requirement.row.type);
       if (!permits(policy?.read, row.properties, this.security)) return false;
       if (!markingsOf(policy, row.properties).every(marking => this.security.markings.includes(marking))) return false;
+      const clsProp = requirement.row.classificationProperty;
+      if (clsProp && row.properties[clsProp] !== undefined && row.properties[clsProp] !== null) {
+        const parsedCls = classificationSchema.safeParse(row.properties[clsProp]);
+        if (!parsedCls.success || !this.canSeeModelData(parsedCls.data)) return false;
+      }
       return requirement.row.fields.every(field => {
         const target = resource(requirement.ontology, 'property', requirement.row.type + '/' + field);
         return this.allows({ ontology: requirement.ontology, permission: 'view_property', resource: target }) && permits(this.propertyPolicy(requirement.ontology, requirement.row.type, field), row.properties, this.security);
@@ -1278,7 +1433,7 @@ export class Access {
   rowAllowed(model: Ontology, type: string, properties: Record<string,unknown>): boolean {
     this.trackSecurity(model,type);
     const policy = this.policies.get(model.document.id+'/'+type);
-    return (!this.modelClearance() || this.canSeeModelData(this.rowClassification(model, type, properties)))
+    return this.canSeeModelData(this.rowClassification(model, type, properties))
       && permits(policy?.read,properties,this.security) && markingsOf(policy,properties).every(m=>this.security.markings.includes(m));
   }
   readRow(model: Ontology, type: string, properties: Record<string,unknown>, track = false) {
@@ -1297,7 +1452,8 @@ export class Access {
   }
   private visibleCell(model: Ontology, type: string, field: string, properties: Record<string,unknown>) {
     const classification = model.object(type).properties[field]?.classification;
-    const allowed = this.canSeeModelData(classification) && this.property(model,type,field) && permits(this.propertyPolicy(model.document.id, type, field),properties,this.security);
+    const allowed = this.canSeeModelData(classification) && this.property(model,type,field)
+      && this.propertyPoliciesFor(model, type, field).every(expr => permits(expr, properties, this.security));
     if (allowed) this.observeClassification(classification);
     return allowed;
   }
@@ -1331,15 +1487,16 @@ export class Access {
   }
   rowSql(model: Ontology, type: string, values: unknown[], column = 'properties') {
     this.trackSecurity(model,type);
-    const definitionLabel = model.object(type).classification;
-    if (!this.canSeeModelData(definitionLabel)) return 'FALSE';
-    this.observeClassification(definitionLabel);
+    const staticLabel = combineClassification(model.document.classification, model.object(type).classification);
+    if (!this.canSeeModelData(staticLabel)) return 'FALSE';
+    this.observeClassification(staticLabel);
     const policy = this.policies.get(model.document.id+'/'+type);
     const clauses = [policySql(policy?.read,values,this.security,column), this.rowModelSql(model, type, values, column, policy?.markingsProperty)];
     if (policy?.markingsProperty) {
       values.push(policy.markingsProperty); const field = `${column}->$${values.length}::text`;
+      const normalized = `COALESCE(NULLIF(${field},'null'::jsonb),'[]'::jsonb)`;
       values.push(JSON.stringify(this.security.markings));
-      clauses.push(`COALESCE(NULLIF(${field},'null'::jsonb),'[]'::jsonb) <@ $${values.length}::jsonb`);
+      clauses.push(`(jsonb_typeof(${normalized})='array' AND ${normalized} <@ $${values.length}::jsonb)`);
     }
     if (type === documentChunkType) {
       if (!this.canRead(model, documentType)) return 'FALSE';
@@ -1375,7 +1532,9 @@ export class Access {
     const classification = model.object(type).properties[field]?.classification;
     if (!this.canSeeModelData(classification) || !this.property(model,type,field)) return 'FALSE';
     this.observeClassification(classification);
-    return '('+policySql(this.propertyPolicy(model.document.id, type, field),values,this.security,column)+')';
+    const policies = this.propertyPoliciesFor(model, type, field);
+    if (!policies.length) return '(TRUE)';
+    return '(' + policies.map(expr => '(' + policySql(expr, values, this.security, column) + ')').join(' AND ') + ')';
   }
   writeRow(model: Ontology, type: string, properties: Record<string,unknown>) {
     this.readRow(model,type,properties);
@@ -1385,12 +1544,12 @@ export class Access {
   action(model: Ontology, name: string) {
     this.requireAvailable(model, 'action', name);
     const action = model.actions.get(name);
-    this.useModelData(action?.classification);
+    this.useModelData(combineClassification(model.document.classification, action?.classification));
     if (!this.principal.memberAccess && action && isScenarioReviewAction(action)) {
       this.require(model.document.id, 'view_definition', model.document.id);
       return;
     }
-    this.requireWriteScope(this.principal.owner);
+    this.requireWriteScope(this.principal.owner, model.document.id);
     this.definition(model, 'action', name);
     this.require(model.document.id, 'apply_action', resource(model.document.id, 'action', name), this.principal.memberAccess);
     if (this.principal.memberAccess && accountSearchActions.has(name) && (action?.function !== accountSearchActions.get(name) ||
@@ -1403,7 +1562,7 @@ export class Access {
   }
   function(model: Ontology, name: string) {
     this.requireAvailable(model, 'function', name);
-    this.useModelData(model.functions.get(name)?.classification);
+    this.useModelData(combineClassification(model.document.classification, model.functions.get(name)?.classification));
     this.definition(model, 'function', name);
     this.require(model.document.id, 'execute_function', resource(model.document.id, 'function', name));
   }
@@ -1500,23 +1659,25 @@ export class Access {
     const visibleInCatalogue = (kind: string, name: string) =>
       definitionAdministration || this.available(model, kind, name);
     const limited = Boolean(this.modelClearance());
+    const enforceCbac = !definitionAdministration || limited;
     const modelVisible = (item: { classification?: Classification }) => {
-      if (!limited) return true;
+      if (!enforceCbac) return true;
       if (!this.canSeeModelData(item.classification)) return false;
-      this.observeClassification(item.classification);
+      if (limited) this.observeClassification(item.classification);
       return true;
     };
-    document.objectTypes = document.objectTypes.filter(type => include('object', type.apiName) && visibleInCatalogue('object', type.apiName) &&
-      this.canDefine(model, 'object', type.apiName) && (!this.principal.memberAccess || !executable || this.canRead(model, type.apiName)) && modelVisible(type));
-    document.interfaceTypes = document.interfaceTypes.filter(type => include('interface', type.apiName) && this.canDefine(model, 'interface', type.apiName) && modelVisible(type));
-    if (limited) {
+    const ontologyVisible = modelVisible({ classification: model.document.classification });
+    document.objectTypes = ontologyVisible ? document.objectTypes.filter(type => include('object', type.apiName) && visibleInCatalogue('object', type.apiName) &&
+      this.canDefine(model, 'object', type.apiName) && (!this.principal.memberAccess || !executable || this.canRead(model, type.apiName)) && modelVisible(type)) : [];
+    document.interfaceTypes = ontologyVisible ? document.interfaceTypes.filter(type => include('interface', type.apiName) && this.canDefine(model, 'interface', type.apiName) && modelVisible(type)) : [];
+    if (enforceCbac) {
       for (const type of [...document.objectTypes, ...document.interfaceTypes])
         type.properties = Object.fromEntries(Object.entries(type.properties).filter(([, property]) => modelVisible(property)));
     }
     let objects = new Set(document.objectTypes.map(type => type.apiName));
     const interfaces = new Set(document.interfaceTypes.map(type => type.apiName));
-    document.linkTypes = document.linkTypes.filter(link => include('link', link.apiName) && this.canDefine(model, 'link', link.apiName) && objects.has(link.from.type) && objects.has(link.to.type) && modelVisible(link));
-    if (limited) {
+    document.linkTypes = ontologyVisible ? document.linkTypes.filter(link => include('link', link.apiName) && this.canDefine(model, 'link', link.apiName) && objects.has(link.from.type) && objects.has(link.to.type) && modelVisible(link)) : [];
+    if (enforceCbac) {
       for (const link of document.linkTypes) {
         if (link.properties) {
           link.properties = Object.fromEntries(Object.entries(link.properties).filter(([, property]) => modelVisible(property)));
@@ -1536,7 +1697,7 @@ export class Access {
     });
     objects = new Set(document.objectTypes.map(type => type.apiName));
     document.linkTypes = document.linkTypes.filter(link => objects.has(link.from.type) && objects.has(link.to.type));
-    document.functionTypes = document.functionTypes.filter(fn => include('function', fn.apiName) && visibleInCatalogue('function', fn.apiName) && this.canDefine(model, 'function', fn.apiName) && (!executable || this.allows({ ontology: model.document.id, permission: 'execute_function', resource: resource(model.document.id, 'function', fn.apiName) })) && modelVisible(fn));
+    document.functionTypes = ontologyVisible ? document.functionTypes.filter(fn => include('function', fn.apiName) && visibleInCatalogue('function', fn.apiName) && this.canDefine(model, 'function', fn.apiName) && (!executable || this.allows({ ontology: model.document.id, permission: 'execute_function', resource: resource(model.document.id, 'function', fn.apiName) })) && modelVisible(fn)) : [];
     const functions = new Set(document.functionTypes.map(fn => fn.apiName));
     const webhookVisible = (action: typeof document.actionTypes[number]) => (action.effects ?? []).every(effect => {
       if (!('webhook' in effect)) return true;
@@ -1545,10 +1706,10 @@ export class Access {
         ontology: model.document.id, permission: 'dispatch_source', resource: resource(model.document.id, 'source', source),
       }));
     });
-    document.actionTypes = document.actionTypes.filter(action => include('action', action.apiName) && visibleInCatalogue('action', action.apiName) && this.canDefine(model, 'action', action.apiName) && (!executable || !this.principal.memberAccess && isScenarioReviewAction(action) || this.allows({ ontology: model.document.id, permission: 'apply_action', resource: resource(model.document.id, 'action', action.apiName) })) && (!action.function || functions.has(action.function)) && Object.values(action.objectParameters).every(type => objects.has(type) || interfaces.has(type)) && webhookVisible(action) && modelVisible(action));
+    document.actionTypes = ontologyVisible ? document.actionTypes.filter(action => include('action', action.apiName) && visibleInCatalogue('action', action.apiName) && this.canDefine(model, 'action', action.apiName) && (!executable || !this.principal.memberAccess && isScenarioReviewAction(action) || this.allows({ ontology: model.document.id, permission: 'apply_action', resource: resource(model.document.id, 'action', action.apiName) })) && (!action.function || functions.has(action.function)) && Object.values(action.objectParameters).every(type => objects.has(type) || interfaces.has(type)) && webhookVisible(action) && modelVisible(action)) : [];
     const actions = new Set(document.actionTypes.map(action => action.apiName));
-    document.dataSources = document.dataSources.filter(source => include('datasource', source.apiName) && this.canDefine(model, 'datasource', source.apiName) && objects.has(source.objectType) && functions.has(source.function) && modelVisible(source));
-    if (limited) {
+    document.dataSources = ontologyVisible ? document.dataSources.filter(source => include('datasource', source.apiName) && this.canDefine(model, 'datasource', source.apiName) && objects.has(source.objectType) && functions.has(source.function) && modelVisible(source)) : [];
+    if (enforceCbac) {
       const visibleObjects = new Map(document.objectTypes.map(type => [type.apiName, type]));
       for (const source of document.dataSources) {
         const fields = visibleObjects.get(source.objectType)!.properties;
@@ -1634,7 +1795,7 @@ export class Access {
       }
       type.interfaces = Object.fromEntries(Object.entries(type.interfaces).filter(([name]) => interfaces.has(name)));
       for (const mapping of Object.values(type.interfaces)) mapping.actions = Object.fromEntries(Object.entries(mapping.actions).filter(([, action]) => actions.has(action.action)));
-      if (limited) {
+      if (enforceCbac) {
         for (const [name, mapping] of Object.entries(type.interfaces)) {
           const iface = document.interfaceTypes.find(item => item.apiName === name)!;
           mapping.properties = Object.fromEntries(Object.entries(mapping.properties)
@@ -1648,13 +1809,13 @@ export class Access {
       }
     }
     for (const type of document.interfaceTypes) {
-      if (limited) type.optionalProperties = type.optionalProperties.filter(name => Object.hasOwn(type.properties, name));
+      if (enforceCbac) type.optionalProperties = type.optionalProperties.filter(name => Object.hasOwn(type.properties, name));
       type.links = Object.fromEntries(Object.entries(type.links).filter(([, link]) => objects.has(link.target) || interfaces.has(link.target)));
       type.actions = Object.fromEntries(Object.entries(type.actions).filter(([name]) => document.objectTypes.some(object => object.interfaces[type.apiName]?.actions[name])));
     }
-    document.sharedProperties=document.sharedProperties?.filter(item => include('sharedProperty', item.apiName) && this.canDefine(model, 'sharedProperty', item.apiName) && modelVisible(item));
-    document.valueTypes=document.valueTypes?.filter(item => include('valueType', item.apiName+'@'+item.version) && this.canDefine(model, 'valueType', item.apiName+'@'+item.version) && modelVisible(item));
-    document.structTypes=document.structTypes?.filter(item => include('struct', item.apiName) && this.canDefine(model, 'struct', item.apiName) && modelVisible(item));
+    document.sharedProperties=ontologyVisible ? document.sharedProperties?.filter(item => include('sharedProperty', item.apiName) && this.canDefine(model, 'sharedProperty', item.apiName) && modelVisible(item)) : [];
+    document.valueTypes=ontologyVisible ? document.valueTypes?.filter(item => include('valueType', item.apiName+'@'+item.version) && this.canDefine(model, 'valueType', item.apiName+'@'+item.version) && modelVisible(item)) : [];
+    document.structTypes=ontologyVisible ? document.structTypes?.filter(item => include('struct', item.apiName) && this.canDefine(model, 'struct', item.apiName) && modelVisible(item)) : [];
     document.typeGroups=document.typeGroups?.filter(item => include('group', item.apiName) && this.canDefine(model, 'group', item.apiName)).map(item=>({...item,objectTypes:item.objectTypes.filter(type=>objects.has(type))}));
     const sources = new Set(document.dataSources.map(source => source.apiName));
     if (document.decisionPolicies) {

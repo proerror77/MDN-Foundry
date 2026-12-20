@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Conflict, InvalidInput } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
 import type { Database, Sql } from './database.js';
@@ -59,9 +60,37 @@ export function resolveOnlineMigrationOptions(opts: OnlineMigrationOptions = {})
 }
 
 const PG_IDENT = /^[a-z_][a-z0-9_]{0,62}$/i;
+const MAX_PG_IDENT_LENGTH = 63;
 function assertPgIdent(name: string, label: string): string {
   if (!PG_IDENT.test(name)) throw new InvalidInput(`Invalid PostgreSQL ${label}: ${name}`);
   return name;
+}
+
+/**
+ * Derives a deterministic, collision-resistant PostgreSQL staging identifier guaranteed to fit
+ * within PostgreSQL's 63-byte NAMEDATALEN limit without silent truncation.
+ */
+export function pgStagingIdentifier(base: string, suffix = '_next'): string {
+  const normalizedBase = assertPgIdent(base, 'identifier').toLowerCase();
+  if (!/^[a-z0-9_]+$/i.test(suffix) || suffix.length >= MAX_PG_IDENT_LENGTH - 14) {
+    throw new InvalidInput(`Invalid PostgreSQL staging suffix: ${suffix}`);
+  }
+  const normalizedSuffix = suffix.toLowerCase();
+  const direct = `${normalizedBase}${normalizedSuffix}`;
+  if (direct.length <= MAX_PG_IDENT_LENGTH) {
+    return direct;
+  }
+  let salt = 0;
+  for (;;) {
+    const payload = salt === 0 ? `${normalizedBase}\0${normalizedSuffix}` : `${normalizedBase}\0${normalizedSuffix}\0${salt}`;
+    const hash = createHash('sha256').update(payload).digest('hex').slice(0, 12);
+    const maxPrefixLen = MAX_PG_IDENT_LENGTH - normalizedSuffix.length - hash.length - 1;
+    const candidate = `${normalizedBase.slice(0, maxPrefixLen)}_${hash}${normalizedSuffix}`;
+    if (candidate !== normalizedBase) {
+      return candidate;
+    }
+    salt++;
+  }
 }
 
 function rawSchemaName(db: Database): string {
@@ -602,6 +631,14 @@ export async function runLockSafeDdl(
   let retries = 0;
   for (let attempt = 1; attempt <= opts.maxLockAttempts; attempt++) {
     const client = await db.pool.connect();
+    let connectionPoisoned = false;
+    let clientError: Error | undefined;
+    const onClientError = (err: Error) => {
+      connectionPoisoned = true;
+      clientError ??= err;
+    };
+    client.on?.('error', onClientError);
+    let shouldRetry = false;
     try {
       await client.query(`SET lock_timeout = '${opts.lockTimeoutMs}ms'`);
       await client.query(`SET statement_timeout = '${opts.statementTimeoutMs}ms'`);
@@ -609,21 +646,40 @@ export async function runLockSafeDdl(
       return { retries };
     } catch (error) {
       const code = (error as { code?: string })?.code;
-      if (code === '55P03' && attempt < opts.maxLockAttempts) {
+      if (!connectionPoisoned && code === '55P03' && attempt < opts.maxLockAttempts) {
         retries++;
-        await new Promise(resolve => setTimeout(resolve, opts.retryDelayMs * attempt));
-        continue;
-      }
-      if (code === '55P03') {
+        shouldRetry = true;
+      } else if (code === '55P03') {
         throw new Conflict(
           `Online DDL could not acquire lock within ${opts.lockTimeoutMs}ms after ${opts.maxLockAttempts} attempts; retry during lower write load or use maintenance mode`,
         );
+      } else {
+        throw error;
       }
-      throw error;
     } finally {
-      await client.query('RESET lock_timeout').catch(() => {});
-      await client.query('RESET statement_timeout').catch(() => {});
-      client.release();
+      let releaseError: Error | undefined = connectionPoisoned
+        ? (clientError ?? new Error('Pooled connection became unhealthy during runLockSafeDdl'))
+        : undefined;
+      if (!releaseError) {
+        try {
+          await client.query('RESET lock_timeout');
+          await client.query('RESET statement_timeout');
+        } catch (resetErr) {
+          releaseError = resetErr instanceof Error ? resetErr : new Error(String(resetErr));
+        }
+      }
+      try {
+        client.off?.('error', onClientError);
+      } finally {
+        if (releaseError) {
+          client.release(releaseError);
+        } else {
+          client.release();
+        }
+      }
+    }
+    if (shouldRetry) {
+      await new Promise(resolve => setTimeout(resolve, opts.retryDelayMs * attempt));
     }
   }
   return { retries };
@@ -919,7 +975,7 @@ export async function ensureColumnOnline(
   const schemaName = rawSchemaName(db);
   const exists = await db.query(
     `SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 AND column_name=$3`,
-    [schemaName, table, column],
+    [schemaName, table.toLowerCase(), column.toLowerCase()],
   );
   if (exists.rowCount) return { added: false, retries: 0 };
   const { retries } = await runLockSafeDdl(
@@ -942,6 +998,8 @@ export async function ensureCheckConstraintOnline(
   const table = assertPgIdent(spec.table, 'table name');
   const constraint = assertPgIdent(spec.constraint, 'constraint name');
   const schemaName = rawSchemaName(db);
+  const tableLower = table.toLowerCase();
+  const constraintLower = constraint.toLowerCase();
   const existing = (await db.query<{ def: string; validated: boolean }>(
     `WITH target AS MATERIALIZED (
        SELECT c.oid, c.convalidated AS validated
@@ -951,7 +1009,7 @@ export async function ensureCheckConstraintOnline(
         WHERE ns.nspname = $1 AND rel.relname = $2 AND c.conname = $3
      )
      SELECT pg_get_constraintdef(oid) AS def, validated FROM target`,
-    [schemaName, table, constraint],
+    [schemaName, tableLower, constraintLower],
   )).rows[0];
 
   const expectedNeedle = spec.matchSubstring ?? spec.checkExpression;
@@ -963,7 +1021,7 @@ export async function ensureCheckConstraintOnline(
   if (existing && !existing.def.includes(expectedNeedle)) {
     // Expand-safe, resumable constraint widening: add/resume staging NOT VALID constraint, validate it,
     // then atomically drop the narrower old constraint and rename inside one lock-bounded transaction.
-    const tmpName = `${constraint}_next`;
+    const tmpName = pgStagingIdentifier(constraint, '_next');
     const staging = (await db.query<{ def: string; validated: boolean }>(
       `WITH target AS MATERIALIZED (
          SELECT c.oid, c.convalidated AS validated
@@ -973,7 +1031,7 @@ export async function ensureCheckConstraintOnline(
           WHERE ns.nspname = $1 AND rel.relname = $2 AND c.conname = $3
        )
        SELECT pg_get_constraintdef(oid) AS def, validated FROM target`,
-      [schemaName, table, tmpName],
+      [schemaName, tableLower, tmpName],
     )).rows[0];
 
     if (staging && !staging.def.includes(expectedNeedle)) {

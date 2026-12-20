@@ -6,6 +6,27 @@ import type { Objects } from './objects.js';
 import { nestedValue } from './query-filter.js';
 import { capturingDecisionReads } from './decision-evidence.js';
 
+/** Minimal graph surface required by `DerivedProperties` (implemented by `Objects` and historical `asOf` adapters). */
+export interface DerivedGraph {
+  readonly model: Objects['model'];
+  readStored(ref: ObjectRef): Promise<ObjectData>;
+  propertyVisible(ref: ObjectRef, name: string): Promise<boolean>;
+  propertyVisibility(items: readonly { ref: ObjectRef; names: readonly string[] }[]): Promise<Map<string, boolean>>;
+  linkedTargets(
+    sources: readonly ObjectRef[],
+    link: string,
+    as?: string,
+    linkedFields?: readonly string[],
+  ): Promise<Map<string, ObjectData[]> | undefined>;
+  queryStored(input: {
+    type: string;
+    from: { object: ObjectRef; link: string; as?: string };
+    limit: number;
+    cursor?: string;
+  }): Promise<{ items: ObjectData[]; cursor?: string }>;
+  observeLinkedProperty(type: string, property: string, objects: readonly ObjectData[]): void;
+}
+
 /** One evaluation shares authorized reads and detects cycles across linked and local properties. */
 export class DerivedProperties {
   private readonly objects = new Map<string, ObjectData>();
@@ -13,7 +34,7 @@ export class DerivedProperties {
   private readonly visibility = new Map<string, boolean>();
   private readonly linked = new Map<string, ObjectData[]>();
   private operations = 0;
-  constructor(private readonly graph: Objects) {}
+  constructor(private readonly graph: DerivedGraph) {}
   private linkKey(ref: ObjectRef, step: { link: string; as?: string }) { return digest([ref, step.link, step.as ?? null]); }
   /**
    * Reads ahead what these objects' derived properties need, in a few statements instead of a few per object:

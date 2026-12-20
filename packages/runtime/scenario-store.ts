@@ -61,8 +61,6 @@ export function viewTables(db: Database, model: PublishedOntology, owner: string
   ), link_deltas AS (
     SELECT d.* FROM ${db.schema}.scenario_links d
     WHERE d.scenario_id=${scenario} AND d.owner=${actor}
-      AND ((NOT d.removed) IS DISTINCT FROM d.base_present
-        OR (NOT d.removed AND d.base_present AND d.properties IS DISTINCT FROM d.base_properties))
   ), view_links AS ${inlineView}(
     SELECT l.projection,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.single_from,l.single_to,l.properties,l.from_scope,l.to_scope FROM ${db.schema}.links l WHERE l.projection=${projection} AND l.owner=${actor}
       AND NOT EXISTS(
@@ -70,8 +68,8 @@ export function viewTables(db: Database, model: PublishedOntology, owner: string
         WHERE d.owner=l.owner AND d.type=l.type AND (
           (d.from_type,d.from_id,d.to_type,d.to_id)=(l.from_type,l.from_id,l.to_type,l.to_id)
           OR (NOT d.removed AND (
-            (l.single_from AND (d.from_type,d.from_id)=(l.from_type,l.from_id))
-            OR (l.single_to AND (d.to_type,d.to_id)=(l.to_type,l.to_id))
+            (l.single_from AND (d.from_type,d.from_id)=(l.from_type,l.from_id) AND COALESCE(d.from_scope,d.owner)=COALESCE(l.from_scope,l.owner))
+            OR (l.single_to AND (d.to_type,d.to_id)=(l.to_type,l.to_id) AND COALESCE(d.to_scope,d.owner)=COALESCE(l.to_scope,l.owner))
           ))
         )
       )
