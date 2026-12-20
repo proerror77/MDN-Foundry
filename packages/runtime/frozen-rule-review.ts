@@ -81,29 +81,34 @@ export async function frozenSnapshot(graph: Objects, ruleId: string, workflow: s
   const membership = objects.map(item => [digest(item.ref), item.revision]);
   const keys = new Set(membership.map(([key]) => key));
   if (keys.size !== objects.length) throw stale();
-  const previous = (await db.query(`SELECT * FROM ${db.schema}.rule_matches WHERE rule_id=$1 ORDER BY type,id`, [ruleId], client)).rows;
-  if (previous.some(m => m.matched && !keys.has(digest({ type: m.type, id: m.id }))))
+  // Use fixed-size aggregate states. Each row includes its unique identifier so that two
+  // otherwise identical entries cannot cancel one another in the order-independent digest.
+  const refs = objects.map(o => JSON.stringify(o.ref));
+  const previous = (await db.query(`WITH wanted AS (SELECT ref->>'type' AS type, ref->>'id' AS id
+      FROM unnest($2::jsonb[]) AS wanted(ref))
+    SELECT count(*) AS n, bool_or(m.matched AND w.id IS NULL) AS removed,
+      bit_xor(('x'||encode(sha256(convert_to(to_jsonb(m)::text,'UTF8')),'hex'))::bit(256)) AS fingerprint
+    FROM ${db.schema}.rule_matches m LEFT JOIN wanted w USING(type,id) WHERE m.rule_id=$1`,
+    [ruleId, refs], client)).rows[0]!;
+  if (previous.removed)
     throw new Conflict('Reconcile removed matches before reviewing a frozen initialization');
-  // Cancellation and retries do not necessarily advance the object commit journal.
-  // Pin visible history on every page, including pages not yet issued.
-  const history = new Map<string, { id: string; state: string; request_id: string; updated: string }[]>();
-  for (let start = 0; start < objects.length; start += size) {
-    const refs = objects.slice(start, start + size).map(o => JSON.stringify(o.ref));
-    const rows = (await db.query(`SELECT h.id,h.request_id,h.object_ref,h.state,h.updated_at::text AS updated,
-        (h.process_trigger IS NOT NULL OR coalesce(h.actor_owner,h.owner)<>$5
-          OR jsonb_path_exists(h.body, '$.steps[*] ? (exists(@.when) || exists(@.skipIfUnrelated))')) AS restricted
-      FROM ${db.schema}.workflow_runs h WHERE h.owner=$1 AND h.ontology=$2 AND h.workflow_id=$3
-        AND h.object_ref=ANY($4::jsonb[]) ORDER BY h.id`,
-      [owner, model.document.id, workflow, refs, graph.access.actorOwner], client)).rows;
-    for (const row of rows) {
-      if (row.restricted) throw new Conflict('Workflow history requires a separate visibility review');
-      const key = digest(row.object_ref);
-      const entries = history.get(key) ?? [];
-      entries.push({ id: row.id, state: row.state, request_id: row.request_id, updated: row.updated });
-      history.set(key, entries);
-    }
-  }
-  const snapshot = digest({ binding, commit, membership, previous, history: [...history] });
+  // Cancellation and retries do not necessarily advance the object commit journal. One
+  // grouped query covers even the unissued pages, returning at most one row per target.
+  const rows = (await db.query(`SELECT w.ordinal, count(*) AS n,
+      bool_or(h.state='canceled') AS canceled, bool_or(h.state<>'canceled') AS prior,
+      bool_or(h.process_trigger IS NOT NULL OR coalesce(h.actor_owner,h.owner)<>$5
+        OR jsonb_path_exists(h.body, '$.steps[*] ? (exists(@.when) || exists(@.skipIfUnrelated))')) AS restricted,
+      bit_xor(('x'||encode(sha256(convert_to(jsonb_build_array(h.id,h.request_id,h.state,
+        h.updated_at,h.attempts,h.step)::text,'UTF8')),'hex'))::bit(256)) AS fingerprint
+    FROM unnest($4::jsonb[]) WITH ORDINALITY AS w(ref,ordinal)
+    JOIN ${db.schema}.workflow_runs h ON h.object_ref=w.ref
+    WHERE h.owner=$1 AND h.ontology=$2 AND h.workflow_id=$3
+    GROUP BY w.ordinal ORDER BY w.ordinal`,
+    [owner, model.document.id, workflow, refs, graph.access.actorOwner], client)).rows;
+  if (rows.some(row => row.restricted))
+    throw new Conflict('Workflow history requires a separate visibility review');
+  const history = new Map(rows.map(row => [Number(row.ordinal) - 1, row]));
+  const snapshot = digest({ binding, commit, membership, previous, history: rows });
   const pages = Math.max(1, Math.ceil(objects.length / size));
   return { snapshot, commit, total: objects.length, pages, async read(index) {
     const slice = objects.slice(index * size, (index + 1) * size);
@@ -115,12 +120,12 @@ export async function frozenSnapshot(graph: Objects, ruleId: string, workflow: s
       WHERE h.owner=$1 AND (h.ontology<>$4 OR h.workflow_id IS DISTINCT FROM $5 OR h.object_ref<>wanted.ref) LIMIT 1`,
       [owner, requestIds, [...runs.values()].map(run => JSON.stringify(run.objectRef)), model.document.id, workflow], client);
     if (collision.rows.length) throw new Conflict('Workflow request belongs to another target');
-    return slice.map(item => {
+    return slice.map((item, offset) => {
       const objectDigest = digest(item.ref);
       const run = runs.get(objectDigest);
-      const earlier = history.get(objectDigest) ?? [];
+      const earlier = history.get(index * size + offset);
       return { objectDigest, revision: item.revision, planned: !!run,
-        canceled: earlier.some(h => h.state === 'canceled'), prior: earlier.some(h => h.state !== 'canceled'),
+        canceled: Boolean(earlier?.canceled), prior: Boolean(earlier?.prior),
         evidenceDigest: digest([item.revision, run?.requestId, run?.triggerDepth, earlier]) };
     });
   } };

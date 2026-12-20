@@ -2604,7 +2604,12 @@ export class Automation {
     const owner = caller.principal.owner;
     requireScope(caller.principal, 'ontology:read');
     requireScope(caller.principal, 'ontology:write');
-    return this.db.transaction(async client => {
+    const fetchRule = async (client: Sql) => (await this.db.query(
+      `SELECT body,scopes,match_commit,match_release,match_visibility,process_commit,process_cursor FROM ${this.db.schema}.object_rules
+       WHERE id=$1 AND revision=$2 AND owner=$3 AND ontology=$4 AND NOT enabled
+         AND coalesce(actor_owner,owner)=$5`,
+      [id, revision, owner, expected.document.id, caller.actorOwner], client)).rows[0];
+    const checked = await this.db.transaction(async client => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
       await this.db.setOwner(client, caller.actorOwner);
       const model = await this.metadata.active(expected.document.id, client, false);
@@ -2612,11 +2617,7 @@ export class Automation {
       await caller.refresh(client);
       caller.requireWriteScope(owner);
       caller.require(model.document.id, 'view_definition', model.document.id);
-      const rule = (await this.db.query(
-        `SELECT body,scopes,match_commit,match_release,match_visibility,process_commit,process_cursor FROM ${this.db.schema}.object_rules
-         WHERE id=$1 AND revision=$2 AND owner=$3 AND ontology=$4 AND NOT enabled
-           AND coalesce(actor_owner,owner)=$5`,
-        [id, revision, owner, model.document.id, caller.actorOwner], client)).rows[0];
+      const rule = await fetchRule(client);
       if (!rule) throw new NotFound('Frozen rule unavailable');
       const input = objectRule.parse(rule.body);
       if (!input.onModified || input.onModified.watch.some(watch => watch.path.length))
@@ -2636,9 +2637,29 @@ export class Automation {
         validateFieldWatch(graph, type, input.onModified.watch);
       }
       const result = await inspect(graph, input, workflow, rule);
+      return { result, access, visibility: access.visibilityDigest, stored: digest(rule) };
+    });
+    // A refresh in the scan's repeatable-read snapshot cannot see a concurrent revocation.
+    // Re-authorize both identities and every captured read before releasing any evidence.
+    return this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION READ ONLY', [], client);
+      await this.db.setOwner(client, caller.actorOwner);
+      const model = await this.metadata.active(expected.document.id, client, false);
+      const current = await fetchRule(client);
+      if (!current || model.release !== expected.release || digest(current) !== checked.stored)
+        throw new Conflict('Frozen rule or publication changed during review');
+      const requester = await caller.fork(client);
+      requester.require(model.document.id, 'view_definition', model.document.id);
+      const { access, visibility } = checked;
       await access.refresh(client);
-      if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Rule visibility changed');
-      return result;
+      for (const identity of [requester, access]) {
+        identity.requireReadScope(owner);
+        identity.requireWriteScope(owner);
+        if (identity.actorOwner !== caller.actorOwner || identity.visibilityDigest !== visibility ||
+            !await identity.checkReturnRequirements(access.requirements(), client))
+          throw new PermissionDenied('Rule visibility changed during review');
+      }
+      return checked.result;
     });
   }
   /** Evaluates a rule's matches in read-only Phase 1, returning pure write intents for Phase 2 commit. */

@@ -2076,6 +2076,28 @@ test('frozen root watch counts 936 matches without dispatch or raising full and 
   });
   await assert.rejects(f.automation.previewFrozenRule(f.access, f.model, { id: rule.id, revision: rule.revision + 1 }),
     /Frozen rule unavailable/);
+  const query = f.db.query.bind(f.db);
+  let calls = 0, historyQueries = 0;
+  f.db.query = (async (sql: string, values?: unknown[], client?: any) => {
+    calls++;
+    if (sql.includes('WITH ORDINALITY AS w(ref,ordinal)')) historyQueries++;
+    return query(sql, values, client);
+  }) as typeof f.db.query;
+  try {
+    const started = performance.now();
+    const pages = [await f.automation.previewFrozenRuleBatch(f.access, f.model, rule)];
+    while (!pages.at(-1)!.last) pages.push(await f.automation.previewFrozenRuleBatch(f.access, f.model, rule, pages.at(-1)!));
+    const plannedAt = performance.now(), pageQueries = calls;
+    const receipt = await f.automation.verifyFrozenRuleBatches(f.access, f.model, rule, pages);
+    t.diagnostic(JSON.stringify({ candidates: receipt.total, pages: pages.length, pageQueries, verifyQueries: calls - pageQueries,
+      historyQueries, pagesMs: Math.round(plannedAt - started), verifyMs: Math.round(performance.now() - plannedAt) }));
+    assert.equal(pages.length, 10);
+    assert.equal(historyQueries, pages.length + 1);
+    assert.equal(new Set(pages.flatMap(page => page.items.map(item => item.objectDigest))).size, 936);
+    assert.ok(pages.every(page => page.items.length <= 100));
+    assert.equal(receipt.planned, 936);
+    assert.equal(receipt.canDispatch, false);
+  } finally { f.db.query = query; }
   // Use the real production planner directly without enabling or dispatching the frozen rule.
   await f.db.transaction(async client => {
     await f.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
@@ -2164,4 +2186,39 @@ test('frozen initialization binds ordered read-only pages to objects, workflow, 
   const revoked = await first();
   await setGrants(f.db, principal.owner, []);
   await assert.rejects(next(revoked), /Permission|permission|denied|access/);
+});
+
+test('frozen reviews reject a revocation committed after the scan snapshot opened', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  await f.objects.create({ type: 'TestRecord', id: 'scope-change' }, { id: 'scope-change', name: 'Private', status: 'active' });
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'Review disclosure', workflow: f.workflow.id, enabled: false, query: { type: 'TestRecord' },
+    onModified: { watch: [{ path: [], properties: ['name'] }], includeAdded: true },
+  });
+  const first = () => f.automation.previewFrozenRuleBatch(f.access, f.model, rule);
+  const page = await first();
+  for (const inspect of [
+    () => f.automation.previewFrozenRule(f.access, f.model, rule),
+    first,
+    () => f.automation.verifyFrozenRuleBatches(f.access, f.model, rule, [page]),
+  ]) {
+    let revoked = false;
+    const query = f.db.query.bind(f.db);
+    f.db.query = (async (sql: string, values?: unknown[], client?: any) => {
+      const result = await query(sql, values, client);
+      if (!revoked && sql.includes('.rule_matches')) {
+        revoked = true;
+        await setGrants(f.db, principal.owner, []);
+      }
+      return result;
+    }) as typeof f.db.query;
+    try {
+      await assert.rejects(inspect(), /Permission|permission|denied|access|visibility/);
+      assert.equal(revoked, true);
+    } finally {
+      f.db.query = query;
+      await setGrants(f.db, principal.owner, businessGrants(f.model));
+    }
+  }
 });
