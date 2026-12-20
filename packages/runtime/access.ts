@@ -37,7 +37,7 @@ export const permissionSchema = z.enum(['view_definition', 'edit_definition', 'm
 export type Permission = z.infer<typeof permissionSchema>;
 export const grantSchema = z.strictObject({ resource: z.string().min(1).max(300), permission: permissionSchema });
 export type Grant = z.infer<typeof grantSchema>;
-export interface RowRequirement { projection: string; type: string; id: string; fields: string[]; scenario?: string; classificationProperty?: string }
+export interface RowRequirement { projection: string; type: string; id: string; fields: string[]; scenario?: string; classificationProperty?: string; sharedProperties?: Record<string, string[]> }
 export interface CapturedObjectRead {
   ontology: string;
   type: string;
@@ -644,7 +644,7 @@ export class Access {
   needsEgressRead(model: Ontology, type: string) {
     const definition = model.object(type);
     return Boolean(model.document.classification || definition.classification || definition.classificationProperty
-      || Object.values(definition.properties).some(field => field.classification) || this.policies.has(model.document.id + '/' + type) || !this.canRead(model, type)
+      || Object.values(definition.properties).some(field => field.classification) || this.policies.has(model.document.id + '/' + type) || this.hasInheritedSharedPropertyPolicy(model, type) || !this.canRead(model, type)
       || processLogTarget(model, type) || type === documentChunkType);
   }
   private rowClassification(model: Ontology, type: string, properties: Record<string, unknown>) {
@@ -969,11 +969,14 @@ export class Access {
   allows({ permission, resource: target, ontology, security }: Requirement): boolean {
     if (security && security !== this.securityDigestFor(ontology)) return false;
     if (permission === 'view_property') {
-      if (!this.properties.has(target)) {
-        const sharedPrefix = `${ontology}/sharedProperty/`;
-        if (!target.startsWith(sharedPrefix) || !this.properties.has(`${ontology}/property/sharedProperty/${target.slice(sharedPrefix.length)}`)) {
-          return true;
-        }
+      const sharedPrefix = `${ontology}/sharedProperty/`;
+      const isSharedProp = target.startsWith(sharedPrefix);
+      const spSecKey = isSharedProp ? `${ontology}/property/sharedProperty/${target.slice(sharedPrefix.length)}` : undefined;
+      if (!this.properties.has(target) && (!spSecKey || !this.properties.has(spSecKey))) {
+        return true;
+      }
+      if (isSharedProp) {
+        return this.grants.has(`view_property:${target}`) || this.grants.has(`view_property:${spSecKey}`);
       }
     }
     const permissions: Permission[] = permission === 'view_definition' ? ['view_definition', 'edit_definition', 'manage_definition']
@@ -1053,7 +1056,7 @@ export class Access {
       policy: normalizeExpression(policy?.read),
       markingsProperty: policy?.markingsProperty,
       ...(definition.classificationProperty ? { classificationProperty: definition.classificationProperty } : {}),
-      tracked: this.policies.has(key) || Boolean(definition.classificationProperty),
+      tracked: this.policies.has(key) || Boolean(definition.classificationProperty) || this.hasInheritedSharedPropertyPolicy(model, type),
       markings: [...this.security.markings],
       subject: this.security.subject,
       groups: [...this.security.groups],
@@ -1095,6 +1098,18 @@ export class Access {
     if (!properties || typeof properties !== 'object' || !Object.hasOwn(properties, field)) return undefined;
     return normalizeExpression(properties[field]);
   }
+  private hasInheritedSharedPropertyPolicy(model: Ontology, type: string): boolean {
+    const sharedPolicies = this.policies.get(model.document.id + '/sharedProperty')?.properties;
+    if (!sharedPolicies || typeof sharedPolicies !== 'object') return false;
+    const def = model.objects.get(type);
+    if (!def) return false;
+    for (const field of Object.keys(def.properties)) {
+      for (const sp of this.sharedPropertyNames(model, type, field)) {
+        if (Object.hasOwn(sharedPolicies, sp)) return true;
+      }
+    }
+    return false;
+  }
   private propertyPoliciesFor(model: Ontology, type: string, field: string): NonNullable<ObjectPolicy['read']>[] {
     const result: NonNullable<ObjectPolicy['read']>[] = [];
     const concrete = this.propertyPolicy(model.document.id, type, field);
@@ -1105,16 +1120,25 @@ export class Access {
     }
     return result;
   }
-  private mergedPropertyPolicy(model: Ontology, type: string, field: string): ObjectPolicy['read'] {
+  private mergePropertyPolicies(
+    model: Ontology,
+    type: string,
+    field: string,
+  ): { representable: true; policy?: ObjectPolicy['read'] } | { representable: false } {
     const policies = this.propertyPoliciesFor(model, type, field);
-    if (!policies.length) return undefined;
-    if (policies.length === 1) return policies[0];
-    const all = policies.flatMap(expr => expr.all ?? []);
-    const anyLists = policies.map(expr => expr.any ?? []).filter(list => list.length > 0);
-    if (anyLists.length <= 1) {
-      return { all, any: anyLists[0] ?? [] };
+    if (!policies.length) return { representable: true, policy: undefined };
+    if (policies.length === 1) return { representable: true, policy: policies[0] };
+    const all: NonNullable<ObjectPolicy['read']>['all'] = [];
+    const multiAny: NonNullable<ObjectPolicy['read']>['any'][] = [];
+    for (const expr of policies) {
+      if (expr.all?.length) all.push(...expr.all);
+      if (expr.any?.length === 1) all.push(expr.any[0]!);
+      else if (expr.any && expr.any.length > 1) multiAny.push(expr.any);
     }
-    return { all, any: anyLists[0]! };
+    if (multiAny.length <= 1) {
+      return { representable: true, policy: { all, any: multiAny[0] ?? [] } };
+    }
+    return { representable: false };
   }
   private rowPolicyDigestPayload(model: Ontology, type: string): Record<string, unknown> {
     const policy = this.policies.get(model.document.id + '/' + type);
@@ -1137,9 +1161,22 @@ export class Access {
     return payload;
   }
   private propertyPolicyDigestPayload(model: Ontology, type: string, field: string): Record<string, unknown> {
+    const policies = this.propertyPoliciesFor(model, type, field)
+      .map(expr => canonicalPolicyExpression(expr))
+      .filter((expr): expr is { all: unknown[]; any: unknown[] } => expr !== null);
+    if (policies.length <= 1) {
+      return {
+        kind: 'property',
+        policy: policies[0] ?? null,
+      };
+    }
     return {
       kind: 'property',
-      policy: canonicalPolicyExpression(this.mergedPropertyPolicy(model, type, field)),
+      policies: [...policies].sort((left, right) => {
+        const a = jcsCanonicalJson(left);
+        const b = jcsCanonicalJson(right);
+        return a < b ? -1 : a > b ? 1 : 0;
+      }),
     };
   }
   rowPolicySummary(model: Ontology, type: string): PolicyRuleSummary {
@@ -1161,31 +1198,42 @@ export class Access {
     };
   }
   propertyPolicySummary(model: Ontology, type: string, field: string): PolicyRuleSummary {
+    const policies = this.propertyPoliciesFor(model, type, field);
+    let summary = summarizePolicyExpression(undefined, false);
+    for (const expr of policies) {
+      summary = mergePolicyRuleSummary(summary, summarizePolicyExpression(expr, false));
+    }
     return {
-      ...summarizePolicyExpression(this.mergedPropertyPolicy(model, type, field), false),
+      ...summary,
       policyDigest: jcsDigest(this.propertyPolicyDigestPayload(model, type, field)),
     };
+  }
+  private sharedPropertyGrantAllowed(ontology: string, concreteTarget: string, sp: string, record: boolean): boolean {
+    const spSecKey = resource(ontology, 'property', `sharedProperty/${sp}`);
+    const spGrantTarget = resource(ontology, 'sharedProperty', sp);
+    if (!this.properties.has(spSecKey)) {
+      if (record) this.require(ontology, 'view_property', spGrantTarget, true);
+      return true;
+    }
+    if (this.allows({ ontology, permission: 'view_property', resource: spGrantTarget })) {
+      if (record) this.require(ontology, 'view_property', spGrantTarget, true);
+      return true;
+    }
+    if (this.allows({ ontology, permission: 'view_property', resource: spSecKey })) {
+      if (record) this.require(ontology, 'view_property', spSecKey, true);
+      return true;
+    }
+    if (this.grants.has(`view_property:${concreteTarget}`)) {
+      if (record) this.require(ontology, 'view_property', concreteTarget, true);
+      return true;
+    }
+    return false;
   }
   private sharedPropertyAllowed(model: Ontology, type: string, field: string, record: boolean): boolean {
     const ontology = model.document.id;
     const concreteTarget = resource(ontology, 'property', `${type}/${field}`);
     for (const sp of this.sharedPropertyNames(model, type, field)) {
-      const spSecKey = resource(ontology, 'property', `sharedProperty/${sp}`);
-      if (!this.properties.has(spSecKey)) continue;
-      const spGrantTarget = resource(ontology, 'sharedProperty', sp);
-      if (this.allows({ ontology, permission: 'view_property', resource: spGrantTarget })) {
-        if (record) this.require(ontology, 'view_property', spGrantTarget, true);
-        continue;
-      }
-      if (this.allows({ ontology, permission: 'view_property', resource: spSecKey })) {
-        if (record) this.require(ontology, 'view_property', spSecKey, true);
-        continue;
-      }
-      if (this.grants.has(`view_property:${concreteTarget}`)) {
-        if (record) this.require(ontology, 'view_property', concreteTarget, true);
-        continue;
-      }
-      return false;
+      if (!this.sharedPropertyGrantAllowed(ontology, concreteTarget, sp, record)) return false;
     }
     return true;
   }
@@ -1195,14 +1243,18 @@ export class Access {
     const target = resource(model.document.id, 'property', `${type}/${field}`);
     if (!this.canSeeModelData(classification) || !this.allows({ ontology: model.document.id, permission: 'view_property', resource: target })
         || !this.sharedPropertyAllowed(model, type, field, false)) return { visible: false };
-    return { visible: true, policy: this.mergedPropertyPolicy(model, type, field) };
+    const merged = this.mergePropertyPolicies(model, type, field);
+    if (!merged.representable) return { visible: false };
+    return { visible: true, policy: merged.policy };
   }
   /** A cell's visibility for this principal as `cellSql` evaluates it, with the same effects. */
   cellRule(model: Ontology, type: string, field: string): { visible: false } | { visible: true; policy?: ObjectPolicy['read'] } {
     const classification = model.object(type).properties[field]?.classification;
     if (!this.canSeeModelData(classification) || !this.property(model, type, field)) return { visible: false };
+    const merged = this.mergePropertyPolicies(model, type, field);
+    if (!merged.representable) return { visible: false };
     this.observeClassification(classification);
-    return { visible: true, policy: this.mergedPropertyPolicy(model, type, field) };
+    return { visible: true, policy: merged.policy };
   }
   /** Records the row dependencies the reference records for every row of a policy-bound type it reads. */
   trackRows(model: Ontology, type: string, ids: readonly string[], force = false, field?: string) {
@@ -1214,9 +1266,15 @@ export class Access {
   /** Whether a property's cells are subject to property security, so its visibility can differ per object. */
   hasPropertySecurity(model: Ontology, type: string, property: string) {
     if (this.properties.has(`${model.document.id}/property/${type}/${property}`)) return true;
+    if (this.propertyPoliciesFor(model, type, property).length > 0) return true;
     return this.sharedPropertyNames(model, type, property).some(sp => this.properties.has(`${model.document.id}/property/sharedProperty/${sp}`));
   }
-  hasObjectPolicy(model: Ontology, type: string) { return type === documentChunkType || Boolean(model.object(type).classificationProperty) || this.policies.has(model.document.id + '/' + type); }
+  hasObjectPolicy(model: Ontology, type: string) {
+    return type === documentChunkType
+      || Boolean(model.object(type).classificationProperty)
+      || this.policies.has(model.document.id + '/' + type)
+      || this.hasInheritedSharedPropertyPolicy(model, type);
+  }
   workbenchRole(ontology: string): 'admin' | 'editor' | 'member' {
     if (this.allows({ontology, resource:ontology, permission:'manage_definition'})) return 'admin';
     if (this.allows({ontology, resource:ontology, permission:'edit_definition'}) ||
@@ -1359,13 +1417,24 @@ export class Access {
     if (processLogTarget(model,type)) return;
     const publication = model as Ontology & { projection?: string; scenario?: string };
     const clsProp = model.object(type).classificationProperty;
-    if (!force && !this.policies.has(model.document.id+'/'+type) && !clsProp && !publication.scenario && type!=='OntologyScenario') return;
+    const hasSharedPolicy = this.hasInheritedSharedPropertyPolicy(model, type);
+    const fieldSharedProps = field ? this.sharedPropertyNames(model, type, field) : [];
+    const hasFieldSharedSec = fieldSharedProps.some(sp =>
+      this.properties.has(resource(model.document.id, 'property', `sharedProperty/${sp}`)),
+    );
+    if (!force && !this.policies.has(model.document.id+'/'+type) && !hasSharedPolicy && !hasFieldSharedSec && !clsProp && !publication.scenario && type!=='OntologyScenario') return;
     const rawId = properties[model.object(type).primaryKey];
     const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (!publication.projection || typeof id !== 'string') throw new PermissionDenied('A published object identity is required for policy evaluation');
     const key = 'row:' + digest([model.document.id, publication.projection, publication.scenario, type, id]);
     const previous = this.data.get(key)?.row;
     const fields = [...new Set([...(previous?.fields ?? []), ...(field ? [field] : [])])];
+    const sharedProperties: Record<string, string[]> = previous?.sharedProperties
+      ? Object.fromEntries(Object.entries(previous.sharedProperties).map(([k, v]) => [k, [...v]]))
+      : {};
+    if (field && fieldSharedProps.length) {
+      sharedProperties[field] = fieldSharedProps;
+    }
     const row: RowRequirement = {
       projection: publication.projection,
       type,
@@ -1373,6 +1442,7 @@ export class Access {
       fields,
       ...(publication.scenario ? { scenario: publication.scenario } : {}),
       ...(clsProp ? { classificationProperty: clsProp } : {}),
+      ...(Object.keys(sharedProperties).length ? { sharedProperties } : {}),
     };
     const requirement: Requirement = { ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id, 'object', type), row };
     this.recordData(key, requirement);
@@ -1426,7 +1496,14 @@ export class Access {
       }
       return requirement.row.fields.every(field => {
         const target = resource(requirement.ontology, 'property', requirement.row.type + '/' + field);
-        return this.allows({ ontology: requirement.ontology, permission: 'view_property', resource: target }) && permits(this.propertyPolicy(requirement.ontology, requirement.row.type, field), row.properties, this.security);
+        if (!this.allows({ ontology: requirement.ontology, permission: 'view_property', resource: target })) return false;
+        if (!permits(this.propertyPolicy(requirement.ontology, requirement.row.type, field), row.properties, this.security)) return false;
+        const sharedProps = requirement.row.sharedProperties?.[field] ?? [];
+        for (const sp of sharedProps) {
+          if (!this.sharedPropertyGrantAllowed(requirement.ontology, target, sp, false)) return false;
+          if (!permits(this.propertyPolicy(requirement.ontology, 'sharedProperty', sp), row.properties, this.security)) return false;
+        }
+        return true;
       });
     });
   }
@@ -1622,7 +1699,7 @@ export class Access {
       if (!this.allows({ ...requirement, permission: 'view_definition' })) return false;
       const prefix = requirement.ontology + '/object/';
       const type = requirement.resource.startsWith(prefix) ? requirement.resource.slice(prefix.length) : '';
-      if (!this.policies.has(requirement.ontology + '/' + type)) return true;
+      if (!this.policies.has(requirement.ontology + '/' + type) && !this.policies.has(requirement.ontology + '/sharedProperty')) return true;
       // Older cached results have no policy evidence. Require a recorded policy context before reusing them.
       return evidencedResources.has(requirement.resource);
     });

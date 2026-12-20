@@ -22,6 +22,7 @@ import { Objects, querySchema } from '../packages/runtime/objects.js';
 import { Organizations, SHARED_PUBLIC_SCOPE } from '../packages/runtime/organizations.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { Scenarios } from '../packages/runtime/scenarios.js';
+import { TimeSeriesSync, initializeTimeSeries } from '../packages/runtime/time-series-sync.js';
 
 type OntologyInput = z.input<typeof ontologySchema>;
 
@@ -1148,6 +1149,485 @@ test('4. P1 #11 Bitemporal link_history valid_from/scopes, Derived Properties in
       }),
     );
     assert.deepEqual(filteredDerived.items.map(i => i.ref.id), ['ord-1']);
+  } finally {
+    await env.close();
+  }
+});
+
+test('5. SharedProperty multi-any policy merging, digest/summary, cached-read trackRow/rowsAllowed enforcement, and nullable TS ref column detection', async () => {
+  const doc: OntologyInput = {
+    id: 'SharedPropPolicyHardening',
+    version: '1.0.0',
+    sharedProperties: [
+      { apiName: 'BaseNote', description: 'Root shared note', schema: { type: 'string' }, required: false },
+      { apiName: 'ChildNote', sharedProperty: 'BaseNote', description: 'Chained shared note', schema: { type: 'string' }, required: false },
+    ],
+    objectTypes: [
+      {
+        apiName: 'Dossier',
+        displayName: 'Dossier',
+        description: 'Type with NO direct object_policies row initially, inheriting shared property policies + nullable TS ref',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+          region: { description: 'Region', schema: { type: 'string' }, required: true },
+          tier: { description: 'Tier', schema: { type: 'string' }, required: true },
+          dept: { description: 'Department', schema: { type: 'string' }, required: true },
+          ownerRef: { description: 'Owner subject', schema: { type: 'string' }, required: false },
+          note: { sharedProperty: 'ChildNote', description: 'Inherited note', schema: { type: 'string' }, required: false },
+          tsRef: {
+            description: 'Nullable time series ref without top-level format',
+            schema: {
+              type: ['object', 'null'],
+              properties: {
+                sync: { type: 'string' },
+                seriesId: { type: 'string' },
+                valueKind: { type: 'string', enum: ['numeric', 'string'] },
+              },
+              required: ['sync', 'seriesId'],
+              additionalProperties: false,
+            },
+            required: false,
+          },
+        },
+        interfaces: {},
+      },
+      {
+        apiName: 'PublicProxy',
+        displayName: 'Public Proxy',
+        description: 'Unrelated writable object attempting confused-deputy TS read',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+          tsRef: {
+            description: 'Nullable time series ref',
+            schema: {
+              type: ['object', 'null'],
+              properties: {
+                sync: { type: 'string' },
+                seriesId: { type: 'string' },
+                valueKind: { type: 'string', enum: ['numeric', 'string'] },
+              },
+              required: ['sync', 'seriesId'],
+              additionalProperties: false,
+            },
+            required: false,
+          },
+        },
+        interfaces: {},
+      },
+      scenarioObjectType,
+    ],
+    interfaceTypes: [scenarioInterface],
+    linkTypes: [],
+    functionTypes: [],
+    actionTypes: [],
+    dataSources: [],
+  };
+
+  const env = await createEnv(doc);
+  try {
+    await initializeTimeSeries(env.adminDb);
+    await setGrants(env.adminDb, 'alice', [
+      ...businessGrants(env.model, true),
+      { resource: `${env.model.document.id}/timeseries/telemetry`, permission: 'ingest_source' },
+    ]);
+    await setGrants(env.adminDb, 'bob', businessGrants(env.model, true));
+
+    // 5A. ONLY an inherited `sharedProperty` policy (NO direct `Dossier` entry in `object_policies`!)
+    await env.adminDb.query(
+      `INSERT INTO ${env.schema}.object_policies(ontology, type, policy) VALUES ($1, 'sharedProperty', $2::jsonb)`,
+      [
+        env.model.document.id,
+        JSON.stringify({
+          properties: {
+            ChildNote: { any: [{ op: 'equals', property: 'region', value: 'US' }] },
+          },
+        }),
+      ],
+    );
+
+    const aliceAccess = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+    assert.equal(aliceAccess.hasPropertySecurity(env.model, 'Dossier', 'note'), true);
+    assert.equal(aliceAccess.hasObjectPolicy(env.model, 'Dossier'), true);
+    const rule = aliceAccess.ownRowRule(env.model, 'Dossier');
+    assert.equal(rule.kind, 'rows');
+    if (rule.kind === 'rows') assert.equal(rule.tracked, true);
+
+    const aliceGraph = new Objects(env.db, env.model, aliceAccess);
+    await aliceGraph.create(
+      { type: 'Dossier', id: 'd1' },
+      { id: 'd1', title: 'Alpha', region: 'US', tier: 'gold', dept: 'eng', ownerRef: 'alice', note: 'us-secret', tsRef: null },
+    );
+
+    const readAccess = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+    const d1 = await new Objects(env.db, env.model, readAccess).read({ type: 'Dossier', id: 'd1' });
+    assert.equal(d1.properties.note, 'us-secret');
+    const reqs = readAccess.dataRequirements();
+    const rowReq = reqs.find(r => r.row?.id === 'd1')?.row;
+    assert.ok(rowReq, 'trackRow must record RowRequirement when only an inherited sharedProperty policy exists');
+    assert.deepEqual(rowReq?.sharedProperties?.note, ['ChildNote', 'BaseNote']);
+    assert.equal(await readAccess.canReturn(reqs), true);
+
+    // Mutate row data so `region` no longer satisfies inherited `ChildNote` policy -> `canReturn` MUST fail!
+    await aliceGraph.edit({ type: 'Dossier', id: 'd1' }, 1, { region: 'EU' });
+    assert.equal(await readAccess.canReturn(reqs), false, 'rowsAllowed must re-evaluate inherited sharedProperty policy on cached/frozen reads');
+    // Restore region='US' -> `canReturn` succeeds again.
+    await aliceGraph.edit({ type: 'Dossier', id: 'd1' }, 2, { region: 'US' });
+    assert.equal(await readAccess.canReturn(reqs), true);
+
+    // 5B. Inherited `property_security` on `sharedProperty/ChildNote` with concrete override grant:
+    //     revoking the concrete override must cause `canReturn` to return false!
+    await env.adminDb.query(`DELETE FROM ${env.schema}.object_policies WHERE ontology=$1`, [env.model.document.id]);
+    await env.adminDb.query(
+      `INSERT INTO ${env.schema}.property_security(ontology, type, property) VALUES ($1, 'sharedProperty', 'ChildNote')`,
+      [env.model.document.id],
+    );
+    await env.adminDb.query(
+      `INSERT INTO ${env.schema}.resource_grants(subject, resource, permission) VALUES ('alice', $1, 'view_property')`,
+      [`${env.model.document.id}/property/Dossier/note`],
+    );
+    const overrideAccess = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+    const d1Override = await new Objects(env.db, env.model, overrideAccess).read({ type: 'Dossier', id: 'd1' });
+    assert.equal(d1Override.properties.note, 'us-secret');
+    const overrideReqs = overrideAccess.dataRequirements();
+    assert.equal(await overrideAccess.canReturn(overrideReqs), true);
+    await env.adminDb.query(
+      `DELETE FROM ${env.schema}.resource_grants WHERE subject='alice' AND permission='view_property'`,
+    );
+    assert.equal(await overrideAccess.canReturn(overrideReqs), false, 'revoking concrete override grant for secured sharedProperty must fail canReturn');
+    await env.adminDb.query(`DELETE FROM ${env.schema}.property_security WHERE ontology=$1`, [env.model.document.id]);
+
+    // 5C. `mergePropertyPolicies`: 1-element `any` folds into `all`, while >1 multi-branch `any` fails closed in `cellVisibility`/`cellRule`
+    //     and `propertyPolicySummary`/`policyDigest` still reflects ALL policies!
+    await env.adminDb.query(
+      `INSERT INTO ${env.schema}.object_policies(ontology, type, policy) VALUES ($1, 'sharedProperty', $2::jsonb)`,
+      [
+        env.model.document.id,
+        JSON.stringify({
+          properties: {
+            BaseNote: { any: [{ op: 'equals', property: 'region', value: 'US' }] },
+            ChildNote: {
+              any: [
+                { op: 'equals', property: 'tier', value: 'gold' },
+                { op: 'equals', property: 'tier', value: 'vip' },
+              ],
+            },
+          },
+        }),
+      ],
+    );
+    const foldedAccess = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+    const foldedVis = foldedAccess.cellVisibility(env.model, 'Dossier', 'note');
+    assert.equal(foldedVis.visible, true);
+    if (foldedVis.visible) {
+      assert.deepEqual(foldedVis.policy, {
+        all: [{ op: 'equals', property: 'region', value: 'US' }],
+        any: [
+          { op: 'equals', property: 'tier', value: 'gold' },
+          { op: 'equals', property: 'tier', value: 'vip' },
+        ],
+      });
+    }
+
+    // Add a concrete multi-branch `any` policy on `Dossier.note` (now 2 multi-branch `any` lists -> unrepresentable in single `{all,any}`)!
+    await env.adminDb.query(
+      `INSERT INTO ${env.schema}.object_policies(ontology, type, policy) VALUES ($1, 'Dossier', $2::jsonb)`,
+      [
+        env.model.document.id,
+        JSON.stringify({
+          properties: {
+            note: {
+              any: [
+                { op: 'equals', property: 'dept', value: 'eng' },
+                { op: 'subject', property: 'ownerRef' },
+              ],
+            },
+          },
+        }),
+      ],
+    );
+    const multiAnyAccess1 = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+    assert.deepEqual(
+      multiAnyAccess1.cellVisibility(env.model, 'Dossier', 'note'),
+      { visible: false },
+      'cellVisibility must fail closed when >1 multi-branch any clause cannot be represented',
+    );
+    assert.deepEqual(
+      multiAnyAccess1.cellRule(env.model, 'Dossier', 'note'),
+      { visible: false },
+      'cellRule must fail closed when >1 multi-branch any clause cannot be represented',
+    );
+    const summary1 = multiAnyAccess1.propertyPolicySummary(env.model, 'Dossier', 'note');
+    assert.equal(summary1.hasPolicy, true);
+    assert.equal(summary1.usesSubject, true);
+    assert.ok(summary1.policyDigest);
+
+    // Mutate ONLY the 2nd multi-branch `any` list (`ChildNote` on `sharedProperty`) -> digest MUST change (no collision)!
+    await env.adminDb.query(
+      `UPDATE ${env.schema}.object_policies SET policy=$2::jsonb WHERE ontology=$1 AND type='sharedProperty'`,
+      [
+        env.model.document.id,
+        JSON.stringify({
+          properties: {
+            BaseNote: { any: [{ op: 'equals', property: 'region', value: 'US' }] },
+            ChildNote: {
+              any: [
+                { op: 'equals', property: 'tier', value: 'gold' },
+                { op: 'equals', property: 'tier', value: 'platinum' },
+              ],
+            },
+          },
+        }),
+      ],
+    );
+    const multiAnyAccess2 = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+    const summary2 = multiAnyAccess2.propertyPolicySummary(env.model, 'Dossier', 'note');
+    assert.notEqual(summary2.policyDigest, summary1.policyDigest, 'changing 2nd multi-branch any clause must change policyDigest');
+
+    // Direct PG `Objects.read` / `Objects.query` (`visibleCell` + `cellSql`) still enforces ALL clauses accurately:
+    // d1 has region='US', tier='gold', dept='eng' -> passes all 3 policies!
+    const d1Direct = await new Objects(env.db, env.model, multiAnyAccess2).read({ type: 'Dossier', id: 'd1' });
+    assert.equal(d1Direct.properties.note, 'us-secret');
+    // d2 satisfies concrete `dept='eng'` and `BaseNote` `region='US'`, but FAILS `ChildNote` (`tier='silver'`) -> masked to null!
+    await new Objects(env.db, env.model, multiAnyAccess2).create(
+      { type: 'Dossier', id: 'd2' },
+      { id: 'd2', title: 'Beta', region: 'US', tier: 'silver', dept: 'eng', ownerRef: 'alice', note: 'must-hide', tsRef: null },
+    );
+    const d2Direct = await new Objects(env.db, env.model, multiAnyAccess2).read({ type: 'Dossier', id: 'd2' });
+    assert.equal(d2Direct.properties.note, null);
+
+    // 5D. Finding #3: `timeSeriesRefColumns` recognizes nullable `type: ['object', 'null']` ref properties without top-level `format`!
+    await env.adminDb.query(`DELETE FROM ${env.schema}.object_policies WHERE ontology=$1`, [env.model.document.id]);
+    await env.adminDb.query(
+      `INSERT INTO ${env.schema}.object_policies(ontology, type, policy) VALUES ($1, 'Dossier', $2::jsonb)`,
+      [
+        env.model.document.id,
+        JSON.stringify({ read: { all: [{ op: 'equals', property: 'region', value: 'US' }] } }),
+      ],
+    );
+    const tsSync = new TimeSeriesSync(env.db);
+    const aliceTsAccess = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+    await aliceTsAccess.refresh();
+    // Create a restricted Dossier (`region: 'RESTRICTED_ZONE'`) referencing `series-nullable-1`,
+    // and an unrelated PublicProxy referencing the SAME `{ sync: 'telemetry', seriesId: 'series-nullable-1' }`!
+    await env.adminDb.query(
+      `INSERT INTO ${env.schema}.objects(projection, owner, type, id, revision, properties)
+       VALUES ($1, 'alice', 'Dossier', 'd-secret-ts', 1, $2::jsonb)`,
+      [
+        env.model.projection,
+        JSON.stringify({
+          id: 'd-secret-ts',
+          title: 'Secret Sensor Owner',
+          region: 'RESTRICTED_ZONE',
+          tier: 'gold',
+          dept: 'eng',
+          tsRef: { sync: 'telemetry', seriesId: 'series-nullable-1', valueKind: 'numeric' },
+        }),
+      ],
+    );
+    await new Objects(env.db, env.model, aliceTsAccess).create(
+      { type: 'PublicProxy', id: 'proxy-1' },
+      {
+        id: 'proxy-1',
+        title: 'Confused Deputy',
+        tsRef: { sync: 'telemetry', seriesId: 'series-nullable-1', valueKind: 'numeric' },
+      },
+    );
+    await tsSync.ingest(aliceTsAccess, env.model, {
+      sync: 'telemetry',
+      seriesId: 'series-nullable-1',
+      points: [{ ts: '2026-01-01T00:00:00Z', value: 42 }],
+    });
+    // Reading through `PublicProxy#proxy-1` MUST be denied because `timeSeriesRefColumns` detects `Dossier.tsRef`
+    // (`type: ['object', 'null']` without `format`) and finds the unreadable `Dossier#d-secret-ts` referrer!
+    await assert.rejects(
+      tsSync.read(aliceTsAccess, env.model, {
+        object: { type: 'PublicProxy', id: 'proxy-1' },
+        property: 'tsRef',
+      }),
+      PermissionDenied,
+    );
+  } finally {
+    await env.close();
+  }
+});
+
+test('6. Cross-scope delete Action undo (`compensate`) restores org & private cross-scope links with exact endpoint scopes/properties and blocks unauthorized actors', async () => {
+  const doc: OntologyInput = {
+    id: 'CrossScopeUndo',
+    version: '1.0.0',
+    objectTypes: [
+      {
+        apiName: 'CatalogItem',
+        displayName: 'Catalog Item',
+        description: 'Item stored in shared:public (and shadowable in org:acme)',
+        primaryKey: 'id',
+        titleProperty: 'name',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          name: { description: 'Name', schema: { type: 'string' }, required: true },
+        },
+        interfaces: {},
+      },
+      {
+        apiName: 'WorkOrder',
+        displayName: 'Work Order',
+        description: 'Org or private work order linking to CatalogItem',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+        },
+        interfaces: {},
+      },
+      scenarioObjectType,
+    ],
+    interfaceTypes: [scenarioInterface],
+    linkTypes: [
+      {
+        apiName: 'UsesCatalog',
+        description: 'WorkOrder to CatalogItem link with properties',
+        from: { type: 'WorkOrder', name: 'items', cardinality: 'many' },
+        to: { type: 'CatalogItem', name: 'orders', cardinality: 'many' },
+        properties: {
+          qty: { description: 'Quantity', schema: { type: 'integer' }, required: true },
+          note: { description: 'Note', schema: { type: 'string' }, required: false },
+        },
+      },
+    ],
+    functionTypes: [],
+    actionTypes: [
+      {
+        apiName: 'deleteCatalogItem',
+        description: 'Delete a CatalogItem by object parameter',
+        parameters: {
+          type: 'object',
+          properties: {
+            item: { type: 'object', properties: { type: { const: 'CatalogItem' }, id: { type: 'string' } }, required: ['type', 'id'] },
+          },
+          required: ['item'],
+          additionalProperties: false,
+        },
+        objectParameters: { item: 'CatalogItem' },
+        submissionCriteria: [],
+        rules: [{ op: 'deleteObject', object: { parameter: 'item' }, expectedRevision: { literal: 1 } }],
+        result: { type: 'CatalogItem', id: { parameter: 'item', path: ['id'] } },
+      },
+    ],
+    dataSources: [],
+  };
+
+  const env = await createEnv(doc);
+  try {
+    await setGrants(env.adminDb, 'alice', [
+      ...businessGrants(env.model, true),
+      { resource: env.model.document.id, permission: 'manage_definition' },
+    ]);
+    await setGrants(env.adminDb, 'bob', [
+      ...businessGrants(env.model, true),
+      { resource: env.model.document.id, permission: 'manage_definition' },
+    ]);
+
+    const aliceAccess = await Access.load(env.db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write', 'ontology:admin'] });
+    await env.organizations.create(aliceAccess, { id: 'acme', displayName: 'Acme' });
+    await env.organizations.setMember(aliceAccess, { organizationId: 'acme', memberOwner: 'bob', role: 'viewer' });
+    await aliceAccess.refresh();
+    const bobAccess = await Access.load(env.db, { owner: 'bob', scopes: ['ontology:read', 'ontology:write', 'ontology:admin'] });
+
+    const pubGraph = new Objects(env.db, env.model, aliceAccess.forSharedCatalog());
+    const orgGraph = new Objects(env.db, env.model, aliceAccess.forOrganization('acme'));
+    const privGraph = new Objects(env.db, env.model, aliceAccess);
+
+    // Create CatalogItem#cat-1 in `shared:public`, WorkOrder#wo-org in `org:acme`, WorkOrder#wo-priv in `alice`.
+    await pubGraph.create({ type: 'CatalogItem', id: 'cat-1' }, { id: 'cat-1', name: 'Shared Bolt' });
+    await orgGraph.create({ type: 'WorkOrder', id: 'wo-org' }, { id: 'wo-org', title: 'Org Order' });
+    await privGraph.create({ type: 'WorkOrder', id: 'wo-priv' }, { id: 'wo-priv', title: 'Private Order' });
+
+    // Create BOTH cross-scope links pointing to `shared:public` CatalogItem#cat-1 with properties!
+    await orgGraph.link({
+      type: 'UsesCatalog',
+      from: { type: 'WorkOrder', id: 'wo-org' },
+      to: { type: 'CatalogItem', id: 'cat-1' },
+      properties: { qty: 7, note: 'org-link' },
+    });
+    await privGraph.link({
+      type: 'UsesCatalog',
+      from: { type: 'WorkOrder', id: 'wo-priv' },
+      to: { type: 'CatalogItem', id: 'cat-1' },
+      properties: { qty: 2, note: 'priv-link' },
+    });
+
+    // Now create a SHADOWING CatalogItem#cat-1 in `org:acme`! Undo MUST still restore `to_scope = 'shared:public'` (NOT org:acme shadow)!
+    await orgGraph.create({ type: 'CatalogItem', id: 'cat-1' }, { id: 'cat-1', name: 'Acme Shadow Bolt' });
+
+    // Delete `shared:public` CatalogItem#cat-1 via Action (cascades & journals both cross-scope links).
+    await env.actions.apply(
+      aliceAccess.forSharedCatalog(),
+      env.model,
+      'deleteCatalogItem',
+      { item: { type: 'CatalogItem', id: 'cat-1' } },
+      'del-pub-cat-1',
+    );
+
+    // Verify shared:public object and BOTH cross-scope links were deleted, while org:acme shadow stays intact.
+    await assert.rejects(pubGraph.read({ type: 'CatalogItem', id: 'cat-1' }), NotFound);
+    assert.equal((await orgGraph.read({ type: 'CatalogItem', id: 'cat-1' })).properties.name, 'Acme Shadow Bolt');
+    const linksAfterDel = await env.adminDb.query(
+      `SELECT owner, from_id, to_id FROM ${env.schema}.links WHERE projection=$1 AND type='UsesCatalog'`,
+      [env.model.projection],
+    );
+    assert.equal(linksAfterDel.rows.length, 0);
+
+    // Bob has `shared:public` write, but is only a `viewer` in `org:acme` and cannot write `alice` private scope -> undo MUST fail!
+    await assert.rejects(
+      env.actions.undo(bobAccess.forSharedCatalog(), env.model, 'del-pub-cat-1', 'undo-bob-1'),
+      Conflict,
+    );
+
+    // Alice has `shared:public` write, `org:acme` admin, and private `alice` -> undo MUST succeed and restore BOTH cross-scope links!
+    await env.actions.undo(aliceAccess.forSharedCatalog(), env.model, 'del-pub-cat-1', 'undo-alice-1');
+
+    const restoredPub = await pubGraph.read({ type: 'CatalogItem', id: 'cat-1' });
+    assert.equal(restoredPub.properties.name, 'Shared Bolt');
+
+    const restoredLinks = await env.adminDb.query<{
+      owner: string;
+      from_id: string;
+      to_id: string;
+      from_scope: string | null;
+      to_scope: string | null;
+      properties: Record<string, unknown> | null;
+    }>(
+      `SELECT owner, from_id, to_id, from_scope, to_scope, properties
+         FROM ${env.schema}.links
+        WHERE projection=$1 AND type='UsesCatalog'
+        ORDER BY owner`,
+      [env.model.projection],
+    );
+    assert.deepEqual(restoredLinks.rows, [
+      {
+        owner: 'alice',
+        from_id: 'wo-priv',
+        to_id: 'cat-1',
+        from_scope: null,
+        to_scope: 'shared:public',
+        properties: { qty: 2, note: 'priv-link' },
+      },
+      {
+        owner: 'org:acme',
+        from_id: 'wo-org',
+        to_id: 'cat-1',
+        from_scope: null,
+        to_scope: 'shared:public',
+        properties: { qty: 7, note: 'org-link' },
+      },
+    ]);
   } finally {
     await env.close();
   }

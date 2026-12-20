@@ -2482,7 +2482,10 @@ export class Objects {
   /** Hook for `JournalObjects` to record links actually inserted/updated by `link`/`linkBatch` with their pre-write state. */
   protected onLinksAdded(
     _edges: readonly {
+      owner: string;
       edge: LinkData;
+      fromScope: string | null;
+      toScope: string | null;
       existed: boolean;
       beforeProperties: Record<string, unknown> | null;
       afterProperties: Record<string, unknown> | null;
@@ -2987,11 +2990,33 @@ export class Objects {
     }
     return { endpointScopes, scenarioAnchors };
   }
-  async linkBatch(edges: readonly LinkData[], scenarioMerge = false, replaceProperties = scenarioMerge): Promise<void> {
+  private async verifyScopedEndpoint(
+    ref: ObjectRef,
+    requiredScope: string,
+    scenarioAnchors: Map<string, ObjectData>,
+  ): Promise<string> {
+    const parsed = objectRefSchema.parse(ref);
+    if (!this.scopesForType(parsed.type).includes(requiredScope)) {
+      throw new NotFound('Object is unavailable');
+    }
+    const loaded = parsed.type === scenarioMetadataType
+      ? await this.read(parsed)
+      : await this.withAllowedScopes([requiredScope]).read(parsed);
+    if (parsed.type === scenarioMetadataType) {
+      scenarioAnchors.set(`${requiredScope}\0${parsed.id}`, loaded);
+    }
+    return requiredScope;
+  }
+  async linkBatch(
+    edges: readonly LinkData[],
+    scenarioMerge = false,
+    replaceProperties = scenarioMerge,
+    explicitEndpointScopes?: readonly ({ fromScope?: string | null; toScope?: string | null } | undefined)[],
+  ): Promise<void> {
     if (!edges.length) return;
     if (this.client === this.db.pool) {
       if (scenarioMerge) throw new Conflict('Scenario link writes require a live Action transaction');
-      return this.db.transaction(client => new Objects(this.db, this.model, this.access, client, this.change).linkBatch(edges, false, replaceProperties));
+      return this.db.transaction(client => new Objects(this.db, this.model, this.access, client, this.change).linkBatch(edges, false, replaceProperties, explicitEndpointScopes));
     }
     const normalized = edges.map(edge => ({
       type: edge.type,
@@ -3003,7 +3028,35 @@ export class Objects {
       if (this.model.scenario) throw new Conflict('Scenario link writes require the live Ontology');
       this.requireExclusive('Scenario link writes');
     }
-    const { endpointScopes, scenarioAnchors } = await this.verifyLinkEndpoints(normalized, scenarioMerge);
+    const explicitByIndex = new Map<number, { fromScope?: string; toScope?: string }>();
+    const scenarioAnchors = new Map<string, ObjectData>();
+    const unverifiedEdges: LinkData[] = [];
+    if (explicitEndpointScopes?.length) {
+      for (let i = 0; i < normalized.length; i++) {
+        const edge = normalized[i]!;
+        const spec = explicitEndpointScopes[i];
+        const entry: { fromScope?: string; toScope?: string } = {};
+        if (spec?.fromScope !== undefined) {
+          entry.fromScope = await this.verifyScopedEndpoint(edge.from, spec.fromScope ?? this.owner, scenarioAnchors);
+        }
+        if (spec?.toScope !== undefined) {
+          entry.toScope = await this.verifyScopedEndpoint(edge.to, spec.toScope ?? this.owner, scenarioAnchors);
+        }
+        if (entry.fromScope !== undefined || entry.toScope !== undefined) {
+          explicitByIndex.set(i, entry);
+        }
+        if (entry.fromScope === undefined || entry.toScope === undefined) {
+          unverifiedEdges.push(edge);
+        }
+      }
+    } else {
+      unverifiedEdges.push(...normalized);
+    }
+    const verified = unverifiedEdges.length
+      ? await this.verifyLinkEndpoints(unverifiedEdges, scenarioMerge)
+      : { endpointScopes: new Map<string, string>(), scenarioAnchors: new Map<string, ObjectData>() };
+    const endpointScopes = verified.endpointScopes;
+    for (const [k, v] of verified.scenarioAnchors) scenarioAnchors.set(k, v);
     const byOwner = new Map<string, Map<string, {
       edge: LinkData;
       row: {
@@ -3012,14 +3065,16 @@ export class Objects {
         from_scope: string | null; to_scope: string | null;
       };
     }>>();
-    for (const edge of normalized) {
+    for (let i = 0; i < normalized.length; i++) {
+      const edge = normalized[i]!;
       this.access.definition(this.model, 'link', edge.type); this.writeType(edge.from.type, true); this.writeType(edge.to.type, true);
       const definition = this.model.links.get(edge.type);
       if (!definition || edge.from.type !== definition.from.type || edge.to.type !== definition.to.type) throw new InvalidInput('Invalid link endpoints');
       this.access.useModelData(combineClassification(this.model.document.classification, definition.classification));
       const parsedProps = this.model.parseLinkProperties(edge.type, edge.properties);
-      const fromScope = endpointScopes.get(digest(edge.from)) ?? this.owner;
-      const toScope = endpointScopes.get(digest(edge.to)) ?? this.owner;
+      const explicit = explicitByIndex.get(i);
+      const fromScope = explicit?.fromScope ?? endpointScopes.get(digest(edge.from)) ?? this.owner;
+      const toScope = explicit?.toScope ?? endpointScopes.get(digest(edge.to)) ?? this.owner;
       const linkOwner = this.resolveLinkOwner(fromScope, toScope);
       if (this.constructor !== Objects && linkOwner !== this.owner) {
         throw new PermissionDenied(`Action link ${edge.type} requires scoped execution context (${linkOwner})`);
@@ -3155,11 +3210,13 @@ export class Objects {
           from_id: string;
           to_type: string;
           to_id: string;
+          from_scope: string | null;
+          to_scope: string | null;
           after_properties: Record<string, unknown> | null;
           existed: boolean;
           before_properties: Record<string, unknown> | null;
         }>(`WITH existing AS (
-            SELECT l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.properties
+            SELECT l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope,l.properties
             FROM ${this.db.schema}.links l
             JOIN jsonb_to_recordset($2::jsonb) AS i(type text,from_type text,from_id text,to_type text,to_id text)
               ON (l.type,l.from_type,l.from_id,l.to_type,l.to_id)=(i.type,i.from_type,i.from_id,i.to_type,i.to_id)
@@ -3179,18 +3236,24 @@ export class Objects {
           ), journaled AS (
             ${journalLinks(scopedGraph, 'link', 'added', '$3', '$1', values)}
           )
-          SELECT a.type,a.from_type,a.from_id,a.to_type,a.to_id,a.properties AS after_properties,
+          SELECT a.type,a.from_type,a.from_id,a.to_type,a.to_id,
+                 CASE WHEN e.type IS NOT NULL THEN e.from_scope ELSE a.from_scope END AS from_scope,
+                 CASE WHEN e.type IS NOT NULL THEN e.to_scope ELSE a.to_scope END AS to_scope,
+                 a.properties AS after_properties,
                  (e.type IS NOT NULL) AS existed, e.properties AS before_properties
           FROM added a
           LEFT JOIN existing e
             ON (a.type,a.from_type,a.from_id,a.to_type,a.to_id)=(e.type,e.from_type,e.from_id,e.to_type,e.to_id)`, values, this.client);
         if (inserted.rows.length) {
           this.onLinksAdded(inserted.rows.map(row => ({
+            owner: linkOwner,
             edge: {
               type: row.type,
               from: { type: row.from_type, id: row.from_id },
               to: { type: row.to_type, id: row.to_id },
             },
+            fromScope: row.from_scope ?? null,
+            toScope: row.to_scope ?? null,
             existed: Boolean(row.existed),
             beforeProperties: row.before_properties ?? null,
             afterProperties: row.after_properties ?? null,
@@ -3229,16 +3292,30 @@ export class Objects {
       WHERE l.projection=$1 AND l.owner=$2 AND (l.type,l.from_type,l.from_id,l.to_type,l.to_id)=(r.type,r.from_type,r.from_id,r.to_type,r.to_id)
       RETURNING l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope) ${journalLinks(this,'unlink','removed','$1','$2',values)}`, values, this.client);
   }
-  async unlink(edge: LinkData): Promise<void> {
-    if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).unlink(edge));
+  async unlink(
+    edge: LinkData,
+    explicitScopes?: { fromScope?: string | null; toScope?: string | null },
+  ): Promise<void> {
+    if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).unlink(edge, explicitScopes));
     this.access.definition(this.model, 'link', edge.type);
-    const { endpointScopes } = await this.verifyLinkEndpoints([edge]);
+    const scenarioAnchors = new Map<string, ObjectData>();
+    let fromScope: string | undefined;
+    let toScope: string | undefined;
+    if (explicitScopes?.fromScope !== undefined) {
+      fromScope = await this.verifyScopedEndpoint(edge.from, explicitScopes.fromScope ?? this.owner, scenarioAnchors);
+    }
+    if (explicitScopes?.toScope !== undefined) {
+      toScope = await this.verifyScopedEndpoint(edge.to, explicitScopes.toScope ?? this.owner, scenarioAnchors);
+    }
+    if (fromScope === undefined || toScope === undefined) {
+      const { endpointScopes } = await this.verifyLinkEndpoints([edge]);
+      fromScope ??= endpointScopes.get(digest(edge.from)) ?? this.owner;
+      toScope ??= endpointScopes.get(digest(edge.to)) ?? this.owner;
+    }
     this.writeType(edge.from.type,true); this.writeType(edge.to.type,true);
     const definition = this.model.links.get(edge.type);
     if (!definition || definition.from.type !== edge.from.type || definition.to.type !== edge.to.type) throw new InvalidInput('Invalid link endpoints');
     this.access.useModelData(combineClassification(this.model.document.classification, definition.classification));
-    const fromScope = endpointScopes.get(digest(edge.from)) ?? this.owner;
-    const toScope = endpointScopes.get(digest(edge.to)) ?? this.owner;
     const linkOwner = this.resolveLinkOwner(fromScope, toScope);
     if (this.constructor !== Objects && linkOwner !== this.owner) {
       throw new PermissionDenied(`Action unlink ${edge.type} requires scoped execution context (${linkOwner})`);

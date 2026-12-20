@@ -2,8 +2,10 @@ import { combineClassification } from '../ontology/classification.js';
 import { HotEditBuffer } from './hot-edit-buffer.js';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import type { LinkData, ObjectRef } from '../ontology/schema.js';
+import type { Access } from './access.js';
 import type { Database } from './database.js';
 import { Objects, type ObjectCreateInput, type ScenarioObjectWrite } from './objects.js';
+import { SHARED_PUBLIC_SCOPE, parseOrgScopeOwner } from './organizations.js';
 import { objectLinks, objectLinksBatch } from './scenario-store.js';
 
 type Snapshot = { revision: number; properties: Record<string, unknown> } | null;
@@ -71,10 +73,13 @@ export class JournalObjects extends Objects {
     const key = digest(ref);
     if (!this.beforeObjects.has(key)) this.beforeObjects.set(key, { ref, before: await this.snapshot(ref) });
   }
-  private async linkSnapshot(edge: LinkData, owner = this.owner): Promise<{ present: boolean; properties: Record<string, unknown> | null }> {
+  private async linkSnapshot(
+    edge: LinkData,
+    owner = this.owner,
+  ): Promise<{ present: boolean; fromScope?: string | null; toScope?: string | null; properties: Record<string, unknown> | null }> {
     const row = (
-      await this.db.query<{ properties: Record<string, unknown> | null }>(
-        `SELECT properties FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
+      await this.db.query<{ from_scope: string | null; to_scope: string | null; properties: Record<string, unknown> | null }>(
+        `SELECT from_scope,to_scope,properties FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7`,
         [
           this.model.projection,
           owner,
@@ -87,14 +92,22 @@ export class JournalObjects extends Objects {
         this.client,
       )
     ).rows[0];
-    return row ? { present: true, properties: row.properties ?? null } : { present: false, properties: null };
+    return row
+      ? { present: true, fromScope: row.from_scope ?? null, toScope: row.to_scope ?? null, properties: row.properties ?? null }
+      : { present: false, properties: null };
   }
   private async rememberLink(edge: LinkData, owner = this.owner) {
     const bare = bareEdge(edge);
     const key = edgeKey(bare, owner);
     if (!this.beforeLinks.has(key)) {
       const snap = await this.linkSnapshot(bare, owner);
-      this.beforeLinks.set(key, { owner, edge: bare, before: snap.present, beforeProperties: snap.properties });
+      this.beforeLinks.set(key, {
+        owner,
+        edge: bare,
+        ...(snap.present ? { fromScope: snap.fromScope, toScope: snap.toScope } : {}),
+        before: snap.present,
+        beforeProperties: snap.properties,
+      });
     }
   }
   protected override onObjectsCreated(refs: readonly ObjectRef[]) {
@@ -105,7 +118,10 @@ export class JournalObjects extends Objects {
   }
   protected override onLinksAdded(
     entries: readonly {
+      owner: string;
       edge: LinkData;
+      fromScope: string | null;
+      toScope: string | null;
       existed: boolean;
       beforeProperties: Record<string, unknown> | null;
       afterProperties: Record<string, unknown> | null;
@@ -113,11 +129,13 @@ export class JournalObjects extends Objects {
   ) {
     for (const entry of entries) {
       const bare = bareEdge(entry.edge);
-      const key = edgeKey(bare, this.owner);
+      const key = edgeKey(bare, entry.owner);
       if (!this.beforeLinks.has(key)) {
         this.beforeLinks.set(key, {
-          owner: this.owner,
+          owner: entry.owner,
           edge: bare,
+          fromScope: entry.fromScope,
+          toScope: entry.toScope,
           before: entry.existed,
           beforeProperties: entry.existed ? entry.beforeProperties : null,
         });
@@ -243,17 +261,25 @@ export class JournalObjects extends Objects {
     await this.lockWrites();
     await this.rememberLinksBatch(edges, this.owner);
   }
-  override async linkBatch(edges: readonly LinkData[], scenarioMerge = false, replaceProperties = scenarioMerge) {
-    return super.linkBatch(edges, scenarioMerge, replaceProperties);
+  override async linkBatch(
+    edges: readonly LinkData[],
+    scenarioMerge = false,
+    replaceProperties = scenarioMerge,
+    explicitEndpointScopes?: readonly ({ fromScope?: string | null; toScope?: string | null } | undefined)[],
+  ) {
+    return super.linkBatch(edges, scenarioMerge, replaceProperties, explicitEndpointScopes);
   }
   override async unlinkScenarioLinks(edges: readonly LinkData[]) {
     await this.rememberScenarioLinks(edges);
     return super.unlinkScenarioLinks(edges);
   }
-  override async unlink(edge: LinkData) {
+  override async unlink(
+    edge: LinkData,
+    explicitScopes?: { fromScope?: string | null; toScope?: string | null },
+  ) {
     await this.lockObjects([edge.from, edge.to], 'exclusive');
     await this.rememberLink(edge);
-    return super.unlink(edge);
+    return super.unlink(edge, explicitScopes);
   }
   async changes() {
     const objects: ObjectChange[] = [],
@@ -375,11 +401,39 @@ export async function compensate(graph: Objects, objects: ObjectChange[], links:
         throw new Conflict('Undo would restore a hidden property');
     }
   }
+  let actorAccessPromise: Promise<Access> | undefined;
+  const getActorAccess = () => (actorAccessPromise ??= graph.access.asActor(graph.client));
+  const scopedGraphCache = new Map<string, Objects>();
+  const graphForLinkOwner = async (linkOwner: string): Promise<Objects> => {
+    if (linkOwner === graph.owner) return graph;
+    const cached = scopedGraphCache.get(linkOwner);
+    if (cached) return cached;
+    const actorAccess = await getActorAccess();
+    let scopedAccess: Access;
+    if (linkOwner === SHARED_PUBLIC_SCOPE) {
+      scopedAccess = actorAccess.forSharedCatalog();
+    } else {
+      const orgId = parseOrgScopeOwner(linkOwner);
+      if (orgId) {
+        scopedAccess = actorAccess.forOrganization(orgId);
+      } else if (linkOwner === actorAccess.actorOwner) {
+        scopedAccess = actorAccess;
+      } else {
+        throw new Conflict('Undo requires write access to the affected cross-scope relationship');
+      }
+    }
+    const scoped = new Objects(graph.db, graph.model, scopedAccess, graph.client, graph.change);
+    scopedGraphCache.set(linkOwner, scoped);
+    return scoped;
+  };
   for (const change of links) {
     graph.access.definition(graph.model, 'link', change.edge.type);
     const linkOwner = change.owner ?? graph.owner;
-    if (change.owner && change.owner !== graph.owner && !graph.access.canWriteScope(linkOwner, graph.model.document.id)) {
-      throw new Conflict('Undo requires write access to the affected cross-scope relationship');
+    if (change.owner && change.owner !== graph.owner) {
+      const actorAccess = await getActorAccess();
+      if (!actorAccess.canWriteScope(linkOwner, graph.model.document.id)) {
+        throw new Conflict('Undo requires write access to the affected cross-scope relationship');
+      }
     }
     const row = (
       await graph.db.query<{ properties: Record<string, unknown> | null }>(
@@ -416,7 +470,16 @@ export async function compensate(graph: Objects, objects: ObjectChange[], links:
       }
     }
   }
-  for (const change of links) if (!change.before && change.after) await graph.unlink(bareEdge(change.edge));
+  for (const change of links) {
+    if (!change.before && change.after) {
+      const linkGraph = await graphForLinkOwner(change.owner ?? graph.owner);
+      const explicitScopes =
+        change.fromScope !== undefined || change.toScope !== undefined
+          ? { fromScope: change.fromScope, toScope: change.toScope }
+          : undefined;
+      await linkGraph.unlink(bareEdge(change.edge), explicitScopes);
+    }
+  }
   for (const change of objects) {
     if (!change.before) continue;
     if (!change.after) await graph.create(change.ref, change.before.properties);
@@ -433,10 +496,15 @@ export async function compensate(graph: Objects, objects: ObjectChange[], links:
     if (!change.before && change.after) await graph.remove(change.ref, change.after.revision);
   for (const change of links) {
     if (!change.before) continue;
+    const linkGraph = await graphForLinkOwner(change.owner ?? graph.owner);
     const restoredEdge: LinkData = {
       ...bareEdge(change.edge),
       ...(change.beforeProperties ? { properties: change.beforeProperties } : {}),
     };
-    await graph.linkBatch([restoredEdge], false, true);
+    const explicitScopes =
+      change.fromScope !== undefined || change.toScope !== undefined
+        ? [{ fromScope: change.fromScope, toScope: change.toScope }]
+        : undefined;
+    await linkGraph.linkBatch([restoredEdge], false, true, explicitScopes);
   }
 }

@@ -206,10 +206,11 @@ function timeSeriesRefColumns(model: PublishedOntology): { type: string; prop: s
       if (!schema) continue;
       const fmt = schema.format;
       const props = schema.properties as Record<string, unknown> | undefined;
+      const allowsObject = schema.type === 'object' || (Array.isArray(schema.type) && schema.type.includes('object'));
       if (
         fmt === timeSeriesRefFormat ||
         fmt === geotemporalSeriesRefFormat ||
-        (schema.type === 'object' && (!props || (Object.hasOwn(props, 'sync') && Object.hasOwn(props, 'seriesId')))) ||
+        (allowsObject && (!props || (Object.hasOwn(props, 'sync') && Object.hasOwn(props, 'seriesId')))) ||
         schema.type === undefined
       ) {
         pairs.push({ type: typeName, prop: propName });
