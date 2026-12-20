@@ -973,8 +973,9 @@ export function ontologyServices(
     true,
     async (a, input) => indexing.submit(a, await active(), input),
   );
-  register('index_status', 'Read durable source indexing progress.', idSchema, false, async (a, input) =>
-    indexing.inspect(a, await active(), input.id),
+  register('index_status', 'Read a durable receipt. Set includeStream for head, backlog age, retry eligibility and projection evidence at the applied cursor.',
+    idSchema.extend({ includeStream: z.boolean().optional() }), false, async (a, input) =>
+      indexing.inspect(a, await active(), input.id, input.includeStream),
   );
   register(
     'retry_index',
