@@ -232,8 +232,8 @@ async function loadGovernedOntologyDocument(
   requestedOntology?: string,
 ): Promise<{ model: PublishedOntology; document: OntologyDocument }> {
   const targetOntology = requestedOntology ?? ctx.ontologyId;
-  if (ctx.member && requestedOntology && requestedOntology !== 'Eigos') {
-    throw new PermissionDenied('Account Skills use the live Eigos Ontology');
+  if (ctx.member && requestedOntology && requestedOntology !== ctx.ontologyId) {
+    throw new PermissionDenied(`Account Skills use the live ${ctx.ontologyId} Ontology`);
   }
   if (!ctx.member && !ctx.readScope) {
     if (!ctx.operatorCatalogAllowed(requestedOntology)) {
@@ -246,7 +246,7 @@ async function loadGovernedOntologyDocument(
   const model = await ctx.metadata.active(targetOntology);
   const access = await Access.load(ctx.db, ctx.principal, undefined, [model.document.id]);
   if (!ctx.member && !ctx.readScope) {
-    access.require('Eigos', 'view_definition', 'Eigos');
+    access.require(model.document.id, 'view_definition', model.document.id);
   }
   const canAdminister = access.allows({
     ontology: model.document.id,

@@ -75,15 +75,17 @@ export interface AiFdeApplyOutboxStore {
   list(filter?: {
     status?: AiFdeApplyReceiptStatus;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
   }): Promise<AiFdeApplyOutboxRecord[]>;
   listRetryable(options?: {
     dueOnly?: boolean;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
     now?: Date;
   }): Promise<AiFdeApplyOutboxRecord[]>;
-  summary(): Promise<AiFdeApplyOutboxSummary>;
+  summary(filter?: { appliedBy?: string }): Promise<AiFdeApplyOutboxSummary>;
   close?(): Promise<void> | void;
 }
 
@@ -363,6 +365,7 @@ export class PgAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
   async list(filter?: {
     status?: AiFdeApplyReceiptStatus;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
   }): Promise<AiFdeApplyOutboxRecord[]> {
     await this.initialize();
@@ -376,6 +379,10 @@ export class PgAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
     if (filter?.proposalId) {
       params.push(filter.proposalId);
       clauses.push(`proposal_id = $${params.length}`);
+    }
+    if (filter?.appliedBy !== undefined) {
+      params.push(filter.appliedBy);
+      clauses.push(`applied_by = $${params.length}`);
     }
     params.push(limit);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -392,6 +399,7 @@ export class PgAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
   async listRetryable(options?: {
     dueOnly?: boolean;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
     now?: Date;
   }): Promise<AiFdeApplyOutboxRecord[]> {
@@ -402,6 +410,10 @@ export class PgAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
     if (options?.proposalId) {
       params.push(options.proposalId);
       clauses.push(`proposal_id = $${params.length}`);
+    }
+    if (options?.appliedBy !== undefined) {
+      params.push(options.appliedBy);
+      clauses.push(`applied_by = $${params.length}`);
     }
     if (options?.dueOnly) {
       params.push((options.now ?? new Date()).toISOString());
@@ -418,12 +430,16 @@ export class PgAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
     return rows.map(mapOutboxRow);
   }
 
-  async summary(): Promise<AiFdeApplyOutboxSummary> {
+  async summary(filter?: { appliedBy?: string }): Promise<AiFdeApplyOutboxSummary> {
     await this.initialize();
+    const params: unknown[] = [];
+    const where = filter?.appliedBy !== undefined ? (params.push(filter.appliedBy), `WHERE applied_by = $1`) : '';
     const { rows } = await this.db.query<{ receipt_status: string; cnt: string }>(
       `SELECT receipt_status, count(*)::text AS cnt
        FROM ${this.db.schema}.aifde_apply_outbox
+       ${where}
        GROUP BY receipt_status`,
+      params,
     );
     let pending = 0;
     let failedRetryable = 0;
@@ -613,6 +629,7 @@ export class SqliteAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
   async list(filter?: {
     status?: AiFdeApplyReceiptStatus;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
   }): Promise<AiFdeApplyOutboxRecord[]> {
     const db = await this.ensureOpen();
@@ -627,6 +644,10 @@ export class SqliteAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
       clauses.push('proposal_id = ?');
       params.push(filter.proposalId);
     }
+    if (filter?.appliedBy !== undefined) {
+      clauses.push('applied_by = ?');
+      params.push(filter.appliedBy);
+    }
     params.push(limit);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = db
@@ -638,6 +659,7 @@ export class SqliteAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
   async listRetryable(options?: {
     dueOnly?: boolean;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
     now?: Date;
   }): Promise<AiFdeApplyOutboxRecord[]> {
@@ -648,6 +670,10 @@ export class SqliteAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
     if (options?.proposalId) {
       clauses.push('proposal_id = ?');
       params.push(options.proposalId);
+    }
+    if (options?.appliedBy !== undefined) {
+      clauses.push('applied_by = ?');
+      params.push(options.appliedBy);
     }
     if (options?.dueOnly) {
       clauses.push('(next_retry_at IS NULL OR next_retry_at <= ?)');
@@ -660,11 +686,15 @@ export class SqliteAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
     return rows.map(mapOutboxRow);
   }
 
-  async summary(): Promise<AiFdeApplyOutboxSummary> {
+  async summary(filter?: { appliedBy?: string }): Promise<AiFdeApplyOutboxSummary> {
     const db = await this.ensureOpen();
-    const rows = db
-      .prepare(`SELECT receipt_status, COUNT(*) AS cnt FROM aifde_apply_outbox GROUP BY receipt_status`)
-      .all();
+    const rows = filter?.appliedBy !== undefined
+      ? db
+          .prepare(`SELECT receipt_status, COUNT(*) AS cnt FROM aifde_apply_outbox WHERE applied_by = ? GROUP BY receipt_status`)
+          .all(filter.appliedBy)
+      : db
+          .prepare(`SELECT receipt_status, COUNT(*) AS cnt FROM aifde_apply_outbox GROUP BY receipt_status`)
+          .all();
     let pending = 0;
     let failedRetryable = 0;
     let recorded = 0;
@@ -789,11 +819,17 @@ export class InMemoryAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
   async list(filter?: {
     status?: AiFdeApplyReceiptStatus;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
   }): Promise<AiFdeApplyOutboxRecord[]> {
     const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
     return [...this.records.values()]
-      .filter(r => (!filter?.status || r.receiptStatus === filter.status) && (!filter?.proposalId || r.proposalId === filter.proposalId))
+      .filter(
+        r =>
+          (!filter?.status || r.receiptStatus === filter.status)
+          && (!filter?.proposalId || r.proposalId === filter.proposalId)
+          && (filter?.appliedBy === undefined || r.appliedBy === filter.appliedBy),
+      )
       .sort((a, b) => Date.parse(b.appliedAt) - Date.parse(a.appliedAt))
       .slice(0, limit)
       .map(r => structuredClone(r));
@@ -802,6 +838,7 @@ export class InMemoryAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
   async listRetryable(options?: {
     dueOnly?: boolean;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
     now?: Date;
   }): Promise<AiFdeApplyOutboxRecord[]> {
@@ -811,6 +848,7 @@ export class InMemoryAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
       .filter(r => {
         if (r.receiptStatus !== 'pending' && r.receiptStatus !== 'failed_retryable') return false;
         if (options?.proposalId && r.proposalId !== options.proposalId) return false;
+        if (options?.appliedBy !== undefined && r.appliedBy !== options.appliedBy) return false;
         if (options?.dueOnly && r.nextRetryAt && Date.parse(r.nextRetryAt) > nowMs) return false;
         return true;
       })
@@ -819,11 +857,12 @@ export class InMemoryAiFdeApplyOutboxStore implements AiFdeApplyOutboxStore {
       .map(r => structuredClone(r));
   }
 
-  async summary(): Promise<AiFdeApplyOutboxSummary> {
+  async summary(filter?: { appliedBy?: string }): Promise<AiFdeApplyOutboxSummary> {
     let pending = 0;
     let failedRetryable = 0;
     let recorded = 0;
     for (const r of this.records.values()) {
+      if (filter?.appliedBy !== undefined && r.appliedBy !== filter.appliedBy) continue;
       if (r.receiptStatus === 'pending') pending += 1;
       else if (r.receiptStatus === 'failed_retryable') failedRetryable += 1;
       else if (r.receiptStatus === 'recorded') recorded += 1;

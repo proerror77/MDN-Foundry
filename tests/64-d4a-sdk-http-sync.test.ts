@@ -17,7 +17,7 @@ import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
-import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
+import { connectionSecretResource, DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
@@ -107,6 +107,7 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
     { resource: 'CustomerAlphaOps', permission: 'edit_definition' },
     { resource: 'CustomerAlphaOps', permission: 'manage_definition' },
     { resource: resource('SyncOps', 'datasource', 'OrdersFeed'), permission: 'ingest_source' },
+    { resource: connectionSecretResource('SyncOps', 'org:org-alpha', 'http_json', 'orders_api_key'), permission: 'ingest_source' },
     { resource: resource('CustomerAlphaOps', 'datasource', 'OrdersFeed'), permission: 'ingest_source' },
     { resource: resource('CustomerAlphaOps', 'source', 'OrderApi'), permission: 'read_source' },
   ]);

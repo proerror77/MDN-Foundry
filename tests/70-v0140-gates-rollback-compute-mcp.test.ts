@@ -21,7 +21,7 @@ import {
   verifyOverlayPackageManifest,
 } from '../packages/runtime/component-packages.js';
 import { ComputeRegistry } from '../packages/runtime/compute-registry.js';
-import { DataConnections, type DataConnectionOptions } from '../packages/runtime/data-connections.js';
+import { connectionSecretResource, DataConnections, type DataConnectionOptions } from '../packages/runtime/data-connections.js';
 import type { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
@@ -157,6 +157,8 @@ test('P1-3: CandidateBundle gate enforces overlay digest & unchanged-metadata co
     { resource: 'GateRollbackOps', permission: 'view_definition' },
     { resource: 'GateRollbackOps', permission: 'edit_definition' },
     { resource: 'GateRollbackOps', permission: 'manage_definition' },
+    { resource: connectionSecretResource('GateRollbackOps', owner, 'http_json', 'erp_v1_token'), permission: 'ingest_source' },
+    { resource: connectionSecretResource('GateRollbackOps', owner, 'http_json', 'erp_v2_token'), permission: 'ingest_source' },
   ]);
   const access = await Access.load(f.db, {
     owner,
@@ -421,6 +423,10 @@ test('P1-4: Single-transaction component rollback restores DataConnections + pol
     { resource: 'GateRollbackOps', permission: 'view_definition' },
     { resource: 'GateRollbackOps', permission: 'edit_definition' },
     { resource: 'GateRollbackOps', permission: 'manage_definition' },
+    ...['crm_base_token', 'crm_alpha_v1_token', 'erp_alpha_v1_token', 'crm_alpha_v2_token', 'erp_alpha_v2_token', 'crm_first_token', 'crm_second_token'].map(ref => ({
+      resource: connectionSecretResource('GateRollbackOps', owner, 'http_json', ref),
+      permission: 'ingest_source' as const,
+    })),
   ]);
   const access = await Access.load(f.db, {
     owner,

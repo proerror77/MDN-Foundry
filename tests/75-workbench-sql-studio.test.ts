@@ -254,6 +254,12 @@ test('Ontology Workbench serves SQL Studio assets cleanly and never uses unsafe 
   const coreSource = await coreRes.text();
   assert.ok(coreSource.includes("import('./sql-studio.js')"), 'core.js must lazy-import sql-studio.js');
   assert.ok(coreSource.includes('sqlStudio: renderSqlStudioPage'), 'core.js must register sqlStudio page');
+  assert.ok(coreSource.includes('function ontologyDescribePath()'), 'core.js must build org-scoped /ontology describe paths');
+  assert.ok(coreSource.includes("params.set('organization', state.organization)"), 'core.js must forward organization to GET /ontology');
+  assert.ok(
+    !/request\('\/ontology\/functions',\s*\{\s*ontology:\s*state\.ontology,\s*function:\s*[^,]+,\s*input\s*\}\)/.test(coreSource),
+    'core.js /ontology/functions calls must forward state.organization',
+  );
 
   const cssRes = await fetch(`${baseUrl}/workbench/workbench.css`);
   assert.equal(cssRes.status, 200);
@@ -532,4 +538,45 @@ test('SQL Studio paginates /ontology/scenarios across cursors and always preserv
   const optionValues2 = select2.findAll((el) => el.tagName === 'OPTION').map((o) => o.getAttribute('value'));
   assert.deepEqual(optionValues2, ['', 'scn-overflow-999']);
   assert.equal(select2.value, 'scn-overflow-999');
+});
+
+test('SQL Studio forwards active state.organization on SQL query execution and omits it in private scope', async (t) => {
+  const mod = await import(sqlStudioDiskPath);
+  const app = express();
+  app.use(express.json());
+
+  const seenBodies: Array<Record<string, unknown>> = [];
+  app.get('/ontology/scenarios', (_req, res) => res.json({ items: [] }));
+  app.post('/api/v2/ontologies/:ontology/sql/query', (req, res) => {
+    seenBodies.push(req.body as Record<string, unknown>);
+    res.json({
+      columns: [{ name: 'ok', dataType: 'INT4' }],
+      rows: [{ ok: 1 }],
+      rowCount: 1,
+      truncated: false,
+      executionMs: 2,
+      readEvidence: { ontology: req.params.ontology, release: 'rel-org', objectTypes: [], interfaces: [], linkTypes: [], scenarioId: null },
+    });
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const container = new MiniElement('main');
+  const { ctx } = createWorkbenchCtx(baseUrl);
+  (ctx.state as Record<string, unknown>).organization = 'org-sql-scope';
+  await mod.renderSqlStudio(container, ctx);
+
+  const runBtn = container.findById('sql-studio-run')!;
+  await runBtn.dispatch('click');
+  assert.equal(seenBodies.length, 1);
+  assert.equal(seenBodies[0]!.organization, 'org-sql-scope');
+
+  // Clearing organization scope omits `organization` from subsequent requests.
+  (ctx.state as Record<string, unknown>).organization = null;
+  await runBtn.dispatch('click');
+  assert.equal(seenBodies.length, 2);
+  assert.equal(Object.hasOwn(seenBodies[1]!, 'organization'), false);
 });

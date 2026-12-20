@@ -250,6 +250,9 @@ export class A2A implements A2ARequestHandler {
           }
           const invocation = memberAction.safeParse(data);
           if (!invocation.success) throw new RequestMalformedError('Provide a published Action and optional result Function');
+          if (!principal.memberAccess && invocation.data.read && !principal.scopes.includes('ontology:read')) {
+            throw new PermissionDenied('ontology:read scope is required when specifying a read Function');
+          }
           return this.tasks.submit(principal, { requestId: message.messageId, message: text.trim() || 'Execute the selected published Action',
             conversationId: message.contextId || undefined }, {
             actionInvocation: invocation.data, authorize: authorizeSubmission,

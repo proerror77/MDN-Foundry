@@ -38,8 +38,8 @@ const refJson = {
   additionalProperties: false,
 };
 
-function signHmac(secret: string, ts: string, rawBody: string) {
-  return 'sha256=' + createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');
+function signHmac(secret: string, ts: string, deliveryId: string, rawBody: string) {
+  return 'sha256=' + createHmac('sha256', secret).update(`${ts}.${deliveryId}.${rawBody}`).digest('hex');
 }
 
 function wave2Document(): OntologyDocument {
@@ -509,7 +509,7 @@ test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempoten
       datasource: 'SensorFeed',
       stream: 'webhook-sensors',
       authKind: 'hmac_sha256',
-      rateLimit: { perMinute: 60, burst: 3 },
+      rateLimit: { perMinute: 1, burst: 3 },
       expiresAt,
     })) as { id: string; secret: string; endpoint: string };
     assert.ok(created.secret && created.secret.length === 64);
@@ -546,11 +546,24 @@ test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempoten
         'content-type': 'application/json',
         'x-eigos-delivery-id': 'del-replay',
         'x-eigos-timestamp': oldTs,
-        'x-eigos-signature': signHmac(created.secret, oldTs, payload),
+        'x-eigos-signature': signHmac(created.secret, oldTs, 'del-replay', payload),
       },
       body: payload,
     });
     assert.equal(replayed.status, 401);
+
+    // Mismatched delivery ID vs signed delivery ID -> 401 (prevents replay-ID swap)
+    const swappedIdRes = await fetch(`${baseUrl}${created.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eigos-delivery-id': 'del-swapped',
+        'x-eigos-timestamp': nowSec,
+        'x-eigos-signature': signHmac(created.secret, nowSec, 'del-1', payload),
+      },
+      body: payload,
+    });
+    assert.equal(swappedIdRes.status, 401);
 
     // Valid signed webhook -> 202 enqueued
     const okRes = await fetch(`${baseUrl}${created.endpoint}`, {
@@ -559,7 +572,7 @@ test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempoten
         'content-type': 'application/json',
         'x-eigos-delivery-id': 'del-1',
         'x-eigos-timestamp': nowSec,
-        'x-eigos-signature': signHmac(created.secret, nowSec, payload),
+        'x-eigos-signature': signHmac(created.secret, nowSec, 'del-1', payload),
       },
       body: payload,
     });
@@ -576,7 +589,7 @@ test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempoten
         'content-type': 'application/json',
         'x-eigos-delivery-id': 'del-1',
         'x-eigos-timestamp': nowSec,
-        'x-eigos-signature': signHmac(created.secret, nowSec, payload),
+        'x-eigos-signature': signHmac(created.secret, nowSec, 'del-1', payload),
       },
       body: payload,
     });
@@ -597,7 +610,7 @@ test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempoten
         'content-type': 'application/json',
         'x-eigos-delivery-id': 'del-1',
         'x-eigos-timestamp': nowSec,
-        'x-eigos-signature': signHmac(created.secret, nowSec, conflictPayload),
+        'x-eigos-signature': signHmac(created.secret, nowSec, 'del-1', conflictPayload),
       },
       body: conflictPayload,
     });
@@ -610,7 +623,7 @@ test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempoten
         'content-type': 'application/json',
         'x-eigos-delivery-id': 'del-rate-limit',
         'x-eigos-timestamp': nowSec,
-        'x-eigos-signature': signHmac(created.secret, nowSec, payload),
+        'x-eigos-signature': signHmac(created.secret, nowSec, 'del-rate-limit', payload),
       },
       body: payload,
     });
@@ -657,6 +670,7 @@ test('P1.1: HMAC-SHA256 webhook listener enforces auth, replay window, idempoten
     });
     assert.equal(revokedListenerRes.status, 401);
   } finally {
+    server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     await f.close();
   }
@@ -806,6 +820,7 @@ test('P1.2: Normalizer dead-letters poison payloads without blocking stream, Str
       await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
     }
   } finally {
+    server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     await f.close();
   }
@@ -1082,7 +1097,7 @@ test('Org-scoped InboundListeners deliver with verified creator actorOwner and r
       {
         'x-foundry-delivery-id': 'org-deliv-1',
         'x-foundry-timestamp': ts,
-        'x-foundry-signature': signHmac(created.secret, ts, payload),
+        'x-foundry-signature': signHmac(created.secret, ts, 'org-deliv-1', payload),
       },
       Buffer.from(payload, 'utf8'),
     );
@@ -1101,7 +1116,7 @@ test('Org-scoped InboundListeners deliver with verified creator actorOwner and r
         {
           'x-foundry-delivery-id': 'org-deliv-2',
           'x-foundry-timestamp': ts,
-          'x-foundry-signature': signHmac(created.secret, ts, payload),
+          'x-foundry-signature': signHmac(created.secret, ts, 'org-deliv-2', payload),
         },
         Buffer.from(payload, 'utf8'),
       ),

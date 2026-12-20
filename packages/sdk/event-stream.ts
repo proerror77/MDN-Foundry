@@ -1,9 +1,10 @@
 /** Read SSE data events across arbitrary UTF-8 byte, CR/LF and network chunk boundaries. */
 export async function* sseData(response: Response, maxBytes: number) {
-  if (!response.ok || !response.body || response.headers.get('content-type')?.split(';')[0]?.trim() !== 'text/event-stream')
+  const mediaType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+  if (!response.ok || !response.body || mediaType !== 'text/event-stream')
     throw new Error('Expected an event stream');
-  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true });
-  let pending = '', bytes = 0, skipLF = false;
+  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let pending = '', bytes = 0, skipLF = false, atStart = true;
   let data: string[] = [];
   try {
     while (true) {
@@ -13,7 +14,13 @@ export async function* sseData(response: Response, maxBytes: number) {
       if (bytes > maxBytes) throw new Error('Event stream exceeded its byte limit');
       const decoded = decoder.decode(part.value, { stream: true });
       if (!decoded) continue;
-      let start = skipLF && decoded[0] === '\n' ? 1 : 0;
+      let start = 0;
+      if (atStart) {
+        atStart = false;
+        if (decoded[0] === '\uFEFF') start = 1;
+      } else if (skipLF && decoded[0] === '\n') {
+        start = 1;
+      }
       skipLF = false;
       for (let i = start; i < decoded.length; i++) {
         const character = decoded[i];

@@ -4,6 +4,7 @@ import { Conflict, NotFound } from '../core/identity.js';
 import { Access, resource } from './access.js';
 import { SHARED_PUBLIC_SCOPE } from './organizations.js';
 import {
+  authorizeDatasourceAccess,
   DataConnections,
   InputSnapshots,
   type DataConnectionOptions,
@@ -51,7 +52,10 @@ export interface PipelineSyncScheduleRecord {
 
 const fencedMessage = 'Schedule lease expired or was superseded before completion';
 class ScheduleFenced extends Error {
-  constructor() { super(fencedMessage); }
+  constructor() {
+    super(fencedMessage);
+    this.name = 'ScheduleFenced';
+  }
 }
 
 const LEASE_DURATION_MS = 60_000;
@@ -185,6 +189,8 @@ export class PipelineSyncScheduler {
        ON CONFLICT (owner, ontology, pipeline_id) DO UPDATE SET
          interval_seconds = excluded.interval_seconds,
          input_verification = NULL,
+         claim_token = NULL,
+         lease_until = NULL,
          mode = excluded.mode,
          enabled = excluded.enabled,
          next_run_at = excluded.next_run_at,
@@ -212,16 +218,30 @@ export class PipelineSyncScheduler {
   async list(access: Access, model: PublishedOntology, client?: Sql): Promise<(PipelineSyncScheduleRecord & { visibility: SyncVisibility })[]> {
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
-    const res = await this.db.query(
-      `SELECT * FROM ${this.db.schema}.pipeline_sync_schedules
-       WHERE owner=$1 AND ontology=$2
-       ORDER BY created_at DESC`,
-      [scopeOwner, model.document.id],
-      client,
-    );
-    const schedules = res.rows.map(mapScheduleRow);
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query<Record<string, unknown>>(
+        `SELECT s.*, p.target_datasource
+         FROM ${this.db.schema}.pipeline_sync_schedules s
+         JOIN ${this.db.schema}.pipeline_definitions p
+           ON p.id = s.pipeline_id AND p.owner = s.owner AND p.ontology = s.ontology
+         WHERE s.owner=$1 AND s.ontology=$2
+         ORDER BY s.created_at DESC`,
+        [scopeOwner, model.document.id],
+        client,
+      );
+      return res.rows;
+    });
+    const schedules: PipelineSyncScheduleRecord[] = [];
+    for (const row of rows) {
+      try {
+        authorizeDatasourceAccess(access, model, String(row.target_datasource), false);
+        schedules.push(mapScheduleRow(row));
+      } catch {
+        // Omit schedules whose target datasource the caller lacks permission to inspect
+      }
+    }
     const summaries = await pipelineVisibility(this.db, access, model, schedules.map(schedule => schedule.pipelineId), client);
-    return schedules.map(schedule => ({...schedule, visibility: summaries.get(schedule.pipelineId) ?? unknownVisibility}));
+    return schedules.map(schedule => ({ ...schedule, visibility: summaries.get(schedule.pipelineId) ?? unknownVisibility }));
   }
 
   async setEnabled(
@@ -237,7 +257,11 @@ export class PipelineSyncScheduler {
     access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
     const res = await this.db.query(
       `UPDATE ${this.db.schema}.pipeline_sync_schedules
-       SET enabled=$4, input_verification=NULL, updated_at=now()
+       SET enabled=$4,
+           input_verification=NULL,
+           claim_token=CASE WHEN NOT $4 THEN NULL ELSE claim_token END,
+           lease_until=CASE WHEN NOT $4 THEN NULL ELSE lease_until END,
+           updated_at=now()
        WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
        RETURNING *`,
       [scopeOwner, model.document.id, pipeline.id, input.enabled],
@@ -325,7 +349,7 @@ export class PipelineSyncScheduler {
       const result = await this.db.query(
         `WITH locked AS MATERIALIZED (
            SELECT id, lease_until FROM ${s}.pipeline_sync_schedules
-           WHERE id=$1 AND claim_token=$2 AND owner=$3 AND ontology=$4 AND pipeline_id=$5 FOR UPDATE
+           WHERE id=$1 AND claim_token=$2 AND owner=$3 AND ontology=$4 AND pipeline_id=$5 AND enabled=true FOR UPDATE
          ) SELECT id FROM locked WHERE lease_until > clock_timestamp()`,
         [claimed.id, claimToken, claimed.owner, claimed.ontology, claimed.pipelineId], client,
       );
@@ -342,7 +366,7 @@ export class PipelineSyncScheduler {
         const res = await this.db.query(
           `UPDATE ${s}.pipeline_sync_schedules
            SET lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now()
-           WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+           WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
           [claimed.id, claimToken, leaseDurationMs], client,
         );
         if (!res.rowCount) leaseLost = true;
@@ -383,7 +407,14 @@ export class PipelineSyncScheduler {
           const snap = await this.snapshots.capture(access, model, {
             connectionName: conn.name,
             observedAt,
-            ...(watermarkFrom ? { watermarkFrom } : {}),
+            ...(watermarkFrom
+              ? {
+                  watermarkFrom,
+                  ...(conn.kind === 'postgres_readonly'
+                    ? { watermarkInclusive: true, includeNullWatermarks: true }
+                    : {}),
+                }
+              : {}),
           }, undefined, lock);
           inputSnapshots[inputDef.alias] = snap.id;
           if (snap.watermarkTo) {
@@ -406,7 +437,7 @@ export class PipelineSyncScheduler {
                  claim_token=NULL,
                  lease_until=NULL,
                  updated_at=now()
-             WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+             WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
             [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000), verification],
           );
           const fenced = skippedRes.rowCount !== 1;
@@ -444,7 +475,7 @@ export class PipelineSyncScheduler {
                    claim_token=NULL,
                    lease_until=NULL,
                    updated_at=now()
-               WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+               WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
               [
                 claimed.id,
                 claimToken,
@@ -489,7 +520,7 @@ export class PipelineSyncScheduler {
              claim_token=NULL,
              lease_until=NULL,
              updated_at=now()
-         WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+         WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
         [claimed.id, claimToken, now, message, failures, nextRunAt],
       );
       return {
@@ -522,8 +553,11 @@ export class PipelineSyncScheduler {
     return this.db.withOwner(access.actorOwner, async () => {
       const { rows: [row] } = await this.db.query<{ unchanged: boolean }>(
         `WITH previous_build AS (
-           SELECT b.input_snapshot_ids, b.index_tx_ids
+           SELECT b.input_snapshot_ids, b.index_tx_ids, b.started_at,
+                  d.target_datasource,
+                  (d.definition ? 'entityResolution') AS uses_entity_resolution
            FROM ${s}.pipeline_builds b
+           JOIN ${s}.pipeline_definitions d ON d.id = b.pipeline_id
            WHERE b.id = $1 AND b.owner = $2 AND b.ontology = $3 AND b.pipeline_id = $4 AND b.release = $5
              AND b.state = 'succeeded'
          ),
@@ -539,6 +573,18 @@ export class PipelineSyncScheduler {
            AND NOT EXISTS (
              SELECT 1 FROM previous_build p JOIN ${s}.index_transactions t ON t.id = ANY(p.index_tx_ids)
              WHERE t.state IN ('failed', 'canceled')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM previous_build p
+             JOIN ${s}.entity_bindings eb
+               ON eb.ontology = $3 AND eb.owner = $2 AND eb.source = p.target_datasource
+             WHERE p.uses_entity_resolution AND eb.updated_at >= p.started_at
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM previous_build p
+             JOIN ${s}.entity_binding_history ebh
+               ON ebh.ontology = $3 AND ebh.owner = $2 AND ebh.source = p.target_datasource
+             WHERE p.uses_entity_resolution AND ebh.happened_at >= p.started_at
            )
            AND NOT EXISTS (SELECT * FROM previous_inputs EXCEPT SELECT * FROM current_inputs)
            AND NOT EXISTS (SELECT * FROM current_inputs EXCEPT SELECT * FROM previous_inputs) AS unchanged`,

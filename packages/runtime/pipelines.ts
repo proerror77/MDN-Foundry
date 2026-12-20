@@ -516,7 +516,454 @@ function compareValues(a: unknown, b: unknown): number {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-function evaluatePredicate(row: Record<string, unknown>, predicate: RowPredicate): boolean {
+const MAX_PIPELINE_REGEX_LENGTH = 256;
+const MAX_PIPELINE_REGEX_QUANTIFIERS = 16;
+const MAX_PIPELINE_REGEX_REPEAT_BOUND = 100;
+
+interface RegexAtomMeta {
+  kind: 'atom' | 'group';
+  hasRepeatingQuantifier: boolean;
+  hasAlternation: boolean;
+  canMatchEmpty: boolean;
+  unbounded: boolean;
+  charKind: 'wildcard' | 'class' | 'literal';
+  literalChar?: string;
+}
+
+interface RegexGroupFrame {
+  hasRepeatingQuantifier: boolean;
+  hasAlternation: boolean;
+  currentBranchEmpty: boolean;
+  anyBranchEmpty: boolean;
+  branchStarts: ({ kind: 'literal'; ch: string } | { kind: 'broad' })[];
+  branchStartRecorded: boolean;
+  prevAtom: RegexAtomMeta | null;
+}
+
+function atomsCanOverlap(a: RegexAtomMeta, b: RegexAtomMeta): boolean {
+  if (a.charKind === 'wildcard' || b.charKind === 'wildcard') return true;
+  if (a.charKind === 'class' || b.charKind === 'class') return true;
+  return a.literalChar !== undefined && a.literalChar === b.literalChar;
+}
+
+/**
+ * Static ReDoS safety validator for user-supplied pipeline regex patterns.
+ * Rejects invalid syntax, overlong patterns, backreferences, lookarounds, large bounded repeats,
+ * nested repeating quantifiers (star-height > 1), repeating overlapping alternations,
+ * repeating empty-matching groups, and adjacent unbounded overlapping quantifiers.
+ */
+export function validateSafeRegexPattern(pattern: string, label = 'regex'): RegExp {
+  if (typeof pattern !== 'string' || pattern.length === 0) {
+    throw new InvalidInput(`${label}: regex pattern must be a non-empty string`);
+  }
+  if (pattern.length > MAX_PIPELINE_REGEX_LENGTH) {
+    throw new InvalidInput(`${label}: regex pattern exceeds maximum length of ${MAX_PIPELINE_REGEX_LENGTH} characters`);
+  }
+  let compiled: RegExp;
+  try {
+    compiled = new RegExp(pattern);
+  } catch (error) {
+    throw new InvalidInput(`${label}: invalid regex syntax: ${error instanceof Error ? error.message : 'parse error'}`);
+  }
+
+  const newFrame = (): RegexGroupFrame => ({
+    hasRepeatingQuantifier: false,
+    hasAlternation: false,
+    currentBranchEmpty: true,
+    anyBranchEmpty: false,
+    branchStarts: [],
+    branchStartRecorded: false,
+    prevAtom: null,
+  });
+
+  const stack: RegexGroupFrame[] = [newFrame()];
+  let totalQuantifiers = 0;
+  let i = 0;
+
+  const recordBranchStart = (frame: RegexGroupFrame, entry: { kind: 'literal'; ch: string } | { kind: 'broad' }) => {
+    if (!frame.branchStartRecorded) {
+      frame.branchStarts.push(entry);
+      frame.branchStartRecorded = true;
+    }
+  };
+
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    const frame = stack[stack.length - 1]!;
+
+    if (ch === '\\') {
+      if (i + 1 >= pattern.length) {
+        throw new InvalidInput(`${label}: trailing escape in regex`);
+      }
+      const next = pattern[i + 1]!;
+      if (next >= '1' && next <= '9') {
+        throw new InvalidInput(`${label}: backreferences (\\${next}) are not permitted in pipeline regexes`);
+      }
+      if (next === 'k') {
+        throw new InvalidInput(`${label}: named backreferences (\\k<...>) are not permitted in pipeline regexes`);
+      }
+      const isZeroWidthAnchor = next === 'b' || next === 'B';
+      const isClassEscape = 'dDwWsSpP'.includes(next);
+      let advance = 2;
+      if ((next === 'p' || next === 'P') && pattern[i + 2] === '{') {
+        const closeBrace = pattern.indexOf('}', i + 3);
+        if (closeBrace !== -1) advance = closeBrace - i + 1;
+      } else if (next === 'x' && i + 3 < pattern.length) {
+        advance = 4;
+      } else if (next === 'u') {
+        if (pattern[i + 2] === '{') {
+          const closeBrace = pattern.indexOf('}', i + 3);
+          if (closeBrace !== -1) advance = closeBrace - i + 1;
+        } else if (i + 5 < pattern.length) {
+          advance = 6;
+        }
+      }
+      if (!isZeroWidthAnchor) {
+        frame.currentBranchEmpty = false;
+        recordBranchStart(frame, isClassEscape ? { kind: 'broad' } : { kind: 'literal', ch: next });
+        frame.prevAtom = {
+          kind: 'atom',
+          hasRepeatingQuantifier: false,
+          hasAlternation: false,
+          canMatchEmpty: false,
+          unbounded: false,
+          charKind: isClassEscape ? 'class' : 'literal',
+          ...(isClassEscape ? {} : { literalChar: next }),
+        };
+      }
+      i += advance;
+      continue;
+    }
+
+    if (ch === '[') {
+      let j = i + 1;
+      if (j < pattern.length && pattern[j] === '^') j++;
+      if (j < pattern.length && pattern[j] === ']') j++;
+      while (j < pattern.length && pattern[j] !== ']') {
+        if (pattern[j] === '\\') j += 2;
+        else j++;
+      }
+      if (j >= pattern.length) {
+        throw new InvalidInput(`${label}: unterminated character class in regex`);
+      }
+      frame.currentBranchEmpty = false;
+      recordBranchStart(frame, { kind: 'broad' });
+      frame.prevAtom = {
+        kind: 'atom',
+        hasRepeatingQuantifier: false,
+        hasAlternation: false,
+        canMatchEmpty: false,
+        unbounded: false,
+        charKind: 'class',
+      };
+      i = j + 1;
+      continue;
+    }
+
+    if (ch === '(') {
+      if (pattern[i + 1] === '?') {
+        const prefix2 = pattern.slice(i, i + 3);
+        const prefix3 = pattern.slice(i, i + 4);
+        if (prefix2 === '(?=' || prefix2 === '(?!' || prefix3 === '(?<=' || prefix3 === '(?<!') {
+          throw new InvalidInput(`${label}: lookaround assertions are not permitted in pipeline regexes`);
+        }
+        if (prefix2 === '(?:') {
+          i += 3;
+        } else if (prefix2 === '(?<') {
+          const endName = pattern.indexOf('>', i + 3);
+          if (endName === -1) throw new InvalidInput(`${label}: malformed named group in regex`);
+          i = endName + 1;
+        } else {
+          i += 2;
+        }
+      } else {
+        i += 1;
+      }
+      stack.push(newFrame());
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length <= 1) {
+        throw new InvalidInput(`${label}: unmatched closing parenthesis in regex`);
+      }
+      const closed = stack.pop()!;
+      const groupCanMatchEmpty = closed.anyBranchEmpty || closed.currentBranchEmpty;
+      const parent = stack[stack.length - 1]!;
+      let hasOverlappingAlt = false;
+      if (closed.hasAlternation) {
+        const seenLiterals = new Set<string>();
+        for (const start of closed.branchStarts) {
+          if (start.kind === 'broad') {
+            hasOverlappingAlt = true;
+            break;
+          }
+          if (seenLiterals.has(start.ch)) {
+            hasOverlappingAlt = true;
+            break;
+          }
+          seenLiterals.add(start.ch);
+        }
+        if (closed.branchStarts.length < 2) hasOverlappingAlt = true;
+      }
+      if (!groupCanMatchEmpty) parent.currentBranchEmpty = false;
+      if (closed.hasRepeatingQuantifier) parent.hasRepeatingQuantifier = true;
+      recordBranchStart(
+        parent,
+        !closed.hasAlternation && closed.branchStarts.length === 1 && closed.branchStarts[0]!.kind === 'literal'
+          ? closed.branchStarts[0]!
+          : { kind: 'broad' },
+      );
+      parent.prevAtom = {
+        kind: 'group',
+        hasRepeatingQuantifier: closed.hasRepeatingQuantifier,
+        hasAlternation: closed.hasAlternation && hasOverlappingAlt,
+        canMatchEmpty: groupCanMatchEmpty,
+        unbounded: false,
+        charKind: 'class',
+      };
+      i += 1;
+      continue;
+    }
+
+    if (ch === '|') {
+      if (frame.currentBranchEmpty) frame.anyBranchEmpty = true;
+      frame.hasAlternation = true;
+      frame.currentBranchEmpty = true;
+      frame.branchStartRecorded = false;
+      frame.prevAtom = null;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '*' || ch === '+' || ch === '?' || ch === '{') {
+      let min = 0;
+      let max: number | undefined = Infinity;
+      let qEnd = i + 1;
+      if (ch === '*') {
+        min = 0; max = Infinity;
+      } else if (ch === '+') {
+        min = 1; max = Infinity;
+      } else if (ch === '?') {
+        min = 0; max = 1;
+      } else {
+        const closeBrace = pattern.indexOf('}', i + 1);
+        const body = closeBrace !== -1 ? pattern.slice(i + 1, closeBrace) : '';
+        const match = /^(\d+)(,(\d*))?$/.exec(body);
+        if (!match) {
+          // Literal '{' in non-unicode JS regex
+          frame.currentBranchEmpty = false;
+          recordBranchStart(frame, { kind: 'literal', ch: '{' });
+          frame.prevAtom = {
+            kind: 'atom',
+            hasRepeatingQuantifier: false,
+            hasAlternation: false,
+            canMatchEmpty: false,
+            unbounded: false,
+            charKind: 'literal',
+            literalChar: '{',
+          };
+          i += 1;
+          continue;
+        }
+        min = Number(match[1]);
+        if (match[2] === undefined) {
+          max = min;
+        } else if (match[3] === '') {
+          max = Infinity;
+        } else {
+          max = Number(match[3]);
+        }
+        if (min > MAX_PIPELINE_REGEX_REPEAT_BOUND || (Number.isFinite(max) && max > MAX_PIPELINE_REGEX_REPEAT_BOUND)) {
+          throw new InvalidInput(`${label}: quantifier bound exceeds maximum of ${MAX_PIPELINE_REGEX_REPEAT_BOUND}`);
+        }
+        qEnd = closeBrace + 1;
+      }
+      if (pattern[qEnd] === '?') qEnd += 1; // lazy modifier
+
+      totalQuantifiers += 1;
+      if (totalQuantifiers > MAX_PIPELINE_REGEX_QUANTIFIERS) {
+        throw new InvalidInput(`${label}: regex exceeds maximum of ${MAX_PIPELINE_REGEX_QUANTIFIERS} quantifiers`);
+      }
+
+      const atom = frame.prevAtom;
+      const isRepeating = max === Infinity || max > 1;
+      const isUnbounded = max === Infinity || (max - min > 10);
+      if (atom) {
+        if (isRepeating) {
+          frame.hasRepeatingQuantifier = true;
+          if (atom.kind === 'group') {
+            if (atom.hasRepeatingQuantifier) {
+              throw new InvalidInput(`${label}: nested repeating quantifiers are not permitted (ReDoS protection)`);
+            }
+            if (atom.hasAlternation) {
+              throw new InvalidInput(`${label}: repeating overlapping alternation groups are not permitted (ReDoS protection)`);
+            }
+            if (atom.canMatchEmpty) {
+              throw new InvalidInput(`${label}: repeating empty-matching groups are not permitted (ReDoS protection)`);
+            }
+          }
+        }
+        if (min === 0) {
+          atom.canMatchEmpty = true;
+        }
+        if (isUnbounded) {
+          atom.unbounded = true;
+        }
+      }
+      i = qEnd;
+      continue;
+    }
+
+    if (ch === '^' || ch === '$') {
+      frame.prevAtom = null;
+      i += 1;
+      continue;
+    }
+
+    // Regular character or '.'
+    const prevUnbounded = frame.prevAtom?.unbounded ? frame.prevAtom : null;
+    const currentAtom: RegexAtomMeta = {
+      kind: 'atom',
+      hasRepeatingQuantifier: false,
+      hasAlternation: false,
+      canMatchEmpty: false,
+      unbounded: false,
+      charKind: ch === '.' ? 'wildcard' : 'literal',
+      ...(ch === '.' ? {} : { literalChar: ch }),
+    };
+    // Look ahead to check if this new atom immediately receives an unbounded quantifier
+    const nextChar = pattern[i + 1];
+    const nextIsUnbounded =
+      nextChar === '*' ||
+      nextChar === '+' ||
+      (nextChar === '{' && /^\{\d+,(\d*)\}/.test(pattern.slice(i + 1)));
+    if (prevUnbounded && nextIsUnbounded && atomsCanOverlap(prevUnbounded, currentAtom)) {
+      throw new InvalidInput(`${label}: adjacent unbounded overlapping quantifiers are not permitted (ReDoS protection)`);
+    }
+    frame.currentBranchEmpty = false;
+    recordBranchStart(frame, ch === '.' ? { kind: 'broad' } : { kind: 'literal', ch });
+    frame.prevAtom = currentAtom;
+    i += 1;
+  }
+
+  // Also check adjacent unbounded overlapping quantifiers across character classes / escapes / groups
+  // by re-checking token pairs via a lightweight second pass over top-level and group sequences.
+  checkAdjacentUnboundedOverlaps(pattern, label);
+  return compiled;
+}
+
+function checkAdjacentUnboundedOverlaps(pattern: string, label: string): void {
+  interface SeqToken {
+    unbounded: boolean;
+    charKind: 'wildcard' | 'class' | 'literal';
+    literalChar?: string;
+  }
+  const stack: (SeqToken | null)[] = [null];
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === '(') {
+      let j = i + 1;
+      if (pattern[j] === '?') {
+        if (pattern[j + 1] === ':') j += 2;
+        else if (pattern[j + 1] === '<') {
+          const end = pattern.indexOf('>', j + 2);
+          j = end === -1 ? j + 2 : end + 1;
+        } else j += 1;
+      }
+      stack.push(null);
+      i = j;
+      continue;
+    }
+    if (ch === ')') {
+      stack.pop();
+      const prev = stack[stack.length - 1];
+      let qEnd = i + 1;
+      let unbounded = false;
+      const q = pattern[qEnd];
+      if (q === '*' || q === '+') { unbounded = true; qEnd++; }
+      else if (q === '?') { qEnd++; }
+      else if (q === '{') {
+        const m = /^\{\d+(,(\d*))?\}/.exec(pattern.slice(qEnd));
+        if (m) {
+          if (m[1] !== undefined && (m[2] === '' || Number(m[2]) > 10)) unbounded = true;
+          qEnd += m[0].length;
+        }
+      }
+      if (pattern[qEnd] === '?') qEnd++;
+      const tok: SeqToken = { unbounded, charKind: 'class' };
+      if (prev?.unbounded && tok.unbounded) {
+        throw new InvalidInput(`${label}: adjacent unbounded overlapping quantifiers are not permitted (ReDoS protection)`);
+      }
+      stack[stack.length - 1] = tok;
+      i = qEnd;
+      continue;
+    }
+    if (ch === '|' || ch === '^' || ch === '$') {
+      stack[stack.length - 1] = null;
+      i++;
+      continue;
+    }
+    let tokEnd = i + 1;
+    let charKind: 'wildcard' | 'class' | 'literal' = ch === '.' ? 'wildcard' : 'literal';
+    let literalChar: string | undefined = ch === '.' ? undefined : ch;
+    if (ch === '\\') {
+      const next = pattern[i + 1] ?? '';
+      if (next === 'b' || next === 'B') {
+        stack[stack.length - 1] = null;
+        i += 2;
+        continue;
+      }
+      charKind = 'dDwWsSpP'.includes(next) ? 'class' : 'literal';
+      literalChar = charKind === 'literal' ? next : undefined;
+      tokEnd = i + 2;
+      if ((next === 'p' || next === 'P') && pattern[i + 2] === '{') {
+        const end = pattern.indexOf('}', i + 3);
+        if (end !== -1) tokEnd = end + 1;
+      }
+    } else if (ch === '[') {
+      let j = i + 1;
+      if (pattern[j] === '^') j++;
+      if (pattern[j] === ']') j++;
+      while (j < pattern.length && pattern[j] !== ']') {
+        j += pattern[j] === '\\' ? 2 : 1;
+      }
+      charKind = 'class';
+      literalChar = undefined;
+      tokEnd = j + 1;
+    }
+    let unbounded = false;
+    const q = pattern[tokEnd];
+    if (q === '*' || q === '+') { unbounded = true; tokEnd++; }
+    else if (q === '?') { tokEnd++; }
+    else if (q === '{') {
+      const m = /^\{\d+(,(\d*))?\}/.exec(pattern.slice(tokEnd));
+      if (m) {
+        if (m[1] !== undefined && (m[2] === '' || Number(m[2]) > 10)) unbounded = true;
+        tokEnd += m[0].length;
+      }
+    }
+    if (pattern[tokEnd] === '?') tokEnd++;
+    const prev = stack[stack.length - 1];
+    const current: SeqToken = { unbounded, charKind, literalChar };
+    if (
+      prev?.unbounded &&
+      current.unbounded &&
+      (prev.charKind !== 'literal' || current.charKind !== 'literal' || prev.literalChar === current.literalChar)
+    ) {
+      throw new InvalidInput(`${label}: adjacent unbounded overlapping quantifiers are not permitted (ReDoS protection)`);
+    }
+    stack[stack.length - 1] = current;
+    i = tokEnd;
+  }
+}
+
+function evaluatePredicate(
+  row: Record<string, unknown>,
+  predicate: RowPredicate,
+  regexCache?: Map<string, RegExp>,
+): boolean {
   const val = getNestedField(row, predicate.field);
   switch (predicate.op) {
     case 'eq': return val === predicate.value;
@@ -528,9 +975,15 @@ function evaluatePredicate(row: Record<string, unknown>, predicate: RowPredicate
     case 'in': return predicate.values.some(candidate => candidate === val);
     case 'not_null': return val !== null && val !== undefined && val !== '';
     case 'is_null': return val === null || val === undefined || val === '';
-    case 'regex':
+    case 'regex': {
       if (typeof val !== 'string') return false;
-      return new RegExp(predicate.pattern).test(val);
+      let compiled = regexCache?.get(predicate.pattern);
+      if (!compiled) {
+        compiled = validateSafeRegexPattern(predicate.pattern, `predicate(${predicate.field})`);
+        regexCache?.set(predicate.pattern, compiled);
+      }
+      return compiled.test(val);
+    }
   }
 }
 
@@ -824,6 +1277,9 @@ function validatePipelineDefinition(model: PublishedOntology, definition: Pipeli
     stepIds.add(step.id);
     if (step.kind === 'filter' || step.kind === 'split') {
       assertSafeFieldPath(step.predicate.field, `${step.kind}.predicate.field`);
+      if (step.predicate.op === 'regex') {
+        validateSafeRegexPattern(step.predicate.pattern, `${step.kind}(${step.id}).predicate.pattern`);
+      }
     } else if (step.kind === 'normalize') {
       for (const rule of step.rules) {
         assertSafeFieldPath(rule.field, 'normalize.field');
@@ -864,8 +1320,160 @@ function validatePipelineDefinition(model: PublishedOntology, definition: Pipeli
   }
   for (const exp of definition.expectations) {
     if ('field' in exp) assertSafeFieldPath(exp.field, `expectation.${exp.kind}.field`);
-    if ('predicate' in exp) assertSafeFieldPath(exp.predicate.field, `expectation.${exp.kind}.predicate.field`);
+    if ('predicate' in exp) {
+      assertSafeFieldPath(exp.predicate.field, `expectation.${exp.kind}.predicate.field`);
+      if (exp.predicate.op === 'regex') {
+        validateSafeRegexPattern(exp.predicate.pattern, `expectation(${exp.name}).predicate.pattern`);
+      }
+    }
+    if (exp.kind === 'regex') {
+      validateSafeRegexPattern(exp.pattern, `expectation(${exp.name}).pattern`);
+    }
   }
+}
+
+function isPermissionDeniedError(error: unknown): PermissionDenied | null {
+  if (error instanceof PermissionDenied) return error;
+  if (error instanceof Error && error.cause instanceof PermissionDenied) return error.cause;
+  return null;
+}
+
+function applySingleRowNormalizeAndMap(
+  steps: PipelineDefinitionBody['steps'],
+  rightRowsByAlias: Map<string, Record<string, unknown>[]>,
+  rawRow: Record<string, unknown>,
+): Record<string, unknown> {
+  let data = structuredClone(rawRow);
+  for (const step of steps) {
+    if (step.kind === 'normalize') {
+      for (const rule of step.rules) {
+        let val: unknown = getNestedField(data, rule.field);
+        if (typeof val === 'string') {
+          let text = val;
+          if (rule.unicodeNfc) text = text.normalize('NFC');
+          if (rule.trim) text = text.trim();
+          if (rule.lowercase) text = text.toLowerCase();
+          if (rule.uppercase) text = text.toUpperCase();
+          if (rule.mapValues && Object.hasOwn(rule.mapValues, text)) {
+            val = rule.mapValues[text];
+          } else if (rule.parseNumber) {
+            if (text === '') val = null;
+            else {
+              const num = Number(text);
+              val = Number.isFinite(num) ? num : text;
+            }
+          } else if (rule.parseBoolean) {
+            if (text.toLowerCase() === 'true') val = true;
+            else if (text.toLowerCase() === 'false') val = false;
+            else val = text;
+          } else {
+            val = text;
+          }
+        }
+        if ((val === null || val === undefined || val === '') && rule.defaultValue !== undefined) {
+          val = rule.defaultValue;
+        }
+        const targetField = rule.targetField ?? rule.field;
+        if (targetField.includes('.')) setNestedSourcePath(data, targetField, val);
+        else data[targetField] = val;
+      }
+    } else if (step.kind === 'map_fields') {
+      const nextData: Record<string, unknown> = step.dropUnmapped ? {} : structuredClone(data);
+      for (const mapping of step.mappings) {
+        let val: unknown = mapping.sourceField !== undefined
+          ? getNestedField(data, mapping.sourceField)
+          : undefined;
+        if (typeof val === 'string') {
+          let text = val;
+          if (mapping.unicodeNfc) text = text.normalize('NFC');
+          if (mapping.trim) text = text.trim();
+          if (mapping.lowercase) text = text.toLowerCase();
+          if (mapping.uppercase) text = text.toUpperCase();
+          val = text;
+        }
+        const isEmpty = val === undefined || val === null || val === '';
+        if (isEmpty && mapping.defaultValue !== undefined) {
+          val = mapping.defaultValue;
+        } else if (isEmpty && mapping.omitEmpty) {
+          val = undefined;
+        } else if (isEmpty) {
+          val = null;
+        }
+        if (val !== undefined && val !== null && mapping.cast) {
+          if (mapping.cast === 'string') {
+            if (typeof val !== 'string') val = typeof val === 'object' ? JSON.stringify(val) : String(val);
+          } else if (mapping.cast === 'number') {
+            if (typeof val === 'string') {
+              const num = Number(val);
+              if (val !== '' && Number.isFinite(num)) val = num;
+            }
+          } else if (mapping.cast === 'integer') {
+            if (typeof val === 'string') {
+              const num = Number(val);
+              if (val !== '' && Number.isSafeInteger(num)) val = num;
+            }
+          } else if (mapping.cast === 'boolean') {
+            if (typeof val === 'string') {
+              const lower = val.toLowerCase();
+              if (lower === 'true' || lower === '1' || lower === 'yes') val = true;
+              else if (lower === 'false' || lower === '0' || lower === 'no') val = false;
+            }
+          } else if (mapping.cast === 'json') {
+            if (typeof val === 'string') {
+              try { val = JSON.parse(val); } catch { /* preserve raw */ }
+            }
+          }
+        }
+        if (val === undefined) {
+          if (!step.dropUnmapped && !mapping.targetField.includes('.')) delete nextData[mapping.targetField];
+        } else if (mapping.targetField.includes('.')) {
+          setNestedSourcePath(nextData, mapping.targetField, val);
+        } else {
+          nextData[mapping.targetField] = val;
+        }
+      }
+      data = nextData;
+    } else if (step.kind === 'join') {
+      const rightRows = rightRowsByAlias.get(step.rightInput) ?? [];
+      const leftVal = getNestedField(data, step.leftKey);
+      const matched = leftVal !== null && leftVal !== undefined
+        ? rightRows.find(r => r[step.rightKey] !== null && r[step.rightKey] !== undefined && String(r[step.rightKey]) === String(leftVal))
+        : undefined;
+      for (const [rightCol, outCol] of Object.entries(step.selectRight)) {
+        const val = matched ? (matched[rightCol] ?? null) : null;
+        if (outCol.includes('.')) setNestedSourcePath(data, outCol, val);
+        else data[outCol] = val;
+      }
+    }
+  }
+  return data;
+}
+
+function extractPostTransformAmbiguityValue(
+  steps: PipelineDefinitionBody['steps'],
+  rightRowsByAlias: Map<string, Record<string, unknown>[]>,
+  rawRow: Record<string, unknown>,
+  ambField: string,
+  reasonDetail?: string,
+): string | undefined {
+  const transformed = applySingleRowNormalizeAndMap(steps, rightRowsByAlias, rawRow);
+  const val = getNestedField(transformed, ambField);
+  if (val !== null && val !== undefined && String(val).trim() !== '') {
+    return String(val).trim().toLowerCase();
+  }
+  if (reasonDetail) {
+    const marker = `ambiguous ${ambField}="`;
+    const idx = reasonDetail.indexOf(marker);
+    if (idx !== -1) {
+      const start = idx + marker.length;
+      const end = reasonDetail.indexOf('"', start);
+      if (end !== -1) {
+        const parsed = reasonDetail.slice(start, end).trim().toLowerCase();
+        if (parsed) return parsed;
+      }
+    }
+  }
+  return undefined;
 }
 
 export class Pipelines {
@@ -1003,6 +1611,36 @@ export class Pipelines {
     return map;
   }
 
+  private checkTargetClassificationPreservation(
+    model: PublishedOntology,
+    pipeline: PipelineDefinitionRecord,
+    outputClassification: Classification,
+  ): {
+    sourceDef: NonNullable<ReturnType<PublishedOntology['sources']['get']>>;
+    objType: ReturnType<PublishedOntology['object']>;
+    needsDynamicClassification: boolean;
+    dynamicClassificationPath: string | undefined;
+  } {
+    const sourceDef = model.sources.get(pipeline.targetDatasource);
+    if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
+    const objType = model.object(sourceDef.objectType);
+    const targetStaticClassification = (model.document.classification || objType.classification)
+      ? combineClassification(model.document.classification, objType.classification)
+      : internalClassification;
+    const needsDynamicClassification = !allowsClassification(targetStaticClassification, outputClassification);
+    const dynamicClassificationPath = objType.classificationProperty
+      ? sourceDef.properties[objType.classificationProperty]
+      : undefined;
+    if (needsDynamicClassification && !dynamicClassificationPath) {
+      throw new PermissionDenied(
+        `Target object type ${objType.apiName} cannot preserve input classification (${outputClassification.sensitivity}`
+        + `${outputClassification.compartments.length ? `[${outputClassification.compartments.join(',')}]` : ''}); `
+        + `declare a matching object classification or mapped classificationProperty`,
+      );
+    }
+    return { sourceDef, objType, needsDynamicClassification, dynamicClassificationPath };
+  }
+
   private async evaluatePipelineRows(
     access: Access,
     model: PublishedOntology,
@@ -1013,31 +1651,20 @@ export class Pipelines {
       outputClassification: Classification;
       parentAmbiguousValues?: ReadonlySet<string>;
       client?: Sql;
+      isPreview?: boolean;
     },
   ): Promise<{
     outcomes: PendingOutcome[];
     expectationReport: ExpectationResult[];
     aborted: boolean;
   }> {
-    const sourceDef = model.sources.get(pipeline.targetDatasource);
-    if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
-    const objType = model.object(sourceDef.objectType);
-
-    // Enforce classification preservation BEFORE any row can be emitted into an under-classified object type
-    const targetStaticClassification = (model.document.classification || objType.classification)
-      ? combineClassification(model.document.classification, objType.classification)
-      : internalClassification;
-    const needsDynamicClassification = !allowsClassification(targetStaticClassification, options.outputClassification);
-    const dynamicClassificationPath = objType.classificationProperty
-      ? sourceDef.properties[objType.classificationProperty]
-      : undefined;
-    if (needsDynamicClassification && !dynamicClassificationPath) {
-      throw new PermissionDenied(
-        `Target object type ${objType.apiName} cannot preserve input classification (${options.outputClassification.sensitivity}`
-        + `${options.outputClassification.compartments.length ? `[${options.outputClassification.compartments.join(',')}]` : ''}); `
-        + `declare a matching object classification or mapped classificationProperty`,
-      );
-    }
+    const {
+      sourceDef,
+      objType,
+      needsDynamicClassification,
+      dynamicClassificationPath,
+    } = this.checkTargetClassificationPreservation(model, pipeline, options.outputClassification);
+    const regexCache = new Map<string, RegExp>();
 
     let active: WorkingRow[] = primaryRows.map(r => ({
       ...r,
@@ -1111,7 +1738,7 @@ export class Pipelines {
       if (step.kind === 'filter') {
         const next: WorkingRow[] = [];
         for (const row of active) {
-          if (evaluatePredicate(row.data, step.predicate)) {
+          if (evaluatePredicate(row.data, step.predicate, regexCache)) {
             next.push(row);
           } else {
             dropRow(row, `${step.id}:${step.dropReason}`);
@@ -1281,7 +1908,7 @@ export class Pipelines {
       } else if (step.kind === 'split') {
         const next: WorkingRow[] = [];
         for (const row of active) {
-          if (evaluatePredicate(row.data, step.predicate)) {
+          if (evaluatePredicate(row.data, step.predicate, regexCache)) {
             next.push(row);
           } else if (step.onFalse === 'drop') {
             dropRow(row, `${step.id}:${step.reasonCode}`);
@@ -1291,6 +1918,20 @@ export class Pipelines {
         }
         active = next;
       } else if (step.kind === 'wasm_row_transform') {
+        const definition = model.functions.get(step.functionName);
+        if (options.isPreview && definition) {
+          const hasSideEffectsOrModel = Boolean(
+            definition.edits
+              || definition.source
+              || definition.kind === 'model'
+              || (definition.implementation?.kind === 'component' && definition.implementation.models),
+          );
+          if (hasSideEffectsOrModel) {
+            throw new Conflict(
+              `Pipeline preview cannot execute side-effecting, external-source, or model-backed transform function "${step.functionName}"`,
+            );
+          }
+        }
         if (!this.functions) {
           throw new Conflict('Pipeline uses wasm_row_transform but no Functions runtime was provided');
         }
@@ -1298,7 +1939,6 @@ export class Pipelines {
           const fnGraph = new Objects(this.db, model, access, options.client);
           const fnSignal = AbortSignal.timeout(this.wasmRowTransformTimeoutMs);
           const next: WorkingRow[] = [];
-          const definition = model.functions.get(step.functionName);
           const componentFunctions = this.componentFunctions
             ?? (Reflect.get(this.functions, 'components') as ComponentFunctions | undefined);
           const invocations = Reflect.get(this.functions, 'invocations') as FunctionInvocations | undefined;
@@ -1320,6 +1960,8 @@ export class Pipelines {
                 batchPrecheckError = 'Historical Function implementation is unavailable in this runtime';
               }
             } catch (error) {
+              const denied = isPermissionDeniedError(error);
+              if (denied) throw denied;
               batchPrecheckError = error instanceof Error ? error.message : 'Transform function failed';
             }
 
@@ -1385,6 +2027,8 @@ export class Pipelines {
                         const row = validRows[i]!;
                         const outcome = outcomes[i]!;
                         if (!outcome.ok) {
+                          const denied = isPermissionDeniedError(outcome.error);
+                          if (denied) throw denied;
                           firstError ??= outcome.error;
                           batchEvaluated.push({ row, ok: false, message: outcome.error.message });
                           continue;
@@ -1421,6 +2065,8 @@ export class Pipelines {
                         await runBatch();
                       }
                     } catch (error) {
+                      const denied = isPermissionDeniedError(error);
+                      if (denied) throw denied;
                       if (!evaluated) throw error;
                     }
                     await access.refresh(options.client);
@@ -1438,6 +2084,8 @@ export class Pipelines {
                       next.push(item.row);
                     }
                   } catch (error) {
+                    const denied = isPermissionDeniedError(error);
+                    if (denied) throw denied;
                     const msg = error instanceof Error ? error.message : 'Transform function failed';
                     for (const row of validRows) {
                       quarantineRow(row, 'wasm_transform_error', msg);
@@ -1476,6 +2124,8 @@ export class Pipelines {
                   }
                   next.push(row);
                 } catch (error) {
+                  const denied = isPermissionDeniedError(error);
+                  if (denied) throw denied;
                   quarantineRow(
                     row,
                     'wasm_transform_error',
@@ -1500,7 +2150,7 @@ export class Pipelines {
 
       const resolvedList: { row: WorkingRow; extId: string | null; binding?: { targetType: string; targetId: string; revision: number } }[] = [];
       for (const row of active) {
-        const rawExt = row.data[er.externalIdField];
+        const rawExt = getNestedField(row.data, er.externalIdField);
         const extId = rawExt !== null && rawExt !== undefined && String(rawExt).trim() !== '' ? String(rawExt).trim() : null;
         const binding = extId ? bindings.get(extId) : undefined;
         if (binding && binding.targetType !== objType.apiName) {
@@ -1512,7 +2162,8 @@ export class Pipelines {
           continue;
         }
         if (binding) {
-          row.data[er.primaryKeyField] = binding.targetId;
+          if (er.primaryKeyField.includes('.')) setNestedSourcePath(row.data, er.primaryKeyField, binding.targetId);
+          else row.data[er.primaryKeyField] = binding.targetId;
         }
         resolvedList.push({ row, extId, binding });
       }
@@ -1521,8 +2172,8 @@ export class Pipelines {
       if (er.quarantineAmbiguousOnField) {
         for (const item of resolvedList) {
           if (item.binding) continue;
-          const val = item.row.data[er.quarantineAmbiguousOnField];
-          const pk = item.row.data[er.primaryKeyField];
+          const val = getNestedField(item.row.data, er.quarantineAmbiguousOnField);
+          const pk = getNestedField(item.row.data, er.primaryKeyField);
           if (val !== null && val !== undefined && String(val).trim() !== '' && pk !== null && pk !== undefined && String(pk).trim() !== '') {
             const norm = String(val).trim().toLowerCase();
             const set = ambiguousCounts.get(norm) ?? new Set<string>();
@@ -1535,7 +2186,7 @@ export class Pipelines {
       for (const item of resolvedList) {
         const { row, binding } = item;
         if (er.quarantineAmbiguousOnField && !binding) {
-          const val = row.data[er.quarantineAmbiguousOnField];
+          const val = getNestedField(row.data, er.quarantineAmbiguousOnField);
           const norm = val !== null && val !== undefined ? String(val).trim().toLowerCase() : '';
           const isBatchAmbiguous = Boolean(norm && (ambiguousCounts.get(norm)?.size ?? 0) > 1);
           const isParentAmbiguous = Boolean(norm && options.parentAmbiguousValues?.has(norm));
@@ -1553,7 +2204,7 @@ export class Pipelines {
             continue;
           }
         }
-        const pkRaw = row.data[er.primaryKeyField];
+        const pkRaw = getNestedField(row.data, er.primaryKeyField);
         const canonicalId = pkRaw !== null && pkRaw !== undefined && String(pkRaw).trim() !== '' ? String(pkRaw).trim() : null;
         if (canonicalId && seenCanonical.has(canonicalId)) {
           const winner = seenCanonical.get(canonicalId)!;
@@ -1610,7 +2261,12 @@ export class Pipelines {
             reasonDetail = `Value "${String(val)}" is not in allowed enum for "${exp.field}"`;
           }
         } else if (exp.kind === 'regex') {
-          if (typeof val !== 'string' || !new RegExp(exp.pattern).test(val)) {
+          let compiled = regexCache.get(exp.pattern);
+          if (!compiled) {
+            compiled = validateSafeRegexPattern(exp.pattern, `expectation(${exp.name}).pattern`);
+            regexCache.set(exp.pattern, compiled);
+          }
+          if (typeof val !== 'string' || !compiled.test(val)) {
             ok = false;
             reasonDetail = `Value "${String(val)}" does not match pattern ${exp.pattern} for "${exp.field}"`;
           }
@@ -1621,7 +2277,7 @@ export class Pipelines {
             reasonDetail = `Value "${String(val)}" outside allowed range for "${exp.field}"`;
           }
         } else if (exp.kind === 'row_expression') {
-          ok = evaluatePredicate(row.data, exp.predicate);
+          ok = evaluatePredicate(row.data, exp.predicate, regexCache);
         }
 
         if (ok) {
@@ -1695,6 +2351,8 @@ export class Pipelines {
           });
         }
       } catch (error) {
+        const denied = isPermissionDeniedError(error);
+        if (denied) throw denied;
         quarantineRow(
           row,
           'ontology_mapping_error',
@@ -1816,7 +2474,7 @@ export class Pipelines {
       pipeline,
       primaryRows,
       rightRowsByAlias,
-      { outputClassification, client },
+      { outputClassification, client, isPreview: true },
     );
     const replacementFailure = replacementExpectation(pipeline.definition, mode, snapshotsByAlias, outcomes);
     if (replacementFailure) expectationReport.push(replacementFailure);
@@ -1978,7 +2636,7 @@ export class Pipelines {
       pipeline,
       primaryRows,
       rightRowsByAlias,
-      { outputClassification, client },
+      { outputClassification, client, isPreview: true },
     );
     const replacementFailure = snapshotsByAlias.size === pipeline.definition.inputs.length
       ? replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, outcomes)
@@ -2008,11 +2666,85 @@ export class Pipelines {
     };
   }
 
+  private async startBuild(
+    access: Access,
+    model: PublishedOntology,
+    pipeline: PipelineDefinitionRecord,
+    params: {
+      buildId: string;
+      mode: 'full' | 'incremental' | 'replay_quarantined';
+      parentBuildId: string | null;
+      inputSnapshotIds: string[];
+      outputClassification: Classification;
+      schedule?: ScheduledBuild;
+    },
+  ): Promise<void> {
+    const scopeOwner = access.principal.owner;
+    await this.db.withOwner(access.actorOwner, () =>
+      this.db.transaction(async client => {
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.pipeline_builds
+            (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
+             input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
+             index_tx_ids, output_classification, started_by, finished_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',0,0,0,0,0,'[]'::jsonb,'{}'::uuid[],$9,$10,NULL)`,
+          [
+            params.buildId,
+            scopeOwner,
+            model.document.id,
+            model.release,
+            pipeline.id,
+            params.inputSnapshotIds,
+            params.parentBuildId,
+            params.mode,
+            JSON.stringify(params.outputClassification),
+            access.actorOwner,
+          ],
+          client,
+        );
+        // Fence inside the same transaction after INSERT so heartbeat renewal is not blocked
+        // during INSERT triggers, while any lease expiry rolls back the running row cleanly.
+        await params.schedule?.lock(client);
+      }),
+    );
+  }
+
+  private async finalizeFailedBuild(
+    access: Access,
+    model: PublishedOntology,
+    buildId: string,
+    error: unknown,
+  ): Promise<void> {
+    const scopeOwner = access.principal.owner;
+    const isFenced = error instanceof Error && error.name === 'ScheduleFenced';
+    try {
+      await this.db.withOwner(access.actorOwner, async () => {
+        if (isFenced) {
+          await this.db.query(
+            `DELETE FROM ${this.db.schema}.pipeline_builds
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running'`,
+            [buildId, scopeOwner, model.document.id],
+          );
+        } else {
+          await this.db.query(
+            `UPDATE ${this.db.schema}.pipeline_builds
+             SET state='failed', finished_at=now()
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running'`,
+            [buildId, scopeOwner, model.document.id],
+          );
+        }
+      });
+    } catch {
+      // Best-effort failure transition: never mask the original build error.
+    }
+  }
+
   private async persistBuildAndEmit(
     access: Access,
     model: PublishedOntology,
     pipeline: PipelineDefinitionRecord,
     params: {
+      buildId?: string;
       mode: 'full' | 'incremental' | 'replay_quarantined';
       parentBuildId: string | null;
       inputSnapshotIds: string[];
@@ -2028,10 +2760,11 @@ export class Pipelines {
     },
   ): Promise<PipelineBuildRecord> {
     const scopeOwner = access.principal.owner;
-    const buildId = randomUUID();
+    const hasRunningRow = Boolean(params.buildId);
+    const buildId = params.buildId ?? randomUUID();
     const effectiveOutcomes: PendingOutcome[] = params.aborted
       ? params.outcomes.map(o =>
-          o.outcome === 'emitted'
+          o.outcome === 'emitted' || o.outcome === 'merged'
             ? {
                 ...o,
                 outcome: 'dropped',
@@ -2051,7 +2784,7 @@ export class Pipelines {
 
     const replace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && params.mode === 'full' && !params.aborted;
     const state: PipelineBuildRecord['state'] = params.aborted ? 'aborted' : 'succeeded';
-    const lineageEdges = buildLineageGraph(model, pipeline, params.snapshotsByAlias);
+    const lineageEdges = params.aborted ? [] : buildLineageGraph(model, pipeline, params.snapshotsByAlias);
 
     return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
@@ -2100,35 +2833,71 @@ export class Pipelines {
           }
         }
 
-        const buildRow = (await this.db.query(
-          `WITH inserted AS (INSERT INTO ${this.db.schema}.pipeline_builds
-            (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
-             input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
-             index_tx_ids, output_classification, started_by, finished_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
-           RETURNING *) SELECT b.*, ${captureTimeSql(this.db.schema)} AS captured_at FROM inserted b`,
-          [
-            buildId,
-            scopeOwner,
-            model.document.id,
-            model.release,
-            pipeline.id,
-            params.inputSnapshotIds,
-            params.parentBuildId,
-            params.mode,
-            state,
-            inputRows,
-            dropped.length,
-            merged.length,
-            quarantined.length,
-            emitted.length,
-            JSON.stringify(params.expectationReport),
-            indexTxIds,
-            JSON.stringify(params.outputClassification),
-            access.actorOwner,
-          ],
-          client,
-        )).rows[0]!;
+        const buildRow = hasRunningRow
+          ? (await this.db.query(
+              `WITH updated AS (
+                 UPDATE ${this.db.schema}.pipeline_builds
+                 SET state=$4,
+                     input_rows=$5,
+                     dropped_rows=$6,
+                     merged_rows=$7,
+                     quarantined_rows=$8,
+                     emitted_rows=$9,
+                     expectation_report=$10,
+                     index_tx_ids=$11,
+                     output_classification=$12,
+                     finished_at=now()
+                 WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running'
+                 RETURNING *
+               ) SELECT b.*, ${captureTimeSql(this.db.schema)} AS captured_at FROM updated b`,
+              [
+                buildId,
+                scopeOwner,
+                model.document.id,
+                state,
+                inputRows,
+                dropped.length,
+                merged.length,
+                quarantined.length,
+                emitted.length,
+                JSON.stringify(params.expectationReport),
+                indexTxIds,
+                JSON.stringify(params.outputClassification),
+              ],
+              client,
+            )).rows[0]
+          : (await this.db.query(
+              `WITH inserted AS (INSERT INTO ${this.db.schema}.pipeline_builds
+                (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
+                 input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
+                 index_tx_ids, output_classification, started_by, finished_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
+               RETURNING *) SELECT b.*, ${captureTimeSql(this.db.schema)} AS captured_at FROM inserted b`,
+              [
+                buildId,
+                scopeOwner,
+                model.document.id,
+                model.release,
+                pipeline.id,
+                params.inputSnapshotIds,
+                params.parentBuildId,
+                params.mode,
+                state,
+                inputRows,
+                dropped.length,
+                merged.length,
+                quarantined.length,
+                emitted.length,
+                JSON.stringify(params.expectationReport),
+                indexTxIds,
+                JSON.stringify(params.outputClassification),
+                access.actorOwner,
+              ],
+              client,
+            )).rows[0];
+        if (!buildRow) {
+          throw new Conflict(`Pipeline build ${buildId} is no longer in running state`);
+        }
 
         for (const item of effectiveOutcomes) {
           let quarantinedRowId: string | null = null;
@@ -2178,7 +2947,8 @@ export class Pipelines {
             client,
           );
 
-          // Update source quarantined row atomically: mark replayed on success, or supersede on failed replay so only one open record exists
+          // Update source quarantined row atomically: mark replayed on success, supersede on failed replay,
+          // or dismiss when filtered/dropped during replay so no resolved row remains stuck open.
           if (!params.aborted && item.sourceQuarantinedRowId) {
             if (item.outcome === 'emitted' || item.outcome === 'merged') {
               await this.db.query(
@@ -2196,28 +2966,41 @@ export class Pipelines {
                 [item.sourceQuarantinedRowId, buildId, `superseded_by:${quarantinedRowId}`, scopeOwner],
                 client,
               );
+            } else if (item.outcome === 'dropped') {
+              const note = params.resolutionNote
+                ? `${params.resolutionNote} (dropped during replay: ${item.detail ?? 'filtered'})`
+                : `dropped_during_replay:${item.detail ?? 'filtered'}`;
+              await this.db.query(
+                `UPDATE ${this.db.schema}.quarantined_rows
+                 SET state='dismissed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
+                 WHERE id=$1 AND owner=$4 AND state='open'`,
+                [item.sourceQuarantinedRowId, buildId, note, scopeOwner],
+                client,
+              );
             }
           }
         }
 
-        for (const edge of lineageEdges) {
-          await this.db.query(
-            `INSERT INTO ${this.db.schema}.lineage_edges
-              (id, owner, ontology, build_id, source_kind, source_ref, target_kind, target_ref, transform_version)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-            [
-              randomUUID(),
-              scopeOwner,
-              model.document.id,
-              buildId,
-              edge.sourceKind,
-              edge.sourceRef,
-              edge.targetKind,
-              edge.targetRef,
-              `${pipeline.name}@${pipeline.version}`,
-            ],
-            client,
-          );
+        if (!params.aborted) {
+          for (const edge of lineageEdges) {
+            await this.db.query(
+              `INSERT INTO ${this.db.schema}.lineage_edges
+                (id, owner, ontology, build_id, source_kind, source_ref, target_kind, target_ref, transform_version)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+              [
+                randomUUID(),
+                scopeOwner,
+                model.document.id,
+                buildId,
+                edge.sourceKind,
+                edge.sourceRef,
+                edge.targetKind,
+                edge.targetRef,
+                `${pipeline.name}@${pipeline.version}`,
+              ],
+              client,
+            );
+          }
         }
 
         // All original index transactions are still pending inside the enqueue transaction.
@@ -2246,34 +3029,53 @@ export class Pipelines {
       pipeline,
       input.inputSnapshots,
     );
-    const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
-      access,
-      model,
-      pipeline,
-      primaryRows,
-      rightRowsByAlias,
-      { outputClassification },
-    );
+    this.checkTargetClassificationPreservation(model, pipeline, outputClassification);
 
-    const replace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && input.mode === 'full';
-    const replacementFailure = replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, outcomes);
-    if (replacementFailure) expectationReport.push(replacementFailure);
-    const observedAt = replace ? snapshotsByAlias.get(pipeline.definition.primaryInput)!.observedAt
-      : input.observedAt ?? new Date().toISOString();
-    const stream = input.stream ?? `pipeline:${pipeline.name}`;
-    return this.persistBuildAndEmit(access, model, pipeline, {
+    const inputSnapshotIds = [...snapshotsByAlias.values()].map(s => s.id);
+    const buildId = randomUUID();
+    await this.startBuild(access, model, pipeline, {
+      buildId,
       mode: input.mode,
-      schedule,
       parentBuildId: null,
-      inputSnapshotIds: [...snapshotsByAlias.values()].map(s => s.id),
-      snapshotsByAlias,
+      inputSnapshotIds,
       outputClassification,
-      outcomes,
-      expectationReport,
-      aborted: aborted || Boolean(replacementFailure),
-      observedAt,
-      stream,
+      schedule,
     });
+
+    try {
+      const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
+        access,
+        model,
+        pipeline,
+        primaryRows,
+        rightRowsByAlias,
+        { outputClassification },
+      );
+
+      const replace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && input.mode === 'full';
+      const replacementFailure = replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, outcomes);
+      if (replacementFailure) expectationReport.push(replacementFailure);
+      const observedAt = replace ? snapshotsByAlias.get(pipeline.definition.primaryInput)!.observedAt
+        : input.observedAt ?? new Date().toISOString();
+      const stream = input.stream ?? `pipeline:${pipeline.name}`;
+      return await this.persistBuildAndEmit(access, model, pipeline, {
+        buildId,
+        mode: input.mode,
+        schedule,
+        parentBuildId: null,
+        inputSnapshotIds,
+        snapshotsByAlias,
+        outputClassification,
+        outcomes,
+        expectationReport,
+        aborted: aborted || Boolean(replacementFailure),
+        observedAt,
+        stream,
+      });
+    } catch (error) {
+      await this.finalizeFailedBuild(access, model, buildId, error);
+      throw error;
+    }
   }
 
   async getBuild(access: Access, model: PublishedOntology, buildId: string, client?: Sql): Promise<PipelineBuildRecord> {
@@ -2420,6 +3222,13 @@ export class Pipelines {
     const parentBuildId = [...parentBuildIds][0]!;
     const parentBuild = await this.getBuild(access, model, parentBuildId);
     const pipeline = await this.get(access, model, input.pipelineId ?? parentBuild.pipelineId);
+    for (const qRow of qRows) {
+      if (qRow.datasource !== pipeline.targetDatasource) {
+        throw new InvalidInput(
+          `Cannot replay quarantined row ${qRow.id} from datasource "${qRow.datasource}" into pipeline "${pipeline.name}@${pipeline.version}" targeting datasource "${pipeline.targetDatasource}"`,
+        );
+      }
+    }
     authorizeDatasource(access, model, pipeline.targetDatasource, true);
 
     // Load secondary join snapshots if the pipeline has any, from the parent build's snapshots
@@ -2446,32 +3255,43 @@ export class Pipelines {
 
     const outputClassification = combineClassification(...classifications);
     access.requireDataClassification(outputClassification);
+    this.checkTargetClassificationPreservation(model, pipeline, outputClassification);
 
     // Preserve unresolved ambiguity across partial replays by inspecting sibling open ambiguous rows in the parent build
+    // (evaluating pre-entityResolution normalize/map_fields/join transforms so renamed fields are tracked accurately).
     const ambField = pipeline.definition.entityResolution?.quarantineAmbiguousOnField;
     const parentAmbiguousValues = new Set<string>();
     if (ambField) {
       const siblingAmb = await this.db.withOwner(access.actorOwner, async () => {
-        const res = await this.db.query<{ raw_row: Record<string, unknown> }>(
-          `SELECT raw_row FROM ${this.db.schema}.quarantined_rows
+        const res = await this.db.query<{ raw_row: Record<string, unknown>; reason_detail: string }>(
+          `SELECT raw_row, reason_detail FROM ${this.db.schema}.quarantined_rows
            WHERE build_id=$1 AND owner=$2 AND ontology=$3 AND state='open' AND reason_code='ambiguous_entity_identity' AND NOT (id = ANY($4::uuid[]))`,
           [parentBuildId, scopeOwner, model.document.id, input.quarantinedRowIds],
         );
         return res.rows;
       });
       for (const sRow of siblingAmb) {
-        const val = sRow.raw_row[ambField];
-        if (val !== null && val !== undefined && String(val).trim() !== '') {
-          parentAmbiguousValues.add(String(val).trim().toLowerCase());
-        }
+        const norm = extractPostTransformAmbiguityValue(
+          pipeline.definition.steps,
+          rightRowsByAlias,
+          sRow.raw_row,
+          ambField,
+          sRow.reason_detail,
+        );
+        if (norm) parentAmbiguousValues.add(norm);
       }
     }
 
     const workingRows: WorkingRow[] = qRows.map(qRow => {
       const patched = { ...qRow.rawRow, ...(input.patches[qRow.id] ?? {}) };
-      const origAmbRaw = ambField ? qRow.rawRow[ambField] : undefined;
-      const originalAmbiguityValue = origAmbRaw !== null && origAmbRaw !== undefined && String(origAmbRaw).trim() !== ''
-        ? String(origAmbRaw).trim().toLowerCase()
+      const originalAmbiguityValue = ambField
+        ? extractPostTransformAmbiguityValue(
+            pipeline.definition.steps,
+            rightRowsByAlias,
+            qRow.rawRow,
+            ambField,
+            qRow.reasonDetail,
+          )
         : undefined;
       return {
         inputSnapshotId: qRow.inputSnapshotId,
@@ -2492,33 +3312,48 @@ export class Pipelines {
         expectations: pipeline.definition.expectations.filter(e => e.kind !== 'row_count_bounds'),
       },
     };
-    const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
-      access,
-      model,
-      replayPipeline,
-      workingRows,
-      rightRowsByAlias,
-      { outputClassification, parentAmbiguousValues },
-    );
-
-    const observedAt = input.observedAt ?? new Date().toISOString();
     const replaySnapshotIds = [...new Set([
       ...qRows.map(r => r.inputSnapshotId),
       ...[...snapshotsByAlias.values()].map(s => s.id),
     ])];
-    return this.persistBuildAndEmit(access, model, pipeline, {
+    const buildId = randomUUID();
+    await this.startBuild(access, model, pipeline, {
+      buildId,
       mode: 'replay_quarantined',
       parentBuildId,
       inputSnapshotIds: replaySnapshotIds,
-      snapshotsByAlias,
       outputClassification,
-      outcomes,
-      expectationReport,
-      aborted,
-      observedAt,
-      stream: `pipeline:${pipeline.name}`,
-      resolutionNote: input.resolutionNote,
     });
+
+    try {
+      const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(
+        access,
+        model,
+        replayPipeline,
+        workingRows,
+        rightRowsByAlias,
+        { outputClassification, parentAmbiguousValues },
+      );
+
+      const observedAt = input.observedAt ?? new Date().toISOString();
+      return await this.persistBuildAndEmit(access, model, pipeline, {
+        buildId,
+        mode: 'replay_quarantined',
+        parentBuildId,
+        inputSnapshotIds: replaySnapshotIds,
+        snapshotsByAlias,
+        outputClassification,
+        outcomes,
+        expectationReport,
+        aborted,
+        observedAt,
+        stream: `pipeline:${pipeline.name}`,
+        resolutionNote: input.resolutionNote,
+      });
+    } catch (error) {
+      await this.finalizeFailedBuild(access, model, buildId, error);
+      throw error;
+    }
   }
 }
 
@@ -2569,7 +3404,7 @@ export class Lineage {
          FROM ${this.db.schema}.pipeline_row_outcomes o
          JOIN ${this.db.schema}.pipeline_builds b ON b.id = o.build_id
          JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
-         WHERE o.owner=$1 AND o.ontology=$2 AND o.object_type=$3 AND o.object_id=$4
+         WHERE o.owner=$1 AND o.ontology=$2 AND o.object_type=$3 AND o.object_id=$4 AND b.state='succeeded'
          ORDER BY o.created_at DESC`,
         [scopeOwner, model.document.id, ref.type, ref.id],
         client,
@@ -2656,7 +3491,7 @@ export class Lineage {
          FROM ${this.db.schema}.lineage_edges e
          JOIN ${this.db.schema}.pipeline_builds b ON b.id = e.build_id
          JOIN ${this.db.schema}.pipeline_definitions p ON p.id = b.pipeline_id
-         WHERE e.owner=$1 AND e.ontology=$2
+         WHERE e.owner=$1 AND e.ontology=$2 AND b.state='succeeded'
          ORDER BY e.created_at DESC`,
         [scopeOwner, model.document.id],
         client,

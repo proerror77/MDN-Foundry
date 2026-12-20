@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { PermissionDenied } from '../packages/core/identity.js';
 import { jcsCanonicalJson } from '../packages/core/canonical-json.js';
 import { DataHealthEngine } from '../packages/runtime/data-health.js';
 import { Indexing } from '../packages/runtime/indexing.js';
@@ -569,6 +570,9 @@ test('signed complete acquisitions can prove unchanged CSV freshness without rew
   process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY = env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY;
   assert.equal((await evaluate()).status, 'healthy');
   await setGrants(f.db, owner, [{ resource: ontology.id, permission: 'view_definition' }]);
+  const noSourceAccess = await Access.load(f.db, { owner, scopes: ['ontology:read', 'ontology:write'] });
+  await assert.rejects(() => health.evaluateCheck(noSourceAccess, model, { checkId: check.id }, { now }), PermissionDenied);
+  await setGrants(f.db, owner, [...businessGrants(model), { resource: ontology.id, permission: 'view_definition' }]);
   const revoked = await Access.load(f.db, { owner, scopes: ['ontology:read', 'ontology:write'] });
   assert.equal((await health.evaluateCheck(revoked, model, { checkId: check.id }, { now })).reasonCode, 'STALE_DATA');
   await setGrants(f.db, owner, [
