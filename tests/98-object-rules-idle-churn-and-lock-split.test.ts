@@ -2047,3 +2047,47 @@ test('16. [R3-P0] Objects.storedSelection (objects.ts:1029) tracks security on n
     await f.close();
   }
 });
+
+test('frozen root watch counts 936 matches without dispatch or raising full and incremental scan limits', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = Array.from({ length: 936 }, (_, i) => {
+    const id = 'item-' + i;
+    return { ref: { type: 'TestRecord', id }, properties: { id, name: 'Name-' + i, status: 'active' } };
+  });
+  await f.objects.createBatch(records);
+  const input = {
+    name: 'Stored fields', workflow: f.workflow.id, enabled: false, query: { type: 'TestRecord' },
+    onModified: { watch: [{ path: [], properties: ['name', 'status'] }], includeAdded: true },
+  };
+  const rule = await f.automation.rule(f.access, f.model, input);
+  if (!('query' in rule)) assert.fail('Expected an object rule');
+  const snapshot = async () => (await f.db.query(
+    `SELECT r.*, (SELECT count(*) FROM ${f.db.schema}.workflow_runs) AS runs,
+      (SELECT count(*) FROM ${f.db.schema}.rule_matches) AS matches
+     FROM ${f.db.schema}.object_rules r WHERE r.id=$1`, [rule.id])).rows[0];
+  const initial = await snapshot();
+  const preview = await f.automation.previewFrozenRule(f.access, f.model, rule);
+  assert.deepEqual(preview, {
+    id: rule.id, revision: rule.revision, release: f.model.release, commit: await latestCommit(f.db, principal.owner, f.db.pool),
+    matched: 936, plannedRuns: 936, upserts: 936, removals: 0, dispatchLimit: 100, overLimit: true, canDispatch: false,
+  });
+  await assert.rejects(f.automation.previewFrozenRule(f.access, f.model, { id: rule.id, revision: rule.revision + 1 }),
+    /Frozen rule unavailable/);
+  // Use the real production planner directly without enabling or dispatching the frozen rule.
+  await f.db.transaction(async client => {
+    await f.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
+    const graph = new Objects(f.db, f.model, f.access, client);
+    const { definition } = await f.automation['ruleDefinition'](rule, graph);
+    const plan = (size?: number) => f.automation['planEvaluateMatches'](graph, rule.id, rule.revision, rule, definition,
+      size === undefined ? undefined : records.slice(0, size).map(r => r.ref));
+    await assert.rejects(plan(), /Rule matches more than 100 objects/);
+    assert.equal((await plan(100)).runsToInsert.length, 100);
+    await assert.rejects(plan(101), /Rule matches more than 100 objects/);
+  });
+  assert.deepEqual(await snapshot(), initial);
+  const related = await f.automation.rule(f.access, f.model, {
+    ...input, name: 'Related fields', onModified: { watch: [{ path: ['relatedItems'], properties: ['label'] }] },
+  });
+  await assert.rejects(f.automation.previewFrozenRule(f.access, f.model, related), /root field watch/);
+});

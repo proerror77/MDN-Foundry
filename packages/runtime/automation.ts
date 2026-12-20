@@ -209,6 +209,8 @@ const ruleQuerySchema = querySchema.omit({ cursor: true, limit: true, select: tr
 const objectRuleSeconds = 30;
 /** An object-set rule re-reads its whole set at least this often, besides the changes it consumes. */
 const reconcileSeconds = 600;
+const fieldMatchLimit = 100;
+const objectMatchLimit = 10000;
 const onModified = z.strictObject({
   watch: z.array(z.strictObject({
     path: z.array(ontologyName).max(3).default([]),
@@ -2529,12 +2531,61 @@ export class Automation {
       moreBacklog: !drained,
     };
   }
+  /** Internal recovery diagnostic. Never returns a plan that the dispatcher can commit. */
+  async previewFrozenRule(caller: Access, expected: PublishedOntology, pin: { id: string; revision: number }) {
+    const owner = caller.principal.owner;
+    requireScope(caller.principal, 'ontology:write');
+    return this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
+      await this.db.setOwner(client, caller.actorOwner);
+      const model = await this.metadata.active(expected.document.id, client, false);
+      if (expected.scenario || model.release !== expected.release) throw new Conflict('Stale rule preview release');
+      await caller.refresh(client);
+      caller.requireWriteScope(owner);
+      caller.require(model.document.id, 'view_definition', model.document.id);
+      const rule = (await this.db.query(
+        `SELECT body,scopes FROM ${this.db.schema}.object_rules
+         WHERE id=$1 AND revision=$2 AND owner=$3 AND ontology=$4 AND NOT enabled
+           AND coalesce(actor_owner,owner)=$5`,
+        [pin.id, pin.revision, owner, model.document.id, caller.actorOwner], client)).rows[0];
+      if (!rule) throw new NotFound('Frozen rule unavailable');
+      const input = objectRule.parse(rule.body);
+      if (!input.onModified || input.onModified.watch.some(watch => watch.path.length))
+        throw new Conflict('Preview requires a root field watch');
+      const principal = decodePrincipal(owner, rule.scopes, caller.actorOwner);
+      requireScope(principal, 'ontology:write');
+      const access = await Access.load(this.db, principal, client);
+      access.requireWriteScope(owner);
+      if (access.visibilityDigest !== caller.visibilityDigest) throw new PermissionDenied('Rule visibility mismatch');
+      const graph = new Objects(this.db, model, access, client);
+      const { definition } = await this.ruleDefinition(input, graph);
+      this.authorize(access, model, definition.steps);
+      if (definition.proposal) authorizeCognitive(access, model, definition.proposal);
+      for (const type of model.concreteTypes(input.query.type)) {
+        access.readMetadata(model, type);
+        validateFieldWatch(graph, type, input.onModified.watch);
+      }
+      const { matchedCount, plan } = await this.#evaluateMatches(graph, pin.id, pin.revision, input, definition, objectMatchLimit);
+      await access.refresh(client);
+      if (!await access.canReturn(access.dataRequirements(), client)) throw new PermissionDenied('Rule visibility changed');
+      return {
+        id: pin.id, revision: pin.revision, release: model.release, commit: await latestCommit(this.db, owner, client),
+        matched: matchedCount, plannedRuns: plan.runsToInsert.length, upserts: plan.matchesToUpsert.length,
+        removals: plan.matchesToUnmatch.length, dispatchLimit: fieldMatchLimit, overLimit: matchedCount > fieldMatchLimit,
+        canDispatch: false as const,
+      };
+    });
+  }
   /** Evaluates a rule's matches in read-only Phase 1, returning pure write intents for Phase 2 commit. */
   private async planEvaluateMatches(graph: Objects, ruleId: string, revision: number,
     input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, candidates?: readonly ObjectRef[]) {
+    const limit = input.onModified ? fieldMatchLimit : objectMatchLimit;
+    return (await this.#evaluateMatches(graph, ruleId, revision, input, body, limit, candidates)).plan;
+  }
+  async #evaluateMatches(graph: Objects, ruleId: string, revision: number,
+    input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, limit: number, candidates?: readonly ObjectRef[]) {
     const { access, client, model, owner } = graph;
     const matched = new Map<string, ObjectData>();
-    const limit = input.onModified ? 100 : 10000;
     if (candidates) {
       const keys = new Set(candidates.map(ref => digest(ref)));
       for (let i = 0; i < candidates.length; i += 100)
@@ -2651,13 +2702,14 @@ export class Automation {
         throw new LimitExceededError('Rule matches more than ' + limit + ' objects', { details: { limit } });
       }
     }
-    return {
+    const plan = {
       matchesToUpsert,
       matchesToUnmatch,
       runsToInsert,
       notificationsToInsert: [] as QueuedNotification[],
       ...(candidates ? { checkMatchLimit: limit } : {}),
     };
+    return { matchedCount: matched.size, plan };
   }
   private async visibleProcessRun(graph: Objects, object: ObjectRef, trigger: ProcessTrigger) {
     const log = await matchingTransition(graph, trigger.process, trigger.sequence);
