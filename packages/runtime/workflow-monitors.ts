@@ -40,7 +40,8 @@ export function workflowMonitorTables(s: string) {
     );
     CREATE TABLE IF NOT EXISTS ${s}.workflow_outcomes (
       owner text NOT NULL, ontology text NOT NULL, run_id uuid PRIMARY KEY REFERENCES ${s}.workflow_runs(id) ON DELETE CASCADE,
-      accepted boolean NOT NULL, reviewer text NOT NULL, adjudicated_at timestamptz NOT NULL DEFAULT now()
+      accepted boolean NOT NULL, reviewer text NOT NULL, adjudicated_at timestamptz NOT NULL DEFAULT now(),
+      review_evidence_digest text
     )`;
 }
 
@@ -51,6 +52,7 @@ export const workflowMonitorIndex = {
 export async function initializeWorkflowMonitors(db: Database) {
   const { name, table, definition } = workflowMonitorIndex;
   await db.query(`${workflowMonitorTables(db.schema)};
+    ALTER TABLE ${db.schema}.workflow_outcomes ADD COLUMN IF NOT EXISTS review_evidence_digest text;
     CREATE INDEX IF NOT EXISTS ${name} ON ${db.schema}.${table} ${definition}`);
 }
 
