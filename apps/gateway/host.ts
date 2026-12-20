@@ -43,6 +43,7 @@ import { extractOntologyContracts } from '../../packages/runtime/network-federat
 import { InboundListeners } from '../../packages/runtime/inbound-listeners.js';
 import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
 import { Database, type Sql } from '../../packages/runtime/database.js';
+import { implementationDigest } from '../../packages/runtime/implementation.js';
 import { resolveRuntimeId, type OntologyRuntimeIdsInput } from '../../packages/runtime/runtime-id.js';
 import { Metadata, type PublishedOntology } from '../../packages/runtime/metadata.js';
 import { Objects, querySchema } from '../../packages/runtime/objects.js';
@@ -61,7 +62,7 @@ import { startMcpTiming } from './mcp-timing.js';
 import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
 import { foundryEngineVersion } from '../../packages/core/version.js';
 import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
-import { createLicenseGateFromEnv, type LicenseGate } from './license-gate.js';
+import { createLicenseGateFromEnv, type LicenseGate, type LicenseQuotaUsage } from './license-gate.js';
 
 const queryInput = z.strictObject({ ontology:z.string().optional(), taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), query: querySchema });
 const scopedQueryInput = queryInput.safeExtend({ organization: organizationIdSchema.optional() });
@@ -76,7 +77,6 @@ const executeOntologyActionInput = codeModeInput.extend({ requestId: submitSchem
 const claimTaskDispatchInput = z.strictObject({ taskId: z.uuid(), ...paDispatchClaimSchema.shape });
 const memberSubmitInput = submitSchema.pick({ requestId: true, message: true, conversationId: true });
 const genericSubmitInput = submitSchema.pick({ requestId: true, message: true, conversationId: true, classification: true });
-const memberDiscoverySchema = discoverySchema.extend({ ontology: z.literal('Eigos').optional() });
 const memberQueryInput = queryInput.pick({ query: true });
 const respondToTaskInput = z.strictObject({ taskId: z.uuid(), ...paResponseSchema.shape });
 const getTaskInput = z.strictObject({ taskId: z.uuid() });
@@ -99,15 +99,6 @@ const memberClaimTaskDispatchToolConfig = {
   inputSchema: claimTaskDispatchInput,
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 };
-const memberDescribeOntologyToolConfig = {
-  description: 'Discover the published business capabilities available to this account. ' + mcpDescription,
-  inputSchema: memberDiscoverySchema,
-};
-const memberQueryOntologyToolConfig = {
-  description: 'Read authorized Eigos objects and links for this account.',
-  inputSchema: memberQueryInput,
-  annotations: { readOnlyHint: true, openWorldHint: false },
-};
 const mcpSqlQueryInput = ontologySqlRequestSchema.safeExtend({
   ontology: ontologyName.optional(),
   organization: organizationIdSchema.optional(),
@@ -115,11 +106,6 @@ const mcpSqlQueryInput = ontologySqlRequestSchema.safeExtend({
 const queryOntologySqlToolConfig = {
   description: 'Run a read-only Ontology SQL query (DataFusion) over authorized ObjectTypes ("Type"), Interfaces ("Interface" with "$objectType"), and LinkTypes ("links"."LinkType" with "from_id", "to_id"). Supports JOIN, GROUP BY, window functions, DECLARE @param, $param bindings, Scenario overlays, and explain.',
   inputSchema: mcpSqlQueryInput,
-  annotations: { readOnlyHint: true, openWorldHint: false },
-};
-const memberQueryOntologySqlToolConfig = {
-  description: 'Run a read-only Ontology SQL query over authorized Eigos objects, interfaces, and links for this account.',
-  inputSchema: ontologySqlRequestSchema,
   annotations: { readOnlyHint: true, openWorldHint: false },
 };
 const memberApplyActionToolConfig = {
@@ -320,6 +306,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     ?? configuredDataConnectionOptions({
       FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
       FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+      FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST: foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST'),
       FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
       FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
     });
@@ -336,9 +323,102 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     );
     res.status(result.status).json(result.body);
   });
+  const readHealthDeliveryMetadata = async (model: PublishedOntology): Promise<Record<string, unknown>> => {
+    const out: Record<string, unknown> = {};
+    try {
+      const reg = (await db.query<{ receipts: string | null; components: string | null }>(
+        `SELECT to_regclass($1) AS receipts, to_regclass($2) AS components`,
+        [`${db.schema}.bundle_activation_receipts`, `${db.schema}.applied_component_packages`],
+      )).rows[0];
+      if (reg?.receipts) {
+        const receipt = (await db.query<{ bundle_digest: string | null }>(
+          `SELECT bundle_digest FROM ${db.schema}.bundle_activation_receipts WHERE release = $1 LIMIT 1`,
+          [model.release],
+        )).rows[0];
+        if (receipt?.bundle_digest) {
+          out.activeCandidateDigest = receipt.bundle_digest;
+          out.active_candidate_digest = receipt.bundle_digest;
+        }
+      }
+      if (reg?.components) {
+        const rows = (await db.query<{
+          kind: string;
+          product: string;
+          version: string;
+          package_digest: string;
+          archive_digest: string | null;
+          manifest: Record<string, unknown> | null;
+        }>(
+          `SELECT kind, product, version, package_digest, archive_digest, manifest
+           FROM ${db.schema}.applied_component_packages
+           WHERE ontology = $1
+           ORDER BY applied_at DESC, kind ASC, product ASC`,
+          [model.document.id],
+        )).rows;
+        if (rows.length > 0) {
+          const appliedComponents = rows.map(row => {
+            const manifest = row.manifest && typeof row.manifest === 'object' ? row.manifest : undefined;
+            const computedOverlayDigest =
+              row.kind === 'overlay' && manifest && 'overlay' in manifest && manifest.overlay !== undefined
+                ? digest(manifest.overlay)
+                : undefined;
+            const overlayConfigDigest =
+              manifest && typeof manifest.overlayConfigDigest === 'string' && manifest.overlayConfigDigest.trim()
+                ? manifest.overlayConfigDigest.trim()
+                : undefined;
+            return {
+              kind: row.kind,
+              product: row.product,
+              version: row.version,
+              packageDigest: row.package_digest,
+              archiveDigest: row.archive_digest,
+              ...(computedOverlayDigest ? { overlayDigest: computedOverlayDigest } : {}),
+              ...(overlayConfigDigest ? { overlayConfigDigest } : {}),
+            };
+          });
+          out.appliedComponents = appliedComponents;
+          const latestOverlay = appliedComponents.find(c => c.kind === 'overlay');
+          if (latestOverlay) {
+            const overlayDigestVal = latestOverlay.archiveDigest ?? latestOverlay.overlayDigest ?? latestOverlay.packageDigest;
+            if (overlayDigestVal) out.overlayDigest = overlayDigestVal;
+            if (latestOverlay.overlayConfigDigest) out.overlayConfigDigest = latestOverlay.overlayConfigDigest;
+          }
+          // Extract genuine evolve_provenance identifiers only when explicitly persisted on applied manifests (never fabricated).
+          for (const row of rows) {
+            const manifest = row.manifest && typeof row.manifest === 'object' ? row.manifest : undefined;
+            const rawProv = manifest && typeof manifest.evolve_provenance === 'object' && manifest.evolve_provenance !== null
+              ? (manifest.evolve_provenance as Record<string, unknown>)
+              : manifest && typeof manifest.evolveProvenance === 'object' && manifest.evolveProvenance !== null
+                ? (manifest.evolveProvenance as Record<string, unknown>)
+                : undefined;
+            if (!rawProv) continue;
+            const cand = typeof rawProv.candidate_digest === 'string' ? rawProv.candidate_digest : typeof rawProv.candidateDigest === 'string' ? rawProv.candidateDigest : undefined;
+            const propId = typeof rawProv.proposal_id === 'string' ? rawProv.proposal_id : typeof rawProv.proposalId === 'string' ? rawProv.proposalId : undefined;
+            const evalId = typeof rawProv.eval_run_id === 'string' ? rawProv.eval_run_id : typeof rawProv.evalRunId === 'string' ? rawProv.evalRunId : undefined;
+            if (cand && !out.activeCandidateDigest) {
+              out.activeCandidateDigest = cand;
+              out.active_candidate_digest = cand;
+            }
+            if (propId && !out.activeProposalId) {
+              out.activeProposalId = propId;
+              out.active_proposal_id = propId;
+            }
+            if (evalId && !out.activeEvalRunId) {
+              out.activeEvalRunId = evalId;
+              out.active_eval_run_id = evalId;
+            }
+          }
+        }
+      }
+    } catch {
+      // Health probe stays non-fatal if optional delivery tables are not yet initialized.
+    }
+    return out;
+  };
   app.get('/health', async (_req, res) => {
     const model = await metadata.active(); metadata.checkBindings(model, capabilities);
     const primaryRuntimeId = resolveRuntimeId(db, model.document.id);
+    const coreDigest = implementationDigest();
     const configured = db.ontologyRuntimeIds;
     const ontologyRuntimeIds = configured.size > 0
       ? Object.fromEntries(
@@ -346,14 +426,18 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
             .sort(([a], [b]) => a.localeCompare(b, 'en')),
         )
       : undefined;
+    const deliveryMetadata = await readHealthDeliveryMetadata(model);
     res.json({
       status: 'ok',
       backend: 'postgres',
+      foundryVersion: foundryEngineVersion(),
       sourceCommit: config.EIGOS_SOURCE_COMMIT,
+      engineCoreDigest: coreDigest,
       ontologyRelease: model.release,
       definitionDigest: model.digest,
       implementationDigest: primaryRuntimeId,
       ...(ontologyRuntimeIds ? { ontologyRuntimeIds } : {}),
+      ...deliveryMetadata,
     });
   });
   if (metricsHandler && !metricsRequireAuth) app.get(metricsPath, metricsHandler);
@@ -441,12 +525,24 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     res.json(licenseGate.statusSnapshot());
   });
   let resolveServiceWrite: ((operation: string) => boolean | undefined) | undefined;
+  let cachedOntologyCount: { count: number; fetchedAt: number } | undefined;
+  const runtimeQuotaProvider = async (): Promise<LicenseQuotaUsage> => {
+    const now = Date.now();
+    if (cachedOntologyCount && now - cachedOntologyCount.fetchedAt < 5_000) {
+      return { ontologies: cachedOntologyCount.count };
+    }
+    const row = (await db.query<{ cnt: number }>(`SELECT count(*)::int AS cnt FROM ${db.schema}.ontology`)).rows[0];
+    const count = Math.max(1, Number(row?.cnt ?? 1));
+    cachedOntologyCount = { count, fetchedAt: now };
+    return { ontologies: count };
+  };
   if (licenseGate) {
-    app.use(licenseGate.middleware(operation => resolveServiceWrite?.(operation)));
+    app.use(licenseGate.middleware(operation => resolveServiceWrite?.(operation), runtimeQuotaProvider));
   }
   mountWorkbenchAiFdeProxy(app, principal, {
     db,
     defaultOntology: ontologyId,
+    defaultFunctionSandboxEnabled: config.EIGOS_AUTH_MODE === 'development' || db.sandboxEnabled,
     ...options?.aiFde,
   });
   const computeSecrets =
@@ -580,15 +676,13 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const query = async (p: Principal, raw: unknown, req?: Request) => {
     requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read'); const input = scopedQueryInput.parse(raw);
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
-    const scoped = !input.taskId && !input.scenarioId;
     const requestedOntology = input.ontology ?? ontologyId;
-    let access = await Access.load(db, p, undefined, [requestedOntology]);
+    const task = input.taskId ? await tasks.get(p, input.taskId) : undefined;
+    const baseModel = task ? await metadata.get(task.release) : await metadata.active(requestedOntology);
+    let access = await Access.load(db, p, undefined, [baseModel.document.id]);
     if (input.organization !== undefined) access = access.forOrganization(input.organization);
-    const model = scoped ? await metadata.active(requestedOntology) : await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
-    if (model.document.id !== requestedOntology) {
-      access = await Access.load(db, p, undefined, [model.document.id]);
-      if (input.organization !== undefined) access = access.forOrganization(input.organization);
-    }
+    if (task) access.observeClassification(task.input.classification);
+    const model = input.scenarioId ? await scenarios.view(access, baseModel, input.scenarioId) : baseModel;
     const result = await new Objects(db, model, access).query(input.query);
     await confirmReadAccess(access);
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
@@ -622,22 +716,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const evaluate = async (p: Principal, raw: unknown, stream?: {send:(text:string)=>Promise<void>;signal:AbortSignal}) => {
     const input = scopedFunctionInput.parse(raw);
     const liveTravelReminder = business?.taskRead(input.function) &&
-      !input.taskId && !input.scenarioId && (input.ontology === undefined || input.ontology === 'Eigos');
+      !input.taskId && !input.scenarioId && (input.ontology === undefined || input.ontology === ontologyId);
     // Existing PA clients carry task scopes. These two reads still use the published Function,
     // source, object, and row permissions of the authenticated owner.
     if (!liveTravelReminder || !p.scopes.includes('tasks:read')) requireScope(p, 'ontology:read');
     const direct = !input.taskId && !input.scenarioId;
-    let access: Access;
-    let model: PublishedOntology;
-    if (direct) {
-      model = await metadata.active(input.ontology ?? ontologyId);
-      access = await Access.load(db, p, undefined, [model.document.id]);
-      if (input.organization !== undefined) access = access.forOrganization(input.organization);
-    } else {
-      access = await Access.load(db, p);
-      if (input.organization !== undefined) access = access.forOrganization(input.organization);
-      model = await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
-    }
+    const task = input.taskId ? await tasks.get(p, input.taskId) : undefined;
+    const baseModel = task ? await metadata.get(task.release) : await metadata.active(input.ontology ?? ontologyId);
+    let access = await Access.load(db, p, undefined, [baseModel.document.id]);
+    if (input.organization !== undefined) access = access.forOrganization(input.organization);
+    if (task) access.observeClassification(task.input.classification);
+    const model = input.scenarioId ? await scenarios.view(access, baseModel, input.scenarioId) : baseModel;
     const hasDeclaredFunction = model.functions.has(input.function);
     const hasAppliedComponent = !hasDeclaredFunction
       && await capabilities.functions.hasAppliedComponent(model.document.id, input.function);
@@ -954,20 +1043,51 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
               );
             });
           }
+          if (typeof toolName === 'string' && licenseGate) {
+            const toolCheck = licenseGate.checkMcpToolAllowed(toolName);
+            if (!toolCheck.allowed) {
+              return response(async () => {
+                throw new PermissionDenied(
+                  `Commercial license does not grant access to module "${toolCheck.feature}" (MCP tool "${toolName}")`,
+                  {
+                    code: 'FORBIDDEN',
+                    retryable: false,
+                    details: { feature: toolCheck.feature, tool: toolName, reason: toolCheck.reason, licenseError: 'license_entitlement_denied' },
+                  },
+                );
+              });
+            }
+          }
           return handler(request, ctx);
         };
         return originalSetRequestHandler(...args.slice(0, -1), wrapped);
       }
       return originalSetRequestHandler(...args);
     }) as typeof server.server.setRequestHandler;
+    const memberDescribeOntologyToolConfig = {
+      description: 'Discover the published business capabilities available to this account. ' + mcpDescription,
+      inputSchema: discoverySchema.extend({ ontology: z.literal(ontologyId).optional() }),
+    };
+    const memberQueryOntologyToolConfig = {
+      description: `Read authorized ${ontologyId} objects and links for this account.`,
+      inputSchema: memberQueryInput,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    };
+    const memberQueryOntologySqlToolConfig = {
+      description: `Run a read-only Ontology SQL query over authorized ${ontologyId} objects, interfaces, and links for this account.`,
+      inputSchema: ontologySqlRequestSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    };
     const describe = async ({ ontology, query, names }: z.infer<typeof discoverySchema>) => {
+      const targetOntology = ontology ?? ontologyId;
       if (!member && !readScope) {
-        const operatorCatalog = (ontology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG);
+        const operatorCatalog = targetOntology === ontologyId && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG);
         if (!operatorCatalog) requireScope(p, 'ontology:read');
       }
       if (query && names) throw new InvalidInput('Provide either query or names');
-      const access = await Access.load(db, p), model = await metadata.active(ontology);
-      if (!member && !readScope) access.require('Eigos', 'view_definition', 'Eigos');
+      const model = await metadata.active(targetOntology);
+      const access = await Access.load(db, p, undefined, [model.document.id]);
+      if (!member && !readScope) access.require(model.document.id, 'view_definition', model.document.id);
       const document = access.describe(model, member);
       const base = query || names ? discoverOntology(model, document, { query, names }) : ontologyIndex(model, document);
       const sqlHints = {
@@ -984,13 +1104,13 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         db,
         metadata,
         tasks,
-        ontologyId: member ? 'Eigos' : ontologyId,
+        ontologyId,
         principal: p,
         member,
         activeProfile,
         readScope,
         operatorCatalogAllowed: requestedOntology =>
-          Boolean((requestedOntology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG)),
+          Boolean((requestedOntology ?? ontologyId) === ontologyId && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG)),
         authorizeMember,
         readTask,
         publicTask,
@@ -1067,14 +1187,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         pa.claimDispatch(p, taskId, input, authorizeMemberSubmission(req))));
       const queueAction = async (requestId: string, ontology: string | undefined, action: ActionCall,
         read?: z.infer<typeof completeWithActionRequestSchema>['read']) => {
-        if (ontology && ontology !== 'Eigos' || action.scenarioId) throw new PermissionDenied('Account Actions use the live Eigos Ontology');
+        if ((ontology && ontology !== ontologyId) || action.scenarioId) throw new PermissionDenied(`Account Actions use the live ${ontologyId} Ontology`);
         return publicTask(await tasks.submit(p, { requestId, message: 'Execute the selected published Action' }, {
           actionInvocation: { action, read }, authorize: authorizeMemberSubmission(req),
         }));
       };
       server.registerTool('describe_ontology', memberDescribeOntologyToolConfig, input => response(() => describe(input)));
       server.registerTool('query_ontology', memberQueryOntologyToolConfig, input => response(() => query(p, input, req)));
-      server.registerTool('query_ontology_sql', memberQueryOntologySqlToolConfig, input => response(() => sqlQuery(p, input, 'Eigos', req)));
+      server.registerTool('query_ontology_sql', memberQueryOntologySqlToolConfig, input => response(() => sqlQuery(p, input, ontologyId, req)));
       server.registerTool('apply_ontology_action', memberApplyActionToolConfig, ({ requestId, ontology, ...action }) => response(() => queueAction(requestId, ontology, action)));
       server.registerTool('complete_with_action', memberCompleteWithActionToolConfig, ({ requestId, ontology, action, read }) => response(() => queueAction(requestId, ontology, action, read)));
       server.registerTool('respond_to_task', memberRespondToTaskToolConfig, ({ taskId, ...answer }) => response(async () => publicTask(await pa.respond(p, taskId, answer, undefined, authorizeMemberSubmission(req)))));

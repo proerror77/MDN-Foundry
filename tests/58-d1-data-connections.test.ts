@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { ComponentSourceSecrets, sealSourceSecrets } from '../packages/runtime/component-source-secrets.js';
-import { DataConnections, InputSnapshots, parseCsvRecords, probeParquetFile } from '../packages/runtime/data-connections.js';
+import { connectionSecretResource, DataConnections, InputSnapshots, parseCsvRecords, probeParquetFile } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -226,11 +226,12 @@ test('D1 PR-1: postgres_readonly connection uses ComponentSourceSecrets, enforce
   await setGrants(f.db, 'platform-owner', [
     ...businessGrants(f.model),
     { resource: f.model.document.id, permission: 'edit_definition' },
+    { resource: connectionSecretResource(f.model.document.id, 'platform-owner', 'postgres_readonly', 'crm_pg_ro'), permission: 'ingest_source' },
   ]);
   const access = await Access.load(f.db, { owner: 'platform-owner', scopes: ['ontology:read', 'ontology:write'] });
 
-  const connections = new DataConnections(f.db, { secrets });
-  const snapshots = new InputSnapshots(f.db, { snapshotStorageRoot: storageDir, secrets });
+  const connections = new DataConnections(f.db, { secrets, allowLocalHttp: true });
+  const snapshots = new InputSnapshots(f.db, { snapshotStorageRoot: storageDir, secrets, allowLocalHttp: true });
 
   // Non-read-only SQL query must be rejected on registration
   await assert.rejects(

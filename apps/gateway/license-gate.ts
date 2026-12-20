@@ -116,6 +116,8 @@ export type LicenseVerificationStatus =
   | 'not_yet_valid'
   | 'binding_mismatch'
   | 'invalid_signature'
+  | 'clock_rollback'
+  | 'quota_exceeded'
   | 'malformed'
   | 'missing';
 
@@ -182,11 +184,38 @@ export interface LicenseGateOptions {
   expectedTenantId?: string;
   expectedEdition?: string;
   clockSkewSeconds?: number;
-  /** When true, gated modules require explicit `true` in `entitlements`; otherwise only explicit `false` denies. */
+  /** When true (default), gated modules require explicit `true` in `entitlements`; otherwise only explicit `false` denies. */
   strictEntitlements?: boolean;
+  /** Optional short TTL in ms for verified license cache (default 5000ms for system clock, 0 for injected `now`). */
+  cacheTtlMs?: number;
+  /** Tolerance in ms before backward wall-clock jump triggers `clock_rollback` (default max(clockSkewSeconds*1000, 60000)). */
+  clockRollbackToleranceMs?: number;
+  /** Optional monotonic clock supplier (ms) for deterministic clock-rollback testing. */
+  monotonicNowMs?: () => number;
+  /** Current cluster node count for `maxNodes` quota enforcement (default from FOUNDRY_CLUSTER_NODES / 1). */
+  currentNodes?: number;
+  /** Optional static ontology count for `maxOntologies` quota enforcement at startup. */
+  currentOntologies?: number;
+  /** Optional dynamic quota provider for runtime `maxOntologies` / `maxNodes` enforcement. */
+  quotaProvider?: () => LicenseQuotaUsage | Promise<LicenseQuotaUsage>;
   /** Optional clock supplier for deterministic time testing. */
   now?: () => Date | number | string;
 }
+
+export interface LicenseQuotaUsage {
+  ontologies?: number;
+  nodes?: number;
+}
+
+export type LicenseQuotaCheckResult =
+  | { allowed: true }
+  | {
+      allowed: false;
+      feature: 'maxOntologies' | 'maxNodes';
+      limit: number;
+      usage: number;
+      reason: string;
+    };
 
 export interface LicenseGateStatusSnapshot {
   configured: boolean;
@@ -1119,40 +1148,135 @@ const MULTI_ORG_OPERATIONS = new Set([
   'set_organization_status',
 ]);
 
+const AI_FDE_OPERATIONS = new Set([
+  'prepare_evolve_ontology_branch',
+]);
+
 const READ_ONLY_SQL_ROUTE = /^\/api\/v2\/ontologies\/[^/]+\/sql\/query$/;
 const SERVICE_ROUTE = /^\/ontology\/services\/([^/]+)$/;
+const MCP_ROUTE = /^\/mcp(?:\/[^/]+)?$/;
 
-function requiredModuleForRequest(req: express.Request): string | null {
-  const path = req.path;
-  if (path === '/workbench/aifde' || path.startsWith('/workbench/aifde/')) {
+export class InvalidLicensePathError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidLicensePathError';
+  }
+}
+
+/**
+ * Normalizes a request path before route/entitlement matching:
+ * iteratively decodes percent-encoding (failing closed on malformed sequences),
+ * normalizes slashes and dot-segments, strips trailing slashes, and lowercases.
+ */
+export function normalizeLicensePath(rawPath: string): string {
+  let decoded = rawPath;
+  for (let pass = 0; pass < 2; pass++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      throw new InvalidLicensePathError('Invalid percent-encoding in request path');
+    }
+    if (next === decoded) break;
+    decoded = next;
+  }
+  const normalizedSlashes = decoded.replaceAll('\\', '/').replace(/\/{2,}/g, '/');
+  const rawSegments = normalizedSlashes.split('/');
+  const resolved: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (resolved.length === 0) {
+        throw new InvalidLicensePathError('Path traversal is not permitted');
+      }
+      resolved.pop();
+      continue;
+    }
+    resolved.push(seg.toLowerCase());
+  }
+  return '/' + resolved.join('/');
+}
+
+export function requiredModuleForServiceOperation(operation: string): string | null {
+  const op = operation.trim().toLowerCase();
+  if (!op) return null;
+  if (PIPELINE_BUILDER_OPERATIONS.has(op)) return 'pipelineBuilder';
+  if (MACHINERY_OPERATIONS.has(op)) return 'machinery';
+  if (MULTI_ORG_OPERATIONS.has(op)) return 'multiOrg';
+  if (AI_FDE_OPERATIONS.has(op)) return 'aiFde';
+  return null;
+}
+
+export function requiredModuleForMcpTool(toolName: string): string | null {
+  const lower = toolName.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.startsWith('ontology_')) {
+    return requiredModuleForServiceOperation(lower.slice('ontology_'.length));
+  }
+  if (lower.startsWith('aifde_') || lower.startsWith('evolve_')) {
     return 'aiFde';
   }
-  if (path === '/ontology/pipeline-uploads') {
+  return null;
+}
+
+export function extractMcpToolNamesFromBody(body: unknown): string[] {
+  const names: string[] = [];
+  const inspect = (entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+    const record = entry as Record<string, unknown>;
+    if (record.method === 'tools/call' && record.params && typeof record.params === 'object' && !Array.isArray(record.params)) {
+      const name = (record.params as Record<string, unknown>).name;
+      if (typeof name === 'string' && name.trim()) {
+        names.push(name.trim());
+      }
+    }
+  };
+  if (Array.isArray(body)) {
+    for (const item of body) inspect(item);
+  } else {
+    inspect(body);
+  }
+  return names;
+}
+
+function requiredModuleForNormalizedPath(normalizedPath: string): string | null {
+  if (normalizedPath === '/workbench/aifde' || normalizedPath.startsWith('/workbench/aifde/')) {
+    return 'aiFde';
+  }
+  if (normalizedPath === '/ontology/pipeline-uploads') {
     return 'pipelineBuilder';
   }
-  const serviceMatch = SERVICE_ROUTE.exec(path);
+  const serviceMatch = SERVICE_ROUTE.exec(normalizedPath);
   if (serviceMatch?.[1]) {
-    const operation = serviceMatch[1];
-    if (PIPELINE_BUILDER_OPERATIONS.has(operation)) return 'pipelineBuilder';
-    if (MACHINERY_OPERATIONS.has(operation)) return 'machinery';
-    if (MULTI_ORG_OPERATIONS.has(operation)) return 'multiOrg';
+    return requiredModuleForServiceOperation(serviceMatch[1]);
   }
   return null;
 }
 
 function isReadAllowedWhenExpired(
-  req: express.Request,
+  methodRaw: string,
+  normalizedPath: string,
   resolveServiceWrite?: (operation: string) => boolean | undefined,
 ): boolean {
-  const method = req.method.toUpperCase();
+  const method = methodRaw.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
   if (method !== 'POST') return false;
-  if (req.path === '/ontology/query' || READ_ONLY_SQL_ROUTE.test(req.path)) return true;
-  const serviceMatch = SERVICE_ROUTE.exec(req.path);
+  if (normalizedPath === '/ontology/query' || READ_ONLY_SQL_ROUTE.test(normalizedPath)) return true;
+  const serviceMatch = SERVICE_ROUTE.exec(normalizedPath);
   if (serviceMatch?.[1] && resolveServiceWrite) {
     return resolveServiceWrite(serviceMatch[1]) === false;
   }
   return false;
+}
+
+function defaultMonotonicMs(): number {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
+function toWallClockMs(input: Date | number | string): number {
+  if (input instanceof Date) return input.getTime();
+  if (typeof input === 'number') return input;
+  return Date.parse(input);
 }
 
 export class LicenseGate {
@@ -1164,13 +1288,41 @@ export class LicenseGate {
   private readonly publicKey: LicensePublicKeyInput | null;
   private readonly verifyOptions: Omit<VerifyLicenseOptions, 'now'>;
   private readonly nowFn: () => Date | number | string;
+  private readonly monotonicNowMs: () => number;
+  private readonly cacheTtlMs: number;
+  private readonly clockRollbackToleranceMs: number;
+  private readonly currentNodes: number | undefined;
+  private readonly currentOntologies: number | undefined;
+  private readonly quotaProvider?: () => LicenseQuotaUsage | Promise<LicenseQuotaUsage>;
+  private anchorWallMs: number;
+  private anchorMonotonicMs: number;
+  private highWaterWallMs: number;
+  private clockRollbackDetected = false;
+  private cachedResult: LicenseVerificationResult | null = null;
+  private cachedAtMonotonicMs = -Infinity;
 
   constructor(options: LicenseGateOptions) {
     this.required = Boolean(options.required);
-    this.strictEntitlements = Boolean(options.strictEntitlements);
+    this.strictEntitlements = options.strictEntitlements ?? true;
     this.hostFingerprint = options.machineFingerprint ?? computeHostFingerprint();
     this.publicKey = options.publicKey ?? null;
     this.nowFn = options.now ?? (() => Date.now());
+    this.monotonicNowMs = options.monotonicNowMs ?? defaultMonotonicMs;
+    this.cacheTtlMs = options.cacheTtlMs !== undefined
+      ? Math.max(0, Math.trunc(options.cacheTtlMs))
+      : options.now
+        ? 0
+        : 5_000;
+    const skewMs = Math.max(0, (options.clockSkewSeconds ?? 300) * 1000);
+    this.clockRollbackToleranceMs = options.clockRollbackToleranceMs !== undefined
+      ? Math.max(0, Math.trunc(options.clockRollbackToleranceMs))
+      : Math.max(60_000, skewMs);
+    this.currentNodes = options.currentNodes;
+    this.currentOntologies = options.currentOntologies;
+    this.quotaProvider = options.quotaProvider;
+    this.anchorWallMs = toWallClockMs(this.nowFn());
+    this.anchorMonotonicMs = this.monotonicNowMs();
+    this.highWaterWallMs = this.anchorWallMs;
     this.verifyOptions = {
       machineFingerprint: this.hostFingerprint,
       ...(options.clusterUid !== undefined ? { clusterUid: options.clusterUid } : {}),
@@ -1221,27 +1373,141 @@ export class LicenseGate {
         warnings: [],
       };
     }
-    return verifyLicense(this.rawLicense, this.publicKey, {
+
+    if (nowOverride !== undefined) {
+      return verifyLicense(this.rawLicense, this.publicKey, {
+        ...this.verifyOptions,
+        now: nowOverride,
+      });
+    }
+
+    const monoNow = this.monotonicNowMs();
+    const wallNow = toWallClockMs(this.nowFn());
+    const elapsedMono = Math.max(0, monoNow - this.anchorMonotonicMs);
+    const expectedMinWall = Math.max(this.highWaterWallMs, this.anchorWallMs + elapsedMono);
+
+    if (
+      this.clockRollbackDetected
+      || !Number.isFinite(wallNow)
+      || wallNow + this.clockRollbackToleranceMs < expectedMinWall
+    ) {
+      this.clockRollbackDetected = true;
+      this.cachedResult = null;
+      return {
+        valid: false,
+        status: 'clock_rollback',
+        readOnly: false,
+        inGracePeriod: false,
+        recommendedAccess: 'deny',
+        reason: 'clock_rollback_detected',
+        warnings: ['clock_rollback_detected'],
+      };
+    }
+
+    if (wallNow >= this.highWaterWallMs) {
+      this.highWaterWallMs = wallNow;
+      this.anchorWallMs = wallNow;
+      this.anchorMonotonicMs = monoNow;
+    }
+
+    if (
+      this.cachedResult !== null
+      && this.cacheTtlMs > 0
+      && monoNow - this.cachedAtMonotonicMs < this.cacheTtlMs
+    ) {
+      return this.cachedResult;
+    }
+
+    const effectiveNow = Math.max(wallNow, this.highWaterWallMs);
+    const verified = verifyLicense(this.rawLicense, this.publicKey, {
       ...this.verifyOptions,
-      now: nowOverride ?? this.nowFn(),
+      now: effectiveNow,
     });
+    if (this.cacheTtlMs > 0) {
+      this.cachedResult = verified;
+      this.cachedAtMonotonicMs = monoNow;
+    }
+    return verified;
+  }
+
+  evaluateQuotas(
+    usage: LicenseQuotaUsage,
+    result: LicenseVerificationResult = this.evaluate(),
+  ): LicenseQuotaCheckResult {
+    const entitlements = result.license?.entitlements;
+    if (!result.valid || !entitlements) return { allowed: true };
+
+    if (
+      usage.ontologies !== undefined
+      && Object.prototype.hasOwnProperty.call(entitlements, 'maxOntologies')
+      && typeof entitlements.maxOntologies === 'number'
+    ) {
+      const check = evaluateEntitlement(result, 'maxOntologies', usage.ontologies);
+      if (!check.allowed) {
+        return {
+          allowed: false,
+          feature: 'maxOntologies',
+          limit: entitlements.maxOntologies,
+          usage: usage.ontologies,
+          reason: check.reason ?? 'entitlement_limit_exceeded',
+        };
+      }
+    }
+
+    if (
+      usage.nodes !== undefined
+      && Object.prototype.hasOwnProperty.call(entitlements, 'maxNodes')
+      && typeof entitlements.maxNodes === 'number'
+    ) {
+      const check = evaluateEntitlement(result, 'maxNodes', usage.nodes);
+      if (!check.allowed) {
+        return {
+          allowed: false,
+          feature: 'maxNodes',
+          limit: entitlements.maxNodes,
+          usage: usage.nodes,
+          reason: check.reason ?? 'entitlement_limit_exceeded',
+        };
+      }
+    }
+
+    return { allowed: true };
   }
 
   /**
    * Fail-closed startup check. Refuses startup when `required === true` and the license is
    * missing, malformed, tampered (`invalid_signature`), bound to another host/cluster
-   * (`binding_mismatch`), or `not_yet_valid`. Allows startup on `expired` so customer data
-   * remains accessible in read-only degradation mode.
+   * (`binding_mismatch`), `not_yet_valid`, `clock_rollback`, or exceeds `maxOntologies`/`maxNodes`
+   * quotas. Allows startup on `expired` so customer data remains accessible in read-only degradation mode.
    */
-  assertStartupAllowed(nowOverride?: Date | number | string): LicenseVerificationResult {
+  assertStartupAllowed(
+    nowOverride?: Date | number | string,
+    usage?: LicenseQuotaUsage,
+  ): LicenseVerificationResult {
     const result = this.evaluate(nowOverride);
     if (!this.required) return result;
-    if (result.valid || result.status === 'expired') return result;
-    throw new LicenseGateError(
-      result.status,
-      `license_${result.status}`,
-      `Commercial license verification failed (${result.status}: ${result.reason ?? 'denied'})`,
-    );
+    if (!result.valid && result.status !== 'expired') {
+      throw new LicenseGateError(
+        result.status,
+        `license_${result.status}`,
+        `Commercial license verification failed (${result.status}: ${result.reason ?? 'denied'})`,
+      );
+    }
+    if (result.valid) {
+      const mergedUsage: LicenseQuotaUsage = {
+        ontologies: usage?.ontologies ?? this.currentOntologies,
+        nodes: usage?.nodes ?? this.currentNodes,
+      };
+      const quota = this.evaluateQuotas(mergedUsage, result);
+      if (!quota.allowed) {
+        throw new LicenseGateError(
+          'quota_exceeded',
+          'license_quota_exceeded',
+          `Commercial license quota exceeded for "${quota.feature}" (usage ${quota.usage} > limit ${quota.limit})`,
+        );
+      }
+    }
+    return result;
   }
 
   checkEntitlement(
@@ -1264,6 +1530,21 @@ export class LicenseGate {
     }
     const evaluation = evaluateEntitlement(result, feature);
     return { allowed: evaluation.allowed, reason: evaluation.reason };
+  }
+
+  checkMcpToolAllowed(
+    toolName: string,
+    result: LicenseVerificationResult = this.evaluate(),
+  ): { allowed: true } | { allowed: false; feature: string; reason: string } {
+    const feature = requiredModuleForMcpTool(toolName);
+    if (!feature) return { allowed: true };
+    const check = this.isModuleAllowed(feature, result);
+    if (check.allowed) return { allowed: true };
+    return {
+      allowed: false,
+      feature,
+      reason: check.reason ?? 'entitlement_disabled',
+    };
   }
 
   statusSnapshot(nowOverride?: Date | number | string): LicenseGateStatusSnapshot {
@@ -1298,17 +1579,31 @@ export class LicenseGate {
     };
   }
 
-  middleware(resolveServiceWrite?: (operation: string) => boolean | undefined): express.RequestHandler {
-    return (req, res, next) => {
+  middleware(
+    resolveServiceWrite?: (operation: string) => boolean | undefined,
+    runtimeQuotaProvider?: () => LicenseQuotaUsage | Promise<LicenseQuotaUsage>,
+  ): express.RequestHandler {
+    return async (req, res, next) => {
+      let normalizedPath: string;
+      try {
+        normalizedPath = normalizeLicensePath(req.path);
+      } catch (error) {
+        res.status(400).json({
+          error: error instanceof Error ? error.message : 'Invalid request path',
+          code: 'invalid_path',
+        });
+        return;
+      }
+
       // Always allow authenticated status inspection so operators can diagnose license state.
-      if (req.method.toUpperCase() === 'GET' && req.path === '/license/status') {
+      if (req.method.toUpperCase() === 'GET' && normalizedPath === '/license/status') {
         next();
         return;
       }
 
       const result = this.evaluate();
 
-      // Fail-closed hard denial for missing / malformed / tampered / binding_mismatch / not_yet_valid.
+      // Fail-closed hard denial for missing / malformed / tampered / binding_mismatch / not_yet_valid / clock_rollback.
       if (!result.valid && result.status !== 'expired') {
         res.status(403).json({
           error: `Commercial license verification failed (${result.status})`,
@@ -1322,7 +1617,7 @@ export class LicenseGate {
       // Expired past grace period -> read-only degradation mode (never hold customer data hostage).
       if (result.status === 'expired' || result.readOnly) {
         res.setHeader('X-Foundry-License-Status', 'expired_read_only');
-        if (!isReadAllowedWhenExpired(req, resolveServiceWrite)) {
+        if (!isReadAllowedWhenExpired(req.method, normalizedPath, resolveServiceWrite)) {
           res.status(403).json({
             error: 'Commercial license has expired; instance is operating in read-only mode',
             code: 'license_expired_read_only',
@@ -1340,8 +1635,38 @@ export class LicenseGate {
         res.setHeader('X-Foundry-License-Status', 'grace_period');
       }
 
-      // Enforce module entitlements on gated routes.
-      const feature = requiredModuleForRequest(req);
+      // Enforce maxOntologies / maxNodes quotas.
+      const provider = runtimeQuotaProvider ?? this.quotaProvider;
+      let usage: LicenseQuotaUsage = {
+        ontologies: this.currentOntologies,
+        nodes: this.currentNodes,
+      };
+      if (provider) {
+        try {
+          const dynamicUsage = await provider();
+          usage = {
+            ontologies: dynamicUsage.ontologies ?? usage.ontologies,
+            nodes: dynamicUsage.nodes ?? usage.nodes,
+          };
+        } catch {
+          // Do not mask DB errors here; let normal request handlers surface storage availability errors.
+        }
+      }
+      const quotaCheck = this.evaluateQuotas(usage, result);
+      if (!quotaCheck.allowed) {
+        res.status(403).json({
+          error: `Commercial license quota exceeded for "${quotaCheck.feature}" (usage ${quotaCheck.usage} > limit ${quotaCheck.limit})`,
+          code: 'license_quota_exceeded',
+          feature: quotaCheck.feature,
+          limit: quotaCheck.limit,
+          usage: quotaCheck.usage,
+          reason: quotaCheck.reason,
+        });
+        return;
+      }
+
+      // Enforce module entitlements on gated HTTP routes.
+      const feature = requiredModuleForNormalizedPath(normalizedPath);
       if (feature) {
         const check = this.isModuleAllowed(feature, result);
         if (!check.allowed) {
@@ -1352,6 +1677,24 @@ export class LicenseGate {
             reason: check.reason ?? 'entitlement_disabled',
           });
           return;
+        }
+      }
+
+      // Enforce module entitlements on MCP tool calls (`POST /mcp` and `POST /mcp/:profile`).
+      if (req.method.toUpperCase() === 'POST' && MCP_ROUTE.test(normalizedPath)) {
+        const toolNames = extractMcpToolNamesFromBody(req.body);
+        for (const toolName of toolNames) {
+          const toolCheck = this.checkMcpToolAllowed(toolName, result);
+          if (!toolCheck.allowed) {
+            res.status(403).json({
+              error: `Commercial license does not grant access to module "${toolCheck.feature}" (MCP tool "${toolName}")`,
+              code: 'license_entitlement_denied',
+              feature: toolCheck.feature,
+              tool: toolName,
+              reason: toolCheck.reason,
+            });
+            return;
+          }
         }
       }
 
@@ -1420,7 +1763,13 @@ export function createLicenseGateFromEnv(
   const skewRaw = foundryEnv('LICENSE_CLOCK_SKEW_SECONDS', env)?.trim();
   const clockSkewSeconds = skewRaw !== undefined && skewRaw !== '' ? Number(skewRaw) : undefined;
   const strictRaw = foundryEnv('LICENSE_STRICT_ENTITLEMENTS', env)?.trim().toLowerCase();
-  const strictEntitlements = strictRaw === '1' || strictRaw === 'true';
+  const strictEntitlements = strictRaw === undefined || strictRaw === ''
+    ? true
+    : !(strictRaw === '0' || strictRaw === 'false' || strictRaw === 'no');
+  const nodesRaw = (foundryEnv('LICENSE_NODE_COUNT', env) ?? foundryEnv('CLUSTER_NODES', env))?.trim();
+  const currentNodes = nodesRaw !== undefined && nodesRaw !== '' && Number.isInteger(Number(nodesRaw)) && Number(nodesRaw) > 0
+    ? Number(nodesRaw)
+    : undefined;
 
   return new LicenseGate({
     required,
@@ -1434,5 +1783,6 @@ export function createLicenseGateFromEnv(
     expectedEdition,
     clockSkewSeconds: clockSkewSeconds !== undefined && Number.isFinite(clockSkewSeconds) ? clockSkewSeconds : undefined,
     strictEntitlements,
+    ...(currentNodes !== undefined ? { currentNodes } : {}),
   });
 }

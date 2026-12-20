@@ -720,6 +720,12 @@ async function request(path, input, options = {}) {
   const { data } = await requestWithMeta(path, input, options);
   return data;
 }
+function ontologyDescribePath() {
+  const params = new URLSearchParams();
+  if (state.ontology) params.set('ontology', state.ontology);
+  if (state.organization) params.set('organization', state.organization);
+  return '/ontology' + (params.size ? '?' + params : '');
+}
 function servicePayload(input = {}) {
   const payload = { ...input, _ontology: state.ontology };
   if (state.organization && !Object.hasOwn(payload, '_organization')) {
@@ -800,7 +806,7 @@ async function connected() {
   const membership = await service('workbench_access', { _organization: undefined });
   state.membership = membership;
   state.model = membership.role === 'member' ? null
-    : await request('/ontology?ontology=' + encodeURIComponent(state.ontology));
+    : await request(ontologyDescribePath());
   if (membership.role === 'member') state.page = 'published';
   document.querySelectorAll('[data-page]').forEach(item => {
     item.hidden = !['published', 'solutionViews'].includes(item.dataset.page) &&
@@ -3231,7 +3237,7 @@ async function proposalDialog(branch) {
         '激活已审核发布',
         async () => {
           await invoke('merge_branch')();
-          state.model = await request('/ontology?ontology=' + state.ontology);
+          state.model = await request(ontologyDescribePath());
           state.raw = null;
           state.membership = await service('workbench_access');
           displayPublication(state.membership);
@@ -4137,6 +4143,7 @@ async function renderGraph() {
                   ontology: state.ontology,
                   function: fn.apiName,
                   input,
+                  ...(state.organization ? { organization: state.organization } : {}),
                 });
                 const proposed = state.scenario
                   ? await request('/ontology/functions', {
@@ -4144,6 +4151,7 @@ async function renderGraph() {
                       function: fn.apiName,
                       input,
                       scenarioId: state.scenario,
+                      ...(state.organization ? { organization: state.organization } : {}),
                     })
                   : null;
                 modal(
@@ -4681,7 +4689,7 @@ async function renderProcesses(reviewPage = 1) {
   const loadMachinery = async (preferred = pendingProcess || solution.preferredProcess) => {
     const { renderMachinery } = await loadModule(() => import('./machinery.js'));
     await renderMachinery(machinery, { observationPreset: await solution.observationPreset?.(), preferredProcess: preferred, actions:state.model?.actionTypes ?? [], functions:state.model?.functionTypes ?? [],
-      objectTypes:state.model?.objectTypes ?? [], scopes:state.identity?.scopes ?? [], evaluate:(name,input)=>request('/ontology/functions',{ontology:state.ontology,function:name,input}),
+      objectTypes:state.model?.objectTypes ?? [], scopes:state.identity?.scopes ?? [], evaluate:(name,input)=>request('/ontology/functions',{ontology:state.ontology,function:name,input,...(state.organization?{organization:state.organization}:{})}),
       element, button, field, select, table, modal, jsonInput, service, proposalDialog,
       openActions: (ref, actions, initial) => actionDialog({ ref }, { actions, initial, live: true }),
       openEvaluation: (id) => openScenarioEvaluation('trial', [], id),
@@ -4798,7 +4806,8 @@ async function refreshOrganizations() {
 }
 async function setOrganization(orgId) {
   const next = orgId || null;
-  if (state.organization !== next) {
+  const changed = state.organization !== next;
+  if (changed) {
     // Close any active scenario session under the previous organization scope before switching.
     if (state.session) {
       await service('close_scenario_session', { sessionId: state.session }).catch(() => {});
@@ -4816,6 +4825,10 @@ async function setOrganization(orgId) {
   else sessionStorage.removeItem('foundry_workbench_org');
   const scopeSelect = $('#organization-scope');
   if (scopeSelect) scopeSelect.value = state.organization ?? '';
+  if (changed && state.token && state.ontology && state.membership?.role !== 'member') {
+    state.model = await request(ontologyDescribePath()).catch(() => state.model);
+    state.raw = null;
+  }
   updateTopbarContext();
 }
 async function renderOrganizationsPage() {
@@ -5210,7 +5223,11 @@ function startWorkbench(options = {}) {
         method: 'POST',
         keepalive: true,
         headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: state.session, _ontology: state.ontology }),
+        body: JSON.stringify({
+          sessionId: state.session,
+          _ontology: state.ontology,
+          ...(state.organization ? { _organization: state.organization } : {}),
+        }),
       }).catch(() => {});
   });
   if (state.token)

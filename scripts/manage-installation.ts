@@ -9,7 +9,7 @@ import { loadCustomerSolution, SolutionInstaller } from '../packages/runtime/sol
 import { Database } from '../packages/runtime/database.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
-import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { upgradePublicationStorage, type StorageUpgradeMode } from '../packages/runtime/upgrade.js';
 import { Metadata, type ProjectionTransform } from '../packages/runtime/metadata.js';
 import { pruneDeliveryArtifacts, type DeliveryRetentionRun } from '../packages/runtime/snapshot-retention.js';
 
@@ -35,8 +35,14 @@ export async function manageInstallation(installation: Installation, [command, a
     const publisher = { owner: foundryEnv('PUBLISHER_SUBJECT') ?? 'deployment', scopes: [] };
     try {
       if (command === 'initialize' || command === 'upgrade') {
-        if (command === 'upgrade') { await upgradePublicationStorage(adminOrPrimary); await installation.upgradeData?.(adminOrPrimary, installation.model); }
-        else await adminOrPrimary.initialize();
+        if (command === 'upgrade') {
+          const mode = resolveUpgradeMigrationMode([argument, ...remaining]);
+          const upgradeResult = await upgradePublicationStorage(adminOrPrimary, { mode });
+          await installation.upgradeData?.(adminOrPrimary, installation.model);
+          if (mode === 'online') {
+            console.log(JSON.stringify({ mode, applied: upgradeResult.applied, skipped: upgradeResult.skipped, lockRetries: upgradeResult.lockRetries }));
+          }
+        } else await adminOrPrimary.initialize();
         await setGrants(adminOrPrimary, publisher.owner, [{ resource: model.document.id, permission: 'manage_definition' }]);
       } else if (command === 'enable-owner-isolation') {
         console.log(JSON.stringify(await installOwnerIsolation(adminOrPrimary)));
@@ -109,6 +115,37 @@ export async function manageInstallation(installation: Installation, [command, a
       await db.close();
     }
   } else throw new Error('Unsupported installation command: ' + command);
+}
+
+/** Resolves storage upgrade mode from CLI flags (`--online`, `--maintenance`, `--mode=online|maintenance`) or `MDN_MIGRATION_MODE` / `FOUNDRY_MIGRATION_MODE`. */
+export function resolveUpgradeMigrationMode(
+  args: (string | undefined)[],
+  env: Record<string, string | undefined> = process.env,
+): StorageUpgradeMode {
+  let cliMode: StorageUpgradeMode | undefined;
+  for (const arg of args) {
+    if (!arg) continue;
+    if (arg === '--online') {
+      cliMode = 'online';
+    } else if (arg === '--maintenance') {
+      cliMode = 'maintenance';
+    } else if (arg.startsWith('--mode=')) {
+      const value = arg.slice('--mode='.length).trim().toLowerCase();
+      if (value !== 'online' && value !== 'maintenance') {
+        throw new Error(`Unsupported upgrade mode "${value}"; use --online, --maintenance, or --mode=online|maintenance`);
+      }
+      cliMode = value;
+    } else {
+      throw new Error(`Unknown upgrade option ${arg}; use --online, --maintenance, or --mode=online|maintenance`);
+    }
+  }
+  if (cliMode) return cliMode;
+  const envRaw = (env.MDN_MIGRATION_MODE ?? foundryEnv('MIGRATION_MODE', env))?.trim().toLowerCase();
+  if (!envRaw) return 'maintenance';
+  if (envRaw !== 'online' && envRaw !== 'maintenance') {
+    throw new Error(`Invalid MDN_MIGRATION_MODE "${envRaw}"; expected "online" or "maintenance"`);
+  }
+  return envRaw;
 }
 
 /** `prune-delivery-artifacts [--dry-run] [--days=30] [--payload-days=7] [--owner=OWNER]` */

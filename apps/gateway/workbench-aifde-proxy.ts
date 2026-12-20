@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
@@ -101,6 +102,10 @@ export interface WorkbenchAiFdeProxyOptions {
   outboxMaxBackoffMs?: number;
   /** Number of failed attempts before transitioning receipt_status from `pending` to `failed_retryable` (default 5). */
   outboxMaxAttemptsBeforeFailedRetryable?: number;
+  /** Explicit feature gate enabling POST /workbench/aifde/functions/sandbox-test (overrides env). */
+  functionSandboxEnabled?: boolean;
+  /** Fallback feature gate default when neither option nor env specifies function sandbox opt-in (default false). */
+  defaultFunctionSandboxEnabled?: boolean;
 }
 
 export interface ResolvedAiFdeConfig {
@@ -116,6 +121,7 @@ export interface ResolvedAiFdeConfig {
   defaultAgentId?: string;
   timeoutMs: number;
   statusTimeoutMs: number;
+  functionSandboxEnabled: boolean;
 }
 
 export type AiFdeModeId =
@@ -369,11 +375,33 @@ export function isLoopbackHostname(hostname: string): boolean {
 }
 
 function isForbiddenMetadataHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+  if (!lower) return true;
   if (lower === '0.0.0.0' || lower === '::') return true;
-  if (lower.startsWith('169.254.')) return true;
-  if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) return true;
   if (lower === 'metadata.google.internal' || lower === 'metadata') return true;
+  const ipVersion = isIP(lower);
+  if (ipVersion === 4) {
+    if (lower.startsWith('169.254.')) return true;
+    return false;
+  }
+  if (ipVersion === 6) {
+    const v4Mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(lower);
+    if (v4Mapped) {
+      return v4Mapped[1] === '0.0.0.0' || v4Mapped[1]!.startsWith('169.254.');
+    }
+    const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(lower);
+    if (hexMapped) {
+      const hi = Number.parseInt(hexMapped[1]!, 16);
+      const lo = Number.parseInt(hexMapped[2]!, 16);
+      if ((hi === 0 && lo === 0) || hi === 0xa9fe) return true;
+    }
+    const firstGroup = lower.split(':')[0] ?? '';
+    if (firstGroup && /^[0-9a-f]{1,4}$/.test(firstGroup)) {
+      const val = Number.parseInt(firstGroup, 16);
+      if ((val & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((val & 0xfe00) === 0xfc00) return true; // fc00::/7 IPv6 ULA
+    }
+  }
   return false;
 }
 
@@ -439,6 +467,17 @@ export function resolveAiFdeConfig(options?: WorkbenchAiFdeProxyOptions): Resolv
       : foundryEnv('AIFDE_DEFAULT_AGENT_ID', env),
   );
   const basePathPrefix = url ? url.pathname.replace(/\/+$/, '') : '';
+  const sandboxEnvRaw = (
+    foundryEnv('AIFDE_FUNCTION_SANDBOX_ENABLED', env)
+    ?? foundryEnv('FUNCTION_SANDBOX_ENABLED', env)
+  )?.trim().toLowerCase();
+  const functionSandboxEnabled = options?.functionSandboxEnabled !== undefined
+    ? Boolean(options.functionSandboxEnabled)
+    : sandboxEnvRaw === 'true' || sandboxEnvRaw === '1' || sandboxEnvRaw === 'yes'
+      ? true
+      : sandboxEnvRaw === 'false' || sandboxEnvRaw === '0' || sandboxEnvRaw === 'no'
+        ? false
+        : Boolean(options?.defaultFunctionSandboxEnabled);
   return {
     configured: Boolean(url),
     baseUrl: url,
@@ -452,6 +491,7 @@ export function resolveAiFdeConfig(options?: WorkbenchAiFdeProxyOptions): Resolv
     defaultAgentId,
     timeoutMs: Math.max(1000, Math.min(60_000, options?.timeoutMs ?? 15_000)),
     statusTimeoutMs: Math.max(500, Math.min(15_000, options?.statusTimeoutMs ?? 4_000)),
+    functionSandboxEnabled,
   };
 }
 
@@ -889,6 +929,7 @@ const reconcileOutboxBodySchema = z.strictObject({
   proposalId: z.string().regex(SAFE_RESOURCE_ID, '无效的 proposalId。').optional(),
   dueOnly: z.boolean().default(false),
   limit: z.number().int().min(1).max(200).default(50),
+  allOwners: z.boolean().default(false),
 });
 
 export interface WorkshopValidationError {
@@ -1686,6 +1727,8 @@ export function mountWorkbenchAiFdeProxy(
 ) {
   const router = express.Router();
   const proposalCreators = new Map<string, string>();
+  const sessionCreators = new Map<string, string>();
+  const evolveRunCreators = new Map<string, string>();
   const inFlightApplies = new Set<string>();
   const reconcilingKeys = new Set<string>();
 
@@ -1695,12 +1738,122 @@ export function mountWorkbenchAiFdeProxy(
     ?? (options?.outboxSqlitePath ? new SqliteAiFdeApplyOutboxStore(options.outboxSqlitePath) : undefined)
     ?? new InMemoryAiFdeApplyOutboxStore();
 
-  const recordProposalCreator = (proposalId: string, owner: string) => {
-    if (proposalCreators.size >= MAX_CREATOR_TRACKING) {
-      const oldest = proposalCreators.keys().next().value;
-      if (oldest !== undefined) proposalCreators.delete(oldest);
+  const recordBoundedCreator = (store: Map<string, string>, id: string, owner: string) => {
+    if (store.size >= MAX_CREATOR_TRACKING) {
+      const oldest = store.keys().next().value;
+      if (oldest !== undefined) store.delete(oldest);
     }
-    proposalCreators.set(proposalId, owner);
+    store.set(id, owner);
+  };
+
+  const recordProposalCreator = (proposalId: string, owner: string) =>
+    recordBoundedCreator(proposalCreators, proposalId, owner);
+  const recordSessionCreator = (sessionId: string, owner: string) =>
+    recordBoundedCreator(sessionCreators, sessionId, owner);
+  const recordEvolveRunCreator = (runId: string, owner: string) =>
+    recordBoundedCreator(evolveRunCreators, runId, owner);
+
+  const extractResourceCreator = (record: unknown): string | undefined => {
+    if (!isPlainObject(record)) return undefined;
+    for (const key of ['created_by', 'creator_id', 'owner', 'user_id', 'actor'] as const) {
+      if (typeof record[key] === 'string' && record[key]!.trim()) {
+        return record[key]!.trim();
+      }
+    }
+    if (isPlainObject(record.metadata)) {
+      for (const key of ['created_by', 'foundry_actor', 'owner'] as const) {
+        if (typeof record.metadata[key] === 'string' && record.metadata[key]!.trim()) {
+          return record.metadata[key]!.trim();
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const checkWorkbenchRbac = async (
+    req: Request,
+    config: ResolvedAiFdeConfig,
+    ontology?: string,
+  ): Promise<
+    | { ok: true; role: string; canAuthorWorkflows: boolean; canPublishWorkflows: boolean }
+    | { ok: false; status: number; error: string }
+  > => {
+    const targetOntology = ontology && SAFE_ONTOLOGY_NAME_RE.test(ontology) ? ontology : config.defaultOntology;
+    const accessRes = await callFoundryService(
+      req,
+      'workbench_access',
+      { ...(targetOntology ? { _ontology: targetOntology } : {}) },
+      config.timeoutMs,
+    );
+    if (accessRes.status < 200 || accessRes.status >= 300 || !isPlainObject(accessRes.data)) {
+      const msg =
+        isPlainObject(accessRes.data) && typeof accessRes.data.error === 'string'
+          ? accessRes.data.error
+          : '无法验证当前账户的 Workbench RBAC 权限。';
+      return {
+        ok: false,
+        status: accessRes.status === 401 || accessRes.status === 403 ? accessRes.status : 403,
+        error: msg,
+      };
+    }
+    const role = typeof accessRes.data.role === 'string' ? accessRes.data.role : 'member';
+    return {
+      ok: true,
+      role,
+      canAuthorWorkflows: accessRes.data.canAuthorWorkflows === true,
+      canPublishWorkflows: accessRes.data.canPublishWorkflows === true,
+    };
+  };
+
+  const hasExplicitReviewerRole = async (
+    req: Request,
+    config: ResolvedAiFdeConfig,
+    ontology?: string,
+  ): Promise<boolean> => {
+    const rbac = await checkWorkbenchRbac(req, config, ontology);
+    return rbac.ok && (rbac.role === 'admin' || rbac.canPublishWorkflows);
+  };
+
+  const sanitizeSpoofableCreatorFields = (payload: Record<string, unknown>): void => {
+    for (const key of ['created_by', 'creator_id', 'owner', 'user_id', 'actor'] as const) {
+      delete payload[key];
+    }
+  };
+
+  const sanitizeSpoofableCreatorMetadata = (rawMeta: unknown): Record<string, unknown> => {
+    const meta = isPlainObject(rawMeta) ? { ...rawMeta } : {};
+    for (const key of ['created_by', 'creator_id', 'owner', 'user_id', 'actor', 'foundry_actor'] as const) {
+      delete meta[key];
+    }
+    return meta;
+  };
+
+  const filterOwnedItems = (
+    data: unknown,
+    actorOwner: string,
+    arrayKeys: readonly string[],
+    trackedCreators: ReadonlyMap<string, string>,
+  ): unknown => {
+    const matchesOwner = (item: unknown): boolean => {
+      if (!isPlainObject(item)) return false;
+      const itemId = typeof item.id === 'string' ? item.id : undefined;
+      const creator = extractResourceCreator(item) ?? (itemId ? trackedCreators.get(itemId) : undefined);
+      return creator !== undefined && creator === actorOwner;
+    };
+    if (Array.isArray(data)) {
+      return data.filter(matchesOwner);
+    }
+    if (isPlainObject(data)) {
+      for (const key of arrayKeys) {
+        if (Array.isArray(data[key])) {
+          return {
+            ...data,
+            [key]: (data[key] as unknown[]).filter(matchesOwner),
+          };
+        }
+      }
+    }
+    return data;
   };
 
   const callFoundryService = (
@@ -2098,9 +2251,45 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   /**
-   * Isolated pure-function compilation & unit test sandbox (zero host I/O, zero production write).
+   * Isolated pure-function compilation & unit test sandbox (worker_threads + QuickJS WASM,
+   * zero host I/O, zero production write; requires explicit feature gate + ontology:write + edit_definition).
    */
   router.post('/functions/sandbox-test', async (req, res) => {
+    const config = getConfig();
+    if (!config.functionSandboxEnabled) {
+      res.status(403).json({
+        ok: false,
+        compiled: false,
+        code: 'function_sandbox_disabled',
+        error: '函数沙箱测试未启用（需要显式开启 FOUNDRY_AIFDE_FUNCTION_SANDBOX_ENABLED=true）。',
+      });
+      return;
+    }
+    const actor = principal(req);
+    if (!actor.scopes.includes('ontology:write')) {
+      res.status(403).json({
+        ok: false,
+        compiled: false,
+        code: 'insufficient_scope',
+        error: '运行函数沙箱测试需要 ontology:write 权限。',
+      });
+      return;
+    }
+    const requestedOntology =
+      isPlainObject(req.body) && typeof req.body.ontology === 'string' && SAFE_ONTOLOGY_NAME_RE.test(req.body.ontology.trim())
+        ? req.body.ontology.trim()
+        : config.defaultOntology;
+    const rbac = await checkWorkbenchRbac(req, config, requestedOntology);
+    if (!rbac.ok || !rbac.canAuthorWorkflows) {
+      res.status(403).json({
+        ok: false,
+        compiled: false,
+        code: 'forbidden',
+        error: '运行函数沙箱测试需要 ontology:write 与 edit_definition 权限。',
+      });
+      return;
+    }
+
     const parsed = functionSandboxTestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -2112,11 +2301,7 @@ export function mountWorkbenchAiFdeProxy(
       });
       return;
     }
-    const needsAsyncSandbox =
-      /\basync\b/.test(parsed.data.source) || parsed.data.testCases.some((tc) => tc.mockCompute !== undefined);
-    const result = needsAsyncSandbox
-      ? await verifyFunctionInQuickJsSandbox(parsed.data)
-      : runIsolatedFunctionSandbox(parsed.data);
+    const result = await verifyFunctionInQuickJsSandbox(parsed.data);
     if (result.securityRejected) {
       res.status(400).json({
         ok: false,
@@ -2260,17 +2445,29 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: 'X-Reviewer-Authorization 格式无效。' });
       return;
     }
+    const actor = principal(req);
+    // Only skip local ownership filtering when upstream authenticates a caller-supplied
+    // X-Reviewer-Authorization token (never forwarding config.operatorToken) or when
+    // authenticated Foundry Workbench RBAC grants reviewer/admin permissions.
+    const isReviewer = config.operatorToken
+      ? (reviewerHeader !== undefined || (await hasExplicitReviewerRole(req, config, scope.ontology)))
+      : true;
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: '/api/fde/proposals',
       searchParams: search,
       authHeader,
-      actor: principal(req),
-      transformSuccessJson: (data) =>
-        filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
+      actor,
+      transformSuccessJson: (data) => {
+        const scoped = filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
           'items',
           'proposals',
-        ]),
+        ]);
+        if (config.operatorToken && !isReviewer) {
+          return filterOwnedItems(scoped, actor.owner, ['items', 'proposals'], proposalCreators);
+        }
+        return scoped;
+      },
     });
   });
 
@@ -2289,11 +2486,35 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: 'X-Reviewer-Authorization 格式无效。' });
       return;
     }
+    const actor = principal(req);
+    if (config.operatorToken && reviewerHeader === undefined) {
+      const read = await fetchUpstreamJson(config, {
+        method: 'GET',
+        apiPath: `/api/fde/proposals/${id}`,
+        authHeader,
+        actor,
+      });
+      if (!read.ok) {
+        res.status(read.status).json({ error: read.error, code: read.code });
+        return;
+      }
+      const proposalObj = isPlainObject(read.data) && isPlainObject(read.data.proposal)
+        ? read.data.proposal
+        : read.data;
+      const creator = extractResourceCreator(proposalObj) ?? proposalCreators.get(id);
+      const scopeMeta = extractRecordScopeMetadata(proposalObj);
+      if (creator !== actor.owner && !(await hasExplicitReviewerRole(req, config, scopeMeta.ontology))) {
+        res.status(403).json({ error: '仅提案发起人或具备审阅权限的角色可查看该提案。', code: 'forbidden' });
+        return;
+      }
+      res.status(read.status).json(read.data);
+      return;
+    }
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: `/api/fde/proposals/${id}`,
       authHeader,
-      actor: principal(req),
+      actor,
     });
   });
 
@@ -2320,8 +2541,14 @@ export function mountWorkbenchAiFdeProxy(
       if (!payload.target_ontology) payload.target_ontology = resolvedOntology;
       if (!payload.ontology) payload.ontology = resolvedOntology;
     }
-    if (resolvedOntology || payload.mcp_server_id) {
-      const existingMeta = isPlainObject(payload.metadata) ? payload.metadata : {};
+    const actor = principal(req);
+    if (config.operatorToken) {
+      sanitizeSpoofableCreatorFields(payload);
+    }
+    if (resolvedOntology || payload.mcp_server_id || config.operatorToken) {
+      const existingMeta = config.operatorToken
+        ? sanitizeSpoofableCreatorMetadata(payload.metadata)
+        : (isPlainObject(payload.metadata) ? payload.metadata : {});
       payload.metadata = {
         ...existingMeta,
         ...(resolvedOntology && !existingMeta.target_ontology ? { target_ontology: resolvedOntology } : {}),
@@ -2329,9 +2556,9 @@ export function mountWorkbenchAiFdeProxy(
         ...(typeof payload.mcp_server_id === 'string' && !existingMeta.mcp_server_id
           ? { mcp_server_id: payload.mcp_server_id }
           : {}),
+        ...(config.operatorToken ? { created_by: actor.owner } : {}),
       };
     }
-    const actor = principal(req);
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: '/api/fde/proposals',
@@ -2613,11 +2840,13 @@ export function mountWorkbenchAiFdeProxy(
     actor: Principal;
     dueOnly: boolean;
     proposalId?: string;
+    appliedBy?: string;
     limit?: number;
   }) => {
     const candidates = await outboxStore.listRetryable({
       dueOnly: params.dueOnly,
       proposalId: params.proposalId,
+      appliedBy: params.appliedBy,
       limit: params.limit ?? 50,
     });
     let attempted = 0;
@@ -2687,7 +2916,9 @@ export function mountWorkbenchAiFdeProxy(
       }
     }
 
-    const summary = await outboxStore.summary();
+    const summary = await outboxStore.summary(
+      params.appliedBy !== undefined ? { appliedBy: params.appliedBy } : undefined,
+    );
     return {
       attempted,
       recorded,
@@ -2725,9 +2956,27 @@ export function mountWorkbenchAiFdeProxy(
 
   /**
    * Read-only inspection endpoint for the durable cross-repo apply receipt outbox.
-   * Operators and automated release gates use this to verify `pendingCount === 0`.
+   * Scoped to the authenticated actor/owner (or all owners for explicit admin RBAC with `?all_owners=true`).
    */
   router.get('/apply-outbox', async (req, res) => {
+    const config = getConfig();
+    const actor = principal(req);
+    if (!actor.scopes.includes('ontology:read') && !actor.scopes.includes('ontology:write')) {
+      res.status(403).json({ error: '读取 apply-outbox 需要 ontology:read 权限。', code: 'insufficient_scope' });
+      return;
+    }
+    const rbac = await checkWorkbenchRbac(req, config);
+    if (!rbac.ok) {
+      res.status(rbac.status).json({ error: rbac.error, code: 'forbidden' });
+      return;
+    }
+    const wantsAllOwners = req.query.all_owners === 'true' || req.query.scope === 'all';
+    if (wantsAllOwners && rbac.role !== 'admin' && !rbac.canPublishWorkflows) {
+      res.status(403).json({ error: '仅管理员可跨账户查看 apply-outbox。', code: 'forbidden' });
+      return;
+    }
+    const appliedByFilter = wantsAllOwners ? undefined : actor.owner;
+
     const rawStatus = typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : undefined;
     let statusFilter: AiFdeApplyReceiptStatus | undefined;
     if (rawStatus !== undefined) {
@@ -2752,8 +3001,8 @@ export function mountWorkbenchAiFdeProxy(
       return;
     }
     const [summary, items] = await Promise.all([
-      outboxStore.summary(),
-      outboxStore.list({ status: statusFilter, proposalId, limit: rawLimit }),
+      outboxStore.summary(appliedByFilter !== undefined ? { appliedBy: appliedByFilter } : undefined),
+      outboxStore.list({ status: statusFilter, proposalId, appliedBy: appliedByFilter, limit: rawLimit }),
     ]);
     res.status(200).json({
       ok: true,
@@ -2769,9 +3018,20 @@ export function mountWorkbenchAiFdeProxy(
 
   /**
    * On-demand reconciler endpoint to flush pending/retryable cross-repo apply receipts to MDN-Agents.
+   * Requires ontology:write + edit_definition/admin RBAC and scopes rows to the authenticated actor/owner.
    */
   router.post('/apply-outbox/reconcile', async (req, res) => {
     const config = getConfig();
+    const actor = principal(req);
+    if (!actor.scopes.includes('ontology:write')) {
+      res.status(403).json({ ok: false, error: '执行 apply-outbox reconcile 需要 ontology:write 权限。', code: 'insufficient_scope' });
+      return;
+    }
+    const rbac = await checkWorkbenchRbac(req, config);
+    if (!rbac.ok || (!rbac.canAuthorWorkflows && rbac.role !== 'admin' && !rbac.canPublishWorkflows)) {
+      res.status(403).json({ ok: false, error: '执行 apply-outbox reconcile 需要 edit_definition 或管理员权限。', code: 'forbidden' });
+      return;
+    }
     if (!config.configured || !config.baseUrl) {
       res.status(503).json({
         ok: false,
@@ -2791,13 +3051,18 @@ export function mountWorkbenchAiFdeProxy(
       });
       return;
     }
-    const actor = principal(req);
+    if (parsed.data.allOwners && rbac.role !== 'admin' && !rbac.canPublishWorkflows) {
+      res.status(403).json({ ok: false, error: '仅管理员可跨账户触发 apply-outbox reconcile。', code: 'forbidden' });
+      return;
+    }
+    const appliedByFilter = parsed.data.allOwners ? undefined : actor.owner;
     const outcome = await reconcileApplyOutbox({
       config,
       authHeader: resolveOperatorAuthHeader(req, config),
       actor,
       dueOnly: parsed.data.dueOnly,
       proposalId: parsed.data.proposalId,
+      appliedBy: appliedByFilter,
       limit: parsed.data.limit,
     });
     res.status(200).json({
@@ -2860,6 +3125,13 @@ export function mountWorkbenchAiFdeProxy(
       // upstream fetch or local mutation so replays are deterministically rejected even across restarts!
       const existingOutbox = await outboxStore.findExisting(id, expectedArtifactDigest);
       if (existingOutbox) {
+        if (existingOutbox.appliedBy !== actor.owner && !(await hasExplicitReviewerRole(req, config))) {
+          res.status(403).json({
+            error: '仅原落地操作人或具备审阅权限的角色可访问该提案落地状态。',
+            code: 'forbidden',
+          });
+          return;
+        }
         res.status(409).json({
           error: '该提案已完成受控落地，禁止重复执行（持久化防重放保护）。',
           code: 'proposal_already_applied',
@@ -2904,6 +3176,20 @@ export function mountWorkbenchAiFdeProxy(
         return;
       }
       const proposal = upstreamFetch.data;
+
+      // Pre-Flight 1b: Enforce creator ownership (or explicit reviewer/admin role) before exposing/applying
+      // proposals through a shared FOUNDRY_AIFDE_TOKEN.
+      if (config.operatorToken) {
+        const proposalOwner = extractResourceCreator(proposal) ?? proposalCreators.get(id);
+        const proposalScope = extractRecordScopeMetadata(proposal);
+        if (proposalOwner !== actor.owner && !(await hasExplicitReviewerRole(req, config, proposalScope.ontology))) {
+          res.status(403).json({
+            error: '仅提案发起人或具备审阅权限的角色可执行该提案受控落地。',
+            code: 'forbidden',
+          });
+          return;
+        }
+      }
 
       // Pre-Flight 2: Verify proposal.status === 'approved' and reject replay of already-applied proposals.
       const proposalStatus = typeof proposal.status === 'string' ? proposal.status.trim() : '';
@@ -3383,13 +3669,8 @@ export function mountWorkbenchAiFdeProxy(
             return;
           }
 
-          // Fail-closed re-verification: re-run static safety check + isolated sandbox unit tests prior to applying!
-          const needsAsyncSandbox =
-            /\basync\b/.test(sandboxParsed.data.source)
-            || sandboxParsed.data.testCases.some((tc) => tc.mockCompute !== undefined);
-          const sandboxVerification = needsAsyncSandbox
-            ? await verifyFunctionInQuickJsSandbox(sandboxParsed.data)
-            : runIsolatedFunctionSandbox(sandboxParsed.data);
+          // Fail-closed re-verification: re-run lexical safety check + worker-isolated QuickJS sandbox unit tests prior to applying!
+          const sandboxVerification = await verifyFunctionInQuickJsSandbox(sandboxParsed.data);
           if (!sandboxVerification.ok) {
             res.status(409).json({
               ok: false,
@@ -4002,12 +4283,35 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: 'verify-apply 请求体参数无效。', code: 'INVALID_INPUT' });
       return;
     }
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    if (config.operatorToken) {
+      const read = await fetchUpstreamJson(config, {
+        method: 'GET',
+        apiPath: `/api/fde/proposals/${id}`,
+        authHeader,
+        actor,
+      });
+      if (!read.ok) {
+        res.status(read.status).json({ error: read.error, code: read.code });
+        return;
+      }
+      const proposalObj = isPlainObject(read.data) && isPlainObject(read.data.proposal)
+        ? read.data.proposal
+        : read.data;
+      const creator = extractResourceCreator(proposalObj) ?? proposalCreators.get(id);
+      const scopeMeta = extractRecordScopeMetadata(proposalObj);
+      if (creator !== actor.owner && !(await hasExplicitReviewerRole(req, config, scopeMeta.ontology))) {
+        res.status(403).json({ error: '仅提案发起人或具备审阅权限的角色可校验该提案。', code: 'forbidden' });
+        return;
+      }
+    }
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: `/api/fde/proposals/${id}/verify-apply`,
       body: parsed.data,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      authHeader,
+      actor,
     });
   });
 
@@ -4035,6 +4339,27 @@ export function mountWorkbenchAiFdeProxy(
       res.status(resolvedAuth.status).json({ error: resolvedAuth.error, code: resolvedAuth.code });
       return;
     }
+    if (config.operatorToken && resolvedAuth.reviewerMode === 'operator') {
+      const read = await fetchUpstreamJson(config, {
+        method: 'GET',
+        apiPath: `/api/fde/proposals/${id}`,
+        authHeader: resolvedAuth.authHeader,
+        actor,
+      });
+      if (!read.ok) {
+        res.status(read.status).json({ error: read.error, code: read.code });
+        return;
+      }
+      const proposalObj = isPlainObject(read.data) && isPlainObject(read.data.proposal)
+        ? read.data.proposal
+        : read.data;
+      const creator = extractResourceCreator(proposalObj) ?? proposalCreators.get(id);
+      const scopeMeta = extractRecordScopeMetadata(proposalObj);
+      if (creator !== actor.owner && !(await hasExplicitReviewerRole(req, config, scopeMeta.ontology))) {
+        res.status(403).json({ error: '仅提案发起人或具备审阅权限的角色可操作该提案。', code: 'forbidden' });
+        return;
+      }
+    }
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: `/api/fde/proposals/${id}/${action}`,
@@ -4043,6 +4368,54 @@ export function mountWorkbenchAiFdeProxy(
       actor,
     });
   });
+
+  const verifySessionOwnership = async (
+    req: Request,
+    config: ResolvedAiFdeConfig,
+    id: string,
+    actor: Principal,
+    authHeader: string | undefined,
+    allowReviewerRead = false,
+  ): Promise<
+    | { ok: true; data?: unknown; status?: number }
+    | { ok: false; status: number; error: string; code: string }
+  > => {
+    if (!config.operatorToken) {
+      return { ok: true };
+    }
+    const trackedOwner = sessionCreators.get(id);
+    if (trackedOwner !== undefined) {
+      if (trackedOwner === actor.owner) {
+        return { ok: true };
+      }
+      if (allowReviewerRead && (await hasExplicitReviewerRole(req, config))) {
+        return { ok: true };
+      }
+      return { ok: false, status: 403, error: '仅会话发起人可访问或操作该会话。', code: 'forbidden' };
+    }
+    const read = await fetchUpstreamJson(config, {
+      method: 'GET',
+      apiPath: `/api/sessions/${id}`,
+      authHeader,
+      actor,
+    });
+    if (!read.ok) {
+      return { ok: false, status: read.status, error: read.error, code: read.code };
+    }
+    const sessionObj = isPlainObject(read.data) && isPlainObject(read.data.session)
+      ? read.data.session
+      : read.data;
+    const owner = extractResourceCreator(sessionObj);
+    const scopeMeta = extractRecordScopeMetadata(sessionObj);
+    if (owner && owner === actor.owner) {
+      recordSessionCreator(id, actor.owner);
+      return { ok: true, data: read.data, status: read.status };
+    }
+    if (allowReviewerRead && (await hasExplicitReviewerRole(req, config, scopeMeta.ontology))) {
+      return { ok: true, data: read.data, status: read.status };
+    }
+    return { ok: false, status: 403, error: '仅会话发起人可访问或操作该会话。', code: 'forbidden' };
+  };
 
   router.get('/sessions', async (req, res) => {
     const config = getConfig();
@@ -4074,17 +4447,24 @@ export function mountWorkbenchAiFdeProxy(
       }
       search.set('status', status);
     }
+    const actor = principal(req);
+    const isReviewer = config.operatorToken ? await hasExplicitReviewerRole(req, config, scope.ontology) : true;
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: '/api/sessions',
       searchParams: search,
       authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
-      transformSuccessJson: (data) =>
-        filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
+      actor,
+      transformSuccessJson: (data) => {
+        const scoped = filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
           'items',
           'sessions',
-        ]),
+        ]);
+        if (config.operatorToken && !isReviewer) {
+          return filterOwnedItems(scoped, actor.owner, ['items', 'sessions'], sessionCreators);
+        }
+        return scoped;
+      },
     });
   });
 
@@ -4095,11 +4475,22 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: '无效的会话 ID。' });
       return;
     }
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    const check = await verifySessionOwnership(req, config, id, actor, authHeader, true);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, code: check.code });
+      return;
+    }
+    if (check.data !== undefined) {
+      res.status(check.status ?? 200).json(check.data);
+      return;
+    }
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: `/api/sessions/${id}`,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      authHeader,
+      actor,
     });
   });
 
@@ -4126,8 +4517,14 @@ export function mountWorkbenchAiFdeProxy(
       if (!payload.target_ontology) payload.target_ontology = resolvedOntology;
       if (!payload.ontology) payload.ontology = resolvedOntology;
     }
-    if (resolvedOntology || payload.mcp_server_id) {
-      const existingMeta = isPlainObject(payload.metadata) ? payload.metadata : {};
+    const actor = principal(req);
+    if (config.operatorToken) {
+      sanitizeSpoofableCreatorFields(payload);
+    }
+    if (resolvedOntology || payload.mcp_server_id || config.operatorToken) {
+      const existingMeta = config.operatorToken
+        ? sanitizeSpoofableCreatorMetadata(payload.metadata)
+        : (isPlainObject(payload.metadata) ? payload.metadata : {});
       payload.metadata = {
         ...existingMeta,
         ...(resolvedOntology && !existingMeta.target_ontology ? { target_ontology: resolvedOntology } : {}),
@@ -4135,6 +4532,7 @@ export function mountWorkbenchAiFdeProxy(
         ...(typeof payload.mcp_server_id === 'string' && !existingMeta.mcp_server_id
           ? { mcp_server_id: payload.mcp_server_id }
           : {}),
+        ...(config.operatorToken ? { created_by: actor.owner } : {}),
       };
     }
     await forwardUpstream(req, res, config, {
@@ -4142,7 +4540,22 @@ export function mountWorkbenchAiFdeProxy(
       apiPath: '/api/sessions',
       body: payload,
       authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      actor,
+      onSuccessJson: (data) => {
+        if (isPlainObject(data)) {
+          const createdId =
+            typeof data.id === 'string'
+              ? data.id
+              : typeof data.session_id === 'string'
+                ? data.session_id
+                : isPlainObject(data.session) && typeof data.session.id === 'string'
+                  ? data.session.id
+                  : undefined;
+          if (createdId) {
+            recordSessionCreator(createdId, actor.owner);
+          }
+        }
+      },
     });
   });
 
@@ -4153,11 +4566,18 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: '无效的会话 ID。' });
       return;
     }
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    const check = await verifySessionOwnership(req, config, id, actor, authHeader, true);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, code: check.code });
+      return;
+    }
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: `/api/sessions/${id}/events`,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      authHeader,
+      actor,
     });
   });
 
@@ -4173,12 +4593,19 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: '消息内容不能为空且必须为有效字符串。' });
       return;
     }
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    const check = await verifySessionOwnership(req, config, id, actor, authHeader, false);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, code: check.code });
+      return;
+    }
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: `/api/sessions/${id}/messages`,
       body: parsed.data,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      authHeader,
+      actor,
     });
   });
 
@@ -4246,6 +4673,55 @@ export function mountWorkbenchAiFdeProxy(
     });
   });
 
+  const verifyEvolveRunOwnership = async (
+    req: Request,
+    config: ResolvedAiFdeConfig,
+    id: string,
+    actor: Principal,
+    authHeader: string | undefined,
+    allowReviewerRead = false,
+  ): Promise<
+    | { ok: true; data?: unknown; status?: number }
+    | { ok: false; status: number; error: string; code: string }
+  > => {
+    if (!config.operatorToken) {
+      return { ok: true };
+    }
+    const read = await fetchUpstreamJson(config, {
+      method: 'GET',
+      apiPath: `/api/evolve/runs/${id}`,
+      authHeader,
+      actor,
+    });
+    if (!read.ok) {
+      return { ok: false, status: read.status, error: read.error, code: read.code };
+    }
+    const run = isPlainObject(read.data) && isPlainObject(read.data.run)
+      ? read.data.run
+      : isPlainObject(read.data)
+        ? read.data
+        : undefined;
+    const target = isPlainObject(run) && isPlainObject(run.target) ? run.target : undefined;
+    if (
+      target
+      && ((config.defaultMcpServerId && typeof target.mcp_server_id === 'string' && target.mcp_server_id !== config.defaultMcpServerId)
+        || (config.defaultOntology && typeof target.target_ontology === 'string' && target.target_ontology !== config.defaultOntology))
+    ) {
+      return { ok: false, status: 403, error: '目标演进运行不在当前 MCP 服务和本体范围内。', code: 'forbidden' };
+    }
+    const owner = extractResourceCreator(run) ?? evolveRunCreators.get(id);
+    const targetOntology =
+      target && typeof target.target_ontology === 'string' ? target.target_ontology : config.defaultOntology;
+    if (owner && owner === actor.owner) {
+      recordEvolveRunCreator(id, actor.owner);
+      return { ok: true, data: read.data, status: read.status };
+    }
+    if (allowReviewerRead && (await hasExplicitReviewerRole(req, config, targetOntology))) {
+      return { ok: true, data: read.data, status: read.status };
+    }
+    return { ok: false, status: 403, error: '仅原发起人可访问或操作该 AIP Evolve 运行。', code: 'forbidden' };
+  };
+
   router.get('/evolve/runs', async (req, res) => {
     const config = getConfig();
     const search = new URLSearchParams();
@@ -4276,17 +4752,24 @@ export function mountWorkbenchAiFdeProxy(
       }
       search.set('status', st);
     }
+    const actor = principal(req);
+    const isReviewer = config.operatorToken ? await hasExplicitReviewerRole(req, config, scope.ontology) : true;
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: '/api/evolve/runs',
       searchParams: search,
       authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
-      transformSuccessJson: (data) =>
-        filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
+      actor,
+      transformSuccessJson: (data) => {
+        const scoped = filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
           'items',
           'runs',
-        ]),
+        ]);
+        if (config.operatorToken && !isReviewer) {
+          return filterOwnedItems(scoped, actor.owner, ['items', 'runs'], evolveRunCreators);
+        }
+        return scoped;
+      },
     });
   });
 
@@ -4306,12 +4789,26 @@ export function mountWorkbenchAiFdeProxy(
       ...parsed.data,
       target: scoped.target,
     };
+    const actor = principal(req);
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: '/api/evolve/runs',
       body: payload,
       authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      actor,
+      onSuccessJson: (data) => {
+        if (isPlainObject(data)) {
+          const createdId =
+            typeof data.id === 'string'
+              ? data.id
+              : isPlainObject(data.run) && typeof data.run.id === 'string'
+                ? data.run.id
+                : undefined;
+          if (createdId) {
+            recordEvolveRunCreator(createdId, actor.owner);
+          }
+        }
+      },
     });
   });
 
@@ -4322,11 +4819,22 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });
       return;
     }
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    const check = await verifyEvolveRunOwnership(req, config, id, actor, authHeader, true);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, code: check.code });
+      return;
+    }
+    if (check.data !== undefined) {
+      res.status(check.status ?? 200).json(check.data);
+      return;
+    }
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: `/api/evolve/runs/${id}`,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      authHeader,
+      actor,
     });
   });
 
@@ -4337,11 +4845,18 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });
       return;
     }
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    const check = await verifyEvolveRunOwnership(req, config, id, actor, authHeader, true);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, code: check.code });
+      return;
+    }
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: `/api/evolve/runs/${id}/graph`,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      authHeader,
+      actor,
     });
   });
 
@@ -4408,12 +4923,19 @@ export function mountWorkbenchAiFdeProxy(
       res.status(400).json({ error: '操作请求体参数无效。', code: 'INVALID_INPUT' });
       return;
     }
+    const actor = principal(req);
+    const authHeader = resolveOperatorAuthHeader(req, config);
+    const check = await verifyEvolveRunOwnership(req, config, id, actor, authHeader, false);
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, code: check.code });
+      return;
+    }
     await forwardUpstream(req, res, config, {
       method: 'POST',
       apiPath: `/api/evolve/runs/${id}/${action}`,
       body: parsed.data,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+      authHeader,
+      actor,
     });
   });
 
