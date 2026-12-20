@@ -42,6 +42,7 @@ import { initializeMaterializations } from './materializations.js';
 import { initializeDataHealth } from './data-health.js';
 import { initializeFullTextSearch } from './full-text-search.js';
 import { initializeMediaSets } from './media-sets.js';
+import { initializeDatasets } from './datasets.js';
 import { initializeQueryUsage } from './query-usage.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1243,5 +1244,6 @@ export class Database {
     await initializeDataHealth(this);
     await initializeFullTextSearch(this);
     await initializeMediaSets(this);
+    await initializeDatasets(this);
   }
 }

@@ -15,6 +15,7 @@ import {
   fullTextSearchTriggerFunctionDdl,
 } from './full-text-search.js';
 import { MEDIA_SET_INDEXES, MEDIA_SET_TABLES, mediaSetTableDdl } from './media-sets.js';
+import { DATASET_INDEXES, DATASET_TABLES, datasetTableDdl } from './datasets.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { ownerIsolationPolicyForTable } from './owner-isolation.js';
@@ -1581,6 +1582,22 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }
     },
   },
+  {
+    id: 'osv2-datasets-v1',
+    phase: 'expand',
+    description: 'Create owner-RLS-protected Versioned Dataset tables (datasets, dataset_branches, dataset_transactions, dataset_files, dataset_rows) and propagate RLS and runtime privileges',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, datasetTableDdl(db.schema), opts);
+      for (const index of DATASET_INDEXES) {
+        await createIndexConcurrently(db, index, opts);
+      }
+      for (const table of DATASET_TABLES) {
+        await propagateOwnerRlsOnline(db, table, ['objects'], opts);
+        await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+    },
+  },
   residentAlignmentStep,
 ];
 
@@ -1836,7 +1853,7 @@ export async function upgradePublicationStorage(
   await configureWorkflowMonitorAccess(db, maintenanceOpts);
   await configureGraphTrialAccess(db, maintenanceOpts);
   await ensureFullTextSearchTriggerAndGrantsOnline(db, maintenanceOpts);
-  for (const table of [...FULL_TEXT_SEARCH_TABLES, ...MEDIA_SET_TABLES]) {
+  for (const table of [...FULL_TEXT_SEARCH_TABLES, ...MEDIA_SET_TABLES, ...DATASET_TABLES]) {
     await propagateOwnerRlsOnline(db, table, ['objects'], maintenanceOpts);
     await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], maintenanceOpts);
   }

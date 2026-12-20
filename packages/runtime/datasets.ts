@@ -26,6 +26,18 @@ export const DATASET_TABLES = [
   'dataset_rows',
 ] as const;
 
+export const DATASET_INDEXES: readonly { name: string; table: string; definition: string }[] = [
+  { name: 'datasets_scope_idx', table: 'datasets', definition: '(owner, ontology, name)' },
+  { name: 'dataset_branches_scope_idx', table: 'dataset_branches', definition: '(owner, ontology, dataset_id)' },
+  {
+    name: 'dataset_transactions_branch_idx',
+    table: 'dataset_transactions',
+    definition: '(owner, ontology, dataset_id, branch, sequence DESC)',
+  },
+  { name: 'dataset_files_tx_idx', table: 'dataset_files', definition: '(transaction_id, logical_path)' },
+  { name: 'dataset_rows_tx_idx', table: 'dataset_rows', definition: '(transaction_id, row_index)' },
+];
+
 export const datasetColumnTypeSchema = z.enum([
   'string',
   'number',
@@ -563,11 +575,10 @@ function decodeDatasetFile(raw: z.output<typeof datasetFileInputSchema>): {
 const initializedDbs = new WeakSet<Database>();
 const initializingDbs = new WeakMap<Database, Promise<void>>();
 
-export async function initializeDatasets(db: Database): Promise<void> {
-  const s = db.schema;
-  const rawSchema = s.replace(/^"|"$/g, '').replaceAll('""', '"');
-
-  await db.query(`
+/** Online-safe table-only DDL (pair with `DATASET_INDEXES` + `createIndexConcurrently` in online upgrades). */
+export function datasetTableDdl(schema: string): string {
+  const s = schema;
+  return `
     CREATE TABLE IF NOT EXISTS ${s}.datasets (
       id uuid PRIMARY KEY,
       ontology text NOT NULL,
@@ -584,8 +595,6 @@ export async function initializeDatasets(db: Database): Promise<void> {
       updated_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (ontology, owner, name)
     );
-    CREATE INDEX IF NOT EXISTS datasets_scope_idx
-      ON ${s}.datasets (owner, ontology, name);
 
     CREATE TABLE IF NOT EXISTS ${s}.dataset_branches (
       dataset_id uuid NOT NULL REFERENCES ${s}.datasets(id) ON DELETE CASCADE,
@@ -599,8 +608,6 @@ export async function initializeDatasets(db: Database): Promise<void> {
       updated_at timestamptz NOT NULL DEFAULT now(),
       PRIMARY KEY (dataset_id, name)
     );
-    CREATE INDEX IF NOT EXISTS dataset_branches_scope_idx
-      ON ${s}.dataset_branches (owner, ontology, dataset_id);
 
     CREATE TABLE IF NOT EXISTS ${s}.dataset_transactions (
       id uuid PRIMARY KEY,
@@ -625,8 +632,6 @@ export async function initializeDatasets(db: Database): Promise<void> {
       committed_at timestamptz,
       UNIQUE (dataset_id, branch, sequence)
     );
-    CREATE INDEX IF NOT EXISTS dataset_transactions_branch_idx
-      ON ${s}.dataset_transactions (owner, ontology, dataset_id, branch, sequence DESC);
 
     CREATE TABLE IF NOT EXISTS ${s}.dataset_files (
       id uuid PRIMARY KEY,
@@ -641,8 +646,6 @@ export async function initializeDatasets(db: Database): Promise<void> {
       payload bytea,
       created_at timestamptz NOT NULL DEFAULT now()
     );
-    CREATE INDEX IF NOT EXISTS dataset_files_tx_idx
-      ON ${s}.dataset_files (transaction_id, logical_path);
 
     CREATE TABLE IF NOT EXISTS ${s}.dataset_rows (
       transaction_id uuid NOT NULL REFERENCES ${s}.dataset_transactions(id) ON DELETE CASCADE,
@@ -655,8 +658,19 @@ export async function initializeDatasets(db: Database): Promise<void> {
       payload jsonb,
       PRIMARY KEY (transaction_id, row_index)
     );
-    CREATE INDEX IF NOT EXISTS dataset_rows_tx_idx
-      ON ${s}.dataset_rows (transaction_id, row_index);
+  `;
+}
+
+export async function initializeDatasets(db: Database): Promise<void> {
+  const s = db.schema;
+  const rawSchema = s.replace(/^"|"$/g, '').replaceAll('""', '"');
+  const indexSql = DATASET_INDEXES
+    .map(index => `CREATE INDEX IF NOT EXISTS ${index.name} ON ${s}.${index.table} ${index.definition};`)
+    .join('\n    ');
+
+  await db.query(`
+    ${datasetTableDdl(s)}
+    ${indexSql}
 
     DO $ds_rls$
     DECLARE

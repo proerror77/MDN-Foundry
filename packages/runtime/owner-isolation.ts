@@ -39,6 +39,7 @@ const protectedTables = [
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
   'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
   'object_search_index', 'media_sets', 'media_blobs', 'media_items',
+  'datasets', 'dataset_branches', 'dataset_transactions', 'dataset_files', 'dataset_rows',
 ] as const;
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>([]);
@@ -58,6 +59,7 @@ const ontologyScopedTables = new Set<string>([
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
   'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
   'media_sets', 'media_items',
+  'datasets', 'dataset_branches', 'dataset_transactions', 'dataset_files', 'dataset_rows',
 ]);
 const scenarioScopedTables = new Set<string>(['scenario_objects', 'scenario_links', 'scenario_actions']);
 const registeredStrictPrivateTables = new Set<string>();

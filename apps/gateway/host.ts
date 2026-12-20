@@ -7,7 +7,16 @@ import { ComputeRegistry, type ComputeRegistryOptions } from '../../packages/run
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
 import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
 import {Applications} from '../../packages/runtime/applications.js';
-import { ontologyServices, OntologyServiceCache, principalScopeFingerprint } from '../../packages/runtime/services.js';
+import {
+  ontologyServices,
+  OntologyServiceCache,
+  principalScopeFingerprint,
+  type FullTextSearchServiceLike,
+  type MediaSetsServiceLike,
+} from '../../packages/runtime/services.js';
+import { Datasets } from '../../packages/runtime/datasets.js';
+import { MediaSets } from '../../packages/runtime/media-sets.js';
+import { FullTextSearch, type FullTextSearchInput } from '../../packages/runtime/full-text-search.js';
 import { unprofiled } from '../../packages/core/database-profile.js';
 import {
   BoundedLruCache,
@@ -581,6 +590,32 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     modelEgress: gatewayModelEgress,
   });
   capabilities.functions.attachRuntime({ db, computeRegistry });
+  const datasets = new Datasets(db);
+  const mediaSets = new MediaSets(db);
+  const fullTextSearch = new FullTextSearch(db);
+  const mediaSetsService: MediaSetsServiceLike = {
+    createMediaSet: (access, model, raw) => mediaSets.createMediaSet(access, model, raw),
+    listMediaSets: (access, model, raw) => mediaSets.listMediaSets(access, model, raw),
+    getMediaSet: (access, model, raw) => mediaSets.getMediaSet(access, model, raw),
+    uploadMediaItem: (access, model, raw) => mediaSets.uploadMediaItem(access, model, raw),
+    commitMediaItem: (access, model, raw) => mediaSets.commitMediaItem(access, model, raw),
+    getMediaItem: async (access, model, raw) => {
+      const { content: _rawContent, ...jsonSafe } = await mediaSets.getMediaItem(access, model, raw);
+      return jsonSafe;
+    },
+    listMediaItems: (access, model, raw) => mediaSets.listMediaItems(access, model, raw),
+    deleteMediaItem: (access, model, raw) => mediaSets.deleteMediaItem(access, model, raw),
+  };
+  const reindexFullTextSchema = z.strictObject({
+    types: z.array(ontologyName).min(1).max(50).optional(),
+  });
+  const fullTextSearchService: FullTextSearchServiceLike = {
+    search: (access, model, raw) => fullTextSearch.search(access, model, raw as FullTextSearchInput),
+    reindex: (access, model, raw) => {
+      const parsed = raw === undefined ? undefined : reindexFullTextSchema.parse(raw);
+      return fullTextSearch.reindex(access, model, parsed);
+    },
+  };
   const serviceCache = new OntologyServiceCache(
     ontologyId,
     name => ontologyServices(
@@ -597,6 +632,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         computeRegistry,
         workflowLlmDriver: options?.workflowLlmDriver,
         modelEgress: gatewayModelEgress,
+        datasets,
+        mediaSets: mediaSetsService,
+        fullTextSearch: fullTextSearchService,
       },
     ),
     options?.maxCachedOntologies,
@@ -958,11 +996,12 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const authorizeMemberRequest = async (req: Request) => {
     if (memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
   };
-  const datasets = mountDatasetRoutes(app, {
+  mountDatasetRoutes(app, {
     db,
     metadata,
     defaultOntology: ontologyId,
     principal,
+    datasets,
     confirmReadAccess,
     authorizeMemberRequest,
   });
