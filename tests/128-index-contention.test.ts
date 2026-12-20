@@ -217,3 +217,16 @@ test('index_status separates offset gaps, cancellations and superseded observati
   assert.equal(superseded.projectedAtCursor, null);
   assert.ok(superseded.oldestOutstandingAgeMs! >= gap.oldestOutstandingAgeMs!);
 });
+
+test('a stale model cannot certify a cursor after publication changes', async t => {
+  const { worker, model, metadata, access, submit, capabilities, publisher } = await setup(t);
+  const receipt = await submit('first');
+  assert.equal(await worker.runOne(), true);
+  const read = async (version = model) => (await worker.inspect(access, version, receipt.id, true)).streamStatus!;
+  assert.equal((await read()).projectedAtCursor?.offset, '1');
+
+  const next = await metadata.publish({ ...model.document, version: '2' }, capabilities, publisher, undefined, { online: true });
+  assert.notEqual(next.release, model.release);
+  assert.equal((await read()).projectedAtCursor, null);
+  assert.equal((await read(next)).projectedAtCursor, null);
+});

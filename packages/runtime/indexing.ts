@@ -174,10 +174,11 @@ export class Indexing {
       (s.applied_offset+1)::text AS next_offset, backlog.*,
       h.id AS head_id,h.state AS head_state,h.attempts AS head_attempts,h.retry_at,
       h.retry_at > statement_timestamp() AS waiting,
-      h.release=$4 AND h.release=(SELECT release FROM ${this.db.schema}.ontology WHERE id=t.ontology) AS current_release,
-      CASE WHEN c.state='applied' AND c.applied_to_projection AND c.release=$4
+      h.release=$4 AND h.release=live.release AS current_release,
+      CASE WHEN c.state='applied' AND c.applied_to_projection AND c.release=$4 AND c.release=live.release
         THEN c.input->>'observedAt' END AS projected_observation` : '';
     const joins = includeStream ? `
+      LEFT JOIN ${this.db.schema}.ontology live ON live.id=t.ontology
       LEFT JOIN ${this.db.schema}.index_transactions h ON
         (h.owner,h.ontology,h.source,h.stream,h.offset_value)=(t.owner,t.ontology,t.source,t.stream,s.applied_offset+1)
       LEFT JOIN ${this.db.schema}.index_transactions c ON
