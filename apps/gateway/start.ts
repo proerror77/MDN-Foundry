@@ -253,7 +253,10 @@ export async function startGateway(
     }
     if (config.OAUTH_MEMBER_MCP_CLIENT_ID) console.log(`EIGOS account sign-up mode: ${config.EIGOS_SIGNUP}`);
   });
-  const close = () => server.close(() => { void db.close(); });
+  const close = () => {
+    gateway.closeSubscriptions?.();
+    server.close(() => { void db.close(); });
+  };
   process.on('SIGTERM', close); process.on('SIGINT', close);
   return { server, gateway, db, installation, sealed };
 }

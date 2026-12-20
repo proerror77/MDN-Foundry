@@ -17,6 +17,10 @@ import {
   type GeoDistanceInput,
   type GeoIntersectsInput,
   type GeoPolygonFilterInput,
+  type ObjectSetSubscribeHandlers,
+  type ObjectSetSubscribeOptions,
+  type ObjectSetSubscriptionEvent,
+  type ObjectSetSubscriptionHandle,
   type OntologyClient,
   type QueryPredicate,
   type QueryResult,
@@ -305,6 +309,21 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
         yield item;
       }
     }
+  }
+
+  /** Stream real-time typed ObjectSet subscription events as an async generator. */
+  events(
+    options?: ObjectSetSubscribeOptions,
+  ): AsyncGenerator<ObjectSetSubscriptionEvent<TypedObject<T['objects'][K]>>, void> {
+    return this.client.objectSetEvents<TypedObject<T['objects'][K]>>(this.spec, options);
+  }
+
+  /** Subscribe to live typed initial/added/modified/removed/heartbeat ObjectSet events via SSE. */
+  subscribe(
+    handlers: ObjectSetSubscribeHandlers<TypedObject<T['objects'][K]>>,
+    options?: ObjectSetSubscribeOptions,
+  ): ObjectSetSubscriptionHandle {
+    return this.client.subscribeObjectSet<TypedObject<T['objects'][K]>>(this.spec, handlers, options);
   }
 
   /** Collect a complete result within both budgets or reject with TypedObjectSetBudgetError. */

@@ -1,4 +1,14 @@
-import { mountWorkshopWidget } from './widget-host.js';
+import { mountWorkshopWidget, renderReactiveWorkshopApp } from './widget-host.js';
+import {
+  AGG_OPS,
+  CHART_TYPES,
+  DERIVED_OPS,
+  METRIC_FORMATS,
+  VARIABLE_KINDS,
+  WIDGET_KINDS,
+  createReactiveStore,
+  validateWorkshopApp,
+} from './workshop-runtime.js';
 import { syncStateLabel, syncTime } from './sync-status.js';
 import { createVirtualTable } from './perf-cache.js';
 import {
@@ -161,6 +171,199 @@ export function buildPreviewInstallation(previewSpec) {
   };
 }
 
+function slugifyText(text, fallback = 'workshop-app') {
+  const slug = String(text ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+|[-_]+$/g, '')
+    .slice(0, 48);
+  return slug || fallback;
+}
+
+function summarizeReactiveValue(value) {
+  if (value === null || value === undefined) return 'null';
+  if (Array.isArray(value)) return `[${value.length} 项]`;
+  if (typeof value === 'object') {
+    if (value.ref && typeof value.ref.id === 'string') {
+      return `${value.ref.type}:${value.ref.id}`;
+    }
+    const keys = Object.keys(value);
+    if (!keys.length) return '{}';
+    const preview = keys
+      .slice(0, 3)
+      .map((k) => `${k}=${String(value[k])}`)
+      .join(', ');
+    return `{ ${preview}${keys.length > 3 ? ', …' : ''} }`;
+  }
+  const str = String(value);
+  return str.length > 36 ? `${str.slice(0, 33)}…` : str;
+}
+
+export function createDefaultWorkshopAppDraft(model) {
+  const objectTypes = Array.isArray(model?.objectTypes) ? model.objectTypes : [];
+  const actionTypes = Array.isArray(model?.actionTypes) ? model.actionTypes : [];
+  const primaryOt = objectTypes[0] ?? null;
+  const objectTypeName = primaryOt?.apiName || 'Item';
+  const propEntries = Object.entries(primaryOt?.properties ?? {});
+  const propNames = propEntries.map(([name]) => name);
+  const numericProp = propEntries.find(([, def]) =>
+    ['number', 'integer', 'double', 'float', 'long', 'decimal'].includes(def?.type),
+  )?.[0];
+  const categoryProp =
+    propEntries.find(([name, def]) =>
+      def?.type === 'string' && !/^(id|createdAt|updatedAt|description|summary|notes)$/i.test(name),
+    )?.[0] ??
+    propNames[0] ??
+    'status';
+  const filterFields = propNames.slice(0, 3);
+  const tableColumns = propNames.slice(0, 5);
+
+  const matchingAction = actionTypes.find((act) => {
+    const objParams = act?.objectParameters && typeof act.objectParameters === 'object'
+      ? Object.values(act.objectParameters)
+      : [];
+    return !objParams.length || objParams.includes(objectTypeName);
+  });
+  const firstObjParam = matchingAction?.objectParameters
+    ? Object.keys(matchingAction.objectParameters)[0]
+    : null;
+
+  const variables = [
+    {
+      name: 'activeFilter',
+      label: '筛选条件',
+      kind: 'filter',
+      objectType: objectTypeName,
+      defaultValue: {},
+    },
+    {
+      name: 'records',
+      label: `${objectTypeName} 集合`,
+      kind: 'objectSet',
+      objectType: objectTypeName,
+      filterVar: 'activeFilter',
+      limit: 100,
+    },
+    {
+      name: 'selectedRecord',
+      label: '当前选中对象',
+      kind: 'objectRef',
+      objectType: objectTypeName,
+      defaultValue: null,
+    },
+    {
+      name: 'recordCount',
+      label: '记录总数',
+      kind: 'derived',
+      dependsOn: ['records'],
+      expression: { op: 'count', source: 'records' },
+    },
+  ];
+
+  const widgets = [
+    {
+      id: 'filter-bar',
+      title: '实时筛选栏',
+      kind: 'filter-bar',
+      objectType: objectTypeName,
+      bindings: {},
+      outputs: { filter: 'activeFilter' },
+      config: { filterFields: filterFields.length ? filterFields : [categoryProp] },
+      layout: { colSpan: 12 },
+    },
+    {
+      id: 'kpi-count',
+      title: '匹配对象数',
+      kind: 'metric-card',
+      bindings: { value: 'recordCount' },
+      config: { label: `${objectTypeName} 总数`, format: 'number', unit: '条' },
+      layout: { colSpan: numericProp ? 4 : 6 },
+    },
+  ];
+
+  if (numericProp) {
+    variables.push({
+      name: 'totalMetric',
+      label: `${numericProp} 汇总`,
+      kind: 'derived',
+      dependsOn: ['records'],
+      expression: { op: 'sum', source: 'records', property: numericProp },
+    });
+    widgets.push({
+      id: 'kpi-sum',
+      title: `${numericProp} 合计`,
+      kind: 'metric-card',
+      bindings: { value: 'totalMetric' },
+      config: { label: `${numericProp} 汇总`, format: 'number' },
+      layout: { colSpan: 4 },
+    });
+  }
+
+  widgets.push(
+    {
+      id: 'distribution-chart',
+      title: `${objectTypeName} 分布图`,
+      kind: 'chart',
+      objectType: objectTypeName,
+      bindings: { objects: 'records' },
+      outputs: { selected: 'activeFilter' },
+      config: {
+        chartType: 'bar',
+        xField: categoryProp,
+        ...(numericProp ? { yField: numericProp, aggOp: 'sum' } : { aggOp: 'count' }),
+      },
+      layout: { colSpan: numericProp ? 4 : 6 },
+    },
+    {
+      id: 'records-table',
+      title: `${objectTypeName} 列表`,
+      kind: 'table',
+      objectType: objectTypeName,
+      columns: tableColumns,
+      bindings: { objects: 'records' },
+      outputs: { selected: 'selectedRecord' },
+      config: { pageSize: 25 },
+      layout: { colSpan: 8 },
+    },
+    {
+      id: 'record-inspector',
+      title: '对象详情检视',
+      kind: 'object-view',
+      objectType: objectTypeName,
+      columns: propNames.slice(0, 8),
+      bindings: { object: 'selectedRecord' },
+      layout: { colSpan: 4 },
+    },
+  );
+
+  if (matchingAction) {
+    widgets.push({
+      id: 'primary-action',
+      title: matchingAction.apiName,
+      kind: 'action-button',
+      objectType: objectTypeName,
+      action: matchingAction.apiName,
+      bindings: firstObjParam ? { object: 'selectedRecord' } : {},
+      config: {
+        label: `执行 ${matchingAction.apiName}`,
+        actionParamBindings: firstObjParam ? { [firstObjParam]: 'selectedRecord' } : {},
+        refreshVars: ['records'],
+      },
+      layout: { colSpan: 4 },
+    });
+  }
+
+  return {
+    id: slugifyText(`${objectTypeName}-workshop`, 'reactive-workshop'),
+    title: `${objectTypeName} 响应式工作台`,
+    version: '1.0.0',
+    description: `基于 ${objectTypeName} 的实时响应式 Workshop 应用`,
+    variables,
+    widgets,
+    layout: { columns: 12, gap: 16 },
+  };
+}
+
 // Installed applications always operate on the selected live owner/organization.
 export async function renderSolutionViews(container, ctx) {
   const {
@@ -172,63 +375,1333 @@ export async function renderSolutionViews(container, ctx) {
     notice,
     service,
     request,
+    applyAction,
     jsonSchemaForm,
     ontology,
     organization,
     installationId,
+    model,
     previewSpec,
     onExitPreview,
     onSelectObject,
   } = ctx;
 
   const items = previewSpec ? [] : ((await service('installed_solution_views'))?.items ?? []);
-
-  const home = () => {
-    container.replaceChildren(
-      heading('业务应用', '选择已安装的业务应用，查看实时指标、处理工作列表并执行受治理操作。'),
-      items.length
-        ? element(
-            'div',
-            { class: 'app-grid' },
-            items.map((item) => {
-              const itemViews = Array.isArray(item?.views) ? item.views : [];
-              const stats = summarizeSolution(itemViews);
-              const previewTitles = stats.worklists.slice(0, 3).map((v) => v.title);
-              return element(
-                'article',
-                { class: 'app-card' },
-                element(
-                  'div',
-                  { class: 'app-card-head' },
-                  element('h2', { class: 'app-card-title' }, item.title || item.solution),
-                  element('span', { class: 'badge' }, `v${item.version}`),
-                ),
-                item.description && element('p', { class: 'subtle' }, item.description),
-                element(
-                  'div',
-                  { class: 'app-card-stats' },
-                  stats.metrics > 0 && element('span', { class: 'app-stat-chip' }, `${stats.metrics} 指标`),
-                  stats.lists > 0 && element('span', { class: 'app-stat-chip' }, `${stats.lists} 列表`),
-                  stats.approvals > 0 && element('span', { class: 'app-stat-chip' }, `${stats.approvals} 审批队列`),
-                  stats.actions > 0 && element('span', { class: 'app-stat-chip' }, `${stats.actions} 操作`),
-                ),
-                previewTitles.length > 0 &&
-                  element('div', { class: 'app-card-views' }, `主要工作区：${previewTitles.join(' · ')}`),
-                element(
-                  'div',
-                  { class: 'app-card-footer' },
-                  element('span', { class: 'subtle' }, `共 ${itemViews.length} 个已授权视图`),
-                  button('打开应用', () => open(item), 'primary'),
-                ),
-              );
-            }),
-          )
-        : surface(empty('当前作用域没有可用的业务应用。')),
-    );
-  };
-
   const scope = { ontology, ...(organization ? { organization } : {}) };
   const liveQuery = (query, opts = {}) => request('/ontology/query', { ...scope, query }, opts);
+
+  let reactiveApps = [];
+  let reactiveAppsLoaded = false;
+  let reactivePersistenceAvailable = true;
+  let activeBuilderDraft = null;
+  let activeReactiveCleanup = null;
+
+  function teardownReactiveMount() {
+    if (activeReactiveCleanup) {
+      try {
+        activeReactiveCleanup();
+      } catch {
+        // Ignore cleanup failures
+      }
+      activeReactiveCleanup = null;
+    }
+  }
+
+  async function loadReactiveApps(force = false) {
+    if (reactiveAppsLoaded && !force) return reactiveApps;
+    try {
+      const res = await service('list_workshop_apps', {});
+      reactiveApps = Array.isArray(res?.items) ? res.items : [];
+      reactivePersistenceAvailable = true;
+      reactiveAppsLoaded = true;
+    } catch (err) {
+      reactiveApps = [];
+      reactiveAppsLoaded = true;
+      if (err?.status === 404 || err?.status === 400) {
+        reactivePersistenceAvailable = false;
+      } else {
+        notice?.(`加载响应式应用列表失败：${err?.message || '未知错误'}`, true);
+      }
+    }
+    return reactiveApps;
+  }
+
+  async function queryReactiveObjects(query) {
+    const maxItems = Math.max(1, Math.min(500, query?.limit ?? 100));
+    const collected = [];
+    let cursor;
+    do {
+      const pageLimit = Math.min(100, maxItems - collected.length);
+      const payload = {
+        type: query.type,
+        where: query.where ?? {},
+        ...(Array.isArray(query.orderBy) && query.orderBy.length ? { orderBy: query.orderBy } : {}),
+        limit: pageLimit,
+        ...(cursor ? { cursor } : {}),
+      };
+      const page = await liveQuery(payload, { bypassCache: true });
+      if (Array.isArray(page?.items)) collected.push(...page.items);
+      cursor = page?.cursor;
+    } while (cursor && collected.length < maxItems);
+    return { items: collected };
+  }
+
+  async function runReactiveAction(actionName, input) {
+    if (typeof applyAction === 'function') {
+      return applyAction(actionName, input);
+    }
+    return request('/ontology/actions', {
+      ...scope,
+      action: actionName,
+      input,
+      requestId: crypto.randomUUID(),
+    });
+  }
+
+  function renderVariableInspectorStrip(store, app) {
+    const strip = element('div', {
+      class: 'rw-var-inspector',
+      'data-testid': 'rw-var-inspector',
+      'aria-label': '响应式变量实时状态',
+    });
+    const update = () => {
+      const snap = store.snapshot();
+      const chips = (app.variables ?? []).map((v) =>
+        element(
+          'span',
+          { class: `rw-var-state-chip kind-${v.kind}`, 'data-var-name': v.name },
+          element('strong', {}, v.name),
+          element('span', { class: 'rw-var-kind-tag' }, v.kind),
+          element('code', {}, summarizeReactiveValue(snap[v.name])),
+        ),
+      );
+      strip.replaceChildren(
+        element('span', { class: 'rw-var-inspector-label' }, '变量状态'),
+        ...chips,
+      );
+    };
+    update();
+    const unsub = store.subscribeAll(update);
+    return { node: strip, unsubscribe: unsub };
+  }
+
+  function openReactiveApp(appRecord, { returnToBuilder = false } = {}) {
+    teardownReactiveMount();
+    const rawApp = appRecord?.app ?? appRecord;
+    let validated;
+    try {
+      validated = validateWorkshopApp(rawApp);
+    } catch (err) {
+      notice?.(`Workshop 应用校验失败：${err?.message || '结构无效'}`, true);
+      return;
+    }
+    const app = validated.app;
+    const store = createReactiveStore(app, {
+      queryObjects: queryReactiveObjects,
+      applyAction: runReactiveAction,
+    });
+
+    const mountHost = element('div', { class: 'rw-runtime-host', 'data-testid': 'rw-runtime-host' });
+    const inspector = renderVariableInspectorStrip(store, app);
+
+    const headerActions = [
+      button('刷新数据', () => store.refresh()),
+      button('编辑应用', () => {
+        activeBuilderDraft = structuredClone(app);
+        home('builder');
+      }),
+      button(returnToBuilder ? '返回构建器' : '返回应用列表', () => {
+        home(returnToBuilder ? 'builder' : 'reactive');
+      }),
+    ];
+
+    container.replaceChildren(
+      heading(
+        app.title,
+        `${app.description ? `${app.description} · ` : ''}v${app.version} · ${app.variables.length} 个响应式变量 · ${app.widgets.length} 个交互组件`,
+        ...headerActions,
+      ),
+      inspector.node,
+      mountHost,
+    );
+
+    const mounted = renderReactiveWorkshopApp(mountHost, app, store, {
+      element,
+      notice,
+      model,
+      onSelectObject,
+      readObject: (ref) => service('read_object', { object: ref }),
+    });
+
+    activeReactiveCleanup = () => {
+      inspector.unsubscribe();
+      mounted.destroy();
+    };
+  }
+
+  function renderReactiveBuilderInto(host) {
+    teardownReactiveMount();
+    if (!activeBuilderDraft) {
+      activeBuilderDraft = createDefaultWorkshopAppDraft(model);
+    }
+
+    let editorTab = 'variables';
+    let editingVarIdx = -1;
+    let editingWidgetIdx = -1;
+    let previewHandle = null;
+    let previewInspectorUnsub = null;
+
+    const cleanupPreview = () => {
+      if (previewInspectorUnsub) {
+        previewInspectorUnsub();
+        previewInspectorUnsub = null;
+      }
+      if (previewHandle) {
+        previewHandle.destroy();
+        previewHandle = null;
+      }
+    };
+    activeReactiveCleanup = cleanupPreview;
+
+    const objectTypeNames = (Array.isArray(model?.objectTypes) ? model.objectTypes : []).map((ot) => ot.apiName);
+    const actionTypeNames = (Array.isArray(model?.actionTypes) ? model.actionTypes : []).map((act) => act.apiName);
+
+    const validationBanner = element('div', {
+      class: 'rw-validation-banner',
+      'data-testid': 'rw-builder-validation',
+      role: 'status',
+    });
+    const saveReceipt = element('div', { class: 'rw-save-receipt', role: 'status' });
+    const editorNav = element('div', { class: 'rw-builder-subtabs' });
+    const editorBody = element('div', { class: 'rw-builder-editor-body' });
+    const previewHeader = element('div', { class: 'rw-preview-header' });
+    const previewInspectorHost = element('div');
+    const previewCanvasHost = element('div', {
+      class: 'rw-builder-preview-host',
+      'data-testid': 'rw-builder-preview',
+    });
+
+    const idInput = element('input', {
+      type: 'text',
+      class: 'rw-meta-input',
+      'data-testid': 'rw-builder-id',
+      value: activeBuilderDraft.id || '',
+      placeholder: 'app-slug',
+      oninput: () => {
+        activeBuilderDraft.id = idInput.value.trim();
+        validateAndUpdatePreview(false);
+      },
+    });
+    const titleInput = element('input', {
+      type: 'text',
+      class: 'rw-meta-input',
+      'data-testid': 'rw-builder-title',
+      value: activeBuilderDraft.title || '',
+      placeholder: '应用标题',
+      oninput: () => {
+        activeBuilderDraft.title = titleInput.value;
+        validateAndUpdatePreview(false);
+      },
+    });
+    const versionInput = element('input', {
+      type: 'text',
+      class: 'rw-meta-input rw-meta-sm',
+      value: activeBuilderDraft.version || '1.0.0',
+      placeholder: '1.0.0',
+      oninput: () => {
+        activeBuilderDraft.version = versionInput.value.trim() || '1.0.0';
+        validateAndUpdatePreview(false);
+      },
+    });
+    const descInput = element('input', {
+      type: 'text',
+      class: 'rw-meta-input rw-meta-wide',
+      value: activeBuilderDraft.description || '',
+      placeholder: '应用说明（可选）',
+      oninput: () => {
+        const val = descInput.value.trim();
+        if (val) activeBuilderDraft.description = val;
+        else delete activeBuilderDraft.description;
+        validateAndUpdatePreview(false);
+      },
+    });
+
+    const saveBtn = button(
+      '保存应用',
+      async () => {
+        let validated;
+        try {
+          validated = validateWorkshopApp(activeBuilderDraft);
+        } catch (err) {
+          notice?.(`校验未通过：${err?.message || '请检查配置'}`, true);
+          return;
+        }
+        try {
+          const saved = await service('save_workshop_app', validated.app);
+          reactivePersistenceAvailable = true;
+          reactiveAppsLoaded = false;
+          saveReceipt.replaceChildren(
+            element(
+              'div',
+              { class: 'rw-receipt-ok', 'data-testid': 'rw-builder-save-receipt' },
+              `已保存响应式应用 ${saved?.title || validated.app.title} v${saved?.version || validated.app.version}`,
+              saved?.installationId ? ` · 安装 ID ${String(saved.installationId).slice(0, 8)}` : '',
+            ),
+          );
+          notice?.(`已保存 Workshop 应用「${validated.app.title}」`);
+        } catch (err) {
+          if (err?.status === 404 || err?.status === 400) {
+            reactivePersistenceAvailable = false;
+            saveReceipt.replaceChildren(
+              element(
+                'div',
+                { class: 'rw-receipt-warn' },
+                '当前后端暂未启用 save_workshop_app 持久化接口；应用配置已校验通过并可在右侧实时预览。',
+              ),
+            );
+          } else {
+            throw err;
+          }
+        }
+      },
+      'primary',
+    );
+    saveBtn.dataset.testid = 'rw-builder-save-btn';
+
+    const metaBar = surface(
+      element(
+        'div',
+        { class: 'rw-builder-meta-grid' },
+        element('label', { class: 'rw-inline-field' }, element('span', {}, '应用 ID'), idInput),
+        element('label', { class: 'rw-inline-field' }, element('span', {}, '标题'), titleInput),
+        element('label', { class: 'rw-inline-field' }, element('span', {}, '版本'), versionInput),
+        element('label', { class: 'rw-inline-field rw-inline-grow' }, element('span', {}, '说明'), descInput),
+        element(
+          'div',
+          { class: 'rw-builder-actions' },
+          button('从本体重置模板', () => {
+            activeBuilderDraft = createDefaultWorkshopAppDraft(model);
+            editingVarIdx = -1;
+            editingWidgetIdx = -1;
+            idInput.value = activeBuilderDraft.id;
+            titleInput.value = activeBuilderDraft.title;
+            versionInput.value = activeBuilderDraft.version;
+            descInput.value = activeBuilderDraft.description || '';
+            renderEditor();
+            validateAndUpdatePreview(true);
+          }),
+          button('刷新实时预览', () => validateAndUpdatePreview(true)),
+          button('全屏运行', () => openReactiveApp(activeBuilderDraft, { returnToBuilder: true })),
+          saveBtn,
+        ),
+      ),
+      validationBanner,
+      saveReceipt,
+    );
+
+    function validateAndUpdatePreview(remount = true) {
+      let validated;
+      try {
+        validated = validateWorkshopApp(activeBuilderDraft);
+        validationBanner.className = 'rw-validation-banner is-valid';
+        validationBanner.textContent = `✓ 校验通过 · 拓扑求值顺序：${validated.order.length ? validated.order.join(' → ') : '（无变量）'}`;
+      } catch (err) {
+        validationBanner.className = 'rw-validation-banner is-invalid';
+        validationBanner.textContent = `✕ 校验失败：${err instanceof Error ? err.message : String(err)}`;
+        if (remount) {
+          cleanupPreview();
+          previewInspectorHost.replaceChildren();
+          previewCanvasHost.replaceChildren(
+            empty('请先修复上方校验错误（如循环依赖或未知变量引用）以渲染实时预览。'),
+          );
+        }
+        return;
+      }
+
+      if (!remount) return;
+
+      cleanupPreview();
+      const app = validated.app;
+      const store = createReactiveStore(app, {
+        queryObjects: queryReactiveObjects,
+        applyAction: runReactiveAction,
+      });
+      const inspector = renderVariableInspectorStrip(store, app);
+      previewInspectorUnsub = inspector.unsubscribe;
+      previewInspectorHost.replaceChildren(inspector.node);
+
+      previewHandle = renderReactiveWorkshopApp(previewCanvasHost, app, store, {
+        element,
+        notice,
+        model,
+        onSelectObject,
+        readObject: (ref) => service('read_object', { object: ref }),
+      });
+    }
+
+    function renderVariableForm(existingIdx) {
+      const existing = existingIdx >= 0 ? activeBuilderDraft.variables[existingIdx] : null;
+      const formDraft = existing
+        ? structuredClone(existing)
+        : {
+            name: `var${activeBuilderDraft.variables.length + 1}`,
+            label: '',
+            kind: 'string',
+          };
+
+      const formBox = element('div', { class: 'rw-form-card' });
+
+      const redrawForm = () => {
+        const otherVarNames = activeBuilderDraft.variables
+          .map((v) => v.name)
+          .filter((n) => n && n !== formDraft.name);
+
+        const nameInp = element('input', {
+          type: 'text',
+          value: formDraft.name || '',
+          placeholder: 'camelCaseVar',
+          oninput: () => { formDraft.name = nameInp.value.trim(); },
+        });
+        const labelInp = element('input', {
+          type: 'text',
+          value: formDraft.label || '',
+          placeholder: '显示名称（可选）',
+          oninput: () => {
+            const v = labelInp.value.trim();
+            if (v) formDraft.label = v;
+            else delete formDraft.label;
+          },
+        });
+        const kindSel = element(
+          'select',
+          {
+            onchange: () => {
+              formDraft.kind = kindSel.value;
+              if (formDraft.kind === 'objectSet' && !formDraft.objectType) {
+                formDraft.objectType = objectTypeNames[0] || '';
+              }
+              if (formDraft.kind === 'derived' && !formDraft.expression) {
+                formDraft.expression = { op: 'count', source: otherVarNames[0] || '' };
+              }
+              redrawForm();
+            },
+          },
+          VARIABLE_KINDS.map((k) => element('option', { value: k, selected: formDraft.kind === k }, k)),
+        );
+
+        const extraFields = [];
+
+        if (['objectSet', 'objectRef', 'filter'].includes(formDraft.kind)) {
+          const otCtrl = objectTypeNames.length
+            ? element(
+                'select',
+                {
+                  onchange: () => { formDraft.objectType = otCtrl.value; },
+                },
+                element('option', { value: '' }, '（可选 / 选择对象类型）'),
+                ...objectTypeNames.map((ot) =>
+                  element('option', { value: ot, selected: formDraft.objectType === ot }, ot),
+                ),
+              )
+            : element('input', {
+                type: 'text',
+                value: formDraft.objectType || '',
+                placeholder: 'ObjectType',
+                oninput: () => { formDraft.objectType = otCtrl.value.trim(); },
+              });
+          extraFields.push(element('label', { class: 'rw-inline-field' }, element('span', {}, '对象类型 (objectType)'), otCtrl));
+        }
+
+        if (formDraft.kind === 'objectSet') {
+          const filterCandidates = activeBuilderDraft.variables
+            .filter((v) => v.name !== formDraft.name && (v.kind === 'filter' || v.kind === 'derived'))
+            .map((v) => v.name);
+          const filterSel = element(
+            'select',
+            {
+              onchange: () => {
+                if (filterSel.value) formDraft.filterVar = filterSel.value;
+                else delete formDraft.filterVar;
+              },
+            },
+            element('option', { value: '' }, '（不绑定筛选变量）'),
+            ...filterCandidates.map((fn) =>
+              element('option', { value: fn, selected: formDraft.filterVar === fn }, fn),
+            ),
+          );
+          const limitInp = element('input', {
+            type: 'number',
+            min: '1',
+            max: '500',
+            value: String(formDraft.limit ?? 100),
+            oninput: () => {
+              const n = Number(limitInp.value);
+              if (Number.isInteger(n) && n >= 1 && n <= 500) formDraft.limit = n;
+            },
+          });
+          const orderPropInp = element('input', {
+            type: 'text',
+            value: formDraft.orderBy?.property || '',
+            placeholder: '排序属性（可选）',
+            oninput: () => {
+              const prop = orderPropInp.value.trim();
+              if (prop) formDraft.orderBy = { property: prop, direction: formDraft.orderBy?.direction || 'asc' };
+              else delete formDraft.orderBy;
+            },
+          });
+          const orderDirSel = element(
+            'select',
+            {
+              onchange: () => {
+                if (formDraft.orderBy?.property) {
+                  formDraft.orderBy = { property: formDraft.orderBy.property, direction: orderDirSel.value };
+                }
+              },
+            },
+            element('option', { value: 'asc', selected: (formDraft.orderBy?.direction || 'asc') === 'asc' }, 'asc'),
+            element('option', { value: 'desc', selected: formDraft.orderBy?.direction === 'desc' }, 'desc'),
+          );
+          extraFields.push(
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '关联筛选变量 (filterVar)'), filterSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '条数上限 (limit)'), limitInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '排序属性 (orderBy)'), orderPropInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '排序方向'), orderDirSel),
+          );
+        }
+
+        if (['string', 'number', 'boolean'].includes(formDraft.kind)) {
+          const defInp = formDraft.kind === 'boolean'
+            ? element(
+                'select',
+                {
+                  onchange: () => { formDraft.defaultValue = defInp.value === 'true'; },
+                },
+                element('option', { value: 'false', selected: !formDraft.defaultValue }, 'false'),
+                element('option', { value: 'true', selected: Boolean(formDraft.defaultValue) }, 'true'),
+              )
+            : element('input', {
+                type: formDraft.kind === 'number' ? 'number' : 'text',
+                value: formDraft.defaultValue === null || formDraft.defaultValue === undefined ? '' : String(formDraft.defaultValue),
+                placeholder: '默认值（可选）',
+                oninput: () => {
+                  const raw = defInp.value;
+                  if (raw === '') delete formDraft.defaultValue;
+                  else formDraft.defaultValue = formDraft.kind === 'number' ? Number(raw) : raw;
+                },
+              });
+          extraFields.push(element('label', { class: 'rw-inline-field' }, element('span', {}, '默认值 (defaultValue)'), defInp));
+        }
+
+        if (formDraft.kind === 'derived') {
+          formDraft.expression ??= { op: 'count', source: otherVarNames[0] || '' };
+          const opSel = element(
+            'select',
+            {
+              onchange: () => {
+                formDraft.expression = { ...formDraft.expression, op: opSel.value };
+              },
+            },
+            DERIVED_OPS.map((op) =>
+              element('option', { value: op, selected: formDraft.expression.op === op }, op),
+            ),
+          );
+          const srcSel = element(
+            'select',
+            {
+              onchange: () => {
+                if (srcSel.value) formDraft.expression.source = srcSel.value;
+                else delete formDraft.expression.source;
+              },
+            },
+            element('option', { value: '' }, '（无 source）'),
+            ...otherVarNames.map((vn) =>
+              element('option', { value: vn, selected: formDraft.expression.source === vn }, vn),
+            ),
+          );
+          const propInp = element('input', {
+            type: 'text',
+            value: formDraft.expression.property || '',
+            placeholder: '属性名（如 amount / status）',
+            oninput: () => {
+              const v = propInp.value.trim();
+              if (v) formDraft.expression.property = v;
+              else delete formDraft.expression.property;
+            },
+          });
+          const valInp = element('input', {
+            type: 'text',
+            value: formDraft.expression.value === undefined ? '' : String(formDraft.expression.value),
+            placeholder: '字面量 / 分隔符（可选）',
+            oninput: () => {
+              if (valInp.value === '') delete formDraft.expression.value;
+              else formDraft.expression.value = valInp.value;
+            },
+          });
+          const argsInp = element('input', {
+            type: 'text',
+            value: Array.isArray(formDraft.expression.args) ? formDraft.expression.args.join(', ') : '',
+            placeholder: '逗号分隔变量名，如 varA, varB',
+            oninput: () => {
+              const list = argsInp.value.split(',').map((s) => s.trim()).filter(Boolean);
+              if (list.length) formDraft.expression.args = list;
+              else delete formDraft.expression.args;
+            },
+          });
+          extraFields.push(
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '计算操作 (op)'), opSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '源变量 (source)'), srcSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '属性 (property)'), propInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '字面量 (value)'), valInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '参数变量 (args)'), argsInp),
+          );
+        }
+
+        formBox.replaceChildren(
+          element('h4', {}, existing ? `编辑变量 · ${existing.name}` : '新建响应式变量'),
+          element(
+            'div',
+            { class: 'rw-form-grid' },
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '变量名 (name)'), nameInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '类型 (kind)'), kindSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '显示标签 (label)'), labelInp),
+            ...extraFields,
+          ),
+          element(
+            'div',
+            { class: 'rw-form-actions' },
+            button(
+              existing ? '更新变量' : '添加变量',
+              () => {
+                if (formDraft.kind === 'derived') {
+                  const deps = [];
+                  if (formDraft.expression?.source) deps.push(formDraft.expression.source);
+                  if (Array.isArray(formDraft.expression?.args)) deps.push(...formDraft.expression.args);
+                  if (deps.length) formDraft.dependsOn = [...new Set(deps)];
+                  else delete formDraft.dependsOn;
+                }
+                if (existingIdx >= 0) activeBuilderDraft.variables[existingIdx] = formDraft;
+                else activeBuilderDraft.variables.push(formDraft);
+                editingVarIdx = -1;
+                renderEditor();
+                validateAndUpdatePreview(true);
+              },
+              'primary',
+            ),
+            button('取消', () => {
+              editingVarIdx = -1;
+              renderEditor();
+            }),
+          ),
+        );
+      };
+
+      redrawForm();
+      return formBox;
+    }
+
+    function renderWidgetForm(existingIdx) {
+      const existing = existingIdx >= 0 ? activeBuilderDraft.widgets[existingIdx] : null;
+      const formDraft = existing
+        ? structuredClone(existing)
+        : {
+            id: `widget-${activeBuilderDraft.widgets.length + 1}`,
+            title: '新组件',
+            kind: 'metric-card',
+            bindings: {},
+            outputs: {},
+            config: {},
+            layout: { colSpan: 6 },
+          };
+      formDraft.bindings ??= {};
+      formDraft.outputs ??= {};
+      formDraft.config ??= {};
+      formDraft.layout ??= { colSpan: 6 };
+
+      const formBox = element('div', { class: 'rw-form-card' });
+
+      const redrawForm = () => {
+        const allVarNames = activeBuilderDraft.variables.map((v) => v.name);
+        const writableVarNames = activeBuilderDraft.variables.filter((v) => v.kind !== 'derived').map((v) => v.name);
+
+        const idInp = element('input', {
+          type: 'text',
+          value: formDraft.id || '',
+          oninput: () => { formDraft.id = idInp.value.trim(); },
+        });
+        const titleInp = element('input', {
+          type: 'text',
+          value: formDraft.title || '',
+          oninput: () => { formDraft.title = titleInp.value; },
+        });
+        const kindSel = element(
+          'select',
+          {
+            onchange: () => {
+              formDraft.kind = kindSel.value;
+              redrawForm();
+            },
+          },
+          WIDGET_KINDS.map((k) => element('option', { value: k, selected: formDraft.kind === k }, k)),
+        );
+        const colSpanInp = element('input', {
+          type: 'number',
+          min: '1',
+          max: '12',
+          value: String(formDraft.layout?.colSpan ?? 6),
+          oninput: () => {
+            const n = Number(colSpanInp.value);
+            if (Number.isInteger(n) && n >= 1 && n <= 12) {
+              formDraft.layout = { ...formDraft.layout, colSpan: n };
+            }
+          },
+        });
+
+        const makeVarSelect = (current, list, onChange, emptyLabel = '（不绑定）') => {
+          const sel = element(
+            'select',
+            { onchange: () => onChange(sel.value) },
+            element('option', { value: '' }, emptyLabel),
+            ...list.map((vn) => element('option', { value: vn, selected: current === vn }, vn)),
+          );
+          return sel;
+        };
+
+        const extraFields = [];
+
+        if (formDraft.kind === 'filter-bar') {
+          extraFields.push(
+            element(
+              'label',
+              { class: 'rw-inline-field' },
+              element('span', {}, '输出筛选变量 (outputs.filter)'),
+              makeVarSelect(formDraft.outputs.filter, writableVarNames, (v) => {
+                if (v) formDraft.outputs.filter = v;
+                else delete formDraft.outputs.filter;
+              }),
+            ),
+          );
+          const fieldsInp = element('input', {
+            type: 'text',
+            value: Array.isArray(formDraft.config.filterFields) ? formDraft.config.filterFields.join(', ') : '',
+            placeholder: 'status, region',
+            oninput: () => {
+              const cols = fieldsInp.value.split(',').map((s) => s.trim()).filter(Boolean);
+              if (cols.length) formDraft.config.filterFields = cols;
+              else delete formDraft.config.filterFields;
+            },
+          });
+          extraFields.push(element('label', { class: 'rw-inline-field' }, element('span', {}, '筛选字段 (filterFields)'), fieldsInp));
+        } else if (formDraft.kind === 'metric-card') {
+          extraFields.push(
+            element(
+              'label',
+              { class: 'rw-inline-field' },
+              element('span', {}, '指标值变量 (bindings.value)'),
+              makeVarSelect(formDraft.bindings.value, allVarNames, (v) => {
+                if (v) formDraft.bindings.value = v;
+                else delete formDraft.bindings.value;
+              }),
+            ),
+          );
+          const fmtSel = element(
+            'select',
+            { onchange: () => { formDraft.config.format = fmtSel.value; } },
+            METRIC_FORMATS.map((f) => element('option', { value: f, selected: (formDraft.config.format || 'number') === f }, f)),
+          );
+          const unitInp = element('input', {
+            type: 'text',
+            value: formDraft.config.unit || '',
+            placeholder: '单位或币种（如 CNY / 条）',
+            oninput: () => {
+              const v = unitInp.value.trim();
+              if (v) formDraft.config.unit = v;
+              else delete formDraft.config.unit;
+            },
+          });
+          extraFields.push(
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '格式 (format)'), fmtSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '单位 (unit)'), unitInp),
+          );
+        } else if (formDraft.kind === 'table') {
+          extraFields.push(
+            element(
+              'label',
+              { class: 'rw-inline-field' },
+              element('span', {}, '对象集合变量 (bindings.objects)'),
+              makeVarSelect(formDraft.bindings.objects, allVarNames, (v) => {
+                if (v) formDraft.bindings.objects = v;
+                else delete formDraft.bindings.objects;
+              }),
+            ),
+            element(
+              'label',
+              { class: 'rw-inline-field' },
+              element('span', {}, '选中输出变量 (outputs.selected)'),
+              makeVarSelect(formDraft.outputs.selected, writableVarNames, (v) => {
+                if (v) formDraft.outputs.selected = v;
+                else delete formDraft.outputs.selected;
+              }),
+            ),
+          );
+          const colsInp = element('input', {
+            type: 'text',
+            value: Array.isArray(formDraft.columns) ? formDraft.columns.join(', ') : '',
+            placeholder: '逗号分隔列名，留空自动推断',
+            oninput: () => {
+              const cols = colsInp.value.split(',').map((s) => s.trim()).filter(Boolean);
+              if (cols.length) formDraft.columns = cols;
+              else delete formDraft.columns;
+            },
+          });
+          const pageInp = element('input', {
+            type: 'number',
+            min: '1',
+            max: '200',
+            value: String(formDraft.config.pageSize ?? 25),
+            oninput: () => {
+              const n = Number(pageInp.value);
+              if (Number.isInteger(n) && n >= 1 && n <= 200) formDraft.config.pageSize = n;
+            },
+          });
+          extraFields.push(
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '展示列 (columns)'), colsInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '每页条数 (pageSize)'), pageInp),
+          );
+        } else if (formDraft.kind === 'chart') {
+          extraFields.push(
+            element(
+              'label',
+              { class: 'rw-inline-field' },
+              element('span', {}, '对象集合变量 (bindings.objects)'),
+              makeVarSelect(formDraft.bindings.objects, allVarNames, (v) => {
+                if (v) formDraft.bindings.objects = v;
+                else delete formDraft.bindings.objects;
+              }),
+            ),
+            element(
+              'label',
+              { class: 'rw-inline-field' },
+              element('span', {}, '点击输出变量 (outputs.selected)'),
+              makeVarSelect(formDraft.outputs.selected, writableVarNames, (v) => {
+                if (v) formDraft.outputs.selected = v;
+                else delete formDraft.outputs.selected;
+              }),
+            ),
+          );
+          const chartTypeSel = element(
+            'select',
+            { onchange: () => { formDraft.config.chartType = chartTypeSel.value; } },
+            CHART_TYPES.map((ct) => element('option', { value: ct, selected: (formDraft.config.chartType || 'bar') === ct }, ct)),
+          );
+          const aggSel = element(
+            'select',
+            { onchange: () => { formDraft.config.aggOp = aggSel.value; } },
+            AGG_OPS.map((op) => element('option', { value: op, selected: (formDraft.config.aggOp || 'count') === op }, op)),
+          );
+          const xInp = element('input', {
+            type: 'text',
+            value: formDraft.config.xField || '',
+            placeholder: 'X 轴字段',
+            oninput: () => {
+              const v = xInp.value.trim();
+              if (v) formDraft.config.xField = v;
+              else delete formDraft.config.xField;
+            },
+          });
+          const yInp = element('input', {
+            type: 'text',
+            value: formDraft.config.yField || '',
+            placeholder: 'Y 轴数值字段（count 可留空）',
+            oninput: () => {
+              const v = yInp.value.trim();
+              if (v) formDraft.config.yField = v;
+              else delete formDraft.config.yField;
+            },
+          });
+          extraFields.push(
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '图表类型 (chartType)'), chartTypeSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '聚合 (aggOp)'), aggSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, 'X 轴字段 (xField)'), xInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, 'Y 轴字段 (yField)'), yInp),
+          );
+        } else if (formDraft.kind === 'object-view') {
+          extraFields.push(
+            element(
+              'label',
+              { class: 'rw-inline-field' },
+              element('span', {}, '对象引用变量 (bindings.object)'),
+              makeVarSelect(formDraft.bindings.object, allVarNames, (v) => {
+                if (v) formDraft.bindings.object = v;
+                else delete formDraft.bindings.object;
+              }),
+            ),
+          );
+          const colsInp = element('input', {
+            type: 'text',
+            value: Array.isArray(formDraft.columns) ? formDraft.columns.join(', ') : '',
+            placeholder: '展示字段（留空展示全部）',
+            oninput: () => {
+              const cols = colsInp.value.split(',').map((s) => s.trim()).filter(Boolean);
+              if (cols.length) formDraft.columns = cols;
+              else delete formDraft.columns;
+            },
+          });
+          extraFields.push(element('label', { class: 'rw-inline-field' }, element('span', {}, '展示字段 (columns)'), colsInp));
+        } else if (formDraft.kind === 'action-button') {
+          const actionCtrl = actionTypeNames.length
+            ? element(
+                'select',
+                { onchange: () => { formDraft.action = actionCtrl.value; } },
+                element('option', { value: '' }, '（选择 Ontology Action）'),
+                ...actionTypeNames.map((act) =>
+                  element('option', { value: act, selected: formDraft.action === act }, act),
+                ),
+              )
+            : element('input', {
+                type: 'text',
+                value: formDraft.action || '',
+                placeholder: 'ActionName',
+                oninput: () => { formDraft.action = actionCtrl.value.trim(); },
+              });
+          const labelInp = element('input', {
+            type: 'text',
+            value: formDraft.config.label || '',
+            placeholder: '按钮文案',
+            oninput: () => {
+              const v = labelInp.value.trim();
+              if (v) formDraft.config.label = v;
+              else delete formDraft.config.label;
+            },
+          });
+          const paramPairsText = Object.entries(formDraft.config.actionParamBindings ?? {})
+            .map(([k, v]) => `${k}=${String(v)}`)
+            .join(', ');
+          const paramsInp = element('input', {
+            type: 'text',
+            value: paramPairsText,
+            placeholder: 'param=varName 或 param=selected.id',
+            oninput: () => {
+              const map = {};
+              for (const part of paramsInp.value.split(',')) {
+                const eq = part.indexOf('=');
+                if (eq > 0) {
+                  const k = part.slice(0, eq).trim();
+                  const v = part.slice(eq + 1).trim();
+                  if (k) map[k] = v;
+                }
+              }
+              formDraft.config.actionParamBindings = map;
+            },
+          });
+          const refreshInp = element('input', {
+            type: 'text',
+            value: Array.isArray(formDraft.config.refreshVars) ? formDraft.config.refreshVars.join(', ') : '',
+            placeholder: '执行后刷新变量，如 records',
+            oninput: () => {
+              const list = refreshInp.value.split(',').map((s) => s.trim()).filter(Boolean);
+              if (list.length) formDraft.config.refreshVars = list;
+              else delete formDraft.config.refreshVars;
+            },
+          });
+          extraFields.push(
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '本体操作 (action)'), actionCtrl),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '按钮文案 (label)'), labelInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '参数绑定 (actionParamBindings)'), paramsInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '刷新变量 (refreshVars)'), refreshInp),
+          );
+        }
+
+        formBox.replaceChildren(
+          element('h4', {}, existing ? `编辑组件 · ${existing.id}` : '新建交互组件'),
+          element(
+            'div',
+            { class: 'rw-form-grid' },
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '组件 ID'), idInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '标题'), titleInp),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '组件类型 (kind)'), kindSel),
+            element('label', { class: 'rw-inline-field' }, element('span', {}, '栅格列宽 (1..12)'), colSpanInp),
+            ...extraFields,
+          ),
+          element(
+            'div',
+            { class: 'rw-form-actions' },
+            button(
+              existing ? '更新组件' : '添加组件',
+              () => {
+                if (Object.keys(formDraft.outputs).length === 0) delete formDraft.outputs;
+                if (Object.keys(formDraft.config).length === 0) delete formDraft.config;
+                if (existingIdx >= 0) activeBuilderDraft.widgets[existingIdx] = formDraft;
+                else activeBuilderDraft.widgets.push(formDraft);
+                editingWidgetIdx = -1;
+                renderEditor();
+                validateAndUpdatePreview(true);
+              },
+              'primary',
+            ),
+            button('取消', () => {
+              editingWidgetIdx = -1;
+              renderEditor();
+            }),
+          ),
+        );
+      };
+
+      redrawForm();
+      return formBox;
+    }
+
+    function renderEditor() {
+      const tabs = [
+        ['variables', `变量 (${activeBuilderDraft.variables.length})`],
+        ['widgets', `组件 (${activeBuilderDraft.widgets.length})`],
+        ['json', 'JSON 定义'],
+      ];
+      editorNav.replaceChildren(
+        ...tabs.map(([id, label]) =>
+          button(
+            label,
+            () => {
+              editorTab = id;
+              renderEditor();
+            },
+            `workshop-tab${editorTab === id ? ' active' : ''}`,
+          ),
+        ),
+      );
+
+      if (editorTab === 'variables') {
+        const list = element(
+          'div',
+          { class: 'rw-item-list' },
+          activeBuilderDraft.variables.map((v, idx) => {
+            const detailParts = [];
+            if (v.objectType) detailParts.push(v.objectType);
+            if (v.filterVar) detailParts.push(`filterVar=${v.filterVar}`);
+            if (v.expression?.op) {
+              detailParts.push(
+                `${v.expression.op}(${v.expression.source || (v.expression.args ?? []).join(',')}${v.expression.property ? `.${v.expression.property}` : ''})`,
+              );
+            }
+            return element(
+              'div',
+              { class: 'rw-item-row' },
+              element(
+                'div',
+                { class: 'rw-item-main' },
+                element('strong', {}, v.name),
+                element('span', { class: 'badge' }, v.kind),
+                detailParts.length ? element('span', { class: 'subtle' }, detailParts.join(' · ')) : null,
+              ),
+              element(
+                'div',
+                { class: 'rw-item-actions' },
+                button('编辑', () => {
+                  editingVarIdx = idx;
+                  renderEditor();
+                }, 'btn-compact'),
+                button('删除', () => {
+                  activeBuilderDraft.variables.splice(idx, 1);
+                  if (editingVarIdx === idx) editingVarIdx = -1;
+                  renderEditor();
+                  validateAndUpdatePreview(true);
+                }, 'btn-compact'),
+              ),
+            );
+          }),
+        );
+
+        const addBtn = button('+ 添加变量', () => {
+          editingVarIdx = -2;
+          renderEditor();
+        }, 'primary');
+
+        editorBody.replaceChildren(
+          element('div', { class: 'rw-editor-toolbar' }, element('span', { class: 'subtle' }, '定义响应式状态、对象集与声明式派生公式。'), addBtn),
+          editingVarIdx === -2 ? renderVariableForm(-1) : editingVarIdx >= 0 ? renderVariableForm(editingVarIdx) : null,
+          activeBuilderDraft.variables.length ? list : empty('尚未定义变量。'),
+        );
+      } else if (editorTab === 'widgets') {
+        const list = element(
+          'div',
+          { class: 'rw-item-list' },
+          activeBuilderDraft.widgets.map((w, idx) => {
+            const bindSummary = [
+              ...Object.entries(w.bindings ?? {}).map(([k, v]) => `in:${k}=${v}`),
+              ...Object.entries(w.outputs ?? {}).map(([k, v]) => `out:${k}=${v}`),
+            ].join(' · ');
+            return element(
+              'div',
+              { class: 'rw-item-row' },
+              element(
+                'div',
+                { class: 'rw-item-main' },
+                element('strong', {}, w.title),
+                element('span', { class: 'badge' }, w.kind),
+                element('span', { class: 'subtle' }, bindSummary || w.id),
+              ),
+              element(
+                'div',
+                { class: 'rw-item-actions' },
+                idx > 0 && button('↑', () => {
+                  const [moved] = activeBuilderDraft.widgets.splice(idx, 1);
+                  activeBuilderDraft.widgets.splice(idx - 1, 0, moved);
+                  renderEditor();
+                  validateAndUpdatePreview(true);
+                }, 'btn-compact'),
+                button('编辑', () => {
+                  editingWidgetIdx = idx;
+                  renderEditor();
+                }, 'btn-compact'),
+                button('删除', () => {
+                  activeBuilderDraft.widgets.splice(idx, 1);
+                  if (editingWidgetIdx === idx) editingWidgetIdx = -1;
+                  renderEditor();
+                  validateAndUpdatePreview(true);
+                }, 'btn-compact'),
+              ),
+            );
+          }),
+        );
+
+        const addBtn = button('+ 添加组件', () => {
+          editingWidgetIdx = -2;
+          renderEditor();
+        }, 'primary');
+
+        editorBody.replaceChildren(
+          element('div', { class: 'rw-editor-toolbar' }, element('span', { class: 'subtle' }, '组合筛选栏、表格、指标卡、Canvas 图表、对象检视器与操作按钮。'), addBtn),
+          editingWidgetIdx === -2 ? renderWidgetForm(-1) : editingWidgetIdx >= 0 ? renderWidgetForm(editingWidgetIdx) : null,
+          activeBuilderDraft.widgets.length ? list : empty('尚未添加组件。'),
+        );
+      } else {
+        const jsonArea = element('textarea', {
+          class: 'rw-json-editor',
+          'data-testid': 'rw-builder-json',
+          spellcheck: 'false',
+          rows: '16',
+        });
+        jsonArea.value = JSON.stringify(activeBuilderDraft, null, 2);
+        const applyJsonBtn = button(
+          '应用 JSON 并校验预览',
+          () => {
+            let parsed;
+            try {
+              parsed = JSON.parse(jsonArea.value);
+            } catch (err) {
+              validationBanner.className = 'rw-validation-banner is-invalid';
+              validationBanner.textContent = `✕ JSON 解析失败：${err instanceof Error ? err.message : String(err)}`;
+              return;
+            }
+            activeBuilderDraft = parsed;
+            idInput.value = parsed?.id || '';
+            titleInput.value = parsed?.title || '';
+            versionInput.value = parsed?.version || '1.0.0';
+            descInput.value = parsed?.description || '';
+            validateAndUpdatePreview(true);
+          },
+          'primary',
+        );
+        editorBody.replaceChildren(
+          element('div', { class: 'rw-editor-toolbar' }, element('span', { class: 'subtle' }, '直接编辑或粘贴标准 WorkshopApp JSON。'), applyJsonBtn),
+          jsonArea,
+        );
+      }
+    }
+
+    previewHeader.replaceChildren(
+      element('h3', {}, '实时交互预览'),
+      element('span', { class: 'subtle' }, `连接实时本体 ${ontology}${organization ? ` · 组织 ${organization}` : ''}`),
+    );
+
+    host.replaceChildren(
+      metaBar,
+      element(
+        'div',
+        { class: 'rw-builder-workspace' },
+        surface(editorNav, editorBody),
+        surface(previewHeader, previewInspectorHost, previewCanvasHost),
+      ),
+    );
+
+    renderEditor();
+    validateAndUpdatePreview(true);
+  }
+
+  const home = (rawTab = 'installed') => {
+    const activeTab = typeof rawTab === 'string' ? rawTab : 'installed';
+    teardownReactiveMount();
+    const tabContent = element('div', { class: 'workshop-mode-content' });
+
+    const newAppBtn = button(
+      '+ 新建响应式应用',
+      () => {
+        activeBuilderDraft = createDefaultWorkshopAppDraft(model);
+        home('builder');
+      },
+      'primary',
+    );
+    newAppBtn.dataset.testid = 'workshop-new-reactive-btn';
+
+    const modeTabs = [
+      { id: 'installed', label: `已安装应用 (${items.length})`, testId: 'workshop-installed-tab' },
+      { id: 'reactive', label: '响应式应用', testId: 'workshop-reactive-apps-tab' },
+      { id: 'builder', label: '应用构建器', testId: 'workshop-reactive-builder-tab' },
+    ];
+
+    const modeBar = element(
+      'div',
+      { class: 'workshop-tabs workshop-mode-tabs', role: 'tablist', 'aria-label': '业务应用模式切换' },
+      modeTabs.map((tab) => {
+        const btn = button(
+          tab.label,
+          () => home(tab.id),
+          `workshop-tab${activeTab === tab.id ? ' active' : ''}`,
+        );
+        btn.dataset.testid = tab.testId;
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', String(activeTab === tab.id));
+        return btn;
+      }),
+    );
+
+    container.replaceChildren(
+      heading('业务应用', '选择已安装的业务应用，或使用响应式 Workshop 构建器创建实时交互应用。', newAppBtn),
+      modeBar,
+      tabContent,
+    );
+
+    if (activeTab === 'installed') {
+      tabContent.replaceChildren(
+        items.length
+          ? element(
+              'div',
+              { class: 'app-grid' },
+              items.map((item) => {
+                const itemViews = Array.isArray(item?.views) ? item.views : [];
+                const stats = summarizeSolution(itemViews);
+                const previewTitles = stats.worklists.slice(0, 3).map((v) => v.title);
+                return element(
+                  'article',
+                  { class: 'app-card' },
+                  element(
+                    'div',
+                    { class: 'app-card-head' },
+                    element('h2', { class: 'app-card-title' }, item.title || item.solution),
+                    element('span', { class: 'badge' }, `v${item.version}`),
+                  ),
+                  item.description && element('p', { class: 'subtle' }, item.description),
+                  element(
+                    'div',
+                    { class: 'app-card-stats' },
+                    stats.metrics > 0 && element('span', { class: 'app-stat-chip' }, `${stats.metrics} 指标`),
+                    stats.lists > 0 && element('span', { class: 'app-stat-chip' }, `${stats.lists} 列表`),
+                    stats.approvals > 0 && element('span', { class: 'app-stat-chip' }, `${stats.approvals} 审批队列`),
+                    stats.actions > 0 && element('span', { class: 'app-stat-chip' }, `${stats.actions} 操作`),
+                  ),
+                  previewTitles.length > 0 &&
+                    element('div', { class: 'app-card-views' }, `主要工作区：${previewTitles.join(' · ')}`),
+                  element(
+                    'div',
+                    { class: 'app-card-footer' },
+                    element('span', { class: 'subtle' }, `共 ${itemViews.length} 个已授权视图`),
+                    button('打开应用', () => open(item), 'primary'),
+                  ),
+                );
+              }),
+            )
+          : surface(empty('当前作用域没有可用的业务应用。')),
+      );
+      return;
+    }
+
+    if (activeTab === 'builder') {
+      renderReactiveBuilderInto(tabContent);
+      return;
+    }
+
+    // Reactive WorkshopApps list tab (lazy-loads list_workshop_apps)
+    tabContent.replaceChildren(surface(empty('正在加载响应式 Workshop 应用…')));
+    void loadReactiveApps(true).then((appsList) => {
+      if (!tabContent.isConnected) return;
+      if (!reactivePersistenceAvailable) {
+        tabContent.replaceChildren(
+          surface(
+            element(
+              'div',
+              { class: 'rw-fallback-card' },
+              element('strong', {}, '当前后端尚未启用 list_workshop_apps 持久化接口'),
+              element('p', { class: 'subtle' }, '您仍可立即进入「应用构建器」编排响应式变量与多组件看板，并连接当前本体实时预览与执行操作。'),
+              element(
+                'div',
+                { class: 'actions' },
+                button('打开应用构建器', () => home('builder'), 'primary'),
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+      if (!appsList.length) {
+        tabContent.replaceChildren(
+          surface(
+            element(
+              'div',
+              { class: 'rw-fallback-card' },
+              element('strong', {}, '当前作用域尚无已保存的响应式 Workshop 应用'),
+              element('p', { class: 'subtle' }, '通过可视化构建器组合筛选栏、表格、指标卡、Canvas 图表、对象详情与操作按钮。'),
+              element(
+                'div',
+                { class: 'actions' },
+                button('+ 创建第一个响应式应用', () => {
+                  activeBuilderDraft = createDefaultWorkshopAppDraft(model);
+                  home('builder');
+                }, 'primary'),
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+      tabContent.replaceChildren(
+        element(
+          'div',
+          { class: 'app-grid', 'data-testid': 'reactive-apps-grid' },
+          appsList.map((entry) => {
+            const spec = entry.app ?? entry;
+            const varCount = Array.isArray(spec.variables) ? spec.variables.length : 0;
+            const widgetCount = Array.isArray(spec.widgets) ? spec.widgets.length : 0;
+            return element(
+              'article',
+              { class: 'app-card', 'data-workshop-app-id': entry.id || spec.id },
+              element(
+                'div',
+                { class: 'app-card-head' },
+                element('h2', { class: 'app-card-title' }, entry.title || spec.title || entry.id),
+                element('span', { class: 'badge' }, `v${entry.version || spec.version || '1.0.0'}`),
+              ),
+              (entry.description || spec.description) &&
+                element('p', { class: 'subtle' }, entry.description || spec.description),
+              element(
+                'div',
+                { class: 'app-card-stats' },
+                element('span', { class: 'app-stat-chip' }, `${varCount} 响应式变量`),
+                element('span', { class: 'app-stat-chip' }, `${widgetCount} 交互组件`),
+              ),
+              element(
+                'div',
+                { class: 'app-card-footer' },
+                button('编辑', () => {
+                  activeBuilderDraft = structuredClone(spec);
+                  home('builder');
+                }),
+                button('打开运行', () => openReactiveApp(entry), 'primary'),
+              ),
+            );
+          }),
+        ),
+      );
+    });
+  };
 
   async function open(installation) {
     const readOnlyPreview = Boolean(installation.isAiFdePreview);

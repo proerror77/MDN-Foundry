@@ -63,6 +63,8 @@ import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
 import { foundryEngineVersion } from '../../packages/core/version.js';
 import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
 import { createLicenseGateFromEnv, type LicenseGate, type LicenseQuotaUsage } from './license-gate.js';
+import { mountDatasetRoutes } from './datasets-routes.js';
+import { mountObjectSetSubscriptions } from './object-set-subscriptions.js';
 
 const queryInput = z.strictObject({ ontology:z.string().optional(), taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), query: querySchema });
 const scopedQueryInput = queryInput.safeExtend({ organization: organizationIdSchema.optional() });
@@ -290,7 +292,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     next();
   });
   // Published domain definitions, Stream Proxy batches, and AI FDE drawer context payloads can exceed the ordinary 256kb body bound.
-  app.use(['/mcp','/ontology/services','/ingest/streams','/workbench/aifde'],express.json({limit:'2mb'}));
+  app.use(['/mcp','/ontology/services','/ingest/streams','/workbench/aifde','/api/v2/datasets'],express.json({limit:'2mb'}));
   const jsonBody = express.json({ limit: '256kb' });
   app.use((req, res, next) => {
     if (req.path.startsWith('/ingest/listeners/') || req.path === '/ontology/pipeline-uploads') return next();
@@ -953,6 +955,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     const ontology = ontologyName.parse(String(req.params.ontology));
     res.json(await sqlQuery(principal(req), req.body, ontology, req));
   });
+  const datasets = mountDatasetRoutes(app, { db, metadata, defaultOntology: ontologyId, principal });
+  const subscriptionHub = mountObjectSetSubscriptions(app, {
+    db,
+    metadata,
+    scenarios,
+    principal,
+    confirmReadAccess,
+    authorizeMemberRequest: async req => {
+      if (memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
+    },
+  });
   app.post('/ontology/functions', async (req, res) => {
     if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')
       return res.json(await evaluate(principal(req),req.body));
@@ -1302,5 +1315,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       }
     }).catch(() => {});
   }
-  return { app, tasks, metadata, capabilities, kernelWarmUp, metadataCacheStats: () => metadataResponseCache.stats() };
+  return {
+    app,
+    tasks,
+    metadata,
+    capabilities,
+    datasets,
+    closeSubscriptions: () => subscriptionHub.closeAll(),
+    activeSubscriptions: () => subscriptionHub.activeCount,
+    kernelWarmUp,
+    metadataCacheStats: () => metadataResponseCache.stats(),
+  };
 }

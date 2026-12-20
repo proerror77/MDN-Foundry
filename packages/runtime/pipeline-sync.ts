@@ -10,8 +10,9 @@ import {
   type DataConnectionOptions,
 } from './data-connections.js';
 import type { Database, Sql } from './database.js';
+import { Datasets } from './datasets.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
-import { Pipelines, type PipelineBuildRecord, type PipelinesOptions } from './pipelines.js';
+import { Pipelines, pipelineDefinitionBodySchema, type PipelineBuildRecord, type PipelineDefinitionBody, type PipelineDefinitionRecord, type PipelinesOptions } from './pipelines.js';
 import { readInputVerification } from './pipeline-input-verification.js';
 import { pipelineVisibility, unknownVisibility, type SyncVisibility } from './pipeline-visibility.js';
 
@@ -155,6 +156,7 @@ export interface PipelineSyncTickResult {
 export class PipelineSyncScheduler {
   private readonly connections: DataConnections;
   private readonly snapshots: InputSnapshots;
+  private readonly datasets: Datasets;
   private readonly pipelines: Pipelines;
 
   constructor(
@@ -163,7 +165,30 @@ export class PipelineSyncScheduler {
   ) {
     this.connections = new DataConnections(db, options);
     this.snapshots = new InputSnapshots(db, options);
+    this.datasets = options.datasets ?? new Datasets(db);
     this.pipelines = new Pipelines(db, options);
+  }
+
+  private targetDatasources(targetDatasource: string, definition?: PipelineDefinitionBody): string[] {
+    const out = new Set<string>();
+    if (targetDatasource && targetDatasource.length > 0) out.add(targetDatasource);
+    if (definition?.dag) {
+      for (const node of definition.dag.nodes) {
+        if (node.kind === 'ontology_output' && node.targetDatasource) out.add(node.targetDatasource);
+      }
+    }
+    return [...out];
+  }
+
+  private authorizeScheduleWrite(access: Access, model: PublishedOntology, pipeline: PipelineDefinitionRecord): void {
+    const targets = this.targetDatasources(pipeline.targetDatasource, pipeline.definition);
+    if (targets.length > 0) {
+      for (const ds of targets) {
+        access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', ds));
+      }
+    } else {
+      access.require(model.document.id, 'edit_definition', model.document.id);
+    }
   }
 
   async configure(
@@ -176,7 +201,7 @@ export class PipelineSyncScheduler {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
-    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
+    this.authorizeScheduleWrite(access, model, pipeline);
 
     const nextRunAt = input.startImmediately
       ? new Date()
@@ -220,7 +245,7 @@ export class PipelineSyncScheduler {
     access.requireReadScope(scopeOwner);
     const rows = await this.db.withOwner(access.actorOwner, async () => {
       const res = await this.db.query<Record<string, unknown>>(
-        `SELECT s.*, p.target_datasource
+        `SELECT s.*, p.target_datasource, p.definition AS pipeline_definition
          FROM ${this.db.schema}.pipeline_sync_schedules s
          JOIN ${this.db.schema}.pipeline_definitions p
            ON p.id = s.pipeline_id AND p.owner = s.owner AND p.ontology = s.ontology
@@ -234,7 +259,13 @@ export class PipelineSyncScheduler {
     const schedules: PipelineSyncScheduleRecord[] = [];
     for (const row of rows) {
       try {
-        authorizeDatasourceAccess(access, model, String(row.target_datasource), false);
+        const defParsed = pipelineDefinitionBodySchema.safeParse(row.pipeline_definition);
+        const targets = this.targetDatasources(String(row.target_datasource ?? ''), defParsed.success ? defParsed.data : undefined);
+        if (targets.length > 0) {
+          for (const ds of targets) authorizeDatasourceAccess(access, model, ds, false);
+        } else {
+          access.require(model.document.id, 'view_definition', model.document.id);
+        }
         schedules.push(mapScheduleRow(row));
       } catch {
         // Omit schedules whose target datasource the caller lacks permission to inspect
@@ -254,7 +285,7 @@ export class PipelineSyncScheduler {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
-    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
+    this.authorizeScheduleWrite(access, model, pipeline);
     const res = await this.db.query(
       `UPDATE ${this.db.schema}.pipeline_sync_schedules
        SET enabled=$4,
@@ -278,8 +309,7 @@ export class PipelineSyncScheduler {
     return this.db.withOwner(access.actorOwner, () => this.db.transaction(async client => {
       access.requireWriteScope(owner);
       const pipeline = await this.pipelines.get(access, model, pipelineId, client);
-      const target = resource(ontology, 'datasource', pipeline.targetDatasource);
-      access.require(ontology, 'ingest_source', target);
+      this.authorizeScheduleWrite(access, model, pipeline);
       // Serialize with tickOne's claim and renewal. A live claim may already be building.
       const { rows } = await this.db.query<{ id: string; busy: boolean }>(
         `SELECT id, lease_until > clock_timestamp() AS busy FROM ${s}.pipeline_sync_schedules
@@ -290,7 +320,7 @@ export class PipelineSyncScheduler {
       if (!schedule) throw new NotFound('Pipeline sync schedule not found');
       await access.refresh(client);
       access.requireWriteScope(owner);
-      access.require(ontology, 'ingest_source', target);
+      this.authorizeScheduleWrite(access, model, pipeline);
       if (schedule.busy) throw new Conflict('Pipeline sync schedule is running');
       await this.db.query(
         `WITH removed AS (
@@ -397,8 +427,30 @@ export class PipelineSyncScheduler {
 
         const pipeline = await this.pipelines.get(access, model, claimed.pipelineId);
         const inputSnapshots: Record<string, string> = {};
+        const datasetTransactions: Record<string, string> = {};
         const nextCheckpoints: Record<string, string> = { ...claimed.checkpoints };
+        let datasetInputsUnchanged = true;
+        let hasDatasetInput = false;
         for (const inputDef of pipeline.definition.inputs) {
+          if (inputDef.kind === 'dataset') {
+            hasDatasetInput = true;
+            const view = await this.datasets.readBranchView(access, model, {
+              datasetId: inputDef.datasetId!,
+              ...(inputDef.branch !== undefined ? { branch: inputDef.branch } : {}),
+              limit: 1,
+              offset: 0,
+            });
+            const cpKey = `dataset:${inputDef.datasetId!}:${view.branch}`;
+            const currentMarker = view.headTransactionId ?? 'empty';
+            if (claimed.checkpoints[cpKey] !== currentMarker) {
+              datasetInputsUnchanged = false;
+            }
+            nextCheckpoints[cpKey] = currentMarker;
+            if (view.headTransactionId) {
+              datasetTransactions[inputDef.alias] = view.headTransactionId;
+            }
+            continue;
+          }
           const conn = await this.connections.get(access, model, inputDef.connectionName);
           const watermarkFrom =
             claimed.mode === 'incremental' && conn.syncMode === 'incremental'
@@ -422,9 +474,16 @@ export class PipelineSyncScheduler {
           }
         }
 
-        if (claimed.skipUnchanged && claimed.lastBuildId
-          && await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, Object.values(inputSnapshots))) {
-          const verification = await readInputVerification(claimed.id, claimed.lastBuildId, Object.values(inputSnapshots));
+        const connectionSnapshotValues = Object.values(inputSnapshots);
+        const unchanged = claimed.skipUnchanged && claimed.lastBuildId && datasetInputsUnchanged && (
+          hasDatasetInput && connectionSnapshotValues.length === 0
+            ? true
+            : await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, connectionSnapshotValues)
+        );
+        if (unchanged && claimed.lastBuildId) {
+          const verification = connectionSnapshotValues.length > 0
+            ? await readInputVerification(claimed.id, claimed.lastBuildId, connectionSnapshotValues)
+            : null;
           const skippedRes = await this.db.query(
             `UPDATE ${s}.pipeline_sync_schedules
              SET last_run_at=$3,
@@ -455,6 +514,7 @@ export class PipelineSyncScheduler {
         const build = await this.pipelines.run(access, model, {
           pipelineId: pipeline.id,
           inputSnapshots,
+          ...(Object.keys(datasetTransactions).length > 0 ? { datasetTransactions } : {}),
           mode: claimed.mode,
           observedAt,
         }, {
