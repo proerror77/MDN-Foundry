@@ -7,6 +7,7 @@ import { Ontology } from '../ontology/model.js';
 import { ontologyName, type OntologyDocument } from '../ontology/schema.js';
 import { evaluationActor, readSolutionEvaluationGuard, requireSolutionEvidence, solutionEvaluationGuard, staleEvidence, type SolutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import { lockRuntimeSuccessors, migrationGuard, retirePrepared, verifiedApproval } from './solution-alignment-successors.js';
+import { residentSuccessor, residentApproval, lockResidentChain, type ResidentSuccessor } from './resident-alignment.js';
 import { Access } from './access.js';
 import {
   CandidateBundles,
@@ -710,16 +711,37 @@ export const solutionAlignmentDdl = (s: string) => solutionReceiptTableDdl(s, 's
 `, "ARRAY['SELECT','INSERT']");
 
 // Only the trusted catalog role may append these receipts. A tenant role gets readback only.
+const successorKindCheck = `(prepared_id IS NOT NULL AND NOT (evidence ? 'residentSuccessor'))
+  OR (prepared_id IS NULL AND (evidence->>'residentSuccessor'='v1') IS TRUE
+      AND evidence ?& ARRAY['approval','releaseChain','previousBundleDigest','archiveDigest']
+      AND NOT (evidence ?| ARRAY['prepared','evaluationGuard']))`;
+
+// The original reader already follows this table by release. Keep all foreign keys, uniqueness
+// and the append-only trigger. Only the new, explicitly tagged kind can omit a prepared archive.
+export const residentAlignmentDdl = (s: string) => `
+  DO $resident$
+  BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='${s}.solution_alignment_successors'::regclass
+                   AND conname='alignment_successor_kind') THEN
+      ALTER TABLE ${s}.solution_alignment_successors
+        ADD CONSTRAINT alignment_successor_kind CHECK (${successorKindCheck}) NOT VALID,
+        ALTER COLUMN prepared_id DROP NOT NULL;
+    END IF;
+  END $resident$`;
+export const residentAlignmentValidateDdl = (s: string) =>
+  `ALTER TABLE ${s}.solution_alignment_successors VALIDATE CONSTRAINT alignment_successor_kind`;
+
 export const solutionAlignmentSuccessorDdl = (s: string) => solutionReceiptTableDdl(s, 'solution_alignment_successors', `
   installation_id uuid NOT NULL REFERENCES ${s}.solution_installation_alignments(installation_id),
   owner text NOT NULL,
   previous_release text NOT NULL UNIQUE REFERENCES ${s}.releases(digest),
   ontology_release text PRIMARY KEY REFERENCES ${s}.releases(digest),
-  prepared_id uuid NOT NULL UNIQUE REFERENCES ${s}.solution_installations(id),
+  prepared_id uuid UNIQUE REFERENCES ${s}.solution_installations(id),
   request_id uuid NOT NULL UNIQUE,
   input_digest text NOT NULL,
   receipt jsonb NOT NULL,
   evidence jsonb NOT NULL,
+  CONSTRAINT alignment_successor_kind CHECK (${successorKindCheck}),
   CHECK (ontology_release <> previous_release)
 `, "ARRAY['SELECT']", `
     -- Only propagate write access to an existing catalog writer, never to a tenant or PUBLIC.
@@ -768,6 +790,8 @@ export async function initializeSolutionPackages(db: Database): Promise<void> {
     ${solutionInstallJobsDdl(s)};
     ${solutionAlignmentDdl(s)};
     ${solutionAlignmentSuccessorDdl(s)};
+    ${residentAlignmentDdl(s)};
+    ${residentAlignmentValidateDdl(s)};
     CREATE INDEX IF NOT EXISTS solution_installations_lookup
       ON ${s}.solution_installations (owner, customer_id, solution_id, sequence DESC);
   `);
@@ -1121,6 +1145,82 @@ export class SolutionInstaller {
       alignedBy: access.actorOwner, alignedAt: clock!.at.toISOString(),
     };
     return receipt;
+  }
+
+  /** Trusted maintenance only. Never retire a prepared release, mutate the anchor or publish an Ontology. */
+  async alignResidentSuccessor(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access,
+    raw: unknown, verifyApproval: (scope: ResidentSuccessor) => Promise<unknown>) {
+    const input = residentSuccessor.parse(structuredClone(raw));
+    const resolved = this.resolve(access, metadata, input.package, input.overlay);
+    const s = this.db.schema;
+    if (resolved.pipelines.length || resolved.requiredPolicies.length || resolved.views.length
+      || input.owner !== access.principal.owner || input.actor !== access.actorOwner || input.ontology !== metadata.ontologyId
+      || publisher.actorOwner !== input.actor || publisher.principal.owner !== input.owner) {
+      throw new Conflict('Expected a scoped resident proof and matching maintenance identity');
+    }
+    return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+      const { rows: [settings] } = await this.db.query('SHOW transaction_isolation', [], tx);
+      if (settings?.transaction_isolation !== 'read committed') throw new Conflict('Resident alignment requires READ COMMITTED');
+      const authorize = async () => {
+        await access.refresh(tx);
+        await publisher.refresh(tx);
+        requireScope(access.principal, 'ontology:write');
+        access.requireWriteScope(input.owner);
+        access.require(input.ontology, 'edit_definition', input.ontology);
+        access.require(input.ontology, 'manage_definition', input.ontology);
+        publisher.require(input.ontology, 'manage_definition', input.ontology);
+      };
+      await authorize();
+      const anchor = await this.current(access, resolved, tx);
+      if (!anchor || anchor.id !== input.installationId || anchor.ontologyRelease !== input.expectedInstallationRelease
+        || anchor.bundleDigest !== input.expectedInstallationBundleDigest || anchor.overlayDigest !== resolved.overlayDigest) {
+        throw new Conflict('Expected the exact installed anchor and original overlay');
+      }
+      const live = await asCatalog(async () => {
+        await metadata.requireSolutionEvaluationCatalog(tx);
+        return metadata.lockSolutionPublication(tx);
+      });
+      metadata.checkBindings(live, bindings, { allowCompatibleRuntime: true });
+      if (live.release !== input.expectedLiveRelease || live.runtimeId !== input.expectedLiveRuntimeId
+        || live.digest !== resolved.resolvedOntologyDigest || live.document.version !== resolved.solutionVersion) {
+        throw new Conflict('Expected the live resident definition and runtime');
+      }
+      const old = await this.alignment(anchor, tx);
+      if (!old || old.originalRelease !== anchor.ontologyRelease || old.originalBundleDigest !== anchor.bundleDigest
+        || old.installationId !== anchor.id || old.owner !== anchor.owner || old.ontology !== anchor.ontology
+        || old.customerId !== anchor.customerId || old.solutionId !== anchor.solutionId) {
+        throw new Conflict('Expected a prior alignment of the same installation');
+      }
+      const { rows: [result] } = await this.db.query(
+        `SELECT input_digest, receipt, evidence FROM ${s}.solution_alignment_successors
+         WHERE request_id=$1 AND installation_id=$2 AND owner=$3 AND prepared_id IS NULL`,
+        [input.changeRequestId,anchor.id,anchor.owner],tx);
+      if (result) {
+        if (result.input_digest !== digest(input) || old.ontologyRelease !== live.release || digest(result.receipt) !== digest(old)) {
+          throw new Conflict('Resident approval already consumed or no longer current');
+        }
+        return { idempotent: true, alignment: old, approval: result.evidence.approval };
+      }
+      if (old.ontologyRelease !== input.expectedAlignmentRelease || old.bundleDigest !== input.expectedAlignmentBundleDigest
+        || digest(old) !== input.expectedAlignmentReceiptDigest) throw new Conflict('Expected exact previous alignment receipt');
+      await asCatalog(() => lockResidentChain(this.db, tx, input, anchor.solutionId, old, live.digest));
+      const approval = await residentApproval(this.db, tx, input, verifyApproval);
+      const alignment = await this.makeAlignment(access, anchor, resolved, live, tx);
+      const confirmed = await residentApproval(this.db, tx, input, verifyApproval);
+      if (digest(confirmed) !== digest(approval)) throw new Conflict('Resident approval changed during alignment');
+      await authorize();
+      const evidence = { residentSuccessor: 'v1', approval, archiveDigest: input.archiveDigest, reason: input.reason,
+        releaseChain: input.expectedReleaseChain, previousBundleDigest: old.bundleDigest,
+        previousReceiptDigest: input.expectedAlignmentReceiptDigest, extensions: input.expectedExtensions };
+      const appended = await asCatalog(() => this.db.query(
+        `INSERT INTO ${s}.solution_alignment_successors
+         (installation_id,owner,previous_release,ontology_release,prepared_id,request_id,input_digest,receipt,evidence)
+         SELECT $1,$2,$3,$4,NULL,$5,$6,$7,$8 WHERE clock_timestamp() < $9::timestamptz`,
+        [anchor.id,anchor.owner,old.ontologyRelease,live.release,input.changeRequestId,digest(input),
+          JSON.stringify(alignment),JSON.stringify(evidence),approval.expiresAt],tx));
+      if (appended.rowCount !== 1) throw new Conflict('Resident approval expired before commit');
+      return { idempotent: false, alignment, approval };
+    }));
   }
 
   /** Maintenance-only. Never register this on the ordinary gateway or accept approval identity in raw input. */

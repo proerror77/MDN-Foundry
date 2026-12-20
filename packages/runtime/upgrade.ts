@@ -4,7 +4,7 @@ import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors
 import { scheduleDeletionDdl } from './pipeline-sync.js';
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
-import { solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
+import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
 import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
@@ -580,6 +580,22 @@ async function propagateDataHealthRlsAndGrantsOnline(
 async function configureQueryUsageAccess(db: Database, opts: ResolvedOnlineMigrationOptions) {
   await propagateOwnerRlsOnline(db, 'query_usage_v1', ['objects'], opts);
   await propagateTableGrantsOnline(db, 'query_usage_v1', ['tasks'], ['SELECT', 'INSERT', 'UPDATE'], opts);
+}
+
+const residentAlignmentStep: SchemaMigrationStep = {
+  id: 'solution-resident-alignment-v1',
+  phase: 'expand',
+  description: 'Support signed resident successors without a prepared upgrade',
+  onlineSafe: true,
+  async apply(db, opts) {
+    await runLockSafeDdl(db, residentAlignmentDdl(db.schema), opts);
+    await runLockSafeDdl(db, residentAlignmentValidateDdl(db.schema), opts);
+  },
+};
+
+/** Limited maintenance window for an existing installation with successor storage. */
+export function upgradeResidentAlignmentStorage(db: Database, opts: OnlineMigrationOptions = {}) {
+  return applySchemaMigrations(db, [residentAlignmentStep], { ...opts, mode: 'online' });
 }
 
 const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
@@ -1419,6 +1435,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'input_verification', definition: 'jsonb' }, opts);
     },
   },
+  residentAlignmentStep,
 ];
 
 async function revisionProvenancePlan(db: Database) {
