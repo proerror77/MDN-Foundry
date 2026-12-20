@@ -3,6 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { Indexing } from '../packages/runtime/indexing.js';
+import { ontologyServices } from '../packages/runtime/services.js';
 import { fixture, principal } from './platform-fixture.js';
 
 async function setup(t: TestContext, lockTimeout = 100) {
@@ -87,6 +88,11 @@ test('lock retries stop at the head, roll back partial writes and allow authoriz
       assert.equal(head.attempts, attempt);
       assert.equal(head.state, attempt < 3 ? 'pending' : 'failed');
       assert.equal(head.error, 'LockUnavailable');
+      const stream = (await worker.inspect(access, model, next.id, true)).streamStatus!;
+      assert.equal(stream.status, attempt < 3 ? 'backoff' : 'failed');
+      assert.equal(stream.head!.id, first.id);
+      assert.equal(stream.head!.retryEligible, attempt === 3);
+      assert.equal(stream.head!.retryAt !== null, attempt < 3);
       assert.equal((await inspect(next.id)).attempts, 0);
       assert.equal((await db.query(`SELECT 1 FROM ${db.schema}.objects WHERE id='record'`)).rowCount, 0);
       assert.equal((await db.query(`SELECT 1 FROM ${db.schema}.edit_history WHERE id='record'`)).rowCount, 0);
@@ -131,4 +137,96 @@ test('a non-lock cancellation is terminal and does not expose server details', a
   assert.equal(head.applied_offset, '0');
   assert.doesNotMatch(head.error ?? '', /sensitive-detail/);
   assert.equal(await worker.runOne(), false);
+});
+
+test('index_status diagnoses a blocked stream from a tail receipt without exposing other streams', async t => {
+  const { db, model, metadata, capabilities, worker, access, submit, writer } = await setup(t);
+  const services = ontologyServices(db, metadata, { ...capabilities, projectTaskResult: result => result },
+    capabilities.functions, capabilities.effects, capabilities.actions, model.document.id);
+  const status = services.get('index_status')!;
+  assert.equal(status.write, false);
+  const inspect = (id: string, who = principal): Promise<any> => status.invoke(who, { id, includeStream: true });
+  const head = await submit('sensitive-first'), tail = await submit('sensitive-tail');
+  await db.query(`CREATE FUNCTION ${db.schema}.fail_one_stream() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.stream = 'records' THEN RAISE EXCEPTION 'sensitive-detail'; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER fail_one_stream BEFORE UPDATE ON ${db.schema}.index_streams
+    FOR EACH ROW EXECUTE FUNCTION ${db.schema}.fail_one_stream()`);
+  assert.equal(await worker.runOne(), true);
+  const observedAt = new Date().toISOString();
+  const other = await worker.submitNext(access, model, {
+    source: 'TestInventory', stream: 'independent', observedAt, rows: [{ id: 'other', name: 'other' }],
+  });
+  assert.equal(await worker.runOne(), true);
+  const outsider = await submit('private', await writer('another-owner'));
+  const oldTail = await status.invoke(principal, { id: tail.id }) as any;
+  const oldOther = await status.invoke(principal, { id: other.id }) as any;
+  t.diagnostic(JSON.stringify([oldTail, oldOther].map(r => ({
+    state: r.state, applied: r.applied_offset, streamDetails: Boolean(r.streamStatus),
+  }))));
+  assert.equal(oldTail.state, 'pending');
+  assert.equal(oldOther.state, 'applied');
+  assert.equal('streamStatus' in oldTail, false);
+  const blocked = (await inspect(tail.id)).streamStatus;
+  const idle = (await inspect(other.id)).streamStatus;
+  t.diagnostic(JSON.stringify([blocked, idle]));
+  assert.equal(blocked.status, 'failed');
+  assert.equal(blocked.nextOffset, '1');
+  assert.equal(blocked.highestSubmittedOffset, '2');
+  assert.equal(blocked.outstanding, 2);
+  assert.ok(blocked.oldestOutstandingAgeMs >= 0);
+  assert.equal(blocked.head.id, head.id);
+  assert.equal(blocked.head.attempts, 1);
+  assert.equal(blocked.head.retryEligible, true);
+  assert.equal(blocked.projectedAtCursor, null);
+  assert.doesNotMatch(JSON.stringify(blocked), /sensitive|scopes|input|actor_owner/);
+  assert.equal(idle.status, 'idle');
+  assert.equal(idle.outstanding, 0);
+  assert.equal(idle.head, null);
+  assert.equal(idle.oldestOutstandingAgeMs, null);
+  assert.deepEqual(idle.projectedAtCursor, { offset: '1', observedAt });
+  assert.equal((await inspect(tail.id, { ...principal, scopes: ['ontology:read'] })).streamStatus.head.retryEligible, false);
+  await assert.rejects(inspect(outsider.id), /unavailable/);
+  await setGrants(db, principal.owner, businessGrants(model));
+  await assert.rejects(inspect(tail.id), /denied|permission/i);
+});
+
+test('index_status separates offset gaps, cancellations and superseded observations from proven projection', async t => {
+  const { worker, db, model, access } = await setup(t);
+  const input = { source: 'TestInventory', stream: 'sparse', mode: 'stream', observedAt: new Date().toISOString(),
+    rows: [{ id: 'record', name: 'late' }] };
+  const tail = await worker.submit(access, model, { ...input, offset: 7 });
+  const status = async () => (await worker.inspect(access, model, tail.id, true)).streamStatus!;
+  const gap = await status();
+  assert.equal(gap.status, 'gap');
+  assert.equal(gap.highestSubmittedOffset, '7');
+  assert.equal(gap.outstanding, 1);
+  assert.equal(gap.nextOffset, '1');
+  assert.equal(gap.head, null);
+  const first = await worker.submit(access, model, { ...input, offset: 1 });
+  await worker.cancel(access, model, first.id);
+  assert.equal((await status()).status, 'canceled');
+  assert.equal(await worker.runOne(), true);
+  assert.equal((await status()).projectedAtCursor, null);
+  assert.equal((await status()).nextOffset, '2');
+  await db.query(`UPDATE ${db.schema}.index_streams SET replacement_at=now() WHERE stream='sparse'`);
+  await worker.submit(access, model, { ...input, offset: 2 });
+  assert.equal(await worker.runOne(), true);
+  const superseded = await status();
+  assert.equal(superseded.status, 'gap');
+  assert.equal(superseded.nextOffset, '3');
+  assert.equal(superseded.projectedAtCursor, null);
+  assert.ok(superseded.oldestOutstandingAgeMs! >= gap.oldestOutstandingAgeMs!);
+});
+
+test('a stale model cannot certify a cursor after publication changes', async t => {
+  const { worker, model, metadata, access, submit, capabilities, publisher } = await setup(t);
+  const receipt = await submit('first');
+  assert.equal(await worker.runOne(), true);
+  const read = async (version = model) => (await worker.inspect(access, version, receipt.id, true)).streamStatus!;
+  assert.equal((await read()).projectedAtCursor?.offset, '1');
+
+  const next = await metadata.publish({ ...model.document, version: '2' }, capabilities, publisher, undefined, { online: true });
+  assert.notEqual(next.release, model.release);
+  assert.equal((await read()).projectedAtCursor, null);
+  assert.equal((await read(next)).projectedAtCursor, null);
 });
