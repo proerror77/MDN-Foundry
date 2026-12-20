@@ -1425,6 +1425,7 @@ export class Metadata {
     release: string,
     client: Sql,
     online: boolean,
+    preserveWaitingRuns = online,
   ) {
     const s = db.schema;
     const taskStates = online ? ['input-required', 'submitted'] : ['input-required'];
@@ -1617,7 +1618,7 @@ export class Metadata {
         client,
       );
     }
-    if (!online && runsToAdvance.length) {
+    if (!online && !preserveWaitingRuns && runsToAdvance.length) {
       await db.query(
         `UPDATE ${s}.workflow_runs SET release=$2 WHERE id=ANY($1::uuid[])`,
         [runsToAdvance.map(r => r.id), release],
@@ -1785,7 +1786,7 @@ export class Metadata {
       );
 
       if (inPlace && live) {
-        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, online);
+        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, online, Boolean(online || review));
         const knownOwners = rls.restricted
           ? await collectKnownSemanticOwners(targetDb, client, access.actorOwner)
           : undefined;
