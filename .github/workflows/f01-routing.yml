@@ -2,7 +2,10 @@ name: F01 routing evidence
 on:
   pull_request:
     paths:
-      - 'tests/bench-kernel-routing.mjs'
+      - 'tests/bench-kernel-*.mjs'
+      - 'tests/f01-*'
+      - 'tests/test_f01*'
+      - '.github/workflows/f01-routing.yml'
 permissions:
   contents: read
 concurrency:
@@ -11,12 +14,14 @@ concurrency:
 
 jobs:
   routing:
+    if: github.head_ref == 'codex/rust-f01-routing' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 345
+    timeout-minutes: 359
     strategy:
       fail-fast: false
       matrix:
         route: [available, unavailable]
+        load: [fixed, closed]
     services:
       postgres:
         image: postgres:17
@@ -28,11 +33,14 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       ROUTE: ${{ matrix.route }}
+      LOAD: ${{ matrix.load }}
       PGHOST: 127.0.0.1
       PGUSER: postgres
       PGPASSWORD: synthetic-only
       FOUNDRY_KERNEL_ROUTE_METRICS: 'true'
     steps:
+      - name: Reserve time for preserving incomplete evidence
+        run: echo "F01_DEADLINE=$(( $(date +%s) + 335 * 60 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ env.BASE_SHA }}
@@ -58,12 +66,13 @@ jobs:
             test "$(git -C base rev-parse "HEAD:$input")" = "$(git -C head rev-parse "HEAD:$input")"
           done
           {
-            echo "$BASE_SHA $HEAD_SHA $ROUTE $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ImageVersion"
+            echo "$BASE_SHA $HEAD_SHA $ROUTE $LOAD $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ImageVersion"
             git -C head ls-tree HEAD kernel tests/fixtures/installed-ontology package-lock.json
-            sha256sum head/tests/bench-kernel-routing.mjs
+            sha256sum head/tests/bench-kernel-*.mjs head/tests/f01-*
             node -v
             rustc -Vv
             lscpu
+            lscpu --extended
             free -b
             docker inspect --format '{{.Image}}' "$PG_CONTAINER"
             psql -X -c 'select version()' -c 'show all'
@@ -72,104 +81,24 @@ jobs:
             (cd "$revision" && npm ci --no-audit --no-fund)
           done
           (cd head && node --import tsx --test tests/kernel-route-metrics.test.ts)
+          node --test head/tests/bench-kernel-load.test.mjs
+          python3 -B head/tests/test_f01_gate.py
+          python3 -B head/tests/test_f01_sampler.py
       - name: Build one shared release binary for the available path
         if: matrix.route == 'available'
-        timeout-minutes: 110
+        timeout-minutes: 75
         shell: bash
         run: |
           cargo build --release --locked --manifest-path base/kernel/Cargo.toml --bin eigos-kernel
-          binary="$GITHUB_WORKSPACE/base/kernel/target/release/eigos-kernel"
-          sha256sum "$binary" >> evidence/environment.txt
-          echo "EIGOS_KERNEL_BIN=$binary" >> "$GITHUB_ENV"
-      - name: Alternate five pairs, then rerun base
+          sha256sum base/kernel/target/release/eigos-kernel >> evidence/environment.txt
+      - name: Calibrate on the same baseline before measuring the candidate
         shell: bash
-        timeout-minutes: 225
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
-        run: |
-          # One new database per invocation. Capture container CPU, network and disk
-          # counters separately from the Node + native process group.
-          snapshot() {
-            docker exec "$PG_CONTAINER" cat /sys/fs/cgroup/cpu.stat /proc/net/dev /sys/fs/cgroup/io.stat
-            psql -XAt -c "select row_to_json(d) from pg_stat_database d where datname='f01'"
-            df -k .
-          }
-          measure() {
-            local label=$1 revision=$2 probe=$3 out="$GITHUB_WORKSPACE/evidence/$1"
-            local warmup seconds count rate
-            case "$probe" in
-              smoke) warmup=1; seconds=2; count=40; rate=20 ;;
-              fixed) warmup=120; seconds=600; count=12000; rate=20 ;;
-              closed) warmup=0; seconds=0; count=10000; rate=0 ;;
-              *) return 1 ;;
-            esac
-            echo "$label $revision $(date -u +%FT%TZ)" | tee -a evidence/order.txt
-            test "$(df -k --output=avail . | tail -1)" -gt 1048576
-            createdb -T template0 f01
-            export EIGOS_TEST_DATABASE_URL=postgres://postgres:synthetic-only@127.0.0.1:5432/f01
-            snapshot > "$out.before"
-            # GNU timeout owns a separate process group. GNU time includes child CPU.
-            (
-              cd "$revision"
-              exec timeout -k 30s 19m /usr/bin/time -v -o "$out.time" \
-                node --import tsx "$GITHUB_WORKSPACE/head/tests/bench-kernel-routing.mjs" \
-                --mode route --path "$ROUTE" --objects 100000 --concurrency 1 \
-                --revision "$revision" --warmup "$warmup" --seconds "$seconds" --requests "$count" --rate "$rate"
-            ) > "$out.ndjson" 2> "$out.stderr" &
-            local pid=$! tick=0 status=0
-            echo 'epoch pid ppid pgid rssKiB command' > "$out.tree"
-            while kill -0 "$pid" 2>/dev/null; do
-              ps -e -o pid=,ppid=,pgid=,rss=,comm= | awk -v p="$pid" -v t="$(date +%s)" '$3==p { print t,$0 }' >> "$out.tree"
-              if (( tick % 10 == 0 )); then
-                psql -XAt -c "select clock_timestamp(),count(*) from pg_stat_activity where datname='f01' and wait_event_type='Lock'" >> "$out.locks"
-              fi
-              tick=$((tick+1))
-              sleep 1
-            done
-            wait "$pid" || status=$?
-            snapshot > "$out.after"
-            dropdb f01
-            if (( status )); then
-              tail -30 "$out.stderr"
-              return "$status"
-            fi
-            # Verify sampled resources by PID, independent of platform-specific process names.
-            for field in nodePid kernelPid; do
-              if [[ $field == kernelPid && $ROUTE == unavailable ]]; then continue; fi
-              target=$(head -1 "$out.ndjson" | jq -er --arg field "$field" '.[$field]')
-              awk -v p="$target" '$2==p { seen=1 } END { exit !seen }' "$out.tree"
-            done
-            jq -se --arg path "$ROUTE" --argjson rate "$rate" --argjson seconds "$seconds" \
-                --argjson count "$count" --argjson warmup "$warmup" '
-              (map(select(.event=="warmup") | .requests) | add // 0) == $warmup * $rate and
-              (map(select(.event=="latency") | .microseconds | length) | add) == $count and
-              (.[-1] | .event=="measured" and .elapsedMs >= ($seconds*1000) and .requests==$count and
-                .rate==$rate and .errors==[] and .served+.fallback==.requests and
-                (.routeCounts | add) == $count and
-                (if $path=="available" then .served>0 and .kernelQueries>0 else .fallback==.requests and .kernelQueries==0 end))
-            ' "$out.ndjson"
-            jq -r 'select(.event=="warmup" or .event=="measured") | [.event,.requests,.sequenceSha256] | @tsv' \
-              "$out.ndjson" > "$out.sequence"
-            if [[ -e evidence/"$probe".expected ]]; then
-              diff -u "evidence/$probe.expected" "$out.sequence"
-            else
-              cp "$out.sequence" "evidence/$probe.expected"
-            fi
-          }
-          for revision in base head; do measure "smoke-$revision" "$revision" smoke; done
-          for pair in 1 2 3 4 5; do
-            order=(base head)
-            if (( pair % 2 == 0 )); then order=(head base); fi
-            for revision in "${order[@]}"; do
-              measure "$pair-$revision" "$revision" fixed
-              measure "closed-$pair-$revision" "$revision" closed
-            done
-          done
-          measure rollback base fixed
-          measure closed-rollback base closed
+        run: bash head/tests/f01-measure.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: f01-routing-${{ matrix.route }}-${{ github.run_attempt }}
+          name: f01-routing-${{ matrix.route }}-${{ matrix.load }}-${{ github.run_attempt }}
           path: evidence/
           if-no-files-found: error
