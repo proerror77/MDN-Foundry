@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
+import { createConnection, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { test, type TestContext } from 'node:test';
@@ -23,6 +23,7 @@ import { Organizations } from '../packages/runtime/organizations.js';
 import { SolutionInstaller, packageSolution } from '../packages/runtime/solution-packages.js';
 import { installedSolutionViews, objectSyncStatus } from '../packages/runtime/solution-views.js';
 import { fixture } from './platform-fixture.js';
+import { closeBrowserHost, workbenchBrowser } from './workbench-browser.js';
 
 function crmSolution() {
   const doc: OntologyDocument = {
@@ -110,9 +111,10 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
   }, async t => {
     const token = 'sales-member-access-token-'.repeat(2);
     const operatorToken = 'sales-operator-access-token-'.repeat(2);
+    const resources = workbenchBrowser(t);
     const server = createServer().listen(0, '127.0.0.1');
+    resources.server = server;
     await once(server, 'listening');
-    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
     const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
     const config = readConfig({DATABASE_URL:process.env.EIGOS_TEST_DATABASE_URL, PUBLIC_URL: origin,
       EIGOS_AUTH_MODE:'development', EIGOS_DEV_TOKEN:token,
@@ -121,7 +123,7 @@ async function verifyCustomer(t: TestContext, customer: string, solution: Return
       async supplied => { if (supplied === operatorToken) return operator; assert.equal(supplied, token); return seller; });
     server.on('request',host.app);
     const browser = await chromium.launch({executablePath:process.env.WORKBENCH_CHROME, headless:true});
-    t.after(() => browser.close());
+    resources.browser = browser;
     const page = await browser.newPage();
     page.setDefaultTimeout(8000);
     const errors: string[] = [];
@@ -404,7 +406,7 @@ test('Solution Views displays object.revision and pre-fills expectedRevision for
   });
 
   const f = await fixture();
-  t.after(f.close);
+  const resources = workbenchBrowser(t, f.close);
   const customer = 'rev-customer';
   const scopes = ['ontology:read', 'ontology:write'];
   const operator = { owner: customer + '-publisher', scopes };
@@ -434,8 +436,8 @@ test('Solution Views displays object.revision and pre-fills expectedRevision for
 
   const token = 'rev-member-access-token-'.repeat(2);
   const server = createServer().listen(0, '127.0.0.1');
+  resources.server = server;
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
   const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   const config = readConfig({
     DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, PUBLIC_URL: origin,
@@ -446,7 +448,7 @@ test('Solution Views displays object.revision and pre-fills expectedRevision for
   server.on('request', host.app);
 
   const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME, headless: true });
-  t.after(() => browser.close());
+  resources.browser = browser;
   const page = await browser.newPage();
   page.setDefaultTimeout(8000);
   const errors: string[] = [];
@@ -604,7 +606,7 @@ test('Workshop renders multi-metric KPI overview strip, lands on worklist instea
   });
 
   const f = await fixture();
-  t.after(f.close);
+  const resources = workbenchBrowser(t, f.close);
   const customer = 'ux-org';
   const adminUser = { owner: 'ux-admin', scopes: ['ontology:read', 'ontology:write'] };
   await setGrants(f.db, adminUser.owner, [
@@ -638,15 +640,15 @@ test('Workshop renders multi-metric KPI overview strip, lands on worklist instea
 
   const token = 'ux-token-'.repeat(4);
   const server = createServer().listen(0, '127.0.0.1');
+  resources.server = server;
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
   const origin = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, PUBLIC_URL: origin, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token });
   const host = createHostApp(config, f.db, { ...capabilities, projectTaskResult: v => v }, doc.id, async () => adminUser);
   server.on('request', host.app);
 
   const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME, headless: true });
-  t.after(() => browser.close());
+  resources.browser = browser;
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(8000);
   const errors: string[] = [];
@@ -691,4 +693,29 @@ test('Workshop renders multi-metric KPI overview strip, lands on worklist instea
   await page.locator('tbody tr').first().waitFor();
   assert.equal(await page.locator('tbody tr').count(), 1);
   assert.deepEqual(errors, []);
+});
+
+test('browser teardown drains a preconnected socket even when Chrome close fails', async () => {
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const signal = AbortSignal.timeout(10000);
+  const accepted = once(server, 'connection', { signal });
+  const socket = createConnection((server.address() as AddressInfo).port, '127.0.0.1');
+  const failure = new Error('browser close failed');
+  let timedOut = false;
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.all([accepted, once(socket, 'connect', { signal })]);
+    timeout = setTimeout(() => { timedOut = true; socket.destroy(); }, 3000);
+    await assert.rejects(closeBrowserHost({ server, browser: { async close() {
+      assert.equal(server.listening, true);
+      throw failure;
+    } } }), failure);
+    assert.equal(server.listening, false);
+    assert.equal(timedOut, false, 'teardown waited for the client-side fallback');
+  } finally {
+    clearTimeout(timeout);
+    socket.destroy();
+    server.close();
+  }
 });
