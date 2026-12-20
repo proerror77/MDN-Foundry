@@ -661,11 +661,15 @@ test('4. Multi-indexer concurrent CAS + real NOSUPERUSER NOBYPASSRLS (private + 
       if (!aObj && !bObj && !aProc && !bProc) break;
     }
 
-    const runs = (await adminDb.query<{ owner: string; actor_owner: string | null; process_trigger: unknown }>(
-      `SELECT owner, actor_owner, process_trigger FROM ${adminDb.schema}.workflow_runs ORDER BY owner, (process_trigger IS NOT NULL)`,
+    const runs = (await adminDb.query<{ owner: string; actor_owner: string | null; request_id: string; workflow_id: string; object_ref: unknown; process_trigger: unknown }>(
+      `SELECT owner, actor_owner, request_id, workflow_id, object_ref, process_trigger FROM ${adminDb.schema}.workflow_runs ORDER BY owner, (process_trigger IS NOT NULL)`,
     )).rows;
-    assert.equal(runs.length, 4, 'Exactly 4 runs (private obj+proc and org obj+proc) with 0 duplicates');
-    assert.equal(runs.filter(r => r.owner === alice.owner).length, 2);
+    // With multi-scope change_commits scanning in Automation, privObjRule (aliceAccess readableScopes includes org:rls-cas-org)
+    // matches BOTH priv-1 and org-1 (2 priv obj runs + 1 priv proc run + 1 org obj run + 1 org proc run = 5 unique runs, 0 duplicates).
+    assert.equal(runs.length, 5, 'Exactly 5 unique runs (privObj x2 for priv-1 & org-1, privProc x1, orgObj x1, orgProc x1) with 0 duplicates');
+    const uniqueTriggerKeys = new Set(runs.map(r => `${r.owner}:${r.workflow_id}:${JSON.stringify(r.object_ref)}:${JSON.stringify(r.process_trigger ?? null)}`));
+    assert.equal(uniqueTriggerKeys.size, 5, 'Every triggered workflow_run must be unique (0 duplicates under concurrent CAS)');
+    assert.equal(runs.filter(r => r.owner === alice.owner).length, 3);
     assert.equal(runs.filter(r => r.owner === 'org:rls-cas-org' && r.actor_owner === alice.owner).length, 2);
 
     const rules = (await adminDb.query<{ id: string; enabled: boolean; consecutive_failures: number; error: string | null }>(

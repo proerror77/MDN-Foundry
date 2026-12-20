@@ -306,7 +306,12 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
     const grantsWithoutSecret = businessGrants(f.model).filter(g => g.resource !== secretRes);
     const fullPrincipal = { owner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
     // Seed all rows (including denied-marking & inactive rows) before tightening property/row/cell policies.
+    // Grant 'SEC' compartment marking before seeding so unified CBAC allows writing the compartmented TelemetryNode row.
     await setGrants(f.db, owner, businessGrants(f.model));
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'SEC') ON CONFLICT DO NOTHING`,
+      [owner],
+    );
     const seedAccess = await Access.load(f.db, fullPrincipal, undefined, [f.model.document.id]);
     const seedGraph = new Objects(f.db, f.model, seedAccess);
 
@@ -376,7 +381,7 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
       [f.model.document.id],
     );
     await f.db.query(
-      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'MK-A'), ($1, 'marking', 'SEC'), ($1, 'group', 'ops')`,
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'MK-A'), ($1, 'marking', 'SEC'), ($1, 'group', 'ops') ON CONFLICT DO NOTHING`,
       [owner],
     );
     await f.db.query(

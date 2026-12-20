@@ -1018,23 +1018,28 @@ test('META1: In-place activate invalidates query kernels, advances non-online wa
       ],
     );
 
-    // Spy on defaultKernels().reload to verify in-place activate() invalidates/reloads kernels.
+    // Spy on defaultKernels().invalidateProjection (primary merged path) & reload to verify in-place activate() invalidates/reloads kernels.
     const kernels = defaultKernels();
+    const origInvalidate = kernels.invalidateProjection.bind(kernels);
     const origReload = kernels.reload.bind(kernels);
-    const reloadedProjections: string[] = [];
+    const invalidatedProjections: string[] = [];
+    kernels.invalidateProjection = (dbArg, projectionArg) => {
+      invalidatedProjections.push(`${dbArg.schema}:${projectionArg}`);
+      return origInvalidate(dbArg, projectionArg);
+    };
     kernels.reload = async (dbArg, modelArg) => {
-      reloadedProjections.push(`${dbArg.schema}:${modelArg.projection}:${modelArg.release}`);
+      invalidatedProjections.push(`${dbArg.schema}:${modelArg.projection}`);
       return origReload(dbArg, modelArg);
     };
     try {
-      // Non-online additive in-place publish -> calls kernel reload AND advances compatible waiting-approval workflow_runs.release to v2.
+      // Non-online additive in-place publish -> calls kernel invalidateProjection AND advances compatible waiting-approval workflow_runs.release to v2.
       const docV2 = structuredClone(docV1);
       docV2.version = '2';
       docV2.objectTypes[0]!.properties.notes = { description: 'Optional notes', schema: { type: 'string' }, required: false };
       const v2 = await metadata.publish(docV2, runtime, f.publisher);
       assert.equal(v2.projection, v1.projection);
-      assert.equal(reloadedProjections.length, 1);
-      assert.equal(reloadedProjections[0], `${f.db.schema}:${v2.projection}:${v2.release}`);
+      assert.equal(invalidatedProjections.length, 1);
+      assert.equal(invalidatedProjections[0], `${f.db.schema}:${v2.projection}`);
 
       const runAfterOffline = (await f.db.query(
         `SELECT release FROM ${f.db.schema}.workflow_runs WHERE id=$1`,
@@ -1043,13 +1048,14 @@ test('META1: In-place activate invalidates query kernels, advances non-online wa
       assert.equal(runAfterOffline.release, v2.release);
 
       // Re-pin historical waiting-approval run to retired v1.release and perform online runtime switch:
-      // online: true MUST call kernel reload AND keep historical waiting-approval release pinned to v1.release.
+      // online: true MUST call kernel invalidateProjection AND keep historical waiting-approval release pinned to v1.release.
       await f.db.query(`UPDATE ${f.db.schema}.workflow_runs SET release=$2 WHERE id=$1`, [run.id, v1.release]);
       f.db.setOntologyRuntimeId('MetaOps', 'b'.repeat(64));
       const v3 = await metadata.publish(docV2, runtime, f.publisher, undefined, { online: true });
       assert.equal(v3.projection, v1.projection);
       assert.notEqual(v3.release, v2.release);
-      assert.equal(reloadedProjections.length, 2);
+      assert.equal(invalidatedProjections.length, 2);
+      assert.equal(invalidatedProjections[1], `${f.db.schema}:${v3.projection}`);
 
       const runAfterOnline = (await f.db.query(
         `SELECT release FROM ${f.db.schema}.workflow_runs WHERE id=$1`,
@@ -1057,6 +1063,7 @@ test('META1: In-place activate invalidates query kernels, advances non-online wa
       )).rows[0]!;
       assert.equal(runAfterOnline.release, v1.release);
     } finally {
+      kernels.invalidateProjection = origInvalidate;
       kernels.reload = origReload;
     }
   } finally {
