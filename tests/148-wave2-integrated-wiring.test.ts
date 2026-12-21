@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
@@ -18,11 +19,14 @@ import { FullTextSearch } from '../packages/runtime/full-text-search.js';
 import { KernelClient } from '../packages/runtime/kernel/client.js';
 import { compileSet } from '../packages/runtime/kernel/plan.js';
 import { KernelRegistry } from '../packages/runtime/kernel/registry.js';
+import { evaluateTokenReplayConformance } from '../packages/runtime/machinery-ocpm.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { executeOntologySql } from '../packages/runtime/ontology-sql.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import { OAuthError, TokenManager } from '../packages/sdk/auth.js';
 import { fixture } from './platform-fixture.js';
 
 function resolveKernelBinary(): string | undefined {
@@ -679,4 +683,155 @@ test('148.3 — Versioned Datasets tables support zero-downtime online & mainten
     const bobList = await rlsDatasets.listDatasets(bobAccess, model);
     assert.equal(bobList.items.some(item => item.id === created.id), false);
   }
+});
+
+test('148.4 — Wave 2 review regressions: OCPM explicit endActivities, TokenManager generation invalidation, dataset explicit schema validation & paginated pipeline inputs', async t => {
+  // 1. OCPM conformance honors explicit endActivities even for sink activities without outgoing edges.
+  const ocpmRef = {
+    transitions: [
+      { from: 'A', to: 'B' },
+      { from: 'A', to: 'C' },
+    ],
+    startActivities: ['A'],
+    endActivities: ['B'],
+  };
+  const validTrace = evaluateTokenReplayConformance(
+    [{ caseId: 'c-ok', events: [{ activity: 'A' }, { activity: 'B' }] }],
+    ocpmRef,
+  );
+  assert.equal(validTrace.conformingCases, 1);
+  assert.equal(validTrace.fitness, 1);
+  const invalidEndTrace = evaluateTokenReplayConformance(
+    [{ caseId: 'c-bad-end', events: [{ activity: 'A' }, { activity: 'C' }] }],
+    ocpmRef,
+  );
+  assert.equal(invalidEndTrace.conformingCases, 0);
+  assert.equal(invalidEndTrace.deviatingCases, 1);
+  assert.ok(invalidEndTrace.fitness < 1);
+
+  // 2. TokenManager rejects stale refresh results invalidated by clear() or setToken().
+  {
+    let resolveRefresh!: (val: { accessToken: string; tokenType: string; expiresAt: number }) => void;
+    const tm = new TokenManager({
+      initialToken: { accessToken: 'old-expired', tokenType: 'Bearer', expiresAt: 1, refreshToken: 'rt-1' },
+      now: () => 10_000,
+      refresh: () => new Promise(res => { resolveRefresh = res; }),
+    });
+    const pending = tm.getAccessToken();
+    tm.clear();
+    resolveRefresh({ accessToken: 'stale-refreshed', tokenType: 'Bearer', expiresAt: 99_999 });
+    await assert.rejects(
+      pending,
+      err => err instanceof OAuthError && err.oauthError === 'token_generation_invalidated',
+    );
+  }
+  {
+    let resolveRefresh!: (val: { accessToken: string; tokenType: string; expiresAt: number }) => void;
+    const tm = new TokenManager({
+      initialToken: { accessToken: 'acct-a-expired', tokenType: 'Bearer', expiresAt: 1, refreshToken: 'rt-a' },
+      now: () => 10_000,
+      refresh: () => new Promise(res => { resolveRefresh = res; }),
+    });
+    const pending = tm.getAccessToken();
+    tm.setToken({ accessToken: 'acct-b-fresh', tokenType: 'Bearer', expiresAt: 99_999 });
+    resolveRefresh({ accessToken: 'acct-a-stale', tokenType: 'Bearer', expiresAt: 99_999 });
+    await assert.rejects(
+      pending,
+      err => err instanceof OAuthError && err.oauthError === 'token_generation_invalidated',
+    );
+    assert.equal(await tm.getAccessToken(), 'acct-b-fresh');
+  }
+
+  // 3. Datasets explicit input.schema validates committed row types and non-nullable columns,
+  //    and Pipelines paginates multi-page dataset inputs against a pinned transaction.
+  const f = await fixture();
+  t.after(f.close);
+  const doc = buildIntegratedOntology('Wave2ReviewReg');
+  const metadata = new Metadata(f.db, doc.id);
+  const caps = assembleRuntime(f.db, [], new Map(), new Map());
+  await setGrants(f.db, 'publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
+  const publisher = await Access.load(f.db, { owner: 'publisher', scopes: [] });
+  const model = await metadata.publish(doc, caps, publisher);
+
+  const alice: Principal = { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] };
+  await setGrants(f.db, alice.owner, [...businessGrants(model), { resource: doc.id, permission: 'edit_definition' }]);
+  const aliceAccess = await Access.load(f.db, alice);
+
+  const datasets = new Datasets(f.db);
+  const strictSchema = {
+    columns: [
+      { name: 'id', type: 'string' as const, nullable: false },
+      { name: 'qty', type: 'integer' as const, nullable: false },
+    ],
+  };
+  const ds = await datasets.createDataset(aliceAccess, model, { name: 'strict-ds', schema: strictSchema });
+  await assert.rejects(
+    () =>
+      datasets.commitTransaction(aliceAccess, model, {
+        datasetId: ds.id,
+        kind: 'APPEND',
+        schema: strictSchema,
+        rows: [{ id: 'r1', qty: 'not-an-integer' }],
+      }),
+    /expects integer/,
+  );
+  await assert.rejects(
+    () =>
+      datasets.commitTransaction(aliceAccess, model, {
+        datasetId: ds.id,
+        kind: 'APPEND',
+        schema: strictSchema,
+        rows: [{ id: 'r2' }],
+      }),
+    /non-nullable column "qty"/,
+  );
+  const tx1 = await datasets.commitTransaction(aliceAccess, model, {
+    datasetId: ds.id,
+    kind: 'APPEND',
+    schema: strictSchema,
+    rows: [
+      { id: 'r1', qty: 10 },
+      { id: 'r2', qty: 20 },
+      { id: 'r3', qty: 30 },
+    ],
+  });
+  assert.equal(tx1.rowCount, 3);
+
+  // Verify Pipelines paginates across multiple pages in BOTH preview and run when readBranchView returns partial pages.
+  const outDs = await datasets.createDataset(aliceAccess, model, { name: 'strict-ds-out', schema: strictSchema });
+  const pagedDatasets = new Datasets(f.db);
+  const origRead = pagedDatasets.readBranchView.bind(pagedDatasets);
+  const offsetsSeen: number[] = [];
+  const pinnedTxsSeen: Array<string | undefined> = [];
+  pagedDatasets.readBranchView = async (access, m, raw, client) => {
+    const req = raw as { datasetId: string; branch?: string; limit?: number; offset?: number; asOfTransactionId?: string };
+    offsetsSeen.push(req.offset ?? 0);
+    pinnedTxsSeen.push(req.asOfTransactionId);
+    return origRead(access, m, { ...req, limit: 2, offset: req.offset ?? 0 }, client);
+  };
+  const pipes = new Pipelines(f.db, { snapshotStorageRoot: tmpdir(), datasets: pagedDatasets });
+  const dagDef = {
+    inputs: [{ alias: 'src', kind: 'dataset' as const, datasetId: ds.id, branch: 'master' }],
+    dag: {
+      nodes: [
+        { id: 'in1', kind: 'input' as const, inputAlias: 'src' },
+        { id: 'out', kind: 'dataset_output' as const, datasetId: outDs.id, branch: 'master', transactionKind: 'SNAPSHOT' as const },
+      ],
+      edges: [{ from: 'in1', to: 'out' }],
+    },
+  };
+  const preview = await pipes.preview(aliceAccess, model, { definition: dagDef });
+  assert.equal(preview.inputRows, 3);
+  assert.deepEqual(offsetsSeen, [0, 2]);
+  assert.deepEqual(pinnedTxsSeen, [undefined, tx1.id]);
+
+  offsetsSeen.length = 0;
+  pinnedTxsSeen.length = 0;
+  const regPipe = await pipes.register(aliceAccess, model, { name: 'paged-ds-pipe', version: '1.0.0', definition: dagDef });
+  const build = await pipes.run(aliceAccess, model, { pipelineId: regPipe.id });
+  assert.equal(build.state, 'succeeded');
+  assert.deepEqual(offsetsSeen, [0, 2]);
+  assert.deepEqual(pinnedTxsSeen, [undefined, tx1.id]);
+  const outView = await datasets.readBranchView(aliceAccess, model, { datasetId: outDs.id, branch: 'master' });
+  assert.equal(outView.totalRows, 3);
 });

@@ -4582,6 +4582,63 @@ export class Pipelines {
     };
   }
 
+  private async readAllDatasetInputView(
+    access: Access,
+    model: PublishedOntology,
+    input: { datasetId: string; branch?: string; asOfTransactionId?: string },
+    client?: Sql,
+  ): Promise<DatasetBranchView> {
+    const pageSize = 100_000;
+    const first = await this.datasets.readBranchView(
+      access,
+      model,
+      {
+        datasetId: input.datasetId,
+        branch: input.branch,
+        limit: pageSize,
+        offset: 0,
+        ...(input.asOfTransactionId ? { asOfTransactionId: input.asOfTransactionId } : {}),
+      },
+      client,
+    );
+    if (first.rows.length >= first.totalRows) {
+      return first;
+    }
+    if (!first.headTransactionId) {
+      throw new Conflict(
+        `Dataset ${first.datasetId}@${first.branch} reported ${first.totalRows} rows without a head transaction`,
+      );
+    }
+    const pinnedTxId = first.headTransactionId;
+    const allRows = [...first.rows];
+    while (allRows.length < first.totalRows) {
+      const page = await this.datasets.readBranchView(
+        access,
+        model,
+        {
+          datasetId: input.datasetId,
+          branch: input.branch,
+          asOfTransactionId: pinnedTxId,
+          limit: pageSize,
+          offset: allRows.length,
+        },
+        client,
+      );
+      if (page.headTransactionId !== pinnedTxId || page.totalRows !== first.totalRows) {
+        throw new Conflict(
+          `Dataset ${first.datasetId}@${first.branch} changed while paginating pinned transaction ${pinnedTxId}`,
+        );
+      }
+      if (page.rows.length === 0) {
+        throw new Conflict(
+          `Dataset ${first.datasetId}@${first.branch} returned an empty page at offset ${allRows.length}/${first.totalRows}`,
+        );
+      }
+      allRows.push(...page.rows);
+    }
+    return { ...first, rows: allRows };
+  }
+
   private async loadPipelineInputs(
     access: Access,
     model: PublishedOntology,
@@ -4604,14 +4661,12 @@ export class Pipelines {
 
     for (const inputDecl of pipeline.definition.inputs) {
       if (inputDecl.kind === 'dataset') {
-        const view = await this.datasets.readBranchView(
+        const view = await this.readAllDatasetInputView(
           access,
           model,
           {
             datasetId: inputDecl.datasetId!,
             branch: inputDecl.branch,
-            limit: 100_000,
-            offset: 0,
             ...(datasetTransactionsByAlias?.[inputDecl.alias]
               ? { asOfTransactionId: datasetTransactionsByAlias[inputDecl.alias] }
               : {}),
@@ -4896,14 +4951,12 @@ export class Pipelines {
 
     for (const inputDecl of pipeline.definition.inputs) {
       if (inputDecl.kind === 'dataset') {
-        const view = await this.datasets.readBranchView(
+        const view = await this.readAllDatasetInputView(
           access,
           model,
           {
             datasetId: inputDecl.datasetId!,
             branch: inputDecl.branch,
-            limit: 100_000,
-            offset: 0,
             ...(input.datasetTransactions?.[inputDecl.alias]
               ? { asOfTransactionId: input.datasetTransactions[inputDecl.alias] }
               : {}),

@@ -34,6 +34,7 @@ tokio = { version = "1.54.1", default-features = false, features = [
 ] }
 tokio-postgres = "0.7.18"
 tokio-postgres-rustls = "0.13"
+unicode-normalization = "0.1"
 webpki-roots = "1"
 
 [dev-dependencies]

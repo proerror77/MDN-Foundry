@@ -351,6 +351,7 @@ export class TokenManager {
   setToken(token: OAuthTokenSet): void {
     this.generation++;
     this.token = { ...token };
+    this.inflight = null;
     this.options.onTokenUpdate?.(this.token);
   }
 
@@ -424,10 +425,15 @@ export class TokenManager {
       const gen = this.generation;
       const pending = this.runRefresh(undefined)
         .then(next => {
-          if (this.generation === gen) {
-            this.token = { ...next };
-            this.options.onTokenUpdate?.(this.token);
+          if (this.generation !== gen) {
+            throw new OAuthError(
+              'Token refresh invalidated by concurrent token update or logout',
+              401,
+              'token_generation_invalidated',
+            );
           }
+          this.token = { ...next };
+          this.options.onTokenUpdate?.(this.token);
           return next;
         })
         .finally(() => {

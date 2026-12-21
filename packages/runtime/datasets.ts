@@ -335,6 +335,42 @@ function widenColumnType(a: DatasetColumnType, b: DatasetColumnType): DatasetCol
   return 'string';
 }
 
+function isValueCompatibleWithColumnType(value: unknown, colType: DatasetColumnType): boolean {
+  if (colType === 'unknown') return true;
+  if (colType === 'json') return true;
+  const inferred = inferValueType(value);
+  if (colType === inferred) return true;
+  if (colType === 'number' && inferred === 'integer') return true;
+  if (colType === 'string' && inferred === 'timestamp') return true;
+  return false;
+}
+
+function validateRowsAgainstDatasetSchema(
+  rows: readonly Record<string, unknown>[],
+  schema: DatasetSchemaSpec,
+): void {
+  if (schema.columns.length === 0 || rows.length === 0) return;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    for (const col of schema.columns) {
+      const val = row[col.name];
+      if (val === null || val === undefined) {
+        if (!col.nullable) {
+          throw new InvalidInput(
+            `Row ${i} violates dataset schema: non-nullable column "${col.name}" is missing or null`,
+          );
+        }
+        continue;
+      }
+      if (!isValueCompatibleWithColumnType(val, col.type)) {
+        throw new InvalidInput(
+          `Row ${i} violates dataset schema: column "${col.name}" expects ${col.type}, got ${inferValueType(val)}`,
+        );
+      }
+    }
+  }
+}
+
 export function inferDatasetSchemaFromRows(rows: readonly Record<string, unknown>[]): DatasetSchemaSpec {
   const order: string[] = [];
   const types = new Map<string, DatasetColumnType>();
@@ -1524,6 +1560,9 @@ export class Datasets {
       let txSchema: DatasetSchemaSpec;
       if (input.schema) {
         txSchema = canonicalDatasetSchema(input.schema);
+        if (kind !== 'DELETE' && rowsInput.length > 0) {
+          validateRowsAgainstDatasetSchema(rowsInput, txSchema);
+        }
       } else if (existingOpenTx && existingOpenTx.schema.columns.length > 0 && rowsInput.length === 0) {
         txSchema = existingOpenTx.schema;
       } else if (kind === 'DELETE') {
@@ -1917,7 +1956,14 @@ export class Datasets {
       [headTransactionId, datasetId, owner, ontology],
       client,
     );
-    return rows.map(mapTransactionRow);
+    const chain = rows.map(mapTransactionRow);
+    const oldest = chain[0];
+    if (oldest && oldest.kind !== 'SNAPSHOT' && oldest.parentTransactionId !== null) {
+      throw new Conflict(
+        `Dataset transaction chain for "${datasetId}" is incomplete (oldest loaded transaction ${oldest.id} is ${oldest.kind} with parent ${oldest.parentTransactionId}; exceeded 10000-commit chain depth limit or missing parent). Compact with a SNAPSHOT transaction before reading or merging.`,
+      );
+    }
+    return chain;
   }
 
   private async loadFullAncestry(
@@ -1952,7 +1998,14 @@ export class Datasets {
       [headTransactionId, datasetId, owner, ontology],
       client,
     );
-    return rows.map(mapTransactionRow);
+    const ancestry = rows.map(mapTransactionRow);
+    const oldest = ancestry[ancestry.length - 1];
+    if (oldest && oldest.parentTransactionId !== null) {
+      throw new Conflict(
+        `Dataset ancestry for "${datasetId}" is incomplete (oldest loaded transaction ${oldest.id} still has parent ${oldest.parentTransactionId}; exceeded 10000-commit ancestry limit or missing parent).`,
+      );
+    }
+    return ancestry;
   }
 
   private async loadRowsAndFilesForTransactions(

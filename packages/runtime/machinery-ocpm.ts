@@ -345,7 +345,7 @@ export function evaluateTokenReplayConformance(
   //   - Otherwise (XOR / single): B consumes ONE token from ANY marked source place feeding B
   const producedPlacesOf = (activity: string): string[] => {
     const targets = [...(outgoing.get(activity) ?? [])].sort();
-    if (targets.length === 0) return ['__END__'];
+    if (targets.length === 0) return endActivities.has(activity) ? ['__END__'] : [`sink:${activity}`];
     const split = splitKinds.get(activity);
     if (split && split.kind === 'AND') {
       return targets.map(t => `and:${activity}->${t}`);
@@ -484,13 +484,16 @@ export function evaluateTokenReplayConformance(
       prevAct = act;
     }
 
-    // Consume final end token
+    // Consume final end token — require the terminal activity to be an allowed end activity.
     const lastAct = c.events[c.events.length - 1]!.activity;
-    const endPlace = (marking.get('__END__') ?? 0) > 0
-      ? '__END__'
-      : (endActivities.has(lastAct)
-        ? producedPlacesOf(lastAct).find(p => (marking.get(p) ?? 0) > 0)
-        : undefined);
+    let endPlace: string | undefined;
+    if (endActivities.has(lastAct)) {
+      if ((marking.get('__END__') ?? 0) > 0) {
+        endPlace = '__END__';
+      } else {
+        endPlace = producedPlacesOf(lastAct).find(p => (marking.get(p) ?? 0) > 0);
+      }
+    }
     if (endPlace) {
       marking.set(endPlace, marking.get(endPlace)! - 1);
       totalConsumed += 1;

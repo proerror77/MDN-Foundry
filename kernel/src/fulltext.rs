@@ -15,6 +15,7 @@ use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
 use datafusion::logical_expr::{
   ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
+use unicode_normalization::UnicodeNormalization;
 
 use crate::arrow_util::str_at;
 use crate::types::{internal, Failure, Kind, TypeDef};
@@ -26,28 +27,16 @@ pub const DEFAULT_BM25_B: f64 = 0.75;
 /// Nominal reference field length used by standalone single-document BM25 (`eval_bm25_single` / SQL `ft_score`).
 const SINGLE_DOC_NOMINAL_AVGDL: f64 = 16.0;
 
-#[inline]
-fn fold_fullwidth_alnum(c: char) -> Option<char> {
-  match c {
-    '\u{FF10}'..='\u{FF19}' => char::from_u32((c as u32) - 0xFF10 + ('0' as u32)),
-    '\u{FF21}'..='\u{FF3A}' => char::from_u32((c as u32) - 0xFF21 + ('a' as u32)),
-    '\u{FF41}'..='\u{FF5A}' => char::from_u32((c as u32) - 0xFF41 + ('a' as u32)),
-    _ => None,
-  }
-}
-
 /// Tokenizes `text` into contiguous runs of Unicode alphanumeric characters (`char::is_alphanumeric()`),
-/// lowercased via `to_lowercase()` (with fullwidth ASCII alphanumerics folded to ASCII lowercase/digits).
+/// applying whole-string NFKC normalization followed by Unicode lowercasing.
 ///
 /// Matches `@foundry-ontology`'s JS `NFKC -> toLowerCase -> [\p{L}\p{N}]+` contract and PostgreSQL `'simple'` tsvector.
 pub fn tokenize(text: &str) -> Vec<String> {
   let mut tokens = Vec::new();
   let mut current = String::new();
-  for c in text.chars() {
+  for c in text.nfkc() {
     if c.is_ascii_alphanumeric() {
       current.push(c.to_ascii_lowercase());
-    } else if let Some(ascii) = fold_fullwidth_alnum(c) {
-      current.push(ascii);
     } else if c.is_alphanumeric() {
       for lc in c.to_lowercase() {
         if lc.is_alphanumeric() {
@@ -1020,4 +1009,16 @@ pub fn sql_ft_match_udf() -> ScalarUDF {
 /// Returns the DataFusion SQL scalar UDF `ft_score(text, query) -> Float64`.
 pub fn sql_ft_score_udf() -> ScalarUDF {
   ScalarUDF::from(SqlFtScoreUdf::new())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::tokenize;
+
+  #[test]
+  fn tokenize_applies_whole_string_nfkc_before_lowercasing() {
+    assert_eq!(tokenize("o\u{FB03}ce"), vec!["office"]);
+    assert_eq!(tokenize("Cafe\u{0301}"), tokenize("caf\u{00E9}"));
+    assert_eq!(tokenize("\u{FF21}\u{FF22}\u{FF23}\u{FF11}\u{FF12}\u{FF13}"), vec!["abc123"]);
+  }
 }
