@@ -20,13 +20,13 @@ use crate::arrow_util::{empty_table, req_str_at, table_of};
 use crate::pg::{PgOpError, PgPool};
 use crate::server::{AppState, Shared};
 use crate::store::{
-  build_spatial_from_batches, check_budget, compute_base_read_meta, max_bytes, resolve_process_logs, LinkStore,
-  OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
+  build_fulltext_from_batches, build_spatial_from_batches, check_budget, compute_base_read_meta, max_bytes,
+  resolve_process_logs, LinkStore, OwnerLinkStore, OwnerTypeStore, Snapshot, TypeStore,
 };
 use crate::types::{
-  checkpoint_edge_schema, checkpoint_object_schema, edge_schema, internal, invalid, legacy_checkpoint_object_schema,
-  object_schema, partitions, quote,
-  Failure, LoadRequest, ProcessLogDef, TypeDef,
+  checkpoint_edge_schema, checkpoint_object_schema, edge_schema, internal, invalid, kernel_env_os,
+  legacy_checkpoint_edge_schema, legacy_checkpoint_object_schema, object_schema, partitions, quote, Failure,
+  LoadRequest, ProcessLogDef, TypeDef,
 };
 
 /// Checkpoint manifest format version.
@@ -34,8 +34,8 @@ use crate::types::{
 /// earlier checkpoint formats automatically fall back to loading from PostgreSQL.
 pub const FORMAT: u32 = 3;
 
-/// Where checkpoints are kept, from `EIGOS_KERNEL_DATA`; without it the kernel keeps none.
-pub fn data_dir() -> Option<PathBuf> { std::env::var_os("EIGOS_KERNEL_DATA").map(PathBuf::from) }
+/// Where checkpoints are kept, from `FOUNDRY_KERNEL_DATA` / `MDN_FOUNDRY_KERNEL_DATA` / `EIGOS_KERNEL_DATA`; without it the kernel keeps none.
+pub fn data_dir() -> Option<PathBuf> { kernel_env_os("DATA").filter(|v| !v.is_empty()).map(PathBuf::from) }
 
 /// The directory of one projection's checkpoints.
 pub fn checkpoint_root(projection: &str) -> Option<PathBuf> {
@@ -65,6 +65,10 @@ pub struct Manifest {
   pub format: u32,
   pub schema: String,
   pub projection: String,
+  #[serde(default)]
+  pub release: Option<String>,
+  #[serde(default, rename = "definitionDigest")]
+  pub definition_digest: Option<String>,
   #[serde(default, rename = "storageIdentity")]
   pub storage_identity: Option<String>,
   #[serde(default, rename = "rlsRestricted")]
@@ -230,6 +234,8 @@ pub async fn write_checkpoint_files(
     format: FORMAT,
     schema: request.schema.clone(),
     projection: request.projection.clone(),
+    release: request.release.clone(),
+    definition_digest: request.definition_digest.clone(),
     storage_identity: snapshot.storage_identity.clone(),
     rls_restricted: snapshot.rls_restricted,
     types: request.types.clone(),
@@ -258,15 +264,25 @@ pub async fn write_checkpoint(pool: &Arc<PgPool>, snapshot: &Snapshot) -> Result
   write_checkpoint_to(pool, snapshot, &root).await
 }
 
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum LegacyUpgrade {
+  None,
+  ObjectTrailingNulls,
+  EdgeScopeFromOwner,
+}
+
 /// Streams a Parquet file batch-by-batch, stripping `$owner` into per-owner batches while enforcing
-/// `EIGOS_KERNEL_MAX_BYTES` incrementally so restore never materializes an unbounded file before budget checks.
+/// `FOUNDRY_KERNEL_MAX_BYTES` / `EIGOS_KERNEL_MAX_BYTES` incrementally so restore never materializes an unbounded file before budget checks.
 /// Returns `Ok(None)` when the file is missing, unreadable, or schema-mismatched (falling back to PG load);
 /// returns `Err(507)` immediately if the configured memory budget is exceeded.
+#[allow(clippy::too_many_arguments)]
 async fn read_and_partition_parquet(
   ctx: &SessionContext,
   file: &Path,
   ckpt_schema: &SchemaRef,
   legacy_ckpt_schema: Option<&SchemaRef>,
+  legacy_upgrade: LegacyUpgrade,
   inner_schema: &SchemaRef,
   bytes: &mut usize,
   budget: Option<usize>,
@@ -328,8 +344,18 @@ async fn read_and_partition_parquet(
       let n = batch.num_rows();
       let mut extended = Vec::with_capacity(batch.num_columns() + 2);
       extended.extend(batch.columns().iter().cloned());
-      extended.push(Arc::new(Int64Array::new_null(n)));
-      extended.push(Arc::new(StringArray::new_null(n)));
+      match legacy_upgrade {
+        LegacyUpgrade::ObjectTrailingNulls => {
+          extended.push(Arc::new(Int64Array::new_null(n)));
+          extended.push(Arc::new(StringArray::new_null(n)));
+        }
+        LegacyUpgrade::EdgeScopeFromOwner => {
+          let owner_col = batch.column(0).clone();
+          extended.push(owner_col.clone());
+          extended.push(owner_col);
+        }
+        LegacyUpgrade::None => {}
+      }
       extended
     } else {
       batch.columns().to_vec()
@@ -392,6 +418,7 @@ pub async fn restore_from_dir_with_budget(
       &dir.join(format!("t{i}.parquet")),
       &ckpt_schema,
       Some(&legacy_schema),
+      LegacyUpgrade::ObjectTrailingNulls,
       &table_schema,
       &mut bytes,
       budget,
@@ -404,6 +431,7 @@ pub async fn restore_from_dir_with_budget(
     for (owner, (owner_batches, base_rows, base_bytes)) in partitioned {
       objects += base_rows;
       let spatial = build_spatial_from_batches(def, &owner_batches)?;
+      let fulltext = build_fulltext_from_batches(def, &owner_batches)?;
       let base_meta = compute_base_read_meta(def, &owner_batches)?;
       let base_batches = Arc::new(owner_batches);
       owner_stores.insert(owner, OwnerTypeStore {
@@ -417,6 +445,7 @@ pub async fn restore_from_dir_with_budget(
         overlay_live: None,
         overlay_bytes: 0,
         spatial,
+        fulltext,
       });
     }
     if def.classification.is_some() { classified.insert(def.name.clone()); }
@@ -434,11 +463,20 @@ pub async fn restore_from_dir_with_budget(
   }
 
   let ckpt_edge_schema = checkpoint_edge_schema();
+  let legacy_edge_ckpt_schema = legacy_checkpoint_edge_schema();
   let e_schema = edge_schema();
   for (i, link) in request.links.iter().enumerate() {
-    let Some(partitioned) =
-      read_and_partition_parquet(&ctx, &dir.join(format!("l{i}.parquet")), &ckpt_edge_schema, None, &e_schema, &mut bytes, budget)
-        .await?
+    let Some(partitioned) = read_and_partition_parquet(
+      &ctx,
+      &dir.join(format!("l{i}.parquet")),
+      &ckpt_edge_schema,
+      Some(&legacy_edge_ckpt_schema),
+      LegacyUpgrade::EdgeScopeFromOwner,
+      &e_schema,
+      &mut bytes,
+      budget,
+    )
+    .await?
     else {
       return Ok(None);
     };
@@ -495,6 +533,8 @@ pub fn read_matching_manifest(request: &LoadRequest, root: &Path) -> Option<(Pat
   if manifest.format != FORMAT
     || manifest.schema != request.schema
     || manifest.projection != request.projection
+    || manifest.release != request.release
+    || manifest.definition_digest != request.definition_digest
     || manifest.types != request.types
     || manifest.links != request.links
     || manifest.ranks != request.ranks

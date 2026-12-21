@@ -6,12 +6,13 @@ import { HotEdits, type PriorEdits } from './hot-edits.js';
 import { ResourceReservations } from './resource-reservations.js';
 import { z } from 'zod';
 import { requireMachineryTransition } from './machinery-execution.js';
-import { digest, Conflict, InvalidInput, PermissionDenied, NotFound, requireScope, type ExecutionActor, type Principal } from '../core/identity.js';
+import { canonical, digest, Conflict, InvalidInput, LimitExceededError, PermissionDenied, NotFound, requireScope, type ExecutionActor } from '../core/identity.js';
+import { isSharedScopeOwner } from './organizations.js';
 import { timeOperation } from '../core/operation-timing.js';
 import { validator } from '../ontology/model.js';
 import { actionBatchSchema, type ActionCall, type ActionResultRead } from '../ontology/invocation.js';
 import { PublishedOntology } from './metadata.js';
-import { Access } from './access.js';
+import { Access, type ScopedPrincipal } from './access.js';
 import { objectRefSchema, type ObjectRef, type ScenarioReviewRule, type Value } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
 import { resolveRuntimeId } from './runtime-id.js';
@@ -37,6 +38,30 @@ const mergeReceipt = (model: PublishedOntology, id: string, revision: number) =>
 const reviewTarget = (rule: ScenarioReviewRule, input: Record<string, unknown>) => ({
   id: String(evaluate(rule.scenario, input)), revision: Number(evaluate(rule.expectedRevision, input)),
 });
+
+const MAX_OBJECT_LIST_PARAMETER_LENGTH = 500;
+
+function parseObjectListParameter(raw: unknown, parameter: string): ObjectRef[] {
+  if (!Array.isArray(raw)) {
+    throw new InvalidInput(`Action objectListParameter ${parameter} must be an array of object references`);
+  }
+  if (raw.length > MAX_OBJECT_LIST_PARAMETER_LENGTH) {
+    throw new LimitExceededError(
+      `Action objectListParameter ${parameter} exceeds maximum length (${MAX_OBJECT_LIST_PARAMETER_LENGTH})`,
+      { details: { parameter, limit: MAX_OBJECT_LIST_PARAMETER_LENGTH } },
+    );
+  }
+  const seen = new Set<string>();
+  const deduped: ObjectRef[] = [];
+  for (const item of raw) {
+    const parsed = objectRefSchema.parse(item);
+    const key = canonical(parsed);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(parsed);
+  }
+  return deduped;
+}
 
 export type CommittedEffects = (model: PublishedOntology, owner: string, changes: readonly ObjectChange[]) => Promise<ActionEffect[]>;
 export class Actions {
@@ -66,9 +91,19 @@ export class Actions {
     const { model } = objects;
     signal.throwIfAborted();
     for (const [parameter, type] of Object.entries(model.action(name).objectParameters)) {
+      if (input[parameter] === undefined || input[parameter] === null) continue;
       const ref = objectRefSchema.parse(input[parameter]);
       if (!model.implements(ref.type, type)) throw new InvalidInput('Action input type does not satisfy its contract');
       await objects.read(ref);
+    }
+    for (const [parameter, type] of Object.entries(model.action(name).objectListParameters ?? {})) {
+      if (input[parameter] === undefined || input[parameter] === null) continue;
+      const refs = parseObjectListParameter(input[parameter], parameter);
+      for (const ref of refs) {
+        if (!model.implements(ref.type, type)) throw new InvalidInput('Action list input type does not satisfy its contract');
+        await objects.read(ref);
+      }
+      input[parameter] = refs;
     }
     for (const rule of model.action(name).rules ?? []) {
       if (rule.op !== 'reviewScenario') continue;
@@ -119,7 +154,7 @@ export class Actions {
 
   private async applyAuthorizedReviewMerge(reviewer: Access, model: PublishedOntology, id: string, revision: number, client: Sql, signal: AbortSignal) {
     await reviewer.refresh(client);
-    const result = await this.db.query<{owner:string;review_merge_authorization:{ action:string;input:Record<string,unknown>;revision:number;principal:Principal } | null}>(
+    const result = await this.db.query<{owner:string;review_merge_authorization:{ action:string;input:Record<string,unknown>;revision:number;principal:ScopedPrincipal } | null}>(
       `SELECT owner,review_merge_authorization FROM ${this.db.schema}.scenarios WHERE id=$1 AND release=$2 AND revision=$3
         AND state='open' AND kind='persisted' AND workflow_run_id IS NULL AND reviewers ? $4
         AND (owner NOT LIKE 'org:%' OR owner=ANY($5::text[])) FOR UPDATE`,
@@ -128,13 +163,19 @@ export class Actions {
     if (!row || !grant || grant.revision !== revision || grant.principal.owner !== row.owner)
       throw new Conflict('No owner-authorized merge for this Scenario revision');
     const requestId = mergeReceipt(model,id,revision);
-    await this.db.withOwner(row.owner, () => this.db.withTransactionOwner(client,row.owner,async () => {
-      const owner = await Access.load(this.db,grant.principal,client);
-      requireScope(owner.principal,'ontology:write');
-      await this.execute(owner,model,grant.action,grant.input,requestId,undefined,undefined,signal,
-        {kind:'client',id:reviewer.principal.clientId ?? reviewer.principal.owner},undefined,client);
-      await this.db.query(`UPDATE ${this.db.schema}.scenarios SET review_merge_authorization=NULL WHERE id=$1 AND owner=$2`,[id,row.owner],client);
-    }));
+    const rlsOwner = isSharedScopeOwner(row.owner) ? (grant.principal.actorOwner ?? row.owner) : row.owner;
+    const sessionOpts = { memberAccess: Boolean(grant.principal.memberAccess), ontology: model.document.id };
+    await this.db.withOwner(
+      rlsOwner,
+      () => this.db.withTransactionOwner(client, rlsOwner, async () => {
+        const owner = await Access.load(this.db, grant.principal, client);
+        requireScope(owner.principal, 'ontology:write');
+        await this.execute(owner, model, grant.action, grant.input, requestId, undefined, undefined, signal,
+          { kind: 'client', id: reviewer.principal.clientId ?? reviewer.principal.owner }, undefined, client);
+        await this.db.query(`UPDATE ${this.db.schema}.scenarios SET review_merge_authorization=NULL WHERE id=$1 AND owner=$2`, [id, row.owner], client);
+      }, sessionOpts),
+      sessionOpts,
+    );
   }
   private lockRequest(client: Sql, model: PublishedOntology, owner: string, requestId: string) {
     return this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
@@ -220,7 +261,8 @@ export class Actions {
       const action = model.actions.get(actionName);
       const rule = action?.rules?.length === 1 ? action.rules[0] : undefined;
       if (!action || rule?.op !== 'editObject' || model.scenario || model.evaluation ||
-          scenarioEvaluation || capturingDecisionReads() || action.reservation || action.function || action.effects?.length || action.submissionCriteria.length) return run();
+          scenarioEvaluation || capturingDecisionReads() || action.reservation || action.function || action.effects?.length || action.submissionCriteria.length
+          || (action.objectListParameters && Object.keys(action.objectListParameters).length > 0)) return run();
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return run();
       const target = objectRefSchema.safeParse(evaluate(rule.object, raw));
       if (!target.success || !model.objects.has(target.data.type)) return run();
@@ -230,6 +272,7 @@ export class Actions {
         !processLogTarget(model,ref.type) && !compileMachineryExecution(model).byAction.has(actionName) &&
         !Object.values(model.object(ref.type).properties).some(property=>property.derived) &&
         Object.keys(action.objectParameters).every(parameter=>{
+          if (raw[parameter] === undefined || raw[parameter] === null) return true;
           const argument=objectRefSchema.safeParse(raw[parameter]);
           return argument.success && argument.data.type===ref.type && argument.data.id===ref.id;
         });
@@ -397,9 +440,24 @@ export class Actions {
       }
       const verifyMachineryOutcome = await this.checkInput(objects, actionName, input, signal, scenarioEvaluation);
       if (action.reservation) await new ResourceReservations(this.db).forAction(objects,actionName,input,requestId,'commit');
-      const ref = (value: { type: string; id: Value }): ObjectRef => objectRefSchema.parse({ type: value.type, id: evaluate(value.id, input) });
+      const ref = (value: { type: string; id: Value }, env: Record<string, unknown> = input): ObjectRef =>
+        objectRefSchema.parse({ type: value.type, id: evaluate(value.id, env) });
+      const endpointRef = (
+        value: { type: string; id: Value } | { parameter: string; path?: string[] },
+        env: Record<string, unknown> = input,
+      ): ObjectRef => ('type' in value ? ref(value, env) : objectRefSchema.parse(evaluate(value, env)));
       for (const rule of action.rules ?? []) {
-        if (rule.op === 'addLink') await objects.link({ type: rule.link, from: ref(rule.from), to: ref(rule.to) });
+        if (rule.op === 'addLink') {
+          const properties = rule.properties
+            ? Object.fromEntries(Object.entries(rule.properties).map(([name, value]) => [name, evaluate(value, input)]))
+            : undefined;
+          await objects.link({
+            type: rule.link,
+            from: ref(rule.from),
+            to: ref(rule.to),
+            ...(properties ? { properties } : {}),
+          });
+        }
         else if(rule.op==='removeLink')await objects.unlink({type:rule.link,from:ref(rule.from),to:ref(rule.to)});
         else if(rule.op==='deleteObject')await objects.remove(objectRefSchema.parse(evaluate(rule.object,input)),Number(evaluate(rule.expectedRevision,input)));
         else if(rule.op==='applyScenario')await scenarios.mergeInto(objects,String(evaluate(rule.scenario,input)),Number(evaluate(rule.expectedRevision,input)),{objects:rule.objectTypes,links:rule.linkTypes,validateAction});
@@ -418,6 +476,55 @@ export class Actions {
             } else await scenarios.rejectReview(access, model, id, revision, snapshot, client);
           }
         }
+        else if (rule.op === 'forEachObject') {
+          const rawList = input[rule.list];
+          const items = rawList === undefined || rawList === null ? [] : parseObjectListParameter(rawList, rule.list);
+          for (const itemRef of items) {
+            const itemEnv: Record<string, unknown> = { ...input, [rule.itemParameter]: itemRef };
+            for (const sub of rule.rules) {
+              if (sub.op === 'addLink') {
+                const properties = sub.properties
+                  ? Object.fromEntries(Object.entries(sub.properties).map(([name, value]) => [name, evaluate(value, itemEnv)]))
+                  : undefined;
+                await objects.link({
+                  type: sub.link,
+                  from: endpointRef(sub.from, itemEnv),
+                  to: endpointRef(sub.to, itemEnv),
+                  ...(properties ? { properties } : {}),
+                });
+              } else if (sub.op === 'removeLink') {
+                await objects.unlink({
+                  type: sub.link,
+                  from: endpointRef(sub.from, itemEnv),
+                  to: endpointRef(sub.to, itemEnv),
+                });
+              } else if (sub.op === 'deleteObject') {
+                const target = objectRefSchema.parse(evaluate(sub.object, itemEnv));
+                const rev = sub.expectedRevision !== undefined
+                  ? Number(evaluate(sub.expectedRevision, itemEnv))
+                  : (await objects.read(target)).revision;
+                await objects.remove(target, rev);
+              } else if (sub.op === 'editStruct') {
+                const target = objectRefSchema.parse(evaluate(sub.object, itemEnv));
+                const current = await objects.read(target);
+                const before = current.properties[sub.property];
+                if (!before || typeof before !== 'object' || Array.isArray(before)) throw new Conflict('Struct property is unavailable');
+                const fields = Object.fromEntries(Object.entries(sub.fields).map(([name, value]) => [name, evaluate(value, itemEnv)]));
+                const rev = sub.expectedRevision !== undefined ? Number(evaluate(sub.expectedRevision, itemEnv)) : current.revision;
+                await objects.edit(target, rev, { [sub.property]: { ...before, ...fields } });
+              } else if (sub.op === 'editObject') {
+                const target = objectRefSchema.parse(evaluate(sub.object, itemEnv));
+                const fields = Object.fromEntries(Object.entries(sub.properties).map(([name, value]) => [name, evaluate(value, itemEnv)]));
+                const expected = sub.expectedProperties && Object.fromEntries(Object.entries(sub.expectedProperties)
+                  .map(([name, value]) => [name, evaluate(value, itemEnv)]));
+                const rev = sub.expectedRevision !== undefined
+                  ? Number(evaluate(sub.expectedRevision, itemEnv))
+                  : (await objects.read(target)).revision;
+                await objects.edit(target, rev, fields, expected);
+              }
+            }
+          }
+        }
         else if(rule.op==='editStruct'){
           const target=objectRefSchema.parse(evaluate(rule.object,input)),current=await objects.read(target),before=current.properties[rule.property];
           if(!before||typeof before!=='object'||Array.isArray(before))throw new Conflict('Struct property is unavailable');
@@ -434,7 +541,9 @@ export class Actions {
           }
         }
       }
-      const result = write ? objectRefSchema.parse(await write(objects)) : ref(action.result!);
+      const result = write
+        ? objectRefSchema.parse(await write(objects))
+        : endpointRef(action.result!);
       await verifyMachineryOutcome();
       const buffer=HotEditBuffer.for(client,model,principal.owner);
       const pendingEffects = [...declaredEffects];
@@ -446,7 +555,7 @@ export class Actions {
           changes.objects.map(({ ref, before, after }) => ({ ref, before: before?.properties ?? null, after: after?.properties ?? null })),
           changes.links.map(({ edge, after }) => ({ edge, removed: !after })),
         )) throw new Conflict('The committed changes differ from the reviewed Scenario delta');
-        if (buffer) buffer.receipt(requestId,actionName,fingerprint,result,actor,change.taskId,changes.objects,changes.links);
+        if (buffer) buffer.receipt(requestId,actionName,fingerprint,result,actor,change.taskId,changes.objects,changes.links,access.actorOwner);
         else await this.db.query(`WITH receipt AS (
             INSERT INTO ${this.db.schema}.actions(owner,request_id,digest,action,release,result,executor_kind,executor_id,task_id)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -482,7 +591,10 @@ export class Actions {
     if (!action.function) return commit();
     // Function preparation can perform authorized source reads. Check business
     // admission before invoking it, and recheck under the eventual write lock.
-    const checkedSubmission = action.submissionCriteria.length > 0 || Object.keys(action.objectParameters).length > 0;
+    const checkedSubmission =
+      action.submissionCriteria.length > 0
+      || Object.keys(action.objectParameters).length > 0
+      || Object.keys(action.objectListParameters ?? {}).length > 0;
     if (checkedSubmission) {
       if (hints?.modelFresh && !model.evaluation) {
         this.assertCurrentRuntime(model);
@@ -681,6 +793,7 @@ export class Actions {
     if(!originalRequestId||!requestId||originalRequestId===requestId)throw new Conflict('Undo needs a distinct request ID');
     return this.db.transaction(async client=>{
       await access.refresh(client);
+      await this.requireActive(model, client);
       await this.lockRequest(client, model, access.principal.owner, requestId);
       const executor = { kind: 'client' as const, id: access.principal.clientId ?? access.principal.owner };
       const graph=new Objects(this.db,model,access,client,{requestId,executor});await graph.lockWrites();

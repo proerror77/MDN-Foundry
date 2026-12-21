@@ -127,6 +127,12 @@ async function createFixture() {
     const model = await metadata.publish(fixtureDocument, capabilities, publisher);
     const grantOwner = async (owner: string) => {
       await setGrants(db, owner, businessGrants(model));
+      await db.query(
+        `INSERT INTO ${db.schema}.security_memberships(subject, kind, name)
+         VALUES ($1, 'marking', 'T-COMP'), ($1, 'marking', 'A'), ($1, 'marking', 'B')
+         ON CONFLICT DO NOTHING`,
+        [owner],
+      );
       const principal = { owner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
       return { principal, loadAccess: () => Access.load(db, principal) };
     };
@@ -149,6 +155,11 @@ test('multi-owner partitioning isolates tenants and keeps target-owner latency u
   try {
     const target = await f.grantOwner('owner-target');
     const heavy = await f.grantOwner('owner-heavy');
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name)
+       VALUES ('owner-heavy', 'marking', 'HEAVY-ONLY')
+       ON CONFLICT DO NOTHING`,
+    );
     const targetGraph = new Objects(f.db, f.model, await target.loadAccess());
 
     // Seed target owner with 40 items + 5 endpoints + links.

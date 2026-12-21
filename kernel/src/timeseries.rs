@@ -52,6 +52,84 @@ struct OutPoint {
   observed_at: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct RawTimeSeriesRow {
+  pub ts_ms: i64,
+  pub value: Option<f64>,
+  pub value_str: Option<String>,
+  pub lat: Option<f64>,
+  pub lng: Option<f64>,
+  pub altitude: Option<f64>,
+  pub speed: Option<f64>,
+  pub crs: Option<String>,
+  pub obs_ms: i64,
+}
+
+fn matches_spatial(
+  spatial_filter: Option<&SpatialFilter>,
+  lat: Option<f64>,
+  lng: Option<f64>,
+  crs: Option<&str>,
+) -> Result<bool, Failure> {
+  let Some(sf) = spatial_filter else { return Ok(true) };
+  let (Some(p_lat), Some(p_lng), Some(p_crs)) = (lat, lng, crs) else { return Ok(false) };
+  match sf {
+    SpatialFilter::WithinBBox { crs: q_crs, min_lat, min_lng, max_lat, max_lng } => {
+      check_bbox(p_crs, p_lat, p_lng, q_crs, *min_lat, *min_lng, *max_lat, *max_lng)
+    }
+    SpatialFilter::WithinDistanceMeters { crs: q_crs, lat: q_lat, lng: q_lng, meters } => {
+      check_distance(p_crs, p_lat, p_lng, q_crs, *q_lat, *q_lng, *meters)
+    }
+    SpatialFilter::WithinPolygon { crs: q_crs, polygon } => {
+      check_polygon(p_crs, p_lat, p_lng, q_crs, polygon)
+    }
+  }
+  .map_err(|msg| failure(axum::http::StatusCode::CONFLICT, msg))
+}
+
+/// Applies spatial filtering, optional windowing/interpolation, and finally `limit` (ALWAYS after filtering and windowing).
+pub fn process_timeseries_rows(
+  rows: Vec<RawTimeSeriesRow>,
+  spatial_filter: Option<&SpatialFilter>,
+  window: Option<&WindowSpec>,
+  from_ms: Option<i64>,
+  to_ms: Option<i64>,
+  interpolation: &str,
+  limit: usize,
+) -> Result<Value, Failure> {
+  let Some(win) = window else {
+    let mut out: Vec<OutPoint> = Vec::with_capacity(rows.len().min(limit));
+    for row in rows {
+      if !matches_spatial(spatial_filter, row.lat, row.lng, row.crs.as_deref())? { continue; }
+      if out.len() < limit {
+        out.push(OutPoint {
+          ts: format_epoch_ms(row.ts_ms),
+          value: row.value,
+          value_str: row.value_str,
+          lat: row.lat,
+          lng: row.lng,
+          altitude: row.altitude,
+          speed: row.speed,
+          crs: row.crs,
+          observed_at: format_epoch_ms(row.obs_ms),
+        });
+      }
+    }
+    return Ok(json!({ "points": out }));
+  };
+
+  let mut numeric: Vec<(i64, f64)> = Vec::with_capacity(rows.len());
+  for row in rows {
+    if !matches_spatial(spatial_filter, row.lat, row.lng, row.crs.as_deref())? { continue; }
+    if let Some(v) = row.value.filter(|v| v.is_finite()) {
+      numeric.push((row.ts_ms, v));
+    }
+  }
+  let mut buckets = window_and_interpolate(&numeric, win, from_ms, to_ms, interpolation).map_err(invalid)?;
+  buckets.truncate(limit);
+  Ok(json!({ "buckets": buckets }))
+}
+
 pub async fn execute_timeseries(
   pool: &std::sync::Arc<PgPool>,
   database: &str,
@@ -70,7 +148,11 @@ pub async fn execute_timeseries(
     Some(s) => Some(parse_iso_ms(s).ok_or_else(|| invalid("Invalid RFC 3339 to timestamp"))?),
     None => None,
   };
-  let limit = req.limit.unwrap_or(10_000).clamp(1, 50_000);
+  let limit_i64 = req.limit.unwrap_or(10_000).clamp(1, 50_000);
+  let limit = limit_i64 as usize;
+  // Only push SQL LIMIT when there is neither a spatial filter nor a window aggregation;
+  // otherwise LIMIT MUST be applied AFTER spatial filtering and windowing!
+  let push_sql_limit = req.window.is_none() && req.spatial_filter.is_none();
   let schema = quote(schema_raw);
   let req_owned = req.clone();
   let rows = pool
@@ -91,7 +173,8 @@ pub async fn execute_timeseries(
           _ => vec![r.projection.clone()],
         };
         let windowed = r.window.is_some();
-        let cols = if windowed && r.spatial_filter.is_none() {
+        let has_spatial = r.spatial_filter.is_some();
+        let cols = if windowed && !has_spatial {
           "floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms, value_num"
         } else if windowed {
           "floor(EXTRACT(EPOCH FROM ts) * 1000)::bigint AS ts_ms, value_num, lat, lng, crs"
@@ -116,23 +199,25 @@ pub async fn execute_timeseries(
           params.push(t);
           range_sql.push_str(&format!(" AND ts < ${}::text::timestamptz", params.len()));
         }
-        params.push(&limit);
-        let limit_idx = params.len();
+        let limit_clause = if push_sql_limit {
+          params.push(&limit_i64);
+          format!("\n              LIMIT ${}", params.len())
+        } else {
+          String::new()
+        };
         let sql = if projections.len() == 1 {
           format!(
             "SELECT {cols}
                FROM {schema}.time_series_points
               WHERE owner=$1 AND projection=$2 AND sync=$3 AND series_id=$4{range_sql}
-              ORDER BY ts ASC
-              LIMIT ${limit_idx}"
+              ORDER BY ts ASC{limit_clause}"
           )
         } else {
           format!(
             "SELECT DISTINCT ON (ts) {cols}
                FROM {schema}.time_series_points
               WHERE owner=$1 AND projection=ANY($2::text[]) AND sync=$3 AND series_id=$4{range_sql}
-              ORDER BY ts ASC, array_position($2::text[], projection) ASC
-              LIMIT ${limit_idx}"
+              ORDER BY ts ASC, array_position($2::text[], projection) ASC{limit_clause}"
           )
         };
         let fetched = tx.query(&sql, &params).await?;
@@ -142,66 +227,58 @@ pub async fn execute_timeseries(
     })
     .await?;
 
-  let check_spatial = |lat: Option<f64>, lng: Option<f64>, crs: Option<&str>| -> Result<bool, Failure> {
-    let Some(sf) = &req.spatial_filter else { return Ok(true) };
-    let (Some(p_lat), Some(p_lng), Some(p_crs)) = (lat, lng, crs) else { return Ok(false) };
-    match sf {
-      SpatialFilter::WithinBBox { crs: q_crs, min_lat, min_lng, max_lat, max_lng } => {
-        check_bbox(p_crs, p_lat, p_lng, q_crs, *min_lat, *min_lng, *max_lat, *max_lng)
-      }
-      SpatialFilter::WithinDistanceMeters { crs: q_crs, lat: q_lat, lng: q_lng, meters } => {
-        check_distance(p_crs, p_lat, p_lng, q_crs, *q_lat, *q_lng, *meters)
-      }
-      SpatialFilter::WithinPolygon { crs: q_crs, polygon } => {
-        check_polygon(p_crs, p_lat, p_lng, q_crs, polygon)
-      }
-    }
-    .map_err(|msg| failure(axum::http::StatusCode::CONFLICT, msg))
-  };
-
-  let Some(win) = req.window else {
-    let mut out: Vec<OutPoint> = Vec::with_capacity(rows.len());
-    for row in rows {
-      let ts_ms: i64 = row.get(0);
-      let value: Option<f64> = row.get(1);
-      let value_str: Option<String> = row.get(2);
-      let lat: Option<f64> = row.get(3);
-      let lng: Option<f64> = row.get(4);
-      let altitude: Option<f64> = row.get(5);
-      let speed: Option<f64> = row.get(6);
-      let crs: Option<String> = row.get(7);
-      let obs_ms: i64 = row.get(8);
-      if !check_spatial(lat, lng, crs.as_deref())? { continue; }
-      out.push(OutPoint {
-        ts: format_epoch_ms(ts_ms),
-        value,
-        value_str,
-        lat,
-        lng,
-        altitude,
-        speed,
-        crs,
-        observed_at: format_epoch_ms(obs_ms),
-      });
-    }
-    return Ok(json!({ "points": out }));
-  };
-
+  let windowed = req.window.is_some();
   let has_spatial = req.spatial_filter.is_some();
-  let mut numeric: Vec<(i64, f64)> = Vec::with_capacity(rows.len());
-  for row in rows {
-    let ts_ms: i64 = row.get(0);
-    let value: Option<f64> = row.get(1);
-    if has_spatial {
-      let lat: Option<f64> = row.get(2);
-      let lng: Option<f64> = row.get(3);
-      let crs: Option<String> = row.get(4);
-      if !check_spatial(lat, lng, crs.as_deref())? { continue; }
-    }
-    if let Some(v) = value.filter(|v| v.is_finite()) {
-      numeric.push((ts_ms, v));
-    }
-  }
-  let buckets = window_and_interpolate(&numeric, &win, from_ms, to_ms, &req.interpolation).map_err(invalid)?;
-  Ok(json!({ "buckets": buckets }))
+  let raw_rows: Vec<RawTimeSeriesRow> = rows
+    .into_iter()
+    .map(|row| {
+      if windowed && !has_spatial {
+        RawTimeSeriesRow {
+          ts_ms: row.get(0),
+          value: row.get(1),
+          value_str: None,
+          lat: None,
+          lng: None,
+          altitude: None,
+          speed: None,
+          crs: None,
+          obs_ms: 0,
+        }
+      } else if windowed {
+        RawTimeSeriesRow {
+          ts_ms: row.get(0),
+          value: row.get(1),
+          value_str: None,
+          lat: row.get(2),
+          lng: row.get(3),
+          altitude: None,
+          speed: None,
+          crs: row.get(4),
+          obs_ms: 0,
+        }
+      } else {
+        RawTimeSeriesRow {
+          ts_ms: row.get(0),
+          value: row.get(1),
+          value_str: row.get(2),
+          lat: row.get(3),
+          lng: row.get(4),
+          altitude: row.get(5),
+          speed: row.get(6),
+          crs: row.get(7),
+          obs_ms: row.get(8),
+        }
+      }
+    })
+    .collect();
+
+  process_timeseries_rows(
+    raw_rows,
+    req.spatial_filter.as_ref(),
+    req.window.as_ref(),
+    from_ms,
+    to_ms,
+    &req.interpolation,
+    limit,
+  )
 }

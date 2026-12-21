@@ -38,6 +38,22 @@ function choicesDisjoint(left: Schema, right: Schema): boolean {
     && leftValues.every(value => rightValues.every(other => digest(value) !== digest(other)));
 }
 
+const patternMatches = (pattern: string, key: string): boolean | undefined => {
+  try {
+    return new RegExp(pattern).test(key);
+  } catch {
+    return undefined;
+  }
+};
+
+const subSchemaSubset = (sup: unknown, acc: unknown): boolean => {
+  if (sup === false) return true;
+  if (acc === true || acc === undefined) return true;
+  if (acc === false) return false;
+  if (sup === true || sup === undefined) return schemaSubset({}, object(acc));
+  return schemaSubset(object(sup), object(acc));
+};
+
 /** Conservative JSON Schema inclusion. Unproved constraints fail publication rather than narrowing an Interface silently. */
 export function schemaSubset(supplied: Schema, accepted: Schema): boolean {
   if (digest(supplied) === digest(accepted) || Object.keys(accepted).length === 0) return true;
@@ -113,46 +129,118 @@ export function schemaSubset(supplied: Schema, accepted: Schema): boolean {
     )
       return false;
   }
-  if (allowedTypes.includes('object') || accepted.properties || accepted.required || accepted.additionalProperties !== undefined) {
+  if (
+    (allowedTypes.includes('object') ||
+      accepted.properties ||
+      accepted.patternProperties ||
+      accepted.required ||
+      accepted.additionalProperties !== undefined) &&
+    (!actualTypes.length || actualTypes.includes('object'))
+  ) {
     const offered = object(supplied.properties),
       wanted = object(accepted.properties);
     const required = new Set(Array.isArray(supplied.required) ? supplied.required : []);
     if ((Array.isArray(accepted.required) ? accepted.required : []).some((name) => !required.has(name)))
       return false;
-    const patterns = object(supplied.patternProperties);
-    for (const [name, contract] of Object.entries(wanted)) {
-      const offeredSchema = Object.hasOwn(offered, name) ? offered[name] : supplied.additionalProperties;
-      if (offeredSchema !== false && (contract === false || !schemaSubset(object(offeredSchema), object(contract)))) return false;
-      if (!Object.hasOwn(offered, name) && Object.values(patterns).some(pattern => pattern !== false && (contract === false || !schemaSubset(object(pattern), object(contract))))) return false;
-    }
-    if (
-      accepted.additionalProperties === false &&
-      (supplied.additionalProperties !== false ||
-        Object.keys(offered).some((name) => !Object.hasOwn(wanted, name)) ||
-        digest(patterns) !== digest(object(accepted.patternProperties)))
-    )
+    const supPatterns = object(supplied.patternProperties);
+    const accPatterns = object(accepted.patternProperties);
+
+    const suppliedForbidsKey = (name: string): boolean => {
+      if (Object.hasOwn(offered, name) && offered[name] === false) return true;
+      for (const [pat, patSchema] of Object.entries(supPatterns)) {
+        if (patSchema === false && patternMatches(pat, name) === true) return true;
+      }
+      if (!Object.hasOwn(offered, name) && supplied.additionalProperties === false) {
+        return Object.entries(supPatterns).every(
+          ([pat, patSchema]) => patSchema === false || patternMatches(pat, name) === false,
+        );
+      }
       return false;
-    if (accepted.additionalProperties && typeof accepted.additionalProperties === 'object') {
+    };
+
+    const keySatisfiesContract = (name: string, contract: unknown): boolean => {
+      if (suppliedForbidsKey(name)) return true;
+      const definitePatternSchemas: unknown[] = [];
+      let uncertainPattern = false;
+      for (const [pat, patSchema] of Object.entries(supPatterns)) {
+        const matched = patternMatches(pat, name);
+        if (matched === true) definitePatternSchemas.push(patSchema);
+        else if (matched === undefined) uncertainPattern = true;
+      }
+      if (Object.hasOwn(offered, name)) {
+        return (
+          subSchemaSubset(offered[name], contract) ||
+          definitePatternSchemas.some((patSchema) => subSchemaSubset(patSchema, contract))
+        );
+      }
+      if (definitePatternSchemas.length > 0) {
+        return definitePatternSchemas.some((patSchema) => subSchemaSubset(patSchema, contract));
+      }
+      if (uncertainPattern) return false;
+      return subSchemaSubset(supplied.additionalProperties, contract);
+    };
+
+    for (const [name, contract] of Object.entries(wanted)) {
+      if (!keySatisfiesContract(name, contract)) return false;
+    }
+
+    for (const [accPat, accSchema] of Object.entries(accPatterns)) {
+      if (Object.hasOwn(supPatterns, accPat) && subSchemaSubset(supPatterns[accPat], accSchema)) continue;
+      for (const name of Object.keys(offered)) {
+        if (patternMatches(accPat, name) !== false && !keySatisfiesContract(name, accSchema)) return false;
+      }
+      for (const supSchema of Object.values(supPatterns)) {
+        if (supSchema !== false && !subSchemaSubset(supSchema, accSchema)) return false;
+      }
+      if (supplied.additionalProperties !== false && !subSchemaSubset(supplied.additionalProperties, accSchema))
+        return false;
+    }
+
+    if (accepted.additionalProperties !== undefined && accepted.additionalProperties !== true) {
+      const coveredByAccepted = (name: string) =>
+        Object.hasOwn(wanted, name) ||
+        Object.keys(accPatterns).some((accPat) => patternMatches(accPat, name) === true);
+      for (const name of Object.keys(offered)) {
+        if (!coveredByAccepted(name) && !keySatisfiesContract(name, accepted.additionalProperties)) return false;
+      }
+      for (const [supPat, supSchema] of Object.entries(supPatterns)) {
+        if (supSchema === false) continue;
+        if (!Object.hasOwn(accPatterns, supPat) && !subSchemaSubset(supSchema, accepted.additionalProperties))
+          return false;
+      }
       if (
         supplied.additionalProperties !== false &&
-        !schemaSubset(object(supplied.additionalProperties), object(accepted.additionalProperties))
+        !subSchemaSubset(supplied.additionalProperties, accepted.additionalProperties)
       )
         return false;
-      for (const [name, contract] of Object.entries(offered))
-        if (
-          !Object.hasOwn(wanted, name) &&
-          !schemaSubset(object(contract), object(accepted.additionalProperties))
-        )
-          return false;
     }
   }
-  if (accepted.items && !schemaSubset(object(supplied.items), object(accepted.items))) return false;
+  if (
+    (accepted.items !== undefined || Array.isArray(accepted.prefixItems)) &&
+    (!actualTypes.length || actualTypes.includes('array'))
+  ) {
+    const supPrefix = Array.isArray(supplied.prefixItems) ? supplied.prefixItems : [];
+    const accPrefix = Array.isArray(accepted.prefixItems) ? accepted.prefixItems : [];
+    const supRest = supplied.items === undefined ? true : supplied.items;
+    const accRest = accepted.items === undefined ? true : accepted.items;
+    const maxLen = typeof supplied.maxItems === 'number' ? Math.max(0, Math.floor(supplied.maxItems)) : Infinity;
+    const prefixCount = Math.max(supPrefix.length, accPrefix.length);
+    for (let index = 0; index < prefixCount; index++) {
+      const supElem = index >= maxLen ? false : index < supPrefix.length ? supPrefix[index] : supRest;
+      const accElem = index < accPrefix.length ? accPrefix[index] : accRest;
+      if (!subSchemaSubset(supElem, accElem)) return false;
+    }
+    const supTail = prefixCount >= maxLen ? false : supRest;
+    if (!subSchemaSubset(supTail, accRest)) return false;
+  }
   const known = new Set([
     'type',
     'properties',
+    'patternProperties',
     'required',
     'additionalProperties',
     'items',
+    'prefixItems',
     'enum',
     'const',
     'anyOf',

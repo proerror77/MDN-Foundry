@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Conflict, FunctionFailed, InvalidInput, NotFound, ServiceUnavailable, SourceReadFailure, digest, type Principal, type ExecutionActor } from '../core/identity.js';
 import type { ComponentFunctions } from './component-functions.js';
 import {
@@ -82,6 +83,8 @@ export interface FunctionContext {
   deferEffect?: (effect: ActionEffect) => void;
   /** Governed ML / optimizer / GPU / vector compute endpoint bridge attached when ComputeRegistry is configured. */
   compute?: FunctionComputeBridge;
+  /** When true (offline trial / Scenario evaluation), live external compute endpoints are detached. */
+  offlineTrial?: boolean;
   /**
    * Stages the edits of an Action's edit Function, which `write` applies in the Action's commit. A `write` that returns
    * a reference decides the Action's result there, as a component Function does once it has run.
@@ -102,6 +105,21 @@ export const withScenarioEvaluation = (handler: FunctionHandler): FunctionHandle
  */
 export const FUNCTION_READ_CONCURRENCY = 4;
 const AsyncFunction = (async () => {}).constructor;
+const computeBridgeDetachedScope = new AsyncLocalStorage<boolean>();
+
+/** Executes `run` with live external ComputeRegistry bridges detached (used by offline trials). */
+export function runWithoutComputeBridge<T>(run: () => Promise<T>): Promise<T> {
+  return computeBridgeDetachedScope.run(true, run);
+}
+
+function isComputeBridgeDetached(context: FunctionContext): boolean {
+  return Boolean(
+    computeBridgeDetachedScope.getStore()
+    || context.offlineTrial
+    || context.scenarioEvaluation
+    || context.execution?.task.cognitive_context?.workflowLlmDigest,
+  );
+}
 
 interface QueuedRead {
   scope?: ReadScope;
@@ -511,7 +529,8 @@ export class Functions {
       return this.measure(model, definition, context, async metrics => {
         const readScope = createBoundedReadsScope(context.objects);
         const activeComputeRegistry = options?.computeRegistry ?? this.computeRegistry;
-        const computeBridge = configuredProposal || context.scenarioEvaluation?.publicationEvidence ? undefined :
+        const detachCompute = isComputeBridgeDetached(context);
+        const computeBridge = detachCompute ? undefined :
           context.compute
           ?? (activeComputeRegistry
             ? activeComputeRegistry.createFunctionComputeBridge(access, model, name, {
@@ -524,7 +543,7 @@ export class Functions {
         const handlerContext: FunctionContext = {
           ...context,
           objects: readScope.objects,
-          ...(configuredProposal || context.scenarioEvaluation?.publicationEvidence || computeBridge ? { compute: computeBridge } : {}),
+          ...(detachCompute ? { compute: undefined } : computeBridge ? { compute: computeBridge } : {}),
         };
         let output: unknown;
         try {
@@ -587,16 +606,18 @@ export class Functions {
 
     return this.measure(model, syntheticDef, context, async metrics => {
       const activeComputeRegistry = options?.computeRegistry ?? this.computeRegistry;
-      const computeBridge =
-        context.compute
-        ?? (activeComputeRegistry
-          ? activeComputeRegistry.createFunctionComputeBridge(access, model, component.name, {
-              taskId: context.taskId,
-              scenarioId: model.scenario,
-              requestId: context.operationId,
-              metrics,
-            })
-          : undefined);
+      const detachCompute = isComputeBridgeDetached(context);
+      const computeBridge = detachCompute
+        ? undefined
+        : context.compute
+          ?? (activeComputeRegistry
+            ? activeComputeRegistry.createFunctionComputeBridge(access, model, component.name, {
+                taskId: context.taskId,
+                scenarioId: model.scenario,
+                requestId: context.operationId,
+                metrics,
+              })
+            : undefined);
 
       let output: unknown;
       if (component.runtimeKind === 'wasm_component') {
@@ -615,7 +636,7 @@ export class Functions {
               },
               input,
               context.signal,
-              { ...context, ...(computeBridge ? { compute: computeBridge } : {}) },
+              { ...context, ...(detachCompute ? { compute: undefined } : computeBridge ? { compute: computeBridge } : {}) },
               { metrics },
             ),
           component.name,

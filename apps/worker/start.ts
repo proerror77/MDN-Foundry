@@ -12,6 +12,11 @@ import { configuredComponentSourceSecrets } from '../../packages/runtime/compone
 import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
 import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
 import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import {
+  configuredDataHealthAlertDeliverer,
+  DataHealthEngine,
+  type DataHealthAlertDeliverer,
+} from '../../packages/runtime/data-health.js';
 import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
 import type { Database } from '../../packages/runtime/database.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
@@ -27,6 +32,9 @@ export function createWorker(
     agentsSessionBridge?: MdnAgentsSessionBridge;
     configuredWorkflows?: boolean;
     modelEgress?: ModelEgressGateway;
+    dataHealth?: boolean;
+    dataHealthAlertDeliverer?: DataHealthAlertDeliverer;
+    dataHealthIntervalSeconds?: number;
   },
 ): Worker {
   const tasks = new Tasks(db, metadata);
@@ -37,21 +45,25 @@ export function createWorker(
   });
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
   const computeSecrets = connOpts?.secrets ?? configuredComponentSourceSecrets(env);
-  if (computeSecrets || connOpts?.allowLocalHttp !== undefined || connOpts?.dnsLookup !== undefined) {
-    capabilities.functions.attachRuntime({
-      db,
-      computeRegistry: new ComputeRegistry(db, {
-        secrets: computeSecrets,
-        allowLocalHttp: connOpts?.allowLocalHttp,
-        dnsLookup: connOpts?.dnsLookup,
-        resilience: workerResilience,
-        modelEgress: workerModelEgress,
-      }),
-    });
-  }
+  capabilities.functions.attachRuntime({
+    db,
+    computeRegistry: new ComputeRegistry(db, {
+      secrets: computeSecrets,
+      allowLocalHttp: connOpts?.allowLocalHttp,
+      dnsLookup: connOpts?.dnsLookup,
+      resilience: workerResilience,
+      modelEgress: workerModelEgress,
+    }),
+  });
   const pipelineSync = connOpts
     ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
     : undefined;
+  const dataHealthEnabled = options?.dataHealth ?? true;
+  const dataHealthEngine = dataHealthEnabled ? new DataHealthEngine(db) : undefined;
+  const dataHealthDeliverer = dataHealthEnabled
+    ? (options?.dataHealthAlertDeliverer ?? configuredDataHealthAlertDeliverer(env, { allowLocalHttp: connOpts?.allowLocalHttp }))
+    : undefined;
+  const dataHealthIntervalSeconds = options?.dataHealthIntervalSeconds;
   const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, {
     sandbox: db.sandboxEnabled,
     configuredWorkflows: options?.configuredWorkflows,
@@ -67,6 +79,24 @@ export function createWorker(
     undefined,
     pipelineSync ? { tickOne: () => pipelineSync.tickOne(metadata) } : undefined,
     new WorkflowMonitors(db, metadata, metadata.ontologyId, new Automation(db,metadata,capabilities.actions)),
+    dataHealthEngine
+      ? {
+          tickOne: () =>
+            dataHealthEngine.tickOne(
+              metadata,
+              dataHealthIntervalSeconds !== undefined ? { defaultIntervalSeconds: dataHealthIntervalSeconds } : undefined,
+            ),
+          ...(dataHealthDeliverer
+            ? {
+                sweepAlerts: (signal: AbortSignal) =>
+                  dataHealthEngine.sweepPendingAlertsForWorker(metadata, dataHealthDeliverer, { signal }),
+              }
+            : {}),
+          ...(dataHealthIntervalSeconds !== undefined
+            ? { checkIntervalMs: Math.min(5000, Math.max(100, Math.round(dataHealthIntervalSeconds * 1000))) }
+            : {}),
+        }
+      : undefined,
   );
 }
 

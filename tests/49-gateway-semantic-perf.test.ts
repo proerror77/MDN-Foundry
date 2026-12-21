@@ -377,9 +377,16 @@ test('SemanticSearch.index() atomically rejects concurrent revision conflict, pr
     );
     assert.equal(externalCalls, 0, 'Protected object must be rejected in Stage 1 before any external embed call');
 
+    // Grant LEGAL marking to principal so compartmented rows are readable under unified CBAC while still blocked from external embedding.
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES($1, 'marking', 'LEGAL') ON CONFLICT DO NOTHING`,
+      [principal.owner],
+    );
+    // Reload Access after granting LEGAL marking so write/read checks see the new compartment marking.
+    const legalGraph = new Objects(f.db, model, await Access.load(f.db, principal));
     // Compartment-only protected object must also be rejected for external embedding.
     const compartmentRef = { type: 'ClassifiedNote', id: 'n-compartment' };
-    await graph.create(compartmentRef, {
+    await legalGraph.create(compartmentRef, {
       id: compartmentRef.id,
       title: 'Compartment',
       body: 'alpha compartmented body',

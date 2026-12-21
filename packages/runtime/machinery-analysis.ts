@@ -519,6 +519,7 @@ async function aggregateInSql(
 ) {
   const endIso = new Date(endMs).toISOString();
   let prefixSql: string;
+  let orderExpr: string;
   let values: unknown[];
   if (input.externalSource) {
     const owner = access.principal.owner;
@@ -533,6 +534,7 @@ async function aggregateInSql(
     if (access.hasObjectPolicy(model, target.type) || fields.some(field =>
       !access.property(model, target.type, field) || !access.canSeeModelData(model.object(target.type).properties[field]?.classification)))
       throw new Conflict('External process history requires readable log fields without a log-specific row policy');
+    orderExpr = 'sort_ts, sort_id';
     prefixSql = `WITH events AS (
         SELECT h.*, h.observed_at < $8::timestamptz AS prior, (${before}) AND (${after}) AS visible
         FROM ${db.schema}.machinery_history h
@@ -545,13 +547,13 @@ async function aggregateInSql(
           AND ($11::boolean OR EXISTS(SELECT 1 FROM events observed WHERE observed.object_id=e.object_id AND NOT observed.prior))
           ORDER BY object_id, observed_at DESC)
       ), complete AS (SELECT object_id FROM history GROUP BY object_id HAVING bool_and(COALESCE(visible, false))),
-      scoped_events AS (
+      bounded_events AS MATERIALIZED (
         SELECT h.object_id AS case_id, h.previous_state AS from_state, h.next_state AS to_state,
           h.observed_at::text AS recorded_at, h.observed_at::text AS observed_at,
           NULL::text AS action, h.source, h.prior,
-          ROW_NUMBER() OVER (PARTITION BY h.object_id ORDER BY h.observed_at, h.id) AS rn,
-          COUNT(*) OVER (PARTITION BY h.object_id) AS case_len
+          h.observed_at AS sort_ts, h.id AS sort_id
         FROM history h JOIN complete USING (object_id)
+        LIMIT ${input.eventLimit + 1}
       )`;
   } else {
     values = [input.from, endIso, ids ?? null, input.includeIdle];
@@ -563,6 +565,7 @@ async function aggregateInSql(
     const cell = (field: string) => access.cellSql(model, target.type, field, values, 'o.properties');
     const required = ['id', 'processId', 'oldState', 'newState', 'sequence', 'recordedAt'].map(cell).join(' AND ');
     const optional = (field: string) => `CASE WHEN ${cell(field)} THEN o.properties->>'${field}' END AS "${field}"`;
+    orderExpr = 'sort_seq';
     prefixSql = `${view.prefix.trimEnd()}, window_events AS (
         SELECT * FROM process_log_rows WHERE recorded_at >= $1::timestamptz
       ), baseline AS (
@@ -578,17 +581,18 @@ async function aggregateInSql(
         FROM history o
       ), complete AS (
         SELECT process_id FROM checked GROUP BY process_id HAVING bool_and(COALESCE(readable, false))
-      ), scoped_events AS (
+      ), bounded_events AS MATERIALIZED (
         SELECT o.process_id AS case_id, o.properties->>'oldState' AS from_state, o.properties->>'newState' AS to_state,
           o.properties->>'recordedAt' AS recorded_at, o.timestamp AS observed_at,
           o.action, o.source, o.prior,
-          ROW_NUMBER() OVER (PARTITION BY o.process_id ORDER BY o.sequence) AS rn,
-          COUNT(*) OVER (PARTITION BY o.process_id) AS case_len
+          o.sequence AS sort_seq
         FROM checked o JOIN complete USING (process_id)
+        LIMIT ${input.eventLimit + 1}
       )`;
   }
 
   const bind = (val: unknown) => { values.push(val); return '$' + values.length; };
+  const eventLimitParam = bind(input.eventLimit);
   const fromMsParam = bind(fromMs);
   const endMsParam = bind(endMs);
   const dwellTargets = (reference?.states ?? [])
@@ -600,8 +604,16 @@ async function aggregateInSql(
   const clockExpr = input.durationClock === 'observedAt' ? 'observed_at' : 'recorded_at';
 
   const sql = `${prefixSql},
-    event_count AS (
-      SELECT COUNT(*)::int AS total FROM scoped_events
+    event_count AS MATERIALIZED (
+      SELECT COUNT(*)::int AS total FROM bounded_events
+    ),
+    ordered_base AS (
+      SELECT
+        case_id, from_state, to_state, recorded_at, observed_at, action, source, prior,
+        ROW_NUMBER() OVER (PARTITION BY case_id ORDER BY ${orderExpr}) AS rn,
+        COUNT(*) OVER (PARTITION BY case_id) AS case_len
+      FROM bounded_events
+      WHERE (SELECT total FROM event_count) <= ${eventLimitParam}::int
     ),
     ordered AS (
       SELECT
@@ -610,7 +622,7 @@ async function aggregateInSql(
         LAG(to_state) OVER (PARTITION BY case_id ORDER BY rn) AS prev_to,
         LAG(CASE WHEN ${clockExpr} IS NOT NULL THEN FLOOR(EXTRACT(EPOCH FROM (${clockExpr})::timestamptz) * 1000)::bigint END)
           OVER (PARTITION BY case_id ORDER BY rn) AS prev_ms
-      FROM scoped_events
+      FROM ordered_base
     ),
     episodes AS (
       SELECT from_state AS state, NULL::bigint AS duration_ms, false AS is_open, true AS clipped
@@ -760,9 +772,12 @@ async function aggregateInSql(
   }>(sql, values, client)).rows[0]!;
 
   if (row.totalEvents > input.eventLimit) {
-    throw new Conflict(input.externalSource
-      ? 'Narrow the external history window before analyzing'
-      : 'Process analysis exceeds the event limit. Narrow the date range or focus on a process object.');
+    throw new LimitExceededError(
+      input.externalSource
+        ? 'Narrow the external history window before analyzing'
+        : 'Process analysis exceeds the event limit. Narrow the date range or focus on a process object.',
+      { details: { limit: input.eventLimit } },
+    );
   }
   return row;
 }
@@ -894,7 +909,7 @@ export async function analyzeMachinery(db: Database, access: Access, model: Publ
   if (input.object && input.object.type !== target.objectType) throw new Conflict('Object type differs from the process type');
   const analysis = await db.transaction(async client => {
     await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY', [], client);
-    await db.setOwner(client, access.principal.owner);
+    await db.setOwner(client, access.actorOwner);
     await access.refresh(client);
     const head = await db.query(`SELECT 1 FROM ${db.schema}.ontology WHERE id=$1 AND release=$2`, [model.document.id, model.release], client);
     if (!head.rowCount) throw new Conflict('The process publication changed. Refresh and retry.');
@@ -1019,6 +1034,16 @@ export async function analyzeMachinery(db: Database, access: Access, model: Publ
     return { result: { ...result, ...(input.view ? { view: view(summary, input.view) } : {}) }, cases, summary, metrics: baseline?.metrics };
   });
   // After the snapshot, so that the aggregations can go through the query kernel.
-  const metrics = await customMetrics(db, access, model, analysis.metrics, analysis.cases, analysis.summary);
+  const metrics = await db.withOwner(access.actorOwner, () =>
+    customMetrics(db, access, model, analysis.metrics, analysis.cases, analysis.summary));
   return { ...analysis.result, ...(metrics ? { metrics } : {}) };
 }
+
+export {
+  mineOcpm,
+  ocpmMineSchema,
+  discoverOcpmFromCases,
+  evaluateTokenReplayConformance,
+  type OcpmMineInput,
+  type OcpmMineResult,
+} from './machinery-ocpm.js';

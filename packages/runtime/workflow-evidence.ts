@@ -185,7 +185,7 @@ export async function workflowEvidence(db:Database, client:Sql, access:Access, m
   requireScope(access.principal,'ontology:read');
   requireScope(access.principal,'tasks:read');
   if (target) requireScope(access.principal,'ontology:write');
-  await db.setOwner(client,owner);
+  await db.setOwner(client,access.actorOwner);
   const authorize = async () => {
     await access.refresh(client);
     access.require(ontology,'manage_definition',ontology,true);

@@ -17,29 +17,51 @@ use crate::arrow_util::{
   collect_string_list_cell, empty_table, i64_at, req_str_at, str_at, strings_table, table_of, ObjectBuilder,
   BUILDER_BASE_OVERHEAD,
 };
+use crate::fulltext::FullTextIndex;
 use crate::pg::{PgOpError, PgPool};
 use crate::server::AppState;
 use crate::spatial::{decode_geopoint, IndexedSpatialPoint, RowLoc, SpatialTree};
 use crate::types::{
-  column, edge_schema, internal, invalid, object_schema, over_budget, partitions, quote, strings_schema, Failure, Kind,
-  LoadRequest, ProcessLogDef, TypeDef, BATCH,
+  column, edge_schema, internal, invalid, kernel_env, object_schema, over_budget, partitions, quote, strings_schema,
+  Failure, Kind, LoadRequest, ProcessLogDef, TypeDef, BATCH,
 };
 
 /// Estimated heap overhead per `changed` entry (BTreeMap node + key + optional JSON value).
 const CHANGED_ENTRY_OVERHEAD: usize = 96;
 
 /// Changed rows past which an owner's changes for a type or link are folded into its base rows:
-/// at least this many, or a sixteenth of that owner's base rows. `EIGOS_KERNEL_COMPACT` overrides it.
+/// at least this many, or a sixteenth of that owner's base rows. `FOUNDRY_KERNEL_COMPACT` / `EIGOS_KERNEL_COMPACT` overrides it.
 pub fn compact_limit() -> usize {
-  std::env::var("EIGOS_KERNEL_COMPACT").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
+  kernel_env("COMPACT").and_then(|v| v.parse().ok()).unwrap_or(4096)
 }
 
-/// Optional memory budget in bytes from `EIGOS_KERNEL_MAX_BYTES`.
+/// Optional memory budget in bytes from `FOUNDRY_KERNEL_MAX_BYTES` / `MDN_FOUNDRY_KERNEL_MAX_BYTES` / `EIGOS_KERNEL_MAX_BYTES`.
 pub fn max_bytes() -> Option<usize> {
-  std::env::var("EIGOS_KERNEL_MAX_BYTES")
-    .ok()
+  kernel_env("MAX_BYTES")
     .and_then(|v| v.parse::<usize>().ok())
     .filter(|&v| v > 0)
+}
+
+/// Checks whether `table` in `schema_quoted` has a non-dropped column named `col`.
+pub async fn table_has_column(
+  tx: &tokio_postgres::Transaction<'_>,
+  schema_quoted: &str,
+  table: &str,
+  col: &str,
+) -> Result<bool, tokio_postgres::Error> {
+  let rel = format!("{schema_quoted}.{table}");
+  let row = tx
+    .query_one(
+      "SELECT EXISTS (
+         SELECT 1 FROM pg_catalog.pg_attribute
+          WHERE attrelid = pg_catalog.to_regclass($1::text)
+            AND attname = $2
+            AND NOT attisdropped
+       )",
+      &[&rel, &col],
+    )
+    .await?;
+  Ok(row.get(0))
 }
 
 /// Builds per-column pure-Rust STR R-trees from one owner's Arrow batches for any `Kind::Geopoint` column,
@@ -89,6 +111,12 @@ pub fn build_spatial_from_batches(def: &TypeDef, batches: &[RecordBatch]) -> Res
       .map(|(c, (crs_values, pts))| (c.to_owned(), Arc::new(SpatialTree::build_indexed(crs_values, pts))))
       .collect(),
   )
+}
+
+/// Builds per-column pure-Rust inverted BM25 full-text indexes from one owner's Arrow batches
+/// for every `Kind::String` column (parallel to `build_spatial_from_batches`).
+pub fn build_fulltext_from_batches(def: &TypeDef, batches: &[RecordBatch]) -> Result<Arc<FullTextIndex>, Failure> {
+  Ok(Arc::new(FullTextIndex::build_from_batches(def, batches)?))
 }
 
 /// Precomputed base-partition security metadata for O(1) `read_stats` on unfiltered base scans.
@@ -177,6 +205,8 @@ pub struct OwnerTypeStore {
   pub overlay_bytes: usize,
   /// Pure-Rust STR R-tree spatial index per `Kind::Geopoint` column over `base_batches` (or `overlay_live` when `base_rows == 0`).
   pub spatial: HashMap<String, Arc<SpatialTree>>,
+  /// Pure-Rust inverted BM25 full-text index per `Kind::String` column over `base_batches` (or `overlay_live` when `base_rows == 0`).
+  pub fulltext: Arc<FullTextIndex>,
 }
 
 impl OwnerTypeStore {
@@ -192,14 +222,16 @@ impl OwnerTypeStore {
       overlay_live: None,
       overlay_bytes: 0,
       spatial: HashMap::new(),
+      fulltext: Arc::default(),
     }
   }
 
-  /// Constructs an `OwnerTypeStore` from finalized base Arrow batches, building spatial indexes and `BaseReadMeta`.
+  /// Constructs an `OwnerTypeStore` from finalized base Arrow batches, building spatial + full-text indexes and `BaseReadMeta`.
   pub fn from_base_batches(def: &TypeDef, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<Self, Failure> {
     let base_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     let base_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     let spatial = build_spatial_from_batches(def, &batches)?;
+    let fulltext = build_fulltext_from_batches(def, &batches)?;
     let base_meta = compute_base_read_meta(def, &batches)?;
     let base_batches = Arc::new(batches);
     let base = table_of(schema, base_batches.as_ref().clone())?;
@@ -214,6 +246,7 @@ impl OwnerTypeStore {
       overlay_live: None,
       overlay_bytes: 0,
       spatial,
+      fulltext,
     })
   }
 
@@ -257,7 +290,10 @@ impl OwnerTypeStore {
       self.overlay = None;
       self.overlay_live = None;
       self.overlay_bytes = 0;
-      if self.base_rows == 0 { self.spatial.clear(); }
+      if self.base_rows == 0 {
+        self.spatial.clear();
+        self.fulltext = Arc::default();
+      }
       return Ok(());
     }
     let mut ids = StringBuilder::new();
@@ -277,6 +313,7 @@ impl OwnerTypeStore {
     let live_table = Arc::new(MemTable::try_new(schema.clone(), vec![vec![live.clone()]]).map_err(internal)?);
     if self.base_rows == 0 {
       self.spatial = build_spatial_from_batches(def, std::slice::from_ref(&live))?;
+      self.fulltext = build_fulltext_from_batches(def, std::slice::from_ref(&live))?;
     }
     self.overlay = Some((keys_table, live_table));
     self.overlay_live = Some(live);
@@ -300,9 +337,9 @@ pub struct OwnerLinkStore {
   pub base: Arc<MemTable>,
   pub base_rows: usize,
   pub base_bytes: usize,
-  /// Changed edges `(from_id, to_id)` -> `true` (linked) or `false` (unlinked).
-  pub changed: Arc<BTreeMap<(String, String), bool>>,
-  /// Changed keys (`$cfrom`, `$cto`) and live changed edges (`from_id`, `to_id`).
+  /// Changed edges `(from_id, to_id)` -> `Some((from_scope, to_scope))` (linked) or `None` (unlinked).
+  pub changed: Arc<BTreeMap<(String, String), Option<(String, String)>>>,
+  /// Changed keys (`$cfrom`, `$cto`) and live changed edges (`from_id`, `to_id`, `from_scope`, `to_scope`).
   pub overlay: Option<(Arc<MemTable>, Arc<MemTable>)>,
   pub overlay_bytes: usize,
 }
@@ -322,17 +359,23 @@ impl OwnerLinkStore {
       return Ok(());
     }
     let (mut froms, mut tos) = (StringBuilder::new(), StringBuilder::new());
-    let (mut live_froms, mut live_tos) = (StringBuilder::new(), StringBuilder::new());
+    let (mut live_froms, mut live_tos, mut live_from_scopes, mut live_to_scopes) =
+      (StringBuilder::new(), StringBuilder::new(), StringBuilder::new(), StringBuilder::new());
     for ((from, to), present) in self.changed.iter() {
       froms.append_value(from);
       tos.append_value(to);
-      if *present {
+      if let Some((from_scope, to_scope)) = present {
         live_froms.append_value(from);
         live_tos.append_value(to);
+        live_from_scopes.append_value(from_scope);
+        live_to_scopes.append_value(to_scope);
       }
     }
     let (keys_table, keys_bytes) = strings_table(strings_schema(&["$cfrom", "$cto"]), vec![froms, tos])?;
-    let (live_table, live_bytes) = strings_table(edge_schema(), vec![live_froms, live_tos])?;
+    let (live_table, live_bytes) = strings_table(
+      edge_schema(),
+      vec![live_froms, live_tos, live_from_scopes, live_to_scopes],
+    )?;
     self.overlay = Some((keys_table, live_table));
     self.overlay_bytes = keys_bytes
       .saturating_add(live_bytes)
@@ -400,6 +443,7 @@ impl Snapshot {
 
   /// Returns rows of `kind` across `scopes` in precedence order (earlier scope wins on `$id` collision),
   /// taking a zero-join fast path whenever at most one scope in `scopes` holds rows of `kind`.
+  #[allow(dead_code)]
   pub fn object_rows_for_scopes(&self, kind: &str, scopes: &[String]) -> Result<DataFrame, Failure> {
     let store = self.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
     let present: Vec<&str> = scopes
@@ -455,6 +499,7 @@ impl Snapshot {
   }
 
   /// Returns edges of `link` across `scopes`, taking a zero-join fast path whenever at most one scope holds edges.
+  #[allow(dead_code)]
   pub fn edge_rows_for_scopes(&self, link: &str, scopes: &[String]) -> Result<DataFrame, Failure> {
     let store = self.edges.get(link).ok_or_else(|| invalid(format!("Link {link} is not loaded")))?;
     let present: Vec<&str> = scopes
@@ -673,6 +718,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
       }
       if base_rows > 0 {
         let spatial = build_spatial_from_batches(self.def, &batches)?;
+        let fulltext = build_fulltext_from_batches(self.def, &batches)?;
         let base_meta = compute_base_read_meta(self.def, &batches)?;
         let base_batches = Arc::new(batches);
         owner_stores.insert(owner, OwnerTypeStore {
@@ -686,6 +732,7 @@ impl<'a> ObjectLoadAccumulator<'a> {
           overlay_live: None,
           overlay_bytes: 0,
           spatial,
+          fulltext,
         });
       }
     }
@@ -695,10 +742,37 @@ impl<'a> ObjectLoadAccumulator<'a> {
 
 /// Incrementally accumulates streamed link edges into per-(link, owner) builders while accounting
 /// for ALL unfinished builder allocations against `EIGOS_KERNEL_MAX_BYTES` on every edge.
+struct LinkOwnerAcc {
+  froms: StringBuilder,
+  tos: StringBuilder,
+  from_scopes: StringBuilder,
+  to_scopes: StringBuilder,
+  batches: Vec<RecordBatch>,
+  pending: usize,
+  base_rows: usize,
+  base_bytes: usize,
+  pending_est: usize,
+}
+
+impl LinkOwnerAcc {
+  fn new() -> Self {
+    Self {
+      froms: StringBuilder::new(),
+      tos: StringBuilder::new(),
+      from_scopes: StringBuilder::new(),
+      to_scopes: StringBuilder::new(),
+      batches: Vec::new(),
+      pending: 0,
+      base_rows: 0,
+      base_bytes: 0,
+      pending_est: 0,
+    }
+  }
+}
+
 pub struct LinkLoadAccumulator {
   schema: SchemaRef,
-  #[allow(clippy::type_complexity)]
-  by_link: HashMap<String, HashMap<String, (StringBuilder, StringBuilder, Vec<RecordBatch>, usize, usize, usize, usize)>>,
+  by_link: HashMap<String, HashMap<String, LinkOwnerAcc>>,
   pending_bytes: usize,
   pub edges: usize,
 }
@@ -715,52 +789,60 @@ impl LinkLoadAccumulator {
   #[cfg(test)]
   pub fn pending_bytes(&self) -> usize { self.pending_bytes }
 
+  #[allow(clippy::too_many_arguments)]
   pub fn push(
     &mut self,
     link: &str,
     owner: &str,
     from_id: &str,
     to_id: &str,
+    from_scope: &str,
+    to_scope: &str,
     committed_bytes: &mut usize,
     budget: Option<usize>,
   ) -> Result<(), Failure> {
     let Some(link_owners) = self.by_link.get_mut(link) else { return Ok(()) };
-    let entry = match link_owners.get_mut(owner) {
-      Some(existing) => existing,
-      None => {
-        link_owners.insert(owner.to_string(), (StringBuilder::new(), StringBuilder::new(), Vec::new(), 0, 0, 0, 0));
-        link_owners.get_mut(owner).unwrap()
-      }
-    };
-    if entry.3 == 0 {
-      entry.6 = entry.6.saturating_add(BUILDER_BASE_OVERHEAD);
+    let entry = link_owners.entry(owner.to_string()).or_insert_with(LinkOwnerAcc::new);
+    if entry.pending == 0 {
+      entry.pending_est = entry.pending_est.saturating_add(BUILDER_BASE_OVERHEAD);
       self.pending_bytes = self.pending_bytes.saturating_add(BUILDER_BASE_OVERHEAD);
     }
-    entry.0.append_value(from_id);
-    entry.1.append_value(to_id);
-    entry.3 += 1;
-    let delta = 8usize.saturating_add(from_id.len()).saturating_add(to_id.len());
-    entry.6 = entry.6.saturating_add(delta);
+    entry.froms.append_value(from_id);
+    entry.tos.append_value(to_id);
+    entry.from_scopes.append_value(from_scope);
+    entry.to_scopes.append_value(to_scope);
+    entry.pending += 1;
+    let delta = 16usize
+      .saturating_add(from_id.len())
+      .saturating_add(to_id.len())
+      .saturating_add(from_scope.len())
+      .saturating_add(to_scope.len());
+    entry.pending_est = entry.pending_est.saturating_add(delta);
     self.pending_bytes = self.pending_bytes.saturating_add(delta);
     self.edges += 1;
     check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
-    if entry.3 == BATCH {
-      let est = entry.6;
-      entry.6 = 0;
+    if entry.pending == BATCH {
+      let est = entry.pending_est;
+      entry.pending_est = 0;
       self.pending_bytes = self.pending_bytes.saturating_sub(est);
       let batch = RecordBatch::try_new(
         self.schema.clone(),
-        vec![Arc::new(entry.0.finish()) as ArrayRef, Arc::new(entry.1.finish())],
+        vec![
+          Arc::new(entry.froms.finish()) as ArrayRef,
+          Arc::new(entry.tos.finish()),
+          Arc::new(entry.from_scopes.finish()),
+          Arc::new(entry.to_scopes.finish()),
+        ],
       )
       .map_err(internal)?;
       let batch_bytes = batch.get_array_memory_size();
       let batch_rows = batch.num_rows();
       *committed_bytes = committed_bytes.saturating_add(batch_bytes);
       check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
-      entry.4 += batch_rows;
-      entry.5 += batch_bytes;
-      entry.2.push(batch);
-      entry.3 = 0;
+      entry.base_rows += batch_rows;
+      entry.base_bytes += batch_bytes;
+      entry.batches.push(batch);
+      entry.pending = 0;
     }
     Ok(())
   }
@@ -773,27 +855,32 @@ impl LinkLoadAccumulator {
     let mut edges = HashMap::with_capacity(self.by_link.len());
     for (link, link_owners) in self.by_link {
       let mut owner_stores = HashMap::with_capacity(link_owners.len());
-      for (owner, (mut froms, mut tos, mut batches, pending, mut base_rows, mut base_bytes, pending_est)) in link_owners {
-        self.pending_bytes = self.pending_bytes.saturating_sub(pending_est);
-        if pending > 0 {
+      for (owner, mut acc) in link_owners {
+        self.pending_bytes = self.pending_bytes.saturating_sub(acc.pending_est);
+        if acc.pending > 0 {
           let batch = RecordBatch::try_new(
             self.schema.clone(),
-            vec![Arc::new(froms.finish()) as ArrayRef, Arc::new(tos.finish())],
+            vec![
+              Arc::new(acc.froms.finish()) as ArrayRef,
+              Arc::new(acc.tos.finish()),
+              Arc::new(acc.from_scopes.finish()),
+              Arc::new(acc.to_scopes.finish()),
+            ],
           )
           .map_err(internal)?;
           let batch_bytes = batch.get_array_memory_size();
           let batch_rows = batch.num_rows();
           *committed_bytes = committed_bytes.saturating_add(batch_bytes);
           check_budget(committed_bytes.saturating_add(self.pending_bytes), budget)?;
-          base_rows += batch_rows;
-          base_bytes += batch_bytes;
-          batches.push(batch);
+          acc.base_rows += batch_rows;
+          acc.base_bytes += batch_bytes;
+          acc.batches.push(batch);
         }
-        if base_rows > 0 {
+        if acc.base_rows > 0 {
           owner_stores.insert(owner, OwnerLinkStore {
-            base: table_of(self.schema.clone(), batches)?,
-            base_rows,
-            base_bytes,
+            base: table_of(self.schema.clone(), acc.batches)?,
+            base_rows: acc.base_rows,
+            base_bytes: acc.base_bytes,
             changed: Arc::default(),
             overlay: None,
             overlay_bytes: 0,
@@ -948,7 +1035,7 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
               let raw_str: &str = row.get(3);
               let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
               acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
-              link_acc.push(&pl.link, row_owner, row_id, process_id, &mut bytes, budget)?;
+              link_acc.push(&pl.link, row_owner, row_id, process_id, row_owner, row_owner, &mut bytes, budget)?;
             }
           } else {
             let sql = format!("SELECT owner, id, revision, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
@@ -980,7 +1067,13 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           );
         }
 
-        let sql = format!("SELECT owner, type, from_id, to_id FROM {schema}.links WHERE projection::text=$1");
+        let has_link_scopes = table_has_column(&tx, &schema, "links", "from_scope").await?
+          && table_has_column(&tx, &schema, "links", "to_scope").await?;
+        let sql = if has_link_scopes {
+          format!("SELECT owner, type, from_id, to_id, COALESCE(from_scope, owner), COALESCE(to_scope, owner) FROM {schema}.links WHERE projection::text=$1")
+        } else {
+          format!("SELECT owner, type, from_id, to_id, owner, owner FROM {schema}.links WHERE projection::text=$1")
+        };
         let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection];
         let rows = tx.query_raw(sql.as_str(), params).await?;
         pin_mut!(rows);
@@ -989,7 +1082,9 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           let link: &str = row.get(1);
           let from_id: &str = row.get(2);
           let to_id: &str = row.get(3);
-          link_acc.push(link, owner, from_id, to_id, &mut bytes, budget)?;
+          let from_scope: &str = row.get(4);
+          let to_scope: &str = row.get(5);
+          link_acc.push(link, owner, from_id, to_id, from_scope, to_scope, &mut bytes, budget)?;
         }
         let edge_count = link_acc.edges;
         let edges = link_acc.finish(&mut bytes, budget)?;
@@ -1174,7 +1269,7 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
               let raw_str: &str = row.get(3);
               let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
               acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
-              link_acc.push(&pl.link, row_owner, row_id, process_id, &mut bytes, budget)?;
+              link_acc.push(&pl.link, row_owner, row_id, process_id, row_owner, row_owner, &mut bytes, budget)?;
             }
           } else {
             let sql = format!(
@@ -1200,10 +1295,19 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
           }
         }
 
-        let sql = format!(
-          "SELECT owner, type, from_id, to_id FROM {schema}.links
-           WHERE projection::text = $1 AND owner = ANY($2::text[])"
-        );
+        let has_link_scopes = table_has_column(&tx, &schema, "links", "from_scope").await?
+          && table_has_column(&tx, &schema, "links", "to_scope").await?;
+        let sql = if has_link_scopes {
+          format!(
+            "SELECT owner, type, from_id, to_id, COALESCE(from_scope, owner), COALESCE(to_scope, owner) FROM {schema}.links
+             WHERE projection::text = $1 AND owner = ANY($2::text[])"
+          )
+        } else {
+          format!(
+            "SELECT owner, type, from_id, to_id, owner, owner FROM {schema}.links
+             WHERE projection::text = $1 AND owner = ANY($2::text[])"
+          )
+        };
         let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &authorized];
         let rows = tx.query_raw(sql.as_str(), params).await?;
         pin_mut!(rows);
@@ -1212,7 +1316,9 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
           let link: &str = row.get(1);
           let from_id: &str = row.get(2);
           let to_id: &str = row.get(3);
-          link_acc.push(link, owner, from_id, to_id, &mut bytes, budget)?;
+          let from_scope: &str = row.get(4);
+          let to_scope: &str = row.get(5);
+          link_acc.push(link, owner, from_id, to_id, from_scope, to_scope, &mut bytes, budget)?;
         }
         let added_edges = link_acc.edges;
         let loaded_edges = link_acc.finish(&mut bytes, budget)?;

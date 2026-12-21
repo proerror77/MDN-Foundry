@@ -81,7 +81,12 @@ export const functionImplementationSchema = z.discriminatedUnion('kind', [
 export const semanticVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 /** A version range a consumer accepts: `1.2.3` exactly, `~1.2.3` its later patches, `^1.2.3` later versions until the next major. */
 export const versionRange = /^[~^]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-const actionConstraint = z.strictObject({ parameters: jsonSchema, objectParameters: z.record(name, name), required: z.boolean() });
+const actionConstraint = z.strictObject({
+  parameters: jsonSchema,
+  objectParameters: z.record(name, name),
+  objectListParameters: z.record(name, name).optional(),
+  required: z.boolean(),
+});
 
 const machineryState = z.string().min(1).max(200);
 export const machineryEdgeSchema = z.strictObject({
@@ -222,6 +227,7 @@ export const ontologySchema = z.strictObject({
     .refine(fn => fn.implementation?.kind !== 'component' || !fn.source || !fn.edits, 'A component edit Function uses Source writes through a committed Action effect')),
   actionTypes: z.array(z.strictObject({
     apiName: name, description: z.string().min(1),...metadata, parameters: jsonSchema, objectParameters: z.record(name, name),
+    objectListParameters: z.record(name, name).optional(),
     submissionCriteria: z.array(z.strictObject({
       function: name, arguments: z.record(name, value), message: z.string().min(1).max(500).optional(),
       // The versions of the Function this criterion accepts, as Palantir's Actions accept a range of compatible versions.
@@ -233,12 +239,24 @@ export const ontologySchema = z.strictObject({
     rules: z.array(z.discriminatedUnion('op', [
       z.strictObject({ op: z.literal('createObject'), object: reference, properties: z.record(name, value) }),
       z.strictObject({ op: z.literal('editObject'), object: parameter, expectedRevision: value, properties: z.record(name, value), expectedProperties: z.record(name, value).optional() }),
-      z.strictObject({ op: z.literal('addLink'), link: name, from: reference, to: reference }),
+      z.strictObject({ op: z.literal('addLink'), link: name, from: reference, to: reference, properties: z.record(name, value).optional() }),
       z.strictObject({ op: z.literal('removeLink'), link: name, from: reference, to: reference }),
       z.strictObject({ op: z.literal('deleteObject'), object: parameter, expectedRevision: value }),
       z.strictObject({ op: z.literal('editStruct'), object: parameter, expectedRevision: value, property:name, fields:z.record(name,value) }),
       z.strictObject({ op: z.literal('applyScenario'), scenario:value, expectedRevision:value, objectTypes:z.array(name),linkTypes:z.array(name) }),
       scenarioReviewRule,
+      z.strictObject({
+        op: z.literal('forEachObject'),
+        list: name,
+        itemParameter: name.default('item'),
+        rules: z.array(z.discriminatedUnion('op', [
+          z.strictObject({ op: z.literal('editObject'), object: parameter, expectedRevision: value.optional(), properties: z.record(name, value), expectedProperties: z.record(name, value).optional() }),
+          z.strictObject({ op: z.literal('deleteObject'), object: parameter, expectedRevision: value.optional() }),
+          z.strictObject({ op: z.literal('editStruct'), object: parameter, expectedRevision: value.optional(), property: name, fields: z.record(name, value) }),
+          z.strictObject({ op: z.literal('addLink'), link: name, from: z.union([reference, parameter]), to: z.union([reference, parameter]), properties: z.record(name, value).optional() }),
+          z.strictObject({ op: z.literal('removeLink'), link: name, from: z.union([reference, parameter]), to: z.union([reference, parameter]) }),
+        ])).min(1).max(20),
+      }),
     ])).min(1).optional(),
     result: reference.optional(), function: name.optional(), functionVersion: z.string().regex(versionRange).optional(),
     effects: z.array(actionEffectSchema).max(20).optional(),

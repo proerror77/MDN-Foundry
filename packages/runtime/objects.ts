@@ -19,13 +19,14 @@ import {
   type ResolvedFollowOrderKey,
 } from './follow-cursor.js';
 import { TimeSeriesSync, type TimeSeriesQueryOptions } from './time-series-sync.js';
-import { compareValues, matchesPredicate, nestedValue, orderSchema, predicateFields, predicateSchema, regexMatches, propertyPathSchema } from './query-filter.js';
+import { compareValues, matchesPredicate, nestedValue, orderSchema, predicateFields, predicateSchema, regexMatches, propertyPathSchema, tokenizeFullText, type Predicate } from './query-filter.js';
 import { journalLinks, recordObjectEdit, recordObjectEdits, resolveSourceEdits } from './edit-history.js';
 import { z } from 'zod';
 import { Conflict, LimitExceededError, NotFound, OptimisticLockConflict, PermissionDenied, InvalidInput, digest, type ExecutionActor } from '../core/identity.js';
 import { PublishedOntology } from './metadata.js';
 import { Access } from './access.js';
 import { objectRefSchema, type ObjectData, type ObjectRef, type LinkData } from '../ontology/schema.js';
+import { combineClassification } from '../ontology/classification.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { isSandboxResource } from '../ontology/sandbox.js';
@@ -39,7 +40,7 @@ import {
   parseOrgScopeOwner,
 } from './organizations.js';
 import { lockEdits, stageObject, stageLink, type ScenarioMutation } from './scenario-store.js';
-import { isNumeric, storedPredicate, supportsStoredOrder, supportsStoredPredicate, type Metric } from './stored-query.js';
+import { buildSimpleTsQuery, isNumeric, storedPredicate, supportsStoredOrder, supportsStoredPredicate, type Metric } from './stored-query.js';
 import { followWithKernel, queryWithKernel, type KernelClient } from './kernel/client.js';
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, referenceOffset, type KernelCursor,
   type KernelUse } from './kernel/routing.js';
@@ -164,28 +165,31 @@ export function scopedViewTables(
   values: unknown[],
   types: readonly string[] = [],
   inline = false,
+  liveScopes: readonly string[] = scopes,
 ) {
   if (!model.scenario) {
     return multiScopeProcessLogTables(
       db,
       model,
-      scopes,
+      liveScopes,
       values,
       { prefix: '', objects: `${db.schema}.objects`, links: `${db.schema}.links` },
       types,
     );
   }
   const unionScopes = [...scopes];
-  values.push(model.scenario, model.projection, scenarioOwner, unionScopes);
-  const scenario = '$' + (values.length - 3);
-  const projection = '$' + (values.length - 2);
-  const scenOwner = '$' + (values.length - 1);
-  const scopesParam = '$' + values.length;
+  const baseLiveScopes = [...liveScopes];
+  values.push(model.scenario, model.projection, scenarioOwner, unionScopes, baseLiveScopes);
+  const scenario = '$' + (values.length - 4);
+  const projection = '$' + (values.length - 3);
+  const scenOwner = '$' + (values.length - 2);
+  const scopesParam = '$' + (values.length - 1);
+  const liveScopesParam = '$' + values.length;
   const inlineView = inline ? 'NOT MATERIALIZED ' : '';
   return multiScopeProcessLogTables(
     db,
     model,
-    scopes,
+    baseLiveScopes,
     values,
     {
       objects: 'view_objects',
@@ -193,7 +197,7 @@ export function scopedViewTables(
       prefix: `WITH view_objects AS ${inlineView}(
         SELECT o.projection,o.owner,o.type,o.id,o.revision,o.properties
         FROM ${db.schema}.objects o
-        WHERE o.projection=${projection} AND o.owner=ANY(${scopesParam}::text[])
+        WHERE o.projection=${projection} AND o.owner=ANY(${liveScopesParam}::text[])
           AND NOT EXISTS(
             SELECT 1 FROM ${db.schema}.scenario_objects d
             WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=o.owner AND d.type=o.type AND d.id=o.id
@@ -205,19 +209,17 @@ export function scopedViewTables(
       ), link_deltas AS (
         SELECT d.* FROM ${db.schema}.scenario_links d
         WHERE ${scenOwner}=ANY(${scopesParam}::text[]) AND d.scenario_id=${scenario} AND d.owner=${scenOwner}
-          AND ((NOT d.removed) IS DISTINCT FROM d.base_present
-            OR (NOT d.removed AND d.base_present AND d.properties IS DISTINCT FROM d.base_properties))
       ), view_links AS ${inlineView}(
         SELECT l.projection,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.single_from,l.single_to,l.properties,l.from_scope,l.to_scope
         FROM ${db.schema}.links l
-        WHERE l.projection=${projection} AND l.owner=ANY(${scopesParam}::text[])
+        WHERE l.projection=${projection} AND l.owner=ANY(${liveScopesParam}::text[])
           AND NOT EXISTS(
             SELECT 1 FROM link_deltas d
             WHERE d.owner=l.owner AND d.type=l.type AND (
               (d.from_type,d.from_id,d.to_type,d.to_id)=(l.from_type,l.from_id,l.to_type,l.to_id)
               OR (NOT d.removed AND (
-                (l.single_from AND (d.from_type,d.from_id)=(l.from_type,l.from_id))
-                OR (l.single_to AND (d.to_type,d.to_id)=(l.to_type,l.to_id))
+                (l.single_from AND (COALESCE(d.from_scope,d.owner),d.from_type,d.from_id)=(COALESCE(l.from_scope,l.owner),l.from_type,l.from_id))
+                OR (l.single_to AND (COALESCE(d.to_scope,d.owner),d.to_type,d.to_id)=(COALESCE(l.to_scope,l.owner),l.to_type,l.to_id))
               ))
             )
           )
@@ -251,13 +253,18 @@ async function checkScopedScenario(
               s.expires_at>now() AND (s.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now())) AS current
          FROM ${db.schema}.scenarios s
          LEFT JOIN ${db.schema}.scenario_sessions session ON session.id=s.session_id
-        WHERE s.id=$1 AND (s.owner=$2 OR s.owner=ANY($3::text[]))${lock ? ' FOR UPDATE OF s' : ''}`,
+        WHERE s.id=$1
+          AND (
+            s.owner=$2
+            OR s.owner=ANY($3::text[])
+            OR ((s.readers ? $2 OR s.reviewers ? $2) AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($3::text[])))
+          )${lock ? ' FOR UPDATE OF s' : ''}`,
       [model.scenario, actor, scopes],
       client,
     )
   ).rows[0];
   if (!row) throw new NotFound('Scenario is unavailable');
-  if (lock) access.requireWriteScope(row.owner);
+  if (lock) access.requireWriteScope(row.owner, model.document.id);
   if (row.release !== model.release || row.state !== 'open' || !row.current) {
     throw new Conflict('Scenario is closed, expired or belongs to another publication');
   }
@@ -340,7 +347,21 @@ export class Objects {
     }
     return this.effectiveReadScopes.filter(scope => allowed.has(scope));
   }
+  private viewTables(
+    scopes: readonly string[],
+    values: unknown[],
+    types: readonly string[] = [],
+    inline = false,
+    scenarioOwner = this.scenarioOwner,
+  ) {
+    const liveScopes =
+      this.model.scenario && !this.access.canReadScope(scenarioOwner) && !isSharedScopeOwner(scenarioOwner)
+        ? scopes.filter(scope => scope !== scenarioOwner)
+        : scopes;
+    return scopedViewTables(this.db, this.model, scenarioOwner, scopes, values, types, inline, liveScopes);
+  }
   private kernelContextAllowed(): boolean {
+    if (this.model.scenario && !this.access.canReadScope(this.scenarioOwner)) return false;
     return !this.scopeRestriction && !this.access.capturingObjectReads && this.db.readsAsOwner(this.access.actorOwner);
   }
   /** Object-scoped commits lock each object before reading (shared) or writing it or its relationships (exclusive). */
@@ -385,7 +406,7 @@ export class Objects {
   private async prepareWrite(scopeOwner = this.model.scenario ? this.scenarioOwner : this.owner) {
     if (HotEditBuffer.for(this.client, this.model, scopeOwner)) return;
     if (this.writeReady.has(scopeOwner)) return;
-    this.access.requireWriteScope(scopeOwner);
+    this.access.requireWriteScope(scopeOwner, this.model.document.id);
     await lockEdits(this.db, this.model, scopeOwner, this.client);
     if (this.model.scenario) {
       const resolvedOwner = await checkScopedScenario(this.db, this.model, this.access, this.client, true);
@@ -439,7 +460,7 @@ export class Objects {
     const policy = ref.type === documentChunkType || processLogTarget(this.model, ref.type)
       ? this.access.rowSql(this.model, ref.type, values, 'o.properties')
       : 'TRUE';
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, scopes, values, [ref.type]);
+    const tables = this.viewTables(scopes, values, [ref.type]);
     const rows = await this.db.readQuery<{ owner: string; type: string; id: string; revision: string; properties: Record<string, unknown> }>(
       `${tables.prefix}SELECT o.owner,o.type,o.id,o.revision,o.properties FROM ${tables.objects} o
        WHERE o.owner=ANY($1::text[]) AND o.type=$2 AND o.id=$3 AND o.projection=$4 AND ${policy}
@@ -511,7 +532,7 @@ export class Objects {
       await this.lockObjectsAcrossScopes(regular, scopes, 'shared');
       await checkScopedScenario(this.db, this.model, this.access, this.client);
       const values: unknown[] = [scopes, this.model.projection, JSON.stringify(regular.map(({ type, id }) => ({ type, id })))];
-      const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, scopes, values, types);
+      const tables = this.viewTables(scopes, values, types);
       const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
           o.owner,o.type,o.id,o.revision,o.properties
         FROM ${tables.objects} o
@@ -589,7 +610,7 @@ export class Objects {
           const policy = type === documentChunkType || processLogTarget(this.model, type)
             ? this.access.rowSql(this.model, type, values, 'o.properties')
             : 'TRUE';
-          const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, scopes, values, [type]);
+          const tables = this.viewTables(scopes, values, [type]);
           const { rows } = await this.db.readQuery<{ owner: string; type: string; id: string; revision: string; properties: Record<string, unknown> }>(
             `${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.owner,o.type,o.id,o.revision,o.properties
              FROM ${tables.objects} o
@@ -687,7 +708,7 @@ export class Objects {
     await this.lockObjectsAcrossScopes(plain.map(item => item.ref), scopes, 'shared');
     await checkScopedScenario(this.db, this.model, this.access, this.client);
     const values: unknown[] = [scopes, this.model.projection, JSON.stringify(plain.map(({ ref }) => ({ type: ref.type, id: ref.id })))];
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, scopes, values, types);
+    const tables = this.viewTables(scopes, values, types);
     const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
         o.owner,o.type,o.id,o.revision,o.properties
       FROM ${tables.objects} o
@@ -728,7 +749,7 @@ export class Objects {
     this.access.definition(this.model, 'link', nav.link);
     const key = (id: string) => digest({ type: sourceType, id });
     const targets = new Map(sources.map(source => [key(source.id), [] as ObjectData[]]));
-    const label = this.model.links.get(nav.link)?.classification;
+    const label = combineClassification(this.model.document.classification, this.model.links.get(nav.link)?.classification);
     if (!this.access.canSeeModelData(label)) return targets;
     this.access.observeClassification(label);
     if (!this.access.canRead(this.model, target)) return targets;
@@ -745,7 +766,7 @@ export class Objects {
     const values: unknown[] = [linkScopes, this.model.projection];
     const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
     const targetScopesParam = bind(targetScopes);
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [target, sourceType]);
+    const tables = this.viewTables(linkScopes, values, [target, sourceType]);
     const policy = this.access.rowSql(this.model, target, values, 'o.properties');
     if (this.access.capturingObjectReads && linkedFields.length) this.observeQueryFields(target, [target], linkedFields);
     this.recordSetQueryFields(target, [target], linkedFields);
@@ -831,7 +852,7 @@ export class Objects {
       await checkScopedScenario(this.db, this.model, this.access, this.client);
       const values: unknown[] = [scopes, type, ids, this.model.projection];
       const policy = type === documentChunkType || processLogTarget(this.model, type) ? this.access.rowSql(this.model, type, values, 'o.properties') : 'TRUE';
-      const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, scopes, values, [type]);
+      const tables = this.viewTables(scopes, values, [type]);
       const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties FROM ${tables.objects} o
         WHERE o.owner=ANY($1::text[]) AND o.type=$2 AND o.id=ANY($3::text[]) AND o.projection=$4 AND ${policy}
         ORDER BY o.id COLLATE "C", array_position($1::text[], o.owner)`, values, this.client);
@@ -883,7 +904,7 @@ export class Objects {
     const args = querySchema.parse(input);
     if (args.asOf) {
       const result = await queryObjectsAsOf(this, args, args.asOf);
-      const viewLabel = this.model.interfaces.get(args.type)?.classification;
+      const viewLabel = combineClassification(this.model.document.classification, this.model.interfaces.get(args.type)?.classification);
       if (this.access.canSeeModelData(viewLabel)) {
         const fields = queryFields(args);
         const types = this.model.concreteTypes(args.type).filter(type => this.access.canRead(this.model, type));
@@ -999,7 +1020,7 @@ export class Objects {
   private async queryObjects(args: z.output<typeof querySchema>, complete = false, among?: readonly string[]): Promise<{ items: ObjectData[]; cursor?: string }> {
     const fields = queryFields(args);
     this.access.definition(this.model, this.model.interfaces.has(args.type) ? 'interface' : 'object', args.type);
-    const viewLabel = this.model.interfaces.get(args.type)?.classification;
+    const viewLabel = combineClassification(this.model.document.classification, this.model.interfaces.get(args.type)?.classification);
     if (!this.access.canSeeModelData(viewLabel)) return { items: [], cursor: undefined };
     this.access.observeClassification(viewLabel);
     const types = this.model.concreteTypes(args.type);
@@ -1083,7 +1104,11 @@ export class Objects {
     return this.access.cell(this.model, object.ref.type, local, object.properties) ? object.properties[local] : null;
   }
   private visibleViewField(view: string, field: string) {
-    const label = this.model.interfaces.get(view)?.properties[field]?.classification;
+    const iface = this.model.interfaces.get(view);
+    const label = combineClassification(
+      this.model.document.classification,
+      combineClassification(iface?.classification, iface?.properties[field]?.classification),
+    );
     if (!this.access.canSeeModelData(label)) return false;
     this.access.observeClassification(label);
     return true;
@@ -1135,7 +1160,7 @@ export class Objects {
   private async storedSelection(args: z.output<typeof querySchema>, inlineView = false, among?: readonly string[]) {
     await checkScopedScenario(this.db, this.model, this.access, this.client);
     this.access.definition(this.model, this.model.interfaces.has(args.type) ? 'interface' : 'object', args.type);
-    const viewLabel = this.model.interfaces.get(args.type)?.classification;
+    const viewLabel = combineClassification(this.model.document.classification, this.model.interfaces.get(args.type)?.classification);
     if (!this.access.canSeeModelData(viewLabel)) return undefined;
     this.access.observeClassification(viewLabel);
     const navigation = args.from && this.model.navigation(args.from.object.type, args.from.link, args.from.as);
@@ -1148,7 +1173,7 @@ export class Objects {
       this.access.read(this.model, navigation.target);
       this.access.rowRule(this.model, navigation.target);
       this.access.definition(this.model, 'link', navigation.link);
-      const label = this.model.links.get(navigation.link)?.classification;
+      const label = combineClassification(this.model.document.classification, this.model.links.get(navigation.link)?.classification);
       if (!this.access.canSeeModelData(label)) return undefined;
       this.access.observeClassification(label);
     }
@@ -1159,7 +1184,7 @@ export class Objects {
     if (!scopes.length) return undefined;
     const values: unknown[] = [scopes, types, this.model.projection];
     const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [...types, ...(args.from ? [args.from.object.type] : [])], inlineView);
+    const tables = this.viewTables(linkScopes, values, [...types, ...(args.from ? [args.from.object.type] : [])], inlineView);
     const policies = types.map(type => {
       this.access.read(this.model, type);
       const typeScopes = this.scopesForType(type);
@@ -1190,6 +1215,33 @@ export class Objects {
         && this.access.canSeeModelData(this.model.object(args.type).properties[field]?.classification)
         && this.access.property(this.model, args.type, field));
       if (exact.length) clauses.push(`o.properties @> ${bind(JSON.stringify(Object.fromEntries(exact)))}::jsonb`);
+    }
+    // Positive top-level/conjunctive full-text predicates use `object_search_index` GIN narrowing on live queries.
+    if (!this.model.scenario && !args.asOf && args.filter && !processLogTarget(this.model, args.type)) {
+      const ftQueries: string[] = [];
+      const collectPositiveFt = (pred: Predicate) => {
+        if (pred.op === 'all') {
+          for (const child of pred.predicates) collectPositiveFt(child);
+        } else if (pred.op === 'fullText' || pred.op === 'phrase' || pred.op === 'prefix') {
+          const tokens = tokenizeFullText(pred.value);
+          if (tokens.length && tokens.every(tok => /^[a-z0-9]+$/.test(tok))) {
+            const q = buildSimpleTsQuery(pred.op, pred.value, pred.op === 'fullText' ? (pred.match ?? 'all') : 'all');
+            if (q) ftQueries.push(q);
+          }
+        }
+      };
+      collectPositiveFt(args.filter);
+      if (ftQueries.length) {
+        const combined = ftQueries.map(q => `(${q})`).join(' & ');
+        clauses.push(`(EXISTS (
+          SELECT 1 FROM ${this.db.schema}.object_search_index osi
+          WHERE osi.projection=o.projection AND osi.owner=o.owner AND osi.type=o.type AND osi.id=o.id
+            AND (osi.search_vector @@ to_tsquery('simple', ${bind(combined)}::text) OR osi.truncated)
+        ) OR NOT EXISTS (
+          SELECT 1 FROM ${this.db.schema}.object_search_index osi_row
+          WHERE osi_row.projection=o.projection AND osi_row.owner=o.owner AND osi_row.type=o.type AND osi_row.id=o.id
+        ))`);
+      }
     }
     if (args.intervalOverlap) {
       const window = args.intervalOverlap;
@@ -1331,7 +1383,7 @@ export class Objects {
       catch { return undefined; }
       if (!eligible(navigation.target)
         || !this.access.canDefine(this.model, 'link', navigation.link)
-        || !this.access.canSeeModelData(this.model.links.get(navigation.link)?.classification)
+        || !this.access.canSeeModelData(combineClassification(this.model.document.classification, this.model.links.get(navigation.link)?.classification))
         || step.as && !this.access.canDefine(this.model, 'interface', step.as)) return undefined;
       hops.push({ navigation, as: step.as });
       type = navigation.target;
@@ -1469,7 +1521,7 @@ export class Objects {
     this.access.read(this.model, sourceType);
     this.access.read(this.model, nav.target);
     this.access.definition(this.model, 'link', nav.link);
-    const label = this.model.links.get(nav.link)?.classification;
+    const label = combineClassification(this.model.document.classification, this.model.links.get(nav.link)?.classification);
     if (!this.access.canSeeModelData(label)) return [];
     this.access.observeClassification(label);
     await checkScopedScenario(this.db, this.model, this.access, this.client);
@@ -1479,7 +1531,7 @@ export class Objects {
     if (!linkScopes.length || !sourceScopes.length || !targetScopes.length) return [];
     const from = nav.forward ? 'from' : 'to', to = nav.forward ? 'to' : 'from';
     const values: unknown[] = [linkScopes, this.model.projection, sourceType, ids, nav.link, nav.target, maximum + 1, sourceScopes, targetScopes];
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [sourceType, nav.target]);
+    const tables = this.viewTables(linkScopes, values, [sourceType, nav.target]);
     const sourcePolicy = this.access.rowSql(this.model, sourceType, values, 's.properties');
     const targetPolicy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
     this.recordSetQueryFields(nav.target, [nav.target], []);
@@ -1546,28 +1598,48 @@ export class Objects {
     const linkScopes = this.effectiveReadScopes;
     const sourceOwner = await this.sourceOwnerFor(ref);
     const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targets.map(t => t.ref.id), ...(sourceOwner ? [sourceOwner] : [])];
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
+    const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
+    let targetJoin = '';
+    let orderTail = 'array_position($1::text[], l.owner)';
+    if (nav.target !== scenarioMetadataType) {
+      const targetScopes = this.scopesForType(nav.target);
+      if (!targetScopes.length) return targets.map(target => ({ target, properties: {} }));
+      const targetScopesParam = bind(targetScopes);
+      const targetPolicy = this.access.rowSql(this.model, nav.target, values, 'target.properties');
+      targetJoin = `JOIN ${tables.objects} target
+         ON target.projection=l.projection
+        AND target.type=l.${to}_type
+        AND target.id=l.${to}_id
+        AND target.owner=COALESCE(l.${to}_scope, l.owner)
+        AND target.owner=ANY(${targetScopesParam}::text[])
+        AND ${targetPolicy}`;
+      orderTail = `array_position(${targetScopesParam}::text[], target.owner), array_position($1::text[], l.owner)`;
+    }
     const { rows } = await this.db.readQuery<{ target_id: string; properties: Record<string, unknown> | null }>(
       `${tables.prefix}SELECT DISTINCT ON (l.${to}_id COLLATE "C") l.${to}_id AS target_id, l.properties
        FROM ${tables.links} l
+       ${targetJoin}
        WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4${sourceScopeClause}
          AND l.projection=$5 AND l.${to}_id=ANY($6::text[])
-       ORDER BY l.${to}_id COLLATE "C", array_position($1::text[], l.owner)`,
+       ORDER BY l.${to}_id COLLATE "C", ${orderTail}`,
       values,
       this.client,
     );
     const propMap = new Map(rows.map(r => [String(r.target_id), r.properties ?? {}]));
+    const linkBaseLabel = combineClassification(this.model.document.classification, linkDef.classification);
     return targets.map(target => {
       const rawProps = propMap.get(target.ref.id) ?? {};
       const maskedProps: Record<string, unknown> = {};
       for (const [propName, propDef] of Object.entries(declaredProps)) {
         if (!Object.hasOwn(rawProps, propName)) continue;
-        if (!this.access.canSeeModelData(propDef.classification)) {
+        const propLabel = combineClassification(linkBaseLabel, propDef.classification);
+        if (!this.access.canSeeModelData(propLabel)) {
           maskedProps[propName] = null;
           continue;
         }
-        this.access.observeClassification(propDef.classification);
+        this.access.observeClassification(propLabel);
         maskedProps[propName] = rawProps[propName];
       }
       return { target, properties: maskedProps };
@@ -1617,14 +1689,14 @@ export class Objects {
     this.requireExclusive('complete relationship guard');
     const nav = this.model.navigation(ref.type, link);
     const items = await this.follow(ref, link);
-    const label = this.model.links.get(nav.link)?.classification;
+    const label = combineClassification(this.model.document.classification, this.model.links.get(nav.link)?.classification);
     if (!this.access.canSeeModelData(label)) return { items, complete: false };
     const from = nav.forward ? 'from' : 'to';
     const to = nav.forward ? 'to' : 'from';
     const linkScopes = this.effectiveReadScopes;
     const sourceOwner = await this.sourceOwnerFor(ref);
     const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, ...(sourceOwner ? [sourceOwner] : [])];
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$6` : '';
     const count = await this.db.readQuery<{ count: string }>(`${tables.prefix}SELECT count(DISTINCT (COALESCE(l.${to}_scope, l.owner), l.${to}_type, l.${to}_id))::text AS count
       FROM ${tables.links} l WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4${sourceScopeClause} AND l.projection=$5`,
@@ -1656,7 +1728,7 @@ export class Objects {
     this.lastReadOwner = undefined;
     await this.read(ref); this.access.read(this.model, nav.target); this.access.rowRule(this.model, nav.target); this.access.definition(this.model, 'link', nav.link);
     await this.lockRelationshipTargets(ref, link, view);
-    const label = this.model.links.get(nav.link)?.classification;
+    const label = combineClassification(this.model.document.classification, this.model.links.get(nav.link)?.classification);
     if (!this.access.canSeeModelData(label)) return [];
     this.access.observeClassification(label);
     const from = nav.forward ? 'from' : 'to', to = nav.forward ? 'to' : 'from';
@@ -1665,7 +1737,7 @@ export class Objects {
     if (!linkScopes.length) return [];
     if (nav.target === scenarioMetadataType) {
       const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, maximum + 1];
-      const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+      const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
       const result = await this.db.readQuery<{ id: string }>(
         `${tables.prefix}SELECT DISTINCT (l.${to}_id COLLATE "C") AS id FROM ${tables.links} l
          WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4 AND l.${to}_type='OntologyScenario' AND l.projection=$5
@@ -1690,7 +1762,7 @@ export class Objects {
     const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, targetScopes, ...(sourceOwner ? [sourceOwner] : [])];
     const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
     this.recordSetQueryFields(nav.target, [nav.target], []);
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
     const limit = values.push(maximum + 1);
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
     const result = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties FROM ${tables.links} l
@@ -1742,7 +1814,7 @@ export class Objects {
     const targetRowRule = this.access.rowRule(this.model, nav.target);
     this.access.definition(this.model, 'link', nav.link);
     await this.lockRelationshipTargets(ref, link, view);
-    const label = this.model.links.get(nav.link)?.classification;
+    const label = combineClassification(this.model.document.classification, this.model.links.get(nav.link)?.classification);
     if (!this.access.canSeeModelData(label) || targetRowRule.kind === 'deny') {
       return { items: [], truncated: false, limit: controls.limit, ...(!controls.cursor ? { totalHint: 0 } : {}) };
     }
@@ -1802,7 +1874,7 @@ export class Objects {
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=${bind(sourceOwner)}` : '';
     const targetTypeParam = bind(nav.target);
     const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
 
     let resultRows: Record<string, unknown>[];
     if (!orderKeys.length) {
@@ -1970,7 +2042,7 @@ export class Objects {
       for (;;) {
         const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection];
         const bind = (v: unknown) => { values.push(v); return '$' + values.length; };
-        const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+        const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
         const cursorClause = afterId !== undefined ? ` AND (l.${to}_id COLLATE "C") > ${bind(afterId)}::text COLLATE "C"` : '';
         const limitParam = bind(chunkSize);
         const result = await this.db.readQuery<{ id: string }>(
@@ -2011,7 +2083,7 @@ export class Objects {
     }
 
     const values: unknown[] = [linkScopes, nav.link, ref.type, ref.id, this.model.projection, maxDerivedOrderedFollowCandidates + 1];
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
     const result = await this.db.readQuery<{ id: string }>(
       `${tables.prefix}SELECT DISTINCT (l.${to}_id COLLATE "C") AS id FROM ${tables.links} l
        WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4
@@ -2073,7 +2145,7 @@ export class Objects {
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=${bind(sourceOwner)}` : '';
     const targetTypeParam = bind(nav.target);
     const policy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [ref.type, nav.target]);
+    const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
     const limitParam = bind(maxDerivedOrderedFollowCandidates + 1);
     const result = await this.db.readQuery(
       `${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties
@@ -2221,7 +2293,7 @@ export class Objects {
     this.access.read(this.model, nav.target);
     this.access.definition(this.model, 'link', nav.link);
     if (nav.target !== scenarioMetadataType) this.recordSetQueryFields(nav.target, [nav.target], []);
-    const label = this.model.links.get(nav.link)?.classification;
+    const label = combineClassification(this.model.document.classification, this.model.links.get(nav.link)?.classification);
     if (!this.access.canSeeModelData(label)) return { bySource, targetOwners, truncated: false };
     this.access.observeClassification(label);
     await checkScopedScenario(this.db, this.model, this.access, this.client);
@@ -2263,7 +2335,7 @@ export class Objects {
       if (!sourceScopes.length) return { bySource, targetOwners, truncated: false };
       const values: unknown[] = [linkScopes, nav.link, sourceType, allowedSourceIds, this.model.projection];
       const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
-      const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [sourceType, nav.target]);
+      const tables = this.viewTables(linkScopes, values, [sourceType, nav.target]);
       let sourceJoin = '';
       if (!options.sourcesVerified && sourceType !== scenarioMetadataType) {
         const sourceScopesParam = bind(sourceScopes);
@@ -2321,7 +2393,7 @@ export class Objects {
     const values: unknown[] = [linkScopes, nav.link, sourceType, allowedSourceIds, this.model.projection, targetScopes, nav.target];
     const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
     const targetPolicy = this.access.rowSql(this.model, nav.target, values, 'o.properties');
-    const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, linkScopes, values, [sourceType, nav.target]);
+    const tables = this.viewTables(linkScopes, values, [sourceType, nav.target]);
     let sourceJoin = '';
     const hasAllSourceOwners = Boolean(options.sourceOwners && allowedSourceIds.every(id => options.sourceOwners!.has(id)));
     if (options.sourcesVerified && linkScopes.length === 1) {
@@ -2434,8 +2506,28 @@ export class Objects {
   }
   /** Hook for `JournalObjects` to record objects actually inserted by `create`/`createBatch` (whose pre-write state was null). */
   protected onObjectsCreated(_refs: readonly ObjectRef[]): void {}
-  /** Hook for `JournalObjects` to record links actually inserted by `link`/`linkBatch` (whose pre-write state was absent). */
-  protected onLinksAdded(_edges: readonly LinkData[]): void {}
+  /** Hook for `JournalObjects` to record links actually inserted/updated by `link`/`linkBatch` with their pre-write state. */
+  protected onLinksAdded(
+    _edges: readonly {
+      owner: string;
+      edge: LinkData;
+      fromScope: string | null;
+      toScope: string | null;
+      existed: boolean;
+      beforeProperties: Record<string, unknown> | null;
+      afterProperties: Record<string, unknown> | null;
+    }[],
+  ): void {}
+  /** Hook for `JournalObjects` to record cross-scope links removed during object deletion. */
+  protected onLinksRemoved(
+    _removed: readonly {
+      owner: string;
+      edge: LinkData;
+      fromScope: string | null;
+      toScope: string | null;
+      properties: Record<string, unknown> | null;
+    }[],
+  ): void {}
   async create(ref: ObjectRef, input: Record<string, unknown>, options?: ObjectCreateOptions): Promise<void> {
     return this.createBatch([{ ref, properties: input, ...(options?.scope ? { scope: options.scope } : {}) }]);
   }
@@ -2663,12 +2755,28 @@ export class Objects {
     const scope = [this.model.projection,this.owner], rows = (refs: readonly ObjectRef[]) => JSON.stringify(refs.map(({type,id}) => ({type,id})));
     if (removed.length) this.requireExclusive('source deletion');
     if (removed.length) {
-      const values: unknown[] = [...scope,rows(removed)];
+      const removedJson = rows(removed);
+      const values: unknown[] = [...scope, removedJson];
       await this.db.query(`WITH removed AS (DELETE FROM ${this.db.schema}.links l USING jsonb_to_recordset($3::jsonb) AS k(type text,id text)
         WHERE l.projection=$1 AND l.owner=$2 AND ((l.from_type=k.type AND l.from_id=k.id) OR (l.to_type=k.type AND l.to_id=k.id))
-        RETURNING l.type,l.from_type,l.from_id,l.to_type,l.to_id) ${journalLinks(this,'unlink','removed','$1','$2',values,source)}`,values,this.client);
+        RETURNING l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope) ${journalLinks(this,'unlink','removed','$1','$2',values,source)}`,values,this.client);
+      const { rows: crossRemoved } = await this.db.query<{
+        owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string;
+        from_scope: string | null; to_scope: string | null; properties: Record<string, unknown> | null;
+      }>(
+        `DELETE FROM ${this.db.schema}.links l USING jsonb_to_recordset($3::jsonb) AS k(type text,id text)
+         WHERE l.projection=$1 AND l.owner<>$2
+           AND ((l.from_owner=$2 AND l.from_type=k.type AND l.from_id=k.id)
+             OR (l.to_owner=$2 AND l.to_type=k.type AND l.to_id=k.id))
+         RETURNING l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope,l.properties`,
+        [...scope, removedJson],
+        this.client,
+      );
+      if (crossRemoved.length) {
+        await this.journalCrossScopeLinkRemovals(crossRemoved, source);
+      }
       await this.db.query(`DELETE FROM ${this.db.schema}.objects o USING jsonb_to_recordset($3::jsonb) AS k(type text,id text)
-        WHERE o.projection=$1 AND o.owner=$2 AND o.type=k.type AND o.id=k.id`,[...scope,rows(removed)],this.client);
+        WHERE o.projection=$1 AND o.owner=$2 AND o.type=k.type AND o.id=k.id`,[...scope, removedJson],this.client);
     }
     if (written.length) await this.db.query(`INSERT INTO ${this.db.schema}.objects AS o(projection,owner,type,id,properties)
       SELECT $1,$2,r.type,r.id,r.properties FROM jsonb_to_recordset($3::jsonb) AS r(type text,id text,properties jsonb)
@@ -2726,13 +2834,70 @@ export class Objects {
     if (!result.rowCount) throw new OptimisticLockConflict('Object revision changed');
     await recordObjectEdit(this.scopeGraph(targetOwner),ref,old.properties,properties,fields,'edit');
   }
+  private async journalCrossScopeLinkRemovals(
+    crossRemoved: readonly {
+      owner: string;
+      type: string;
+      from_type: string;
+      from_id: string;
+      to_type: string;
+      to_id: string;
+      from_scope: string | null;
+      to_scope: string | null;
+      properties: Record<string, unknown> | null;
+    }[],
+    source?: string,
+  ) {
+    const byOwner = new Map<string, typeof crossRemoved[number][]>();
+    for (const row of crossRemoved) {
+      const list = byOwner.get(row.owner) ?? [];
+      list.push(row);
+      byOwner.set(row.owner, list);
+    }
+    for (const [linkOwner, rows] of byOwner) {
+      this.db.recordTouchedScope(this.client, linkOwner);
+      const payload = rows.map(r => ({
+        type: r.type,
+        from_type: r.from_type,
+        from_id: r.from_id,
+        to_type: r.to_type,
+        to_id: r.to_id,
+        from_scope: r.from_scope,
+        to_scope: r.to_scope,
+      }));
+      const values: unknown[] = [this.model.projection, linkOwner, JSON.stringify(payload)];
+      await this.db.query(
+        `WITH removed AS (
+           SELECT type,from_type,from_id,to_type,to_id,from_scope,to_scope
+           FROM jsonb_to_recordset($3::jsonb) AS r(type text,from_type text,from_id text,to_type text,to_id text,from_scope text,to_scope text)
+         ) ${journalLinks(this.scopeGraph(linkOwner), 'unlink', 'removed', '$1', '$2', values, source)}`,
+        values,
+        this.client,
+      );
+    }
+    this.onLinksRemoved(
+      crossRemoved.map(row => ({
+        owner: row.owner,
+        edge: {
+          type: row.type,
+          from: { type: row.from_type, id: row.from_id },
+          to: { type: row.to_type, id: row.to_id },
+          ...(row.properties ? { properties: row.properties } : {}),
+        },
+        fromScope: row.from_scope,
+        toScope: row.to_scope,
+        properties: row.properties,
+      })),
+    );
+  }
   async link(edge: LinkData) {
     return this.linkBatch([edge]);
   }
   private resolveLinkOwner(fromScope: string, toScope: string): string {
+    const ontology = this.model.document.id;
     if (this.model.scenario) {
       const scenOwner = this.scenarioOwner;
-      this.access.requireWriteScope(scenOwner);
+      this.access.requireWriteScope(scenOwner, ontology);
       if (isSharedScopeOwner(scenOwner) && (isPrivateOwner(fromScope) || isPrivateOwner(toScope))) {
         throw new PermissionDenied('Shared Scenarios cannot link private owner-isolated objects');
       }
@@ -2748,7 +2913,7 @@ export class Objects {
       if (isPrivateOwner(fromScope) && isPrivateOwner(toScope) && fromScope !== toScope) {
         throw new PermissionDenied('Cross-owner links between private objects are forbidden');
       }
-      this.access.requireWriteScope(privateOwner);
+      this.access.requireWriteScope(privateOwner, ontology);
       return privateOwner;
     }
     const orgFrom = parseOrgScopeOwner(fromScope);
@@ -2757,20 +2922,20 @@ export class Objects {
       if (orgFrom !== orgTo) {
         throw new PermissionDenied('Cross-organization links between distinct organizations are not permitted');
       }
-      this.access.requireWriteScope(fromScope);
+      this.access.requireWriteScope(fromScope, ontology);
       return fromScope;
     }
     if (orgFrom || orgTo) {
       const orgOwner = orgFrom ? fromScope : toScope;
-      this.access.requireWriteScope(orgOwner);
+      this.access.requireWriteScope(orgOwner, ontology);
       return orgOwner;
     }
     // Both endpoints in shared:public
     if (parseOrgScopeOwner(this.owner)) {
-      this.access.requireWriteScope(this.owner);
+      this.access.requireWriteScope(this.owner, ontology);
       return this.owner;
     }
-    this.access.requireWriteScope(SHARED_PUBLIC_SCOPE);
+    this.access.requireWriteScope(SHARED_PUBLIC_SCOPE, ontology);
     return SHARED_PUBLIC_SCOPE;
   }
   private async verifyLinkEndpoints(
@@ -2789,7 +2954,7 @@ export class Objects {
         const loaded = await this.read(ref);
         if (ref.type === scenarioMetadataType) {
           const loadedOwner = String(loaded.properties.owner ?? this.owner);
-          const anchorScope = isSharedScopeOwner(loadedOwner) && this.access.canWriteScope(loadedOwner) ? loadedOwner : this.owner;
+          const anchorScope = isSharedScopeOwner(loadedOwner) && this.access.canWriteScope(loadedOwner, this.model.document.id) ? loadedOwner : this.owner;
           endpointScopes.set(digest(ref), anchorScope);
           scenarioAnchors.set(`${anchorScope}\0${ref.id}`, loaded);
         } else {
@@ -2815,7 +2980,7 @@ export class Objects {
         await this.lockObjectsAcrossScopes(prefetchable, scopes, 'shared');
         await checkScopedScenario(this.db, this.model, this.access, this.client);
         const values: unknown[] = [scopes, this.model.projection, JSON.stringify(prefetchable.map(({ type, id }) => ({ type, id })))];
-        const tables = scopedViewTables(this.db, this.model, this.scenarioOwner, scopes, values, types);
+        const tables = this.viewTables(scopes, values, types);
         const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
             o.owner,o.type,o.id,o.revision,o.properties
           FROM ${tables.objects} o
@@ -2835,7 +3000,7 @@ export class Objects {
         const loaded = await this.read(ref);
         if (ref.type === scenarioMetadataType) {
           const loadedOwner = String(loaded.properties.owner ?? this.owner);
-          const anchorScope = isSharedScopeOwner(loadedOwner) && this.access.canWriteScope(loadedOwner) ? loadedOwner : this.owner;
+          const anchorScope = isSharedScopeOwner(loadedOwner) && this.access.canWriteScope(loadedOwner, this.model.document.id) ? loadedOwner : this.owner;
           endpointScopes.set(key, anchorScope);
           scenarioAnchors.set(`${anchorScope}\0${ref.id}`, loaded);
         } else {
@@ -2852,11 +3017,33 @@ export class Objects {
     }
     return { endpointScopes, scenarioAnchors };
   }
-  async linkBatch(edges: readonly LinkData[], scenarioMerge = false): Promise<void> {
+  private async verifyScopedEndpoint(
+    ref: ObjectRef,
+    requiredScope: string,
+    scenarioAnchors: Map<string, ObjectData>,
+  ): Promise<string> {
+    const parsed = objectRefSchema.parse(ref);
+    if (!this.scopesForType(parsed.type).includes(requiredScope)) {
+      throw new NotFound('Object is unavailable');
+    }
+    const loaded = parsed.type === scenarioMetadataType
+      ? await this.read(parsed)
+      : await this.withAllowedScopes([requiredScope]).read(parsed);
+    if (parsed.type === scenarioMetadataType) {
+      scenarioAnchors.set(`${requiredScope}\0${parsed.id}`, loaded);
+    }
+    return requiredScope;
+  }
+  async linkBatch(
+    edges: readonly LinkData[],
+    scenarioMerge = false,
+    replaceProperties = scenarioMerge,
+    explicitEndpointScopes?: readonly ({ fromScope?: string | null; toScope?: string | null } | undefined)[],
+  ): Promise<void> {
     if (!edges.length) return;
     if (this.client === this.db.pool) {
       if (scenarioMerge) throw new Conflict('Scenario link writes require a live Action transaction');
-      return this.db.transaction(client => new Objects(this.db, this.model, this.access, client, this.change).linkBatch(edges));
+      return this.db.transaction(client => new Objects(this.db, this.model, this.access, client, this.change).linkBatch(edges, false, replaceProperties, explicitEndpointScopes));
     }
     const normalized = edges.map(edge => ({
       type: edge.type,
@@ -2868,7 +3055,35 @@ export class Objects {
       if (this.model.scenario) throw new Conflict('Scenario link writes require the live Ontology');
       this.requireExclusive('Scenario link writes');
     }
-    const { endpointScopes, scenarioAnchors } = await this.verifyLinkEndpoints(normalized, scenarioMerge);
+    const explicitByIndex = new Map<number, { fromScope?: string; toScope?: string }>();
+    const scenarioAnchors = new Map<string, ObjectData>();
+    const unverifiedEdges: LinkData[] = [];
+    if (explicitEndpointScopes?.length) {
+      for (let i = 0; i < normalized.length; i++) {
+        const edge = normalized[i]!;
+        const spec = explicitEndpointScopes[i];
+        const entry: { fromScope?: string; toScope?: string } = {};
+        if (spec?.fromScope !== undefined) {
+          entry.fromScope = await this.verifyScopedEndpoint(edge.from, spec.fromScope ?? this.owner, scenarioAnchors);
+        }
+        if (spec?.toScope !== undefined) {
+          entry.toScope = await this.verifyScopedEndpoint(edge.to, spec.toScope ?? this.owner, scenarioAnchors);
+        }
+        if (entry.fromScope !== undefined || entry.toScope !== undefined) {
+          explicitByIndex.set(i, entry);
+        }
+        if (entry.fromScope === undefined || entry.toScope === undefined) {
+          unverifiedEdges.push(edge);
+        }
+      }
+    } else {
+      unverifiedEdges.push(...normalized);
+    }
+    const verified = unverifiedEdges.length
+      ? await this.verifyLinkEndpoints(unverifiedEdges, scenarioMerge)
+      : { endpointScopes: new Map<string, string>(), scenarioAnchors: new Map<string, ObjectData>() };
+    const endpointScopes = verified.endpointScopes;
+    for (const [k, v] of verified.scenarioAnchors) scenarioAnchors.set(k, v);
     const byOwner = new Map<string, Map<string, {
       edge: LinkData;
       row: {
@@ -2877,13 +3092,16 @@ export class Objects {
         from_scope: string | null; to_scope: string | null;
       };
     }>>();
-    for (const edge of normalized) {
+    for (let i = 0; i < normalized.length; i++) {
+      const edge = normalized[i]!;
       this.access.definition(this.model, 'link', edge.type); this.writeType(edge.from.type, true); this.writeType(edge.to.type, true);
       const definition = this.model.links.get(edge.type);
       if (!definition || edge.from.type !== definition.from.type || edge.to.type !== definition.to.type) throw new InvalidInput('Invalid link endpoints');
+      this.access.useModelData(combineClassification(this.model.document.classification, definition.classification));
       const parsedProps = this.model.parseLinkProperties(edge.type, edge.properties);
-      const fromScope = endpointScopes.get(digest(edge.from)) ?? this.owner;
-      const toScope = endpointScopes.get(digest(edge.to)) ?? this.owner;
+      const explicit = explicitByIndex.get(i);
+      const fromScope = explicit?.fromScope ?? endpointScopes.get(digest(edge.from)) ?? this.owner;
+      const toScope = explicit?.toScope ?? endpointScopes.get(digest(edge.to)) ?? this.owner;
       const linkOwner = this.resolveLinkOwner(fromScope, toScope);
       if (this.constructor !== Objects && linkOwner !== this.owner) {
         throw new PermissionDenied(`Action link ${edge.type} requires scoped execution context (${linkOwner})`);
@@ -2931,13 +3149,21 @@ export class Objects {
         const checkScopes = this.effectiveReadScopes;
         for (const { edge, row } of uniqueEdges.values()) {
           if (row.single_from || row.single_to) {
-            const values: unknown[] = [this.model.projection, checkScopes, edge.type, edge.from.type, edge.from.id,
-              edge.to.type, edge.to.id, row.single_from, row.single_to];
-            const tables = scopedViewTables(this.db, this.model, linkOwner, checkScopes, values, [], true);
+            const fromScope = row.from_scope ?? linkOwner;
+            const toScope = row.to_scope ?? linkOwner;
+            const values: unknown[] = [
+              this.model.projection, checkScopes, edge.type,
+              edge.from.type, edge.from.id, fromScope,
+              edge.to.type, edge.to.id, toScope,
+              row.single_from, row.single_to,
+            ];
+            const tables = this.viewTables(checkScopes, values, [], true, linkOwner);
             const { rows: [conflict] } = await this.db.query(`${tables.prefix}SELECT EXISTS(
-              SELECT 1 FROM ${tables.links} WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3
-              AND (($8 AND (from_type,from_id)=($4,$5) AND (to_type,to_id)<>($6,$7))
-                OR ($9 AND (to_type,to_id)=($6,$7) AND (from_type,from_id)<>($4,$5)))
+              SELECT 1 FROM ${tables.links} l WHERE l.projection=$1 AND l.owner=ANY($2::text[]) AND l.type=$3
+              AND (($10 AND (COALESCE(l.from_scope,l.owner),l.from_type,l.from_id)=($6,$4,$5)
+                        AND (COALESCE(l.to_scope,l.owner),l.to_type,l.to_id)<>($9,$7,$8))
+                OR ($11 AND (COALESCE(l.to_scope,l.owner),l.to_type,l.to_id)=($9,$7,$8)
+                        AND (COALESCE(l.from_scope,l.owner),l.from_type,l.from_id)<>($6,$4,$5)))
             ) AS conflicting`, values, this.client);
             if (conflict?.conflicting) throw new Conflict('Link cardinality exceeded');
           }
@@ -2956,6 +3182,33 @@ export class Objects {
       return;
     }
     for (const [linkOwner, uniqueEdges] of byOwner) {
+      for (const { edge, row } of uniqueEdges.values()) {
+        if (row.single_from || row.single_to) {
+          const fromScope = row.from_scope ?? linkOwner;
+          const toScope = row.to_scope ?? linkOwner;
+          const sharedFrom = row.single_from && isSharedScopeOwner(fromScope);
+          const sharedTo = row.single_to && isSharedScopeOwner(toScope);
+          if (sharedFrom || sharedTo) {
+            const { rows: [conflict] } = await this.db.query<{ conflicting: boolean }>(
+              `SELECT EXISTS(
+                 SELECT 1 FROM ${this.db.schema}.links l
+                 WHERE l.projection=$1 AND l.type=$2
+                   AND NOT (l.owner=$3 AND l.from_type=$4 AND l.from_id=$5 AND l.to_type=$7 AND l.to_id=$8)
+                   AND (($10 AND l.single_from AND l.from_owner=$6 AND l.from_type=$4 AND l.from_id=$5)
+                     OR ($11 AND l.single_to AND l.to_owner=$9 AND l.to_type=$7 AND l.to_id=$8))
+               ) AS conflicting`,
+              [
+                this.model.projection, edge.type, linkOwner,
+                edge.from.type, edge.from.id, fromScope,
+                edge.to.type, edge.to.id, toScope,
+                sharedFrom, sharedTo,
+              ],
+              this.client,
+            );
+            if (conflict?.conflicting) throw new Conflict('Link cardinality exceeded');
+          }
+        }
+      }
       for (const { edge, row } of uniqueEdges.values()) {
         for (const [endRef, endScope] of [
           [edge.from, row.from_scope ?? linkOwner],
@@ -2977,33 +3230,69 @@ export class Objects {
       try {
         const scopedGraph = this.scopeGraph(linkOwner);
         const values: unknown[] = [linkOwner, JSON.stringify(rows), this.model.projection];
-        const inserted = await this.db.query<{ type: string; from_type: string; from_id: string; to_type: string; to_id: string }>(`WITH added AS (
+        const propExpr = replaceProperties ? 'excluded.properties' : `COALESCE(excluded.properties, ${this.db.schema}.links.properties)`;
+        const inserted = await this.db.query<{
+          type: string;
+          from_type: string;
+          from_id: string;
+          to_type: string;
+          to_id: string;
+          from_scope: string | null;
+          to_scope: string | null;
+          after_properties: Record<string, unknown> | null;
+          existed: boolean;
+          before_properties: Record<string, unknown> | null;
+        }>(`WITH existing AS (
+            SELECT l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope,l.properties
+            FROM ${this.db.schema}.links l
+            JOIN jsonb_to_recordset($2::jsonb) AS i(type text,from_type text,from_id text,to_type text,to_id text)
+              ON (l.type,l.from_type,l.from_id,l.to_type,l.to_id)=(i.type,i.from_type,i.from_id,i.to_type,i.to_id)
+            WHERE l.projection=$3 AND l.owner=$1
+          ), added AS (
             INSERT INTO ${this.db.schema}.links(owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope,projection)
             SELECT $1,type,from_type,from_id,to_type,to_id,single_from,single_to,properties,from_scope,to_scope,$3 FROM jsonb_to_recordset($2::jsonb)
             AS input(type text,from_type text,from_id text,to_type text,to_id text,single_from boolean,single_to boolean,properties jsonb,from_scope text,to_scope text)
             ON CONFLICT(projection,owner,type,from_type,from_id,to_type,to_id) DO UPDATE
-              SET properties=${scenarioMerge ? 'excluded.properties' : `COALESCE(excluded.properties, ${this.db.schema}.links.properties)`},
+              SET properties=${propExpr},
                   from_scope=excluded.from_scope,
                   to_scope=excluded.to_scope
-              WHERE ${this.db.schema}.links.properties IS DISTINCT FROM ${scenarioMerge ? 'excluded.properties' : `COALESCE(excluded.properties, ${this.db.schema}.links.properties)`}
+              WHERE ${this.db.schema}.links.properties IS DISTINCT FROM ${propExpr}
                  OR ${this.db.schema}.links.from_scope IS DISTINCT FROM excluded.from_scope
                  OR ${this.db.schema}.links.to_scope IS DISTINCT FROM excluded.to_scope
-            RETURNING type,from_type,from_id,to_type,to_id
+            RETURNING type,from_type,from_id,to_type,to_id,from_scope,to_scope,properties
           ), journaled AS (
             ${journalLinks(scopedGraph, 'link', 'added', '$3', '$1', values)}
           )
-          SELECT type,from_type,from_id,to_type,to_id FROM added`, values, this.client);
+          SELECT a.type,a.from_type,a.from_id,a.to_type,a.to_id,
+                 CASE WHEN e.type IS NOT NULL THEN e.from_scope ELSE a.from_scope END AS from_scope,
+                 CASE WHEN e.type IS NOT NULL THEN e.to_scope ELSE a.to_scope END AS to_scope,
+                 a.properties AS after_properties,
+                 (e.type IS NOT NULL) AS existed, e.properties AS before_properties
+          FROM added a
+          LEFT JOIN existing e
+            ON (a.type,a.from_type,a.from_id,a.to_type,a.to_id)=(e.type,e.from_type,e.from_id,e.to_type,e.to_id)`, values, this.client);
         if (inserted.rows.length) {
           this.onLinksAdded(inserted.rows.map(row => ({
-            type: row.type,
-            from: { type: row.from_type, id: row.from_id },
-            to: { type: row.to_type, id: row.to_id },
+            owner: linkOwner,
+            edge: {
+              type: row.type,
+              from: { type: row.from_type, id: row.from_id },
+              to: { type: row.to_type, id: row.to_id },
+            },
+            fromScope: row.from_scope ?? null,
+            toScope: row.to_scope ?? null,
+            existed: Boolean(row.existed),
+            beforeProperties: row.before_properties ?? null,
+            afterProperties: row.after_properties ?? null,
           })));
         }
       } catch (error) {
         const databaseError = error as { code?: string; constraint?: string } | null;
         if (databaseError?.code === '23505' &&
-          (databaseError.constraint === 'links_single_from' || databaseError.constraint === 'links_single_to'))
+          (databaseError.constraint === 'links_single_from'
+            || databaseError.constraint === 'links_single_to'
+            || databaseError.constraint === 'links_single_from_shared'
+            || databaseError.constraint === 'links_single_to_shared'))
           throw new Conflict('Link cardinality exceeded');
         throw error;
       }
@@ -3021,23 +3310,39 @@ export class Objects {
       this.writeType(edge.from.type,true); this.writeType(edge.to.type,true);
       const definition = this.model.links.get(edge.type);
       if (!definition || edge.from.type !== definition.from.type || edge.to.type !== definition.to.type) throw new InvalidInput('Invalid link endpoints');
+      this.access.useModelData(combineClassification(this.model.document.classification, definition.classification));
       return { type: edge.type, from_type: edge.from.type, from_id: edge.from.id, to_type: edge.to.type, to_id: edge.to.id };
     });
     const values: unknown[] = [this.model.projection, this.owner, JSON.stringify(rows)];
     await this.db.query(`WITH removed AS (DELETE FROM ${this.db.schema}.links l
       USING jsonb_to_recordset($3::jsonb) AS r(type text,from_type text,from_id text,to_type text,to_id text)
       WHERE l.projection=$1 AND l.owner=$2 AND (l.type,l.from_type,l.from_id,l.to_type,l.to_id)=(r.type,r.from_type,r.from_id,r.to_type,r.to_id)
-      RETURNING l.type,l.from_type,l.from_id,l.to_type,l.to_id) ${journalLinks(this,'unlink','removed','$1','$2',values)}`, values, this.client);
+      RETURNING l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope) ${journalLinks(this,'unlink','removed','$1','$2',values)}`, values, this.client);
   }
-  async unlink(edge: LinkData): Promise<void> {
-    if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).unlink(edge));
+  async unlink(
+    edge: LinkData,
+    explicitScopes?: { fromScope?: string | null; toScope?: string | null },
+  ): Promise<void> {
+    if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).unlink(edge, explicitScopes));
     this.access.definition(this.model, 'link', edge.type);
-    const { endpointScopes } = await this.verifyLinkEndpoints([edge]);
+    const scenarioAnchors = new Map<string, ObjectData>();
+    let fromScope: string | undefined;
+    let toScope: string | undefined;
+    if (explicitScopes?.fromScope !== undefined) {
+      fromScope = await this.verifyScopedEndpoint(edge.from, explicitScopes.fromScope ?? this.owner, scenarioAnchors);
+    }
+    if (explicitScopes?.toScope !== undefined) {
+      toScope = await this.verifyScopedEndpoint(edge.to, explicitScopes.toScope ?? this.owner, scenarioAnchors);
+    }
+    if (fromScope === undefined || toScope === undefined) {
+      const { endpointScopes } = await this.verifyLinkEndpoints([edge]);
+      fromScope ??= endpointScopes.get(digest(edge.from)) ?? this.owner;
+      toScope ??= endpointScopes.get(digest(edge.to)) ?? this.owner;
+    }
     this.writeType(edge.from.type,true); this.writeType(edge.to.type,true);
     const definition = this.model.links.get(edge.type);
     if (!definition || definition.from.type !== edge.from.type || definition.to.type !== edge.to.type) throw new InvalidInput('Invalid link endpoints');
-    const fromScope = endpointScopes.get(digest(edge.from)) ?? this.owner;
-    const toScope = endpointScopes.get(digest(edge.to)) ?? this.owner;
+    this.access.useModelData(combineClassification(this.model.document.classification, definition.classification));
     const linkOwner = this.resolveLinkOwner(fromScope, toScope);
     if (this.constructor !== Objects && linkOwner !== this.owner) {
       throw new PermissionDenied(`Action unlink ${edge.type} requires scoped execution context (${linkOwner})`);
@@ -3054,7 +3359,7 @@ export class Objects {
     const scopedGraph = this.scopeGraph(linkOwner);
     const values: unknown[] = [this.model.projection, linkOwner, edge.type, edge.from.type, edge.from.id, edge.to.type, edge.to.id];
     await this.db.query(`WITH removed AS (DELETE FROM ${this.db.schema}.links WHERE projection=$1 AND owner=$2 AND type=$3 AND from_type=$4 AND from_id=$5 AND to_type=$6 AND to_id=$7
-      RETURNING type,from_type,from_id,to_type,to_id) ${journalLinks(scopedGraph,'unlink','removed','$1','$2',values)}`, values, this.client);
+      RETURNING type,from_type,from_id,to_type,to_id,from_scope,to_scope) ${journalLinks(scopedGraph,'unlink','removed','$1','$2',values)}`, values, this.client);
   }
   async remove(ref: ObjectRef, revision: number): Promise<void> {
     if (this.client === this.db.pool) return this.db.transaction(client => new Objects(this.db, this.model, this.access, client,this.change).remove(ref, revision));
@@ -3114,17 +3419,51 @@ export class Objects {
         this.client,
       );
     }
-    // Compare authorized edges with physical edges in targetOwner's scope without returning hidden endpoints or counts.
-    const values: unknown[] = [this.model.projection, targetOwner, ref.type, ref.id, edges.size];
-    const tables = scopedViewTables(this.db, this.model, targetOwner, [targetOwner], values, [], true);
+    // Compare exact authorized edge tuples against physical edges in targetOwner's scope without leaking hidden endpoints.
+    const allowedEdgeRows = [...edges.values()].map(edge => ({
+      type: edge.type,
+      from_type: edge.from.type,
+      from_id: edge.from.id,
+      to_type: edge.to.type,
+      to_id: edge.to.id,
+    }));
+    const values: unknown[] = [this.model.projection, targetOwner, ref.type, ref.id, JSON.stringify(allowedEdgeRows)];
+    const tables = this.viewTables([targetOwner], values, [], true, targetOwner);
     const { rows: [incident] } = await this.db.query(`${tables.prefix}SELECT EXISTS(
-      SELECT 1 FROM ${tables.links} WHERE projection=$1 AND owner=$2
-      AND ((from_type=$3 AND from_id=$4) OR (to_type=$3 AND to_id=$4))
-      LIMIT 1 OFFSET $5
+      SELECT 1 FROM ${tables.links} l WHERE l.projection=$1 AND l.owner=$2
+      AND ((COALESCE(l.from_scope,l.owner)=$2 AND l.from_type=$3 AND l.from_id=$4)
+        OR (COALESCE(l.to_scope,l.owner)=$2 AND l.to_type=$3 AND l.to_id=$4))
+      AND NOT EXISTS (
+        SELECT 1 FROM jsonb_to_recordset($5::jsonb) AS a(type text,from_type text,from_id text,to_type text,to_id text)
+        WHERE (l.type,l.from_type,l.from_id,l.to_type,l.to_id)=(a.type,a.from_type,a.from_id,a.to_type,a.to_id)
+      )
     ) AS hidden`, values, this.client);
     if (incident?.hidden) throw new PermissionDenied('Cannot delete an object with inaccessible relationships');
-    for (const edge of edges.values()) await this.unlink(edge);
+    const priorRestriction = this.scopeRestriction;
+    this.scopeRestriction = deletionScopes;
+    try {
+      for (const edge of edges.values()) await this.unlink(edge);
+    } finally {
+      this.scopeRestriction = priorRestriction;
+    }
     if (this.model.scenario) return stageObject(this.db, this.model, targetOwner, ref, revision + 1, null, this.client, [], { op: 'delete', journal: this.change?.scenarioEdits });
+    // Explicitly delete & journal cross-scope links referencing this object before deleting it, so link_history,
+    // change_commits, Kernel invalidation, and ActionJournal stay consistent instead of silent ON DELETE CASCADE.
+    const { rows: crossRemoved } = await this.db.query<{
+      owner: string; type: string; from_type: string; from_id: string; to_type: string; to_id: string;
+      from_scope: string | null; to_scope: string | null; properties: Record<string, unknown> | null;
+    }>(
+      `DELETE FROM ${this.db.schema}.links l
+       WHERE l.projection=$1 AND l.owner<>$2
+         AND ((l.from_owner=$2 AND l.from_type=$3 AND l.from_id=$4)
+           OR (l.to_owner=$2 AND l.to_type=$3 AND l.to_id=$4))
+       RETURNING l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope,l.properties`,
+      [this.model.projection, targetOwner, ref.type, ref.id],
+      this.client,
+    );
+    if (crossRemoved.length) {
+      await this.journalCrossScopeLinkRemovals(crossRemoved);
+    }
     await this.db.query(`DELETE FROM ${this.db.schema}.objects WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 AND revision=$5`, [this.model.projection, targetOwner, ref.type, ref.id, revision], this.client);
     await recordObjectEdit(this.scopeGraph(targetOwner),ref,old.properties,null,undefined,'delete');
   }

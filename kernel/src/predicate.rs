@@ -8,6 +8,7 @@ use datafusion::functions_nested::expr_fn::{array_has_all, array_has_any, cardin
 use datafusion::logical_expr::{lit, Expr};
 use serde_json::Value;
 
+use crate::fulltext::{ft_match_udf, ft_phrase_udf, ft_prefix_udf};
 use crate::spatial::{within_bbox_udf, within_distance_udf, within_polygon_udf};
 use crate::types::{column, invalid, Failure, Kind, Predicate};
 
@@ -49,6 +50,19 @@ pub fn split_spatial_conjuncts(p: &Predicate) -> (Vec<&Predicate>, Vec<&Predicat
   let (mut ns, mut sp) = (Vec::new(), Vec::new());
   collect(p, &mut ns, &mut sp);
   (ns, sp)
+}
+
+/// Validates and resolves `Predicate::FullText`'s optional `match` mode (`"all"` by default, or `"any"`).
+pub fn fulltext_match_all(mode: Option<&str>) -> Result<bool, Failure> {
+  match mode {
+    None | Some("all") => Ok(true),
+    Some("any") => Ok(false),
+    Some(other) => Err(invalid(format!("Unsupported fullText match mode {other}"))),
+  }
+}
+
+pub fn is_direct_fulltext(p: &Predicate) -> bool {
+  matches!(p, Predicate::FullText { .. } | Predicate::Phrase { .. } | Predicate::Prefix { .. })
 }
 
 pub fn predicate(p: &Predicate, kinds: &HashMap<String, Kind>) -> Result<Expr, Failure> {
@@ -161,6 +175,22 @@ pub fn predicate(p: &Predicate, kinds: &HashMap<String, Kind>) -> Result<Expr, F
     Predicate::WithinPolygon { column: name, crs, polygon } => {
       if kind_of(name)? != Kind::Geopoint { return Err(invalid(format!("{name} is not a geopoint"))); }
       let udf = within_polygon_udf(crs.clone(), polygon.clone());
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
+    Predicate::FullText { column: name, value, r#match } => {
+      if kind_of(name)? != Kind::String { return Err(invalid(format!("{name} is not a string"))); }
+      let match_all = fulltext_match_all(r#match.as_deref())?;
+      let udf = ft_match_udf(value.clone(), match_all);
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
+    Predicate::Phrase { column: name, value } => {
+      if kind_of(name)? != Kind::String { return Err(invalid(format!("{name} is not a string"))); }
+      let udf = ft_phrase_udf(value.clone());
+      coalesce(vec![udf.call(vec![column(name)]), lit(false)])
+    }
+    Predicate::Prefix { column: name, value } => {
+      if kind_of(name)? != Kind::String { return Err(invalid(format!("{name} is not a string"))); }
+      let udf = ft_prefix_udf(value.clone());
       coalesce(vec![udf.call(vec![column(name)]), lit(false)])
     }
   })

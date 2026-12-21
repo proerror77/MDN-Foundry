@@ -159,8 +159,8 @@ export class ComponentFunctions {
   }
 
   /**
-   * Calls a component Function across a batch of parameter objects using `POST /invoke-batch`, sharing a single
-   * callback/auth session per batch chunk while isolating individual row failures/traps.
+   * Calls a component Function across a batch of parameter objects using `POST /invoke-batch`, giving each item its own
+   * isolated callback token/limits and `ComponentModelSession` while isolating individual row failures/traps.
    */
   async invokeBatch(
     name: string,
@@ -235,39 +235,47 @@ export class ComponentFunctions {
       const baseInvocationKey = context?.invocationKey
         ?? options.metrics?.invocationKey
         ?? (options.metrics?.functionName ? `fn:${options.metrics.functionName}` : `fn:${name}`);
-      const scopedBatchContext = context ? { ...context, invocationKey: `${baseInvocationKey}:batch:${offset}` } : undefined;
-      const modelSession = scopedBatchContext && streams
-        ? new ComponentModelSession(implementation, scopedBatchContext, this.models, signal, options.metrics)
-        : undefined;
-      const session = scopedBatchContext && supportsCallbacks
-        ? await functionCallbacks.open(this.db, scopedBatchContext, options.writer, {
-            limits: {
-              ...defaultOntologyLimits,
-              calls: defaultOntologyLimits.calls * chunkInputs.length,
-              objects: defaultOntologyLimits.objects * chunkInputs.length,
-            },
-            outgoing,
-            models: modelSession,
-            timings: options.metrics?.callbacks,
-            dependencies: options.dependencies,
-          })
-        : undefined;
+      const modelSessions: ComponentModelSession[] = [];
+      const callbackSessions: Awaited<ReturnType<typeof functionCallbacks.open>>[] = [];
       let outcomes: FunctionOutcome[];
       const chunkStart = performance.now();
       try {
+        let itemCallbacks: ({ url: string; token: string } | undefined)[] | undefined;
+        if (context && (streams || supportsCallbacks)) {
+          if (supportsCallbacks) itemCallbacks = [];
+          for (let j = 0; j < chunkInputs.length; j++) {
+            const itemIndex = chunkIndices[j]!;
+            const itemContext: FunctionContext = { ...context, invocationKey: `${baseInvocationKey}:batch:${itemIndex}` };
+            const itemModelSession = streams
+              ? new ComponentModelSession(implementation, itemContext, this.models, signal, options.metrics)
+              : undefined;
+            if (itemModelSession) modelSessions.push(itemModelSession);
+            if (supportsCallbacks) {
+              const itemSession = await functionCallbacks.open(this.db, itemContext, options.writer, {
+                limits: defaultOntologyLimits,
+                outgoing,
+                models: itemModelSession,
+                timings: options.metrics?.callbacks,
+                dependencies: options.dependencies,
+              });
+              callbackSessions.push(itemSession);
+              itemCallbacks!.push(itemSession.callback);
+            }
+          }
+        }
         try {
-          outcomes = await host.invokeBatch(implementation.sha256, chunkInputs, limits, signal, session?.callback);
+          outcomes = await host.invokeBatch(implementation.sha256, chunkInputs, limits, signal, itemCallbacks);
         } catch (error) {
           if (!(error instanceof FunctionHostError && error.status === 404)) throw error;
           await this.provide(host, implementation.sha256, name);
-          outcomes = await host.invokeBatch(implementation.sha256, chunkInputs, limits, signal, session?.callback);
+          outcomes = await host.invokeBatch(implementation.sha256, chunkInputs, limits, signal, itemCallbacks);
         }
       } catch (error) {
         if (signal.aborted) throw signal.reason;
         throw this.refusal(host, error);
       } finally {
-        session?.close();
-        await modelSession?.close();
+        for (const session of callbackSessions) session.close();
+        await Promise.allSettled(modelSessions.map(session => session.close()));
       }
       totalHostMs += performance.now() - chunkStart;
       for (let j = 0; j < outcomes.length; j++) {

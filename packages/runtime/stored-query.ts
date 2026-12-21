@@ -1,7 +1,32 @@
 import { valueKinds } from '../ontology/property-path.js';
-import type { Predicate } from './query-filter.js';
+import { tokenizeFullText, type Predicate } from './query-filter.js';
 
 export type Metric = { op: 'count'; property?: string } | { op: 'sum' | 'min' | 'max' | 'avg'; property: string };
+
+/**
+ * Locale-independent ASCII separator normalization matching `tokenizeFullText` (`[\p{L}\p{N}]+`):
+ * replaces ASCII control/whitespace/punctuation/underscore (`0x00-0x2F, 0x3A-0x40, 0x5B-0x60, 0x7B-0x7F`)
+ * with spaces while preserving accented and non-ASCII Unicode letters intact.
+ */
+export const PG_FULLTEXT_NORMALIZE_REGEX = '[\\x01-\\x2f\\x3a-\\x40\\x5b-\\x60\\x7b-\\x7f]+';
+
+export function buildSimpleTsQuery(
+  op: 'fullText' | 'phrase' | 'prefix',
+  value: string,
+  match: 'all' | 'any' = 'all',
+): string | null {
+  const tokens = tokenizeFullText(value);
+  if (!tokens.length) return null;
+  if (op === 'phrase') return tokens.join(' <-> ');
+  if (op === 'prefix') return tokens.map(token => `${token}:*`).join(' & ');
+  return tokens.join(match === 'any' ? ' | ' : ' & ');
+}
+
+function isSafeFullTextQuery(value: unknown): value is string {
+  if (typeof value !== 'string' || !isPostgresScalar(value)) return false;
+  const tokens = tokenizeFullText(value);
+  return tokens.length > 0 && tokens.every(token => /^[a-z0-9]+$/.test(token));
+}
 
 function isPostgresScalar(value: unknown): boolean {
   return typeof value !== 'string' || !/[\u0000\uD800-\uDFFF]/u.test(value);
@@ -31,6 +56,7 @@ export function supportsStoredPredicate(predicate?: Predicate): boolean {
     case 'not': return supportsStoredPredicate(predicate.predicate);
     case 'regex': case 'withinBBox': case 'withinDistanceMeters': case 'withinPolygon': return false;
     case 'text': return isSafeTextPredicate(predicate.value);
+    case 'fullText': case 'phrase': case 'prefix': return isSafeFullTextQuery(predicate.value);
     case 'gt': case 'gte': case 'lt': case 'lte': return typeof predicate.value === 'number' || isSafeStringRangeBound(predicate.value);
     case 'in': return predicate.values.every(isPostgresScalar);
     default: return isPostgresScalar(predicate.value);
@@ -58,6 +84,20 @@ export function storedPredicate(predicate: Predicate, property: (path: string) =
       const field = property(predicate.property);
       const haystack = `lower(normalize((${field}#>>'{}'), NFKC)) COLLATE "C"`;
       return `(jsonb_typeof(${field})='string' AND ${terms.map(term => `strpos(${haystack},${bind(term)}::text)>0`).join(' AND ')})`;
+    }
+    case 'fullText':
+    case 'phrase':
+    case 'prefix': {
+      if (typeof predicate.value !== 'string') return 'FALSE';
+      const tsQuery = buildSimpleTsQuery(
+        predicate.op,
+        predicate.value,
+        predicate.op === 'fullText' ? (predicate.match ?? 'all') : 'all',
+      );
+      if (!tsQuery) return 'FALSE';
+      const field = property(predicate.property);
+      const normalized = `regexp_replace(lower(normalize((${field}#>>'{}'), NFKC)), '${PG_FULLTEXT_NORMALIZE_REGEX}', ' ', 'g')`;
+      return `(jsonb_typeof(${field})='string' AND to_tsvector('simple', ${normalized}) @@ to_tsquery('simple', ${bind(tsQuery)}::text))`;
     }
     case 'withinBBox': case 'withinDistanceMeters': case 'withinPolygon':
       throw new Error('Unsupported stored predicate');

@@ -57,6 +57,7 @@ const policySchema = publicationPin.extend({
   actor:z.string().min(1), approvedBy:z.string().min(1), expiresAt:z.iso.datetime(),
   allowedActions:z.array(z.string().min(1)).min(1).max(20), autoRollback:z.boolean(),
 });
+const policyListSchema = z.union([policySchema, z.array(policySchema).min(1).max(100)]);
 type Scope = Pick<PromotionInput,'workflowId'|'baseRevision'|'expectedGeneration'> & {
   owner:string; actor:string; candidateBodyDigest:string;
 };
@@ -65,24 +66,35 @@ type Scope = Pick<PromotionInput,'workflowId'|'baseRevision'|'expectedGeneration
 export function checkPolicy(model:PublishedOntology, scope:Scope, base:Workflow, candidate:Workflow) {
   const raw = foundryEnv('WORKFLOW_GRAPH_POLICY');
   if (!raw) throw new PermissionDenied('No automatic workflow policy');
-  let policy: z.output<typeof policySchema>;
+  let parsed: z.output<typeof policyListSchema>;
   try {
-    policy = policySchema.parse(JSON.parse(raw));
+    parsed = policyListSchema.parse(JSON.parse(raw));
   } catch {
     // Reject recovery within its savepoint so the observation and alerts still commit.
     throw new PermissionDenied('Invalid automatic workflow policy');
   }
-  if (policy.approvedBy === scope.actor || policy.release !== model.release || policy.ontology !== model.document.id
-    || Date.parse(policy.expiresAt) <= Date.now() || policy.actor !== scope.actor || policy.owner !== scope.owner
-    || policy.workflowId !== scope.workflowId || policy.baseRevision !== scope.baseRevision
-    || policy.expectedGeneration !== scope.expectedGeneration || policy.candidateBodyDigest !== scope.candidateBodyDigest)
-    throw new PermissionDenied('Workflow policy is stale or out of scope');
+  const policies = Array.isArray(parsed) ? parsed : [parsed];
+  const now = Date.now();
+  const matching = policies.filter(policy =>
+    policy.approvedBy !== scope.actor
+    && policy.release === model.release
+    && policy.ontology === model.document.id
+    && Date.parse(policy.expiresAt) > now
+    && policy.actor === scope.actor
+    && policy.owner === scope.owner
+    && policy.workflowId === scope.workflowId
+    && policy.baseRevision === scope.baseRevision
+    && policy.expectedGeneration === scope.expectedGeneration
+    && policy.candidateBodyDigest === scope.candidateBodyDigest,
+  );
+  if (!matching.length) throw new PermissionDenied('Workflow policy is stale or out of scope');
   // Automatic policy can only prune or guard already permitted local steps.
   if (base.proposal || candidate.proposal) throw new PermissionDenied('Cognitive graph needs independent review');
-  for (const step of [...base.steps,...candidate.steps]) {
+  const allSteps = [...base.steps, ...candidate.steps];
+  for (const step of allSteps) {
     if (step.skipIfUnrelated) throw new PermissionDenied('Related graph needs independent review');
     const action = model.action(step.action);
-    if (!policy.allowedActions.includes(step.action) || action.function || action.effects?.length || action.reservation
+    if (action.function || action.effects?.length || action.reservation
       || action.submissionCriteria.length || !action.rules?.every(rule => rule.op === 'createObject' || rule.op === 'editObject'))
       throw new PermissionDenied('Action outside automatic workflow policy');
   }
@@ -93,7 +105,9 @@ export function checkPolicy(model:PublishedOntology, scope:Scope, base:Workflow,
       && (item.repeat ?? 1) <= (old.repeat ?? 1));
     if (index === -1) throw new PermissionDenied('Automatic graph expands authority');
   }
-  return policy;
+  const allowed = matching.filter(policy => allSteps.every(step => policy.allowedActions.includes(step.action)));
+  if (!allowed.length) throw new PermissionDenied('Action outside automatic workflow policy');
+  return allowed.find(policy => policy.autoRollback) ?? allowed[0]!;
 }
 
 const provenanceSchema = promoteWorkflowGraphSchema.extend({

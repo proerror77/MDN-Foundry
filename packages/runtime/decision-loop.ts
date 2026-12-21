@@ -368,7 +368,9 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     }
     if (adoptedLesson && policy.adoptedFromLink) {
       const nav = model.navigation(policy.decisionType, policy.adoptedFromLink);
-      linksToCreate.push({ type: nav.link, from: decisionRef, to: adoptedLesson.decision });
+      linksToCreate.push(nav.forward
+        ? { type: nav.link, from: decisionRef, to: adoptedLesson.decision }
+        : { type: nav.link, from: adoptedLesson.decision, to: decisionRef });
     }
     if (linksToCreate.length) await writer.linkBatch(linksToCreate);
 
@@ -443,7 +445,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     if (input.observation.type !== policy.observationType) throw new Conflict(`Observation must be of type ${policy.observationType}`);
     const stateField = mappedProp(model, policy.decisionType, decisionRecordInterfaceName, 'state');
     if (!stateField) throw new Conflict(`${policy.decisionType} does not map DecisionRecord.state`);
-    return this.db.withOwner(access.principal.owner, () =>
+    return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
         const graph = new Objects(this.db, model, access, client, {
           executor: { kind: 'client', id: access.principal.owner },
@@ -481,7 +483,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     const obsObservedAtField = requiredMappedProp(model, policy.observationType, decisionOutcomeObservationInterfaceName, 'observedAt');
     const obsMetricsField = mappedProp(model, policy.observationType, decisionOutcomeObservationInterfaceName, 'metrics');
 
-    return this.db.withOwner(access.principal.owner, () =>
+    return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
         const graph = new Objects(this.db, model, access, client, {
           executor: { kind: 'client', id: access.principal.owner },
@@ -547,7 +549,9 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
         const patch: Record<string, unknown> = { [outcomeField]: outcome };
         if (stateField) patch[stateField] = 'verified';
         await graph.edit(current.ref, input.revision, patch);
-        await graph.link({ type: obsNav.link, from: current.ref, to: observation.ref });
+        await graph.link(obsNav.forward
+          ? { type: obsNav.link, from: current.ref, to: observation.ref }
+          : { type: obsNav.link, from: observation.ref, to: current.ref });
         await access.refresh(client);
         return graph.read(current.ref);
       }),

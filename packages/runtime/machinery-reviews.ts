@@ -50,9 +50,11 @@ export class MachineryReviews {
       throw new NotFound('Machinery process is unavailable');
     if (definition.evaluation) requireScope(access.principal, 'ontology:write');
     const owner = access.principal.owner;
+    access.requireWriteScope(owner);
     type Saved = { id: string; revision: number };
     return this.db.transaction(async client => {
       await access.refresh(client);
+      access.requireWriteScope(owner);
       if ((await this.metadata.active(model.document.id, client)).release !== model.release)
         throw new Conflict('The process publication changed');
       const body = { machineryReview: definition };
@@ -244,44 +246,66 @@ export class MachineryReviews {
     if (!candidates.length) return false;
 
     for (const row of candidates) {
-      let releaseAtStart = row.current_release;
+      const lockKey = this.db.lockKey('machinery-review', row.id);
+      const lockClient = await this.db.pool.connect();
+      let locked = false;
+      let releaseWithError = false;
       try {
-        const actorOwner = row.actor_owner ?? row.owner;
-        const principal: ScopedPrincipal = {
-          owner: row.owner,
-          ...(actorOwner !== row.owner ? { actorOwner } : {}),
-          scopes: z.array(z.string()).parse(row.scopes),
-        };
-        requireScope(principal, 'ontology:read');
-        const model = await this.metadata.active(row.ontology);
-        releaseAtStart = model.release;
-        const access = await Access.load(this.db, principal);
-        const prepared = await this.prepareCompute(access, model, row, !row.periodic_due);
-        const result = await this.commitCompute(access, model, row, prepared, !row.periodic_due, true);
-        if (result.status === 'skip_candidate') continue;
-        return true;
-      } catch (error) {
-        const code = (error as { code?: string }).code;
-        if (code === '55P03' || code === '40001' || code === '40P01') return true;
-        // If publication or security epoch drifted mid-computation, abort cleanly without stamping an error.
+        const acquired = await lockClient.query<{ locked: boolean }>(
+          'SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS locked',
+          [lockKey],
+        );
+        locked = Boolean(acquired.rows[0]?.locked);
+        if (!locked) continue;
+
+        let releaseAtStart = row.current_release;
         try {
-          if ((await this.metadata.active(row.ontology)).release !== releaseAtStart) return true;
-        } catch { /* fall through to error recording */ }
-        if (error instanceof PermissionDenied && error.message === 'Permission changed during execution') {
+          const actorOwner = row.actor_owner ?? row.owner;
+          const principal: ScopedPrincipal = {
+            owner: row.owner,
+            ...(actorOwner !== row.owner ? { actorOwner } : {}),
+            scopes: z.array(z.string()).parse(row.scopes),
+          };
+          requireScope(principal, 'ontology:read');
+          const model = await this.metadata.active(row.ontology);
+          releaseAtStart = model.release;
+          const access = await Access.load(this.db, principal);
+          const prepared = await this.prepareCompute(access, model, row, !row.periodic_due);
+          const result = await this.commitCompute(access, model, row, prepared, !row.periodic_due, true);
+          if (result.status === 'skip_candidate') continue;
+          return true;
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code === '55P03' || code === '40001' || code === '40P01') return true;
+          // If publication or security epoch drifted mid-computation, abort cleanly without stamping an error.
+          try {
+            if ((await this.metadata.active(row.ontology)).release !== releaseAtStart) return true;
+          } catch { /* fall through to error recording */ }
+          if (error instanceof PermissionDenied && error.message === 'Permission changed during execution') {
+            return true;
+          }
+          if (!(error instanceof NotFound || error instanceof Conflict || error instanceof PermissionDenied || error instanceof z.ZodError) && !code)
+            process.stderr.write('Machinery review scan failed\n');
+          const updated = await this.db.query(`UPDATE ${this.db.schema}.object_rules
+            SET last_scan=CASE WHEN $2 THEN clock_timestamp() ELSE last_scan END,
+            body=jsonb_set(body,'{attemptedRelease}',to_jsonb($3::text)),
+            error='Review failed; verify process permissions, publication and analysis window'
+            WHERE id=$1 AND revision=$4 AND enabled
+              AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5
+              AND (body->>'attemptedRelease') IS NOT DISTINCT FROM $6`,
+            [row.id, row.periodic_due, releaseAtStart, row.revision, row.last_scan_us ?? null, row.body.attemptedRelease ?? null]);
+          if (!updated.rowCount) continue;
           return true;
         }
-        if (!(error instanceof NotFound || error instanceof Conflict || error instanceof PermissionDenied || error instanceof z.ZodError) && !code)
-          process.stderr.write('Machinery review scan failed\n');
-        const updated = await this.db.query(`UPDATE ${this.db.schema}.object_rules
-          SET last_scan=CASE WHEN $2 THEN clock_timestamp() ELSE last_scan END,
-          body=jsonb_set(body,'{attemptedRelease}',to_jsonb($3::text)),
-          error='Review failed; verify process permissions, publication and analysis window'
-          WHERE id=$1 AND revision=$4 AND enabled
-            AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5
-            AND (body->>'attemptedRelease') IS NOT DISTINCT FROM $6`,
-          [row.id, row.periodic_due, releaseAtStart, row.revision, row.last_scan_us ?? null, row.body.attemptedRelease ?? null]);
-        if (!updated.rowCount) continue;
-        return true;
+      } finally {
+        if (locked) {
+          try {
+            await lockClient.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [lockKey]);
+          } catch {
+            releaseWithError = true;
+          }
+        }
+        lockClient.release(releaseWithError);
       }
     }
     return false;

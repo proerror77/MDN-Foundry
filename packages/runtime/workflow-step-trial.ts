@@ -25,7 +25,7 @@ import {
 import { admitWorkflowLlm, workflowLlmClassification } from './configured-workflow.js';
 import type { Database } from './database.js';
 import { appendTrace } from './execution-trace.js';
-import type { Functions } from './functions.js';
+import { runWithoutComputeBridge, type Functions } from './functions.js';
 import type { PublishedOntology } from './metadata.js';
 import {
   ModelEgress,
@@ -196,17 +196,20 @@ export class WorkflowStepTrials {
 
     const effectiveModelName = configured?.configuration.model.name ?? this.driver!.model;
     const effectiveProvider = configured?.configuration.model.provider ?? this.driver!.provider ?? 'local-runtime';
-    const requiredClassification = combineClassification(
+    const staticRequiredClassification = combineClassification(
       workflowLlmClassification(model, input.object.type),
       model.document.classification,
     );
+    const currentRequiredClassification = () =>
+      combineClassification(staticRequiredClassification, access.exportedClassification());
     const egress = new ModelEgress(this.db, owner, effectiveModelName, effectiveProvider, this.modelEgress);
-    const initialDecision = await egress.decide(requiredClassification, Boolean(configured));
+    const initialDecision = await egress.decide(currentRequiredClassification(), Boolean(configured));
     if (!initialDecision.allowed) throw new ModelEgressDenied();
 
     const objects = new Objects(this.db, model, access);
     const targetObject = await objects.read(input.object);
-    if (!await access.canDisclose(access.dataRequirements())) throw new ModelEgressDenied();
+    const postReadDecision = await egress.decide(currentRequiredClassification(), Boolean(configured));
+    if (!postReadDecision.allowed || !await access.canDisclose(access.dataRequirements())) throw new ModelEgressDenied();
 
     const targets = new Set([...effectiveProposal.actions, ...effectiveProposal.functions, input.object.type]);
     for (const action of effectiveProposal.actions) {
@@ -299,10 +302,15 @@ export class WorkflowStepTrials {
             throw new Conflict('Workflow trial tool budget exhausted');
           }
           const parsed = schema.parse(rawInput);
-          const check = await egress.decide(requiredClassification, Boolean(configured));
+          const check = await egress.decide(currentRequiredClassification(), Boolean(configured));
           if (!check.allowed) throw new ModelEgressDenied();
           try {
-            return await run(parsed);
+            const toolResult = await runWithoutComputeBridge(() => run(parsed));
+            const postToolCheck = await egress.decide(currentRequiredClassification(), Boolean(configured));
+            if (!postToolCheck.allowed || !await access.canDisclose(access.dataRequirements())) {
+              throw new ModelEgressDenied();
+            }
+            return toolResult;
           } catch (error) {
             if (error instanceof ProviderBudgetExceeded || error instanceof BudgetExceededError || error instanceof RateLimitedError) {
               closing = true;
@@ -328,6 +336,8 @@ export class WorkflowStepTrials {
           principal: access.principal,
           objects: new Objects(this.db, activeView, access),
           signal,
+          offlineTrial: true,
+          compute: undefined,
         });
       },
     );
@@ -357,7 +367,13 @@ export class WorkflowStepTrials {
         const { revision } = await this.scenarios.inspect(access, model, trialScenario.id);
         await validateCognitive(
           this.functions,
-          { principal: access.principal, objects: new Objects(this.db, activeView, access), signal },
+          {
+            principal: access.principal,
+            objects: new Objects(this.db, activeView, access),
+            signal,
+            offlineTrial: true,
+            compute: undefined,
+          },
           effectiveProposal.validation,
           input.object,
         );
@@ -374,7 +390,7 @@ export class WorkflowStepTrials {
 
     const authorizeSend = async () => {
       await access.refresh();
-      const decision = await egress.decide(requiredClassification, Boolean(configured));
+      const decision = await egress.decide(currentRequiredClassification(), Boolean(configured));
       if (!decision.allowed || !await access.canDisclose(access.dataRequirements())) {
         await appendTrace(this.db, anchor, {
           kind: 'egress',
@@ -466,6 +482,16 @@ export class WorkflowStepTrials {
           throw new Error('Workflow trial ended without calling submit_workflow_proposal');
         }),
       ]);
+      // Allow the driver a brief grace window to return its final ModelUsageReport before aborting.
+      let usageGraceTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        execution.catch(() => {}),
+        new Promise<void>(resolve => {
+          usageGraceTimer = setTimeout(resolve, 250);
+          usageGraceTimer.unref?.();
+        }),
+      ]);
+      if (usageGraceTimer) clearTimeout(usageGraceTimer);
       stopped.abort();
       await execution.catch(() => {});
 

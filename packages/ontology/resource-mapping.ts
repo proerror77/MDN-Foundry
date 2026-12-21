@@ -1,5 +1,28 @@
 import { digest } from '../core/identity.js';
+import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from './decision-definition.js';
+import { documentChunkType, documentType } from './documents.js';
+import { scenarioInterfaceName, scenarioObjectType } from './scenario-definition.js';
 import { ontologyName, ontologySchema, type OntologyDocument } from './schema.js';
+import { rewriteOntologySql } from './sql.js';
+
+export const reservedPlatformInterfaces: ReadonlySet<string> = new Set([
+  decisionRecordInterfaceName,
+  decisionOutcomeObservationInterfaceName,
+  'ProcessLog',
+  scenarioInterfaceName,
+]);
+
+export const reservedPlatformObjects: ReadonlySet<string> = new Set([
+  scenarioObjectType.apiName,
+  'BusinessDocument',
+  'BusinessDocumentChunk',
+  documentType,
+  documentChunkType,
+]);
+
+const isReservedPlatformType = (kind: ResourceKind, apiName: string): boolean =>
+  (kind === 'interface' && reservedPlatformInterfaces.has(apiName)) ||
+  (kind === 'object' && reservedPlatformObjects.has(apiName));
 
 export const resourceGroups = {
   object: 'objectTypes',
@@ -28,10 +51,11 @@ export function remapResources(
   const document = structuredClone(input);
   document.id = ontologyName.parse(ontology);
   const rename = (kind: ResourceKind, name: string) => ontologyName.parse(names[kind]?.[name] ?? name);
+  const originalObjects = new Set(input.objectTypes.map((type) => type.apiName));
+  const originalInterfaces = new Set(input.interfaceTypes.map((type) => type.apiName));
+  const originalLinks = new Set(input.linkTypes.map((link) => link.apiName));
   const reference = (name: string) =>
-    input.interfaceTypes.some((type) => type.apiName === name)
-      ? rename('interface', name)
-      : rename('object', name);
+    originalInterfaces.has(name) ? rename('interface', name) : rename('object', name);
   const schema = (value: unknown): unknown => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     const result = structuredClone(value) as Record<string, any>;
@@ -131,6 +155,17 @@ export function remapResources(
     fn.apiName = rename('function', fn.apiName);
     fn.parameters = schema(fn.parameters) as Record<string, unknown>;
     fn.returns = schema(fn.returns) as Record<string, unknown>;
+    if (fn.implementation?.kind === 'ontology_sql') {
+      fn.implementation.sql = rewriteOntologySql(fn.implementation.sql, {
+        oldOntologyId: input.id,
+        objects: originalObjects,
+        interfaces: originalInterfaces,
+        links: originalLinks,
+        renameObject: (name) => rename('object', name),
+        renameInterface: (name) => rename('interface', name),
+        renameLink: (name) => rename('link', name),
+      });
+    }
     if (fn.dependencies) {
       const kinds = {
         objectTypes: 'object',
@@ -151,13 +186,18 @@ export function remapResources(
     action.objectParameters = Object.fromEntries(
       Object.entries(action.objectParameters).map(([name, target]) => [name, reference(target)]),
     );
+    if (action.objectListParameters) {
+      action.objectListParameters = Object.fromEntries(
+        Object.entries(action.objectListParameters).map(([name, target]) => [name, reference(target)]),
+      );
+    }
     if (action.function) action.function = rename('function', action.function);
     for (const condition of action.submissionCriteria)
       condition.function = rename('function', condition.function);
     for (const effect of action.effects ?? [])
       if ('webhook' in effect && effect.webhook.function)
         effect.webhook.function = rename('function', effect.webhook.function);
-    if (action.result) action.result.type = rename('object', action.result.type);
+    if (action.result && 'type' in action.result) action.result.type = rename('object', action.result.type);
     if (action.reservation?.sharedSource) {
       action.reservation.sharedSource = rename('datasource', action.reservation.sharedSource);
     }
@@ -167,6 +207,15 @@ export function remapResources(
         rule.link = rename('link', rule.link);
         rule.from.type = rename('object', rule.from.type);
         rule.to.type = rename('object', rule.to.type);
+      }
+      if (rule.op === 'forEachObject') {
+        for (const sub of rule.rules) {
+          if (sub.op === 'addLink' || sub.op === 'removeLink') {
+            sub.link = rename('link', sub.link);
+            if ('type' in sub.from) sub.from.type = rename('object', sub.from.type);
+            if ('type' in sub.to) sub.to.type = rename('object', sub.to.type);
+          }
+        }
       }
       if (rule.op === 'applyScenario') {
         rule.objectTypes = rule.objectTypes.map((name) => rename('object', name));
@@ -252,26 +301,37 @@ export function expandImports(input: OntologyDocument, depth = 0): OntologyDocum
       mapping[kind] = Object.fromEntries(
         (expanded[field] ?? []).map((entry) => [
           entry.apiName,
-          ontologyName.parse(imported.namespace + entry.apiName),
+          isReservedPlatformType(kind, entry.apiName)
+            ? entry.apiName
+            : ontologyName.parse(imported.namespace + entry.apiName),
         ]),
       );
     }
     const remapped = remapResources(expanded, input.id, mapping);
-    for (const field of Object.values(resourceGroups)) {
+    for (const [kind, field] of Object.entries(resourceGroups) as [
+      ResourceKind,
+      (typeof resourceGroups)[ResourceKind],
+    ][]) {
       const values = remapped[field];
       if (!values?.length) continue;
       const existing = document[field] ?? [];
-      for (const item of values)
-        if (
-          existing.some(
-            (old) =>
-              old.apiName === item.apiName &&
-              (field !== 'valueTypes' ||
-                ('version' in old && 'version' in item && old.version === item.version)),
-          )
-        )
+      const appended: unknown[] = [];
+      for (const item of values) {
+        const match = existing.find(
+          (old) =>
+            old.apiName === item.apiName &&
+            (field !== 'valueTypes' ||
+              ('version' in old && 'version' in item && old.version === item.version)),
+        );
+        if (match) {
+          if (isReservedPlatformType(kind, item.apiName) && digest(match) === digest(item)) {
+            continue;
+          }
           throw new Error('Imported Ontology resource collides with a local definition');
-      (document[field] as unknown[]) = [...existing, ...values];
+        }
+        appended.push(item);
+      }
+      (document[field] as unknown[]) = [...existing, ...appended];
     }
   }
   return document;

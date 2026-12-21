@@ -85,22 +85,53 @@ export async function dispatchAutomation(
   const connectListener = async () => {
     if (!parts.pool || stopped.aborted) return;
     const prev = listener;
+    const prevBroken = listenerError;
     listener = undefined;
     if (prev) {
-      await prev.query(`UNLISTEN ${channel}`).catch(() => {});
-      if (changeChannel !== channel) await prev.query(`UNLISTEN ${changeChannel}`).catch(() => {});
-      prev.release(true);
+      if (!prevBroken) {
+        await prev.query(`UNLISTEN ${channel}`).catch(() => {});
+        if (changeChannel !== channel) await prev.query(`UNLISTEN ${changeChannel}`).catch(() => {});
+      }
+      try { prev.release(true); } catch { /* Pool may have already released a broken client on 'error'. */ }
     }
     const client = await parts.pool.connect();
+    if (stopped.aborted) {
+      try { client.release(); } catch { /* Already released. */ }
+      return;
+    }
+    listener = client;
     listenerError = false;
     client.on('notification', msg => {
       if (msg.channel === changeChannel) wakeScans(msg.payload);
       else wakeAll();
     });
-    client.on('error', () => { listenerError = true; wakeAll(); wakeScans(); });
-    await client.query(`LISTEN ${channel}`);
-    if (changeChannel !== channel) await client.query(`LISTEN ${changeChannel}`);
-    listener = client;
+    client.on('error', () => {
+      if (listener === client) {
+        listenerError = true;
+      }
+      wakeAll();
+      wakeScans();
+    });
+    try {
+      await client.query(`LISTEN ${channel}`);
+      if (changeChannel !== channel) await client.query(`LISTEN ${changeChannel}`);
+      if (stopped.aborted) {
+        if (listener === client) listener = undefined;
+        if (!listenerError) {
+          await client.query(`UNLISTEN ${channel}`).catch(() => {});
+          if (changeChannel !== channel) await client.query(`UNLISTEN ${changeChannel}`).catch(() => {});
+        }
+        try { client.release(listenerError); } catch { /* Already released. */ }
+        return;
+      }
+    } catch (error) {
+      if (listener === client) {
+        listener = undefined;
+        listenerError = true;
+      }
+      try { client.release(true); } catch { /* Already released. */ }
+      throw error;
+    }
   };
   const ensureListener = () => {
     if (!parts.pool || !listenerError || stopped.aborted || reconnecting) return;
@@ -109,17 +140,6 @@ export async function dispatchAutomation(
       .finally(() => { reconnecting = undefined; });
   };
   const backoffMs = (errors: number) => Math.min(30_000, 250 * (2 ** Math.min(Math.max(0, errors - 1), 7)));
-  if (parts.pool) {
-    try {
-      await connectListener();
-    } catch (error) {
-      listenerError = true;
-      console.error(JSON.stringify({
-        event: 'automation_listener_error',
-        message: error instanceof Error ? error.message.slice(0, 240) : 'Initial LISTEN connection failed',
-      }));
-    }
-  }
   async function cleanup() {
     let consecutiveErrors = 0;
     while (!stopped.aborted) {
@@ -194,13 +214,30 @@ export async function dispatchAutomation(
   let failure: { error: unknown } | undefined;
   const settle = (loop: Promise<void>) => loop.catch(error => { failure ??= { error }; stop.abort(); });
   try {
+    if (parts.pool) {
+      try {
+        await connectListener();
+      } catch (error) {
+        listenerError = true;
+        console.error(JSON.stringify({
+          event: 'automation_listener_error',
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Initial LISTEN connection failed',
+        }));
+      }
+    }
     const runners = Array.from({ length: concurrency }, () => settle(run()));
     await Promise.all([settle(cleanup()), ...parts.scans.map((scanOne, index) => settle(scan(scanOne, index))), ...runners]);
   } finally {
+    stop.abort();
+    await reconnecting;
     if (listener) {
-      await listener.query(`UNLISTEN ${channel}`).catch(() => {});
-      if (changeChannel !== channel) await listener.query(`UNLISTEN ${changeChannel}`).catch(() => {});
-      listener.release(listenerError);
+      const active = listener;
+      listener = undefined;
+      if (!listenerError) {
+        await active.query(`UNLISTEN ${channel}`).catch(() => {});
+        if (changeChannel !== channel) await active.query(`UNLISTEN ${changeChannel}`).catch(() => {});
+      }
+      try { active.release(listenerError); } catch { /* Already released. */ }
     }
   }
   if (failure) throw failure.error;
