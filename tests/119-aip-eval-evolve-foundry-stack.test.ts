@@ -900,8 +900,25 @@ test('workflow_revision candidate creation, draft isolation, four-eyes gateway a
     artifact_digest: digest1,
   });
 
-  // 4a. Non-manager (editor-only without manage_definition) MUST be rejected with 403!
-  const unauthApply = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-1/apply`, {
+  // 4a. Non-owner/non-reviewer (editor-only) trying to apply another user's proposal MUST be rejected with 403 forbidden!
+  const crossOwnerApply = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-1/apply`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer editor-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ expectedArtifactDigest: digest1 }),
+  });
+  assert.equal(crossOwnerApply.status, 403);
+  assert.equal(((await crossOwnerApply.json()) as { code: string }).code, 'forbidden');
+
+  // 4a2. Non-manager creator (editor-only without manage_definition) applying their own approved proposal MUST be rejected with 403 insufficient_workflow_publish_permission!
+  proposals.set('prop-wf-editor-owned', {
+    id: 'prop-wf-editor-owned',
+    status: 'approved',
+    created_by: 'editor-only',
+    approved_by: 'independent-approver',
+    artifact: artifact1,
+    artifact_digest: digest1,
+  });
+  const unauthApply = await fetch(`${gw.origin}/workbench/aifde/proposals/prop-wf-editor-owned/apply`, {
     method: 'POST',
     headers: { authorization: 'Bearer editor-token', 'content-type': 'application/json' },
     body: JSON.stringify({ expectedArtifactDigest: digest1 }),

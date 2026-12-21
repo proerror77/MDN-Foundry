@@ -73,7 +73,14 @@ test('worker query usage persists only scoped measurements and survives an ambig
   let kernelRequests = 0;
   const kernelLink = createServer(async (req, res) => {
     if (req.url === '/health') {
-      res.end(JSON.stringify({projection: model.projection, protocol: 4, hydrate: true}));
+      res.end(JSON.stringify({
+        loaded: true,
+        projection: model.projection,
+        release: model.release,
+        definitionDigest: model.digest,
+        protocol: 4,
+        hydrate: true,
+      }));
       return;
     }
     assert.equal(req.url, '/query');

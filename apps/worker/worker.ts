@@ -127,7 +127,11 @@ export class Worker {
         refundAttempt: error.refundAttempt,
         maxCooperativeRefunds: error.maxCooperativeRefunds,
       }).then(() => 'deferred', () => 'uncommitted');
-      if (this.controller.signal.aborted) {
+      if (
+        this.controller.signal.aborted
+        && !(error instanceof PermanentDeliveryError)
+        && !(error instanceof Clarification)
+      ) {
         return await this.tasks.postpone(task, new Date().toISOString(), { refundAttempt: true }).then(() => 'deferred', () => 'uncommitted');
       }
       const clarification = error instanceof Clarification;
