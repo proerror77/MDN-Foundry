@@ -533,11 +533,13 @@ export async function renderAipEvolvePage(container, ctx) {
 
   const aifdeFetch = async (path, options = {}) => {
     const { method = 'GET', body, headers = {} } = options;
+    const authHdrs = state.authHeaders ? state.authHeaders(method) : (state.token ? { Authorization: 'Bearer ' + state.token } : {});
     const response = await fetch('/workbench/aifde' + path, {
       method,
+      credentials: 'same-origin',
       signal: options.signal,
       headers: {
-        ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
+        ...authHdrs,
         Accept: 'application/json',
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...headers,

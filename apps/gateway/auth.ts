@@ -10,7 +10,7 @@ export const developmentPrincipal: Principal = { owner: 'local-developer', scope
 export function jwtVerifier(issuer: string, audience: string, keys: JWTVerifyGetKey, tenantClaim = 'tenant_id', memberAudience?: string): VerifyToken {
   return async token => {
     const { payload } = await jwtVerify(token, keys, { issuer, audience: memberAudience ? [audience, memberAudience] : audience, algorithms: ['RS256', 'ES256', 'EdDSA'], requiredClaims: ['exp', 'iat', 'sub', tenantClaim, 'scope'] });
-    const claims = z.object({ sub: z.string().min(1), scope: z.string(), iat: z.number().int() }).parse(payload);
+    const claims = z.object({ sub: z.string().min(1), scope: z.string(), iat: z.number().int(), exp: z.number().int() }).parse(payload);
     const tenant = z.string().min(1).parse(payload[tenantClaim]);
     const clientId = z.string().min(1).max(200).safeParse(payload.client_id ?? payload.azp);
     const forMember = memberAudience && (typeof payload.aud === 'string' ? payload.aud === memberAudience : payload.aud?.includes(memberAudience));
@@ -22,7 +22,9 @@ export function jwtVerifier(issuer: string, audience: string, keys: JWTVerifyGet
     }
     return {
       owner: digest([issuer, tenant, claims.sub]),
+      subject: claims.sub,
       issuedAt: claims.iat,
+      expiresAt: claims.exp,
       ...(forMember ? { memberAudience: true } : {}),
       scopes: claims.scope.split(/\s+/).filter(Boolean),
       ...(clientId.success ? { clientId: clientId.data } : {}),

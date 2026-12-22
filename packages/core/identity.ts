@@ -48,8 +48,10 @@ export const digest = (value: unknown) => createHash('sha256').update(canonical(
 export interface Principal {
   owner: string;
   scopes: readonly string[];
+  subject?: string;
   clientId?: string;
   issuedAt?: number;
+  expiresAt?: number;
   memberAudience?: true;
   memberAccess?: true;
   /** Optional MCP tool profile restriction carried by the authenticated principal. */

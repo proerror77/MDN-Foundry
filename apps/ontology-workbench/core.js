@@ -1,6 +1,11 @@
 const $ = (selector) => document.querySelector(selector);
+const LOGGED_OUT_FLAG_KEY = 'foundry_workbench_logged_out';
 const state = {
   token: null,
+  authMode: null,
+  csrfToken: null,
+  sessionInfo: null,
+  workbenchConfig: null,
   identity: null,
   ontology: null,
   organization: null,
@@ -24,6 +29,24 @@ const state = {
   pendingWorkshopPreview: null,
   lastRequestMeta: null,
 };
+function isWorkbenchAuthenticated(s = state) {
+  return Boolean(s && (s.authMode === 'session' ? s.sessionInfo : s.token));
+}
+function currentAuthKey(s = state) {
+  if (!s) return null;
+  return s.authMode === 'session' ? (s.sessionInfo?.id ?? null) : (s.token ?? null);
+}
+function workbenchAuthHeaders(method = 'GET', s = state) {
+  const upper = String(method || 'GET').toUpperCase();
+  if (s?.token) return { Authorization: 'Bearer ' + s.token };
+  if (s?.csrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(upper)) {
+    return { 'X-Foundry-CSRF': s.csrfToken };
+  }
+  return {};
+}
+state.isAuthenticated = () => isWorkbenchAuthenticated(state);
+state.authKey = () => currentAuthKey(state);
+state.authHeaders = (method = 'GET') => workbenchAuthHeaders(method, state);
 let cleanup = () => {};
 let formatModulePromise = null;
 let perfModule = null;
@@ -167,7 +190,7 @@ function ensureCommandPalette() {
           }
         },
         getDynamicResources: async () => {
-          if (!state.token || state.membership?.role === 'member') {
+          if (!isWorkbenchAuthenticated() || state.membership?.role === 'member') {
             return { pipelines: [], processes: [] };
           }
           const safeRead = async (name) => {
@@ -348,7 +371,7 @@ const loadFormat = () => {
 function updateTopbarContext() {
   const ctx = $('#topbar-context');
   if (!ctx) return;
-  if (!state.token) {
+  if (!isWorkbenchAuthenticated()) {
     ctx.hidden = true;
     ctx.replaceChildren();
     return;
@@ -648,9 +671,30 @@ function download(name, data, mime = 'application/json') {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-function handleAuthExpired(token) {
-  if (!token || token !== state.token) return;
+function authMethodLabel(method) {
+  return (
+    {
+      tailscale: 'Tailscale 身份（HttpOnly 会话）',
+      passkey: 'Passkey 生物识别（HttpOnly 会话）',
+      oidc_pkce: 'OIDC 账户（HttpOnly 会话）',
+      device_oauth: 'OAuth 账户（HttpOnly 会话）',
+      token: '访问令牌（HttpOnly 会话）',
+    }[method] ?? 'Bearer 令牌'
+  );
+}
+function formatShortTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+function handleAuthExpired(authKey) {
+  const activeKey = currentAuthKey();
+  if (!authKey || authKey !== activeKey) return;
   state.token = null;
+  state.authMode = null;
+  state.csrfToken = null;
+  state.sessionInfo = null;
   state.identity = null;
   state.model = null;
   state.raw = null;
@@ -661,6 +705,7 @@ function handleAuthExpired(token) {
   if (dialog?.open) dialog.close();
   $('#connection').textContent = '登录已过期';
   $('#connection').className = 'connection-pill expired';
+  $('#connection').title = '';
   $('#connect').hidden = false;
   $('#account').hidden = true;
   $('#logout').hidden = true;
@@ -674,16 +719,25 @@ function handleAuthExpired(token) {
   perfCache?.invalidateAll();
   commandPalette?.onDisconnected?.();
   aiFdeDrawer?.onDisconnected?.();
-  $('#main').replaceChildren(empty('请重新连接账户。'));
+  $('#main').replaceChildren(
+    element(
+      'div',
+      { class: 'empty' },
+      element('p', {}, '当前工作台会话已过期或已吊销，请重新验证身份。'),
+      button('重新连接', () => login().catch((error) => notice(error.message, true)), 'primary'),
+    ),
+  );
 }
 async function rawFetchJson(path, input, options = {}) {
-  const token = state.token;
+  const authKey = currentAuthKey();
   const { headers: extraHeaders, bypassCache: _b, cache: _c, ...fetchOptions } = options;
+  const method = fetchOptions.method || (input === undefined ? 'GET' : 'POST');
   const response = await fetch(path, {
-    method: input === undefined ? 'GET' : 'POST',
+    method,
+    credentials: 'same-origin',
     ...fetchOptions,
     headers: {
-      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...workbenchAuthHeaders(method),
       ...(input === undefined ? {} : { 'Content-Type': 'application/json' }),
       ...extraHeaders,
     },
@@ -691,10 +745,10 @@ async function rawFetchJson(path, input, options = {}) {
   });
   const body = await response.json().catch(() => ({ error: '服务返回了无法读取的结果' }));
   if (!response.ok) {
-    if (response.status === 401) {
-      handleAuthExpired(token);
+    if (response.status === 401 && authKey) {
+      handleAuthExpired(authKey);
     }
-    throw Object.assign(new Error(body.error || '请求失败'), { status: response.status });
+    throw Object.assign(new Error(body.error || '请求失败'), { status: response.status, code: body.code });
   }
   return body;
 }
@@ -816,8 +870,16 @@ async function connected() {
   updateNavGroupVisibility();
   $('#ontology-name').disabled = membership.role === 'member';
   state.identity = identity;
-  $('#connection').textContent = '已连接';
-  $('#connection').className = 'connection-pill connected';
+  const connEl = $('#connection');
+  if (state.sessionInfo?.authMethod === 'tailscale') {
+    const label = state.sessionInfo.subject || state.sessionInfo.displayName || 'Tailscale';
+    connEl.textContent = '已连接 · ' + label;
+    connEl.title = `${state.sessionInfo.email || label} · ${authMethodLabel(state.sessionInfo.authMethod)}`;
+  } else {
+    connEl.textContent = '已连接';
+    connEl.title = state.sessionInfo ? authMethodLabel(state.sessionInfo.authMethod) : '';
+  }
+  connEl.className = 'connection-pill connected';
   $('#connect').hidden = true;
   $('#account').hidden = false;
   $('#logout').hidden = false;
@@ -830,19 +892,114 @@ async function connected() {
   scheduleIdlePrefetch();
   return identity;
 }
-async function connectToken(token) {
+function activateSessionState(payload) {
+  state.token = null;
+  state.authMode = 'session';
+  state.csrfToken = payload.csrfToken;
+  state.sessionInfo = payload.session;
+  sessionStorage.removeItem(solution.tokenKey);
+  sessionStorage.removeItem(LOGGED_OUT_FLAG_KEY);
+}
+async function connectSessionPayload(payload) {
+  activateSessionState(payload);
+  try {
+    await connected();
+  } catch (error) {
+    state.authMode = null;
+    state.csrfToken = null;
+    state.sessionInfo = null;
+    throw error;
+  }
+}
+async function connectDirectProvider(provider) {
+  const loginPath = provider?.loginPath || `/workbench/auth/${encodeURIComponent(provider.id)}/login`;
+  const result = await rawFetchJson(loginPath, {});
+  if (!result?.authenticated || !result?.session) {
+    throw new Error('身份服务未返回有效会话。');
+  }
+  await connectSessionPayload(result);
+}
+async function connectToken(token, preloadedConfig = null) {
+  const config = preloadedConfig ?? state.workbenchConfig ?? (await rawFetchJson('/workbench/config').catch(() => ({})));
+  state.workbenchConfig = config;
+  sessionStorage.removeItem(LOGGED_OUT_FLAG_KEY);
+  if (config?.sessionsEnabled) {
+    const result = await rawFetchJson('/workbench/auth/token', { token });
+    await connectSessionPayload(result);
+    return;
+  }
+  state.authMode = 'bearer';
   state.token = token;
+  state.csrfToken = null;
+  state.sessionInfo = null;
   try {
     await connected();
     sessionStorage.setItem(solution.tokenKey, token);
   } catch (error) {
+    state.authMode = null;
     state.token = null;
     sessionStorage.removeItem(solution.tokenKey);
     throw error;
   }
 }
+function updateWelcomeAuthUi(config) {
+  const actions = document.querySelector('.welcome-actions');
+  const welcomeBtn = $('#welcome-connect');
+  if (!actions || !welcomeBtn || !config) return;
+  actions.querySelectorAll('.welcome-identity-extra').forEach((node) => node.remove());
+  const directProvider = (config.providers ?? []).find(
+    (p) => p.enabled && p.flow === 'direct' && p.detected?.available,
+  );
+  if (directProvider) {
+    welcomeBtn.textContent = `使用 ${directProvider.label}连接`;
+    welcomeBtn.onclick = async () => {
+      welcomeBtn.disabled = true;
+      try {
+        await connectDirectProvider(directProvider);
+      } catch (error) {
+        notice(error.message, true);
+        await login().catch(() => {});
+      } finally {
+        welcomeBtn.disabled = false;
+      }
+    };
+    const identityText = directProvider.detected.mappedSubject
+      ? `${directProvider.detected.login || directProvider.detected.displayName} → ${directProvider.detected.mappedSubject}`
+      : directProvider.detected.login || directProvider.detected.displayName;
+    actions.append(
+      element(
+        'button',
+        {
+          type: 'button',
+          class: 'welcome-identity-extra',
+          onclick: () => login().catch((error) => notice(error.message, true)),
+        },
+        '其他连接方式',
+      ),
+      element(
+        'span',
+        { class: 'welcome-identity-extra welcome-identity-chip', 'data-testid': 'welcome-detected-identity' },
+        `已识别身份：${identityText}`,
+      ),
+    );
+  } else {
+    welcomeBtn.textContent = '连接账户';
+    welcomeBtn.onclick = () => login().catch((error) => notice(error.message, true));
+    const unmapped = (config.providers ?? []).find((p) => p.enabled && p.flow === 'direct' && p.detected?.unmapped);
+    if (unmapped) {
+      actions.append(
+        element(
+          'span',
+          { class: 'welcome-identity-extra welcome-identity-warn' },
+          `当前 Tailscale 账号（${unmapped.detected.login}）尚未在白名单中授权。`,
+        ),
+      );
+    }
+  }
+}
 async function login() {
-  const config = await request('/workbench/config');
+  const config = await rawFetchJson('/workbench/config');
+  state.workbenchConfig = config;
   const content = $('#login-options');
   const dialog = $('#login');
   const status = $('#login-status');
@@ -850,6 +1007,49 @@ async function login() {
   dialog.onclose = () => attempt.abort();
   content.replaceChildren();
   status.textContent = '';
+  const providers = Array.isArray(config.providers) ? config.providers : [];
+  const directProviders = providers.filter((p) => p.enabled && p.flow === 'direct');
+  for (const provider of directProviders) {
+    const detected = provider.detected ?? { available: false };
+    const card = element('div', { class: 'identity-provider-card', 'data-provider': provider.id });
+    card.append(
+      element(
+        'div',
+        { class: 'identity-provider-head' },
+        element('strong', {}, provider.label),
+        element(
+          'span',
+          { class: `identity-badge ${detected.available ? 'ready' : 'muted'}` },
+          detected.available ? '已识别' : detected.unmapped ? '未授权' : '未检测到',
+        ),
+      ),
+      element('p', { class: 'subtle' }, provider.description),
+    );
+    if (detected.available) {
+      const targetLabel = detected.mappedSubject
+        ? `${detected.login || detected.displayName} → ${detected.mappedSubject}`
+        : detected.login || detected.displayName;
+      card.append(element('p', { class: 'identity-chip' }, targetLabel));
+      card.append(
+        button(
+          `使用 ${provider.label}登录`,
+          async () => {
+            status.textContent = `正在验证 ${provider.label}…`;
+            try {
+              await connectDirectProvider(provider);
+              dialog.close();
+            } catch (error) {
+              status.textContent = error.message;
+            }
+          },
+          'primary',
+        ),
+      );
+    } else if (detected.hint) {
+      card.append(element('p', { class: 'subtle' }, detected.hint));
+    }
+    content.append(card);
+  }
   if (config.deviceLogin)
     content.append(
       button(
@@ -857,7 +1057,7 @@ async function login() {
         async () => {
           try {
             status.textContent = '正在准备登录…';
-            const started = await request('/workbench/login/start', {}, { signal: attempt.signal });
+            const started = await rawFetchJson('/workbench/login/start', {}, { signal: attempt.signal });
             status.replaceChildren(
               element('span', {}, '在登录页面确认代码 ' + started.userCode + '。 '),
               element('a', { href: started.url, target: '_blank', rel: 'noopener noreferrer' }, '打开登录页面'),
@@ -867,12 +1067,16 @@ async function login() {
             while (!attempt.signal.aborted && dialog.open && Date.now() < expires) {
               await new Promise((resolve) => setTimeout(resolve, interval * 1000));
               if (attempt.signal.aborted || !dialog.open || Date.now() >= expires) break;
-              const result = await request('/workbench/login/poll', { id: started.id }, { signal: attempt.signal });
+              const result = await rawFetchJson('/workbench/login/poll', { id: started.id }, { signal: attempt.signal });
               if (result.pending) {
                 interval = result.interval;
                 continue;
               }
-              await connectToken(result.accessToken);
+              if (result.authenticated && result.session) {
+                await connectSessionPayload(result);
+              } else {
+                await connectToken(result.accessToken, config);
+              }
               dialog.close();
               return;
             }
@@ -884,27 +1088,58 @@ async function login() {
         'primary',
       ),
     );
-  if (config.development || !config.deviceLogin) {
+  const showTokenFallback =
+    config.tokenFallbackEnabled !== undefined
+      ? Boolean(config.tokenFallbackEnabled)
+      : Boolean(config.development || !config.deviceLogin);
+  if (showTokenFallback && (config.development || !config.deviceLogin || directProviders.length > 0)) {
     const token = element('input', {
       type: 'password',
       autocomplete: 'off',
       placeholder: config.development ? '本地访问密钥' : '已有账户访问令牌',
     });
-    content.append(
-      field(
-        config.development ? '本地开发连接' : '使用已有登录凭据',
-        token,
-        config.deviceLogin ? '' : '管理员可配置 OAuth 客户端以启用账户登录。',
-      ),
+    const tokenHint = config.sessionsEnabled
+      ? '令牌仅用于一次性换取服务端 HttpOnly 会话，不会保存在浏览器本地存储。'
+      : config.deviceLogin
+        ? ''
+        : '管理员可配置 Tailscale 身份或 OAuth 客户端以启用免令牌登录。';
+    const tokenBlock = element(
+      'div',
+      { class: 'login-token-form' },
+      field(config.development ? '本地开发连接' : '使用已有登录凭据', token, tokenHint),
       button(
         '连接',
         async () => {
           const value = token.value.trim();
           if (!value) throw new Error('请输入访问凭据');
-          await connectToken(value);
+          await connectToken(value, config);
           dialog.close();
         },
-        'primary',
+        directProviders.some((p) => p.detected?.available) ? '' : 'primary',
+      ),
+    );
+    if (directProviders.length > 0 && !config.development) {
+      content.append(
+        element(
+          'details',
+          { class: 'login-fallback', open: !directProviders.some((p) => p.detected?.available) },
+          element('summary', {}, '高级：使用已有访问令牌（降级模式）'),
+          tokenBlock,
+        ),
+      );
+    } else {
+      content.append(tokenBlock);
+    }
+  }
+  if (config.sessionsEnabled) {
+    const reserved = Array.isArray(config.reservedProviders) && config.reservedProviders.length
+      ? `（架构已预留 ${config.reservedProviders.join(' / ')} 身份扩展槽位）`
+      : '';
+    content.append(
+      element(
+        'p',
+        { class: 'subtle login-session-note' },
+        `工作台已启用 BFF 服务端 HttpOnly 会话，支持自动续期与主动吊销${reserved}。`,
       ),
     );
   }
@@ -4825,7 +5060,7 @@ async function setOrganization(orgId) {
   else sessionStorage.removeItem('foundry_workbench_org');
   const scopeSelect = $('#organization-scope');
   if (scopeSelect) scopeSelect.value = state.organization ?? '';
-  if (changed && state.token && state.ontology && state.membership?.role !== 'member') {
+  if (changed && isWorkbenchAuthenticated() && state.ontology && state.membership?.role !== 'member') {
     state.model = await request(ontologyDescribePath()).catch(() => state.model);
     state.raw = null;
   }
@@ -4936,7 +5171,7 @@ const pages = {
 };
 const prefetchedPages = new Map();
 function prefetchServiceSilent(name, input = {}) {
-  if (!perfCache || !state.token) return Promise.resolve(false);
+  if (!perfCache || !isWorkbenchAuthenticated()) return Promise.resolve(false);
   const path = '/ontology/services/' + name;
   const payload = servicePayload(input);
   return perfCache.prefetch(currentCacheScope(), path, payload, (signal) =>
@@ -4945,7 +5180,7 @@ function prefetchServiceSilent(name, input = {}) {
 }
 
 function prefetchPage(page) {
-  if (!state.token || !perfCache) return;
+  if (!isWorkbenchAuthenticated() || !perfCache) return;
   if (state.membership?.role === 'member' && !['published', 'solutionViews'].includes(page)) return;
   const now = Date.now();
   const key = `${currentCacheScope().releaseDigest}:${currentCacheScope().organization}:${page}`;
@@ -5020,7 +5255,7 @@ function scheduleIdlePrefetch() {
   const run = () => {
     idlePrefetchTimer = null;
     idlePrefetchIdleId = null;
-    if (!state.token || !perfCache) return;
+    if (!isWorkbenchAuthenticated() || !perfCache) return;
     const isMember = state.membership?.role === 'member';
     void prefetchServiceSilent('installed_solution_views');
     if (!isMember) {
@@ -5079,7 +5314,7 @@ async function render() {
   activePageAbort = new AbortController();
   cleanup();
   cleanup = () => {};
-  if (!state.token || (!state.model && !['published', 'solutionViews'].includes(state.page))) return;
+  if (!isWorkbenchAuthenticated() || (!state.model && !['published', 'solutionViews'].includes(state.page))) return;
   if (!isPageWarm(state.page)) {
     $('#main').replaceChildren(renderPageSkeleton(state.page));
   }
@@ -5121,7 +5356,7 @@ function startWorkbench(options = {}) {
   Object.assign(pages, solution.pages);
   state.ontology = $('#ontology-name').value;
   state.organization = sessionStorage.getItem('foundry_workbench_org') || null;
-  state.token = sessionStorage.getItem(solution.tokenKey);
+  const legacyStoredToken = sessionStorage.getItem(solution.tokenKey);
   const scopeSelect = $('#organization-scope');
   if (scopeSelect) {
     scopeSelect.onchange = async () => {
@@ -5177,14 +5412,95 @@ function startWorkbench(options = {}) {
     if (!state.identity) return;
     const owner = state.identity.owner;
     const identifier = element('input', { value: owner, readonly: true });
-    modal('我的身份', element('div', {},
-      element('p',{},({admin:'Admin',editor:'服务团队',member:'流程使用者'})[state.membership?.role] ?? ''),
-      field('审阅身份', identifier, '把这个身份提供给方案发起人，即可接收审阅邀请。'),
-      button('复制身份', async () => {
-        await navigator.clipboard.writeText(owner);
-        notice('已复制身份。');
-      }),
-    ));
+    const roleName = ({ admin: 'Admin', editor: '服务团队', member: '流程使用者' })[state.membership?.role] ?? '';
+    const sessionSummary = state.sessionInfo ?? (state.identity.sessionId ? state.identity : null);
+    const metaRows = [];
+    if (roleName) metaRows.push(element('p', {}, `角色：${roleName}`));
+    metaRows.push(element('p', { class: 'subtle' }, `认证方式：${authMethodLabel(sessionSummary?.authMethod)}`));
+    if (sessionSummary?.email || sessionSummary?.displayName || state.identity.subject) {
+      const display = [sessionSummary?.displayName, sessionSummary?.email, state.identity.subject ? `主体 ${state.identity.subject}` : '']
+        .filter(Boolean)
+        .join(' · ');
+      metaRows.push(element('p', { class: 'subtle' }, `当前身份：${display}`));
+    }
+    if (sessionSummary?.idleExpiresAt || sessionSummary?.absoluteExpiresAt) {
+      metaRows.push(
+        element(
+          'p',
+          { class: 'subtle' },
+          `会话续期上限：${formatShortTime(sessionSummary.absoluteExpiresAt)}（空闲超时：${formatShortTime(sessionSummary.idleExpiresAt)}）`,
+        ),
+      );
+    }
+    const sessionsBox = element('div', { class: 'session-list-section' });
+    const loadSessions = async () => {
+      if (state.authMode !== 'session') return;
+      sessionsBox.replaceChildren(element('p', { class: 'subtle' }, '正在加载活跃会话…'));
+      try {
+        const data = await rawFetchJson('/workbench/sessions');
+        const list = Array.isArray(data?.sessions) ? data.sessions : [];
+        if (!list.length) {
+          sessionsBox.replaceChildren(element('p', { class: 'subtle' }, '暂无可管理的活跃会话。'));
+          return;
+        }
+        const rows = list.map((item) =>
+          element(
+            'div',
+            { class: `session-row${item.current ? ' current' : ''}` },
+            element(
+              'div',
+              { class: 'session-row-meta' },
+              element('strong', {}, `${authMethodLabel(item.authMethod)}${item.current ? '（当前）' : ''}`),
+              element(
+                'small',
+                { class: 'subtle' },
+                `${item.email || item.subject || item.owner.slice(0, 12)} · 最近活跃 ${formatShortTime(item.lastSeenAt)}${item.ipAddress ? ' · ' + item.ipAddress : ''}`,
+              ),
+            ),
+            item.current
+              ? element('span', { class: 'identity-badge ready' }, '当前设备')
+              : button('吊销', async () => {
+                  await rawFetchJson(`/workbench/sessions/${encodeURIComponent(item.id)}/revoke`, {});
+                  notice('已吊销该会话。');
+                  await loadSessions();
+                }),
+          ),
+        );
+        const otherCount = list.filter((item) => !item.current).length;
+        sessionsBox.replaceChildren(
+          element(
+            'div',
+            { class: 'session-list-head' },
+            element('strong', {}, `活跃会话（${list.length}）`),
+            otherCount > 0
+              ? button('退出其他所有会话', async () => {
+                  const res = await rawFetchJson('/workbench/sessions/revoke-others', {});
+                  notice(`已退出 ${res.revokedCount ?? 0} 个其他会话。`);
+                  await loadSessions();
+                })
+              : null,
+          ),
+          ...rows,
+        );
+      } catch (error) {
+        sessionsBox.replaceChildren(element('p', { class: 'subtle' }, `加载会话失败：${error.message}`));
+      }
+    };
+    modal(
+      '我的身份',
+      element(
+        'div',
+        { class: 'account-modal-body' },
+        ...metaRows,
+        field('审阅身份', identifier, '把这个身份提供给方案发起人，即可接收审阅邀请。'),
+        button('复制身份', async () => {
+          await navigator.clipboard.writeText(owner);
+          notice('已复制身份。');
+        }),
+        sessionsBox,
+      ),
+    );
+    void loadSessions();
   };
   $('#logout').onclick = async () => {
     cancelIdlePrefetch();
@@ -5193,9 +5509,16 @@ function startWorkbench(options = {}) {
       activePageAbort = null;
     }
     if (state.session) await service('close_scenario_session', { sessionId: state.session }).catch(() => {});
+    if (state.authMode === 'session') {
+      await rawFetchJson('/workbench/session/logout', {}).catch(() => {});
+    }
+    sessionStorage.setItem(LOGGED_OUT_FLAG_KEY, '1');
     sessionStorage.removeItem(solution.tokenKey);
     sessionStorage.removeItem('foundry_workbench_org');
     state.token = null;
+    state.authMode = null;
+    state.csrfToken = null;
+    state.sessionInfo = null;
     state.organization = null;
     perfCache?.invalidateAll();
     commandPalette?.onDisconnected?.();
@@ -5219,11 +5542,12 @@ function startWorkbench(options = {}) {
       activePageAbort = null;
     }
     perfCache?.invalidateAll();
-    if (state.session && state.token)
+    if (state.session && isWorkbenchAuthenticated())
       fetch('/ontology/services/close_scenario_session', {
         method: 'POST',
         keepalive: true,
-        headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: { ...workbenchAuthHeaders('POST'), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId: state.session,
           _ontology: state.ontology,
@@ -5231,9 +5555,41 @@ function startWorkbench(options = {}) {
         }),
       }).catch(() => {});
   });
-  if (state.token)
-    connected().catch((error) => {
+  void (async () => {
+    try {
+      const sessionRes = await rawFetchJson('/workbench/session').catch(() => ({ authenticated: false }));
+      if (sessionRes?.authenticated && sessionRes?.session) {
+        await connectSessionPayload(sessionRes);
+        return;
+      }
+      const config = await rawFetchJson('/workbench/config').catch(() => null);
+      if (config) {
+        state.workbenchConfig = config;
+        updateWelcomeAuthUi(config);
+        const explicitLogout = sessionStorage.getItem(LOGGED_OUT_FLAG_KEY) === '1';
+        if (!explicitLogout && config.autoLoginProvider) {
+          const provider = (config.providers ?? []).find((p) => p.id === config.autoLoginProvider && p.enabled);
+          if (provider && provider.flow === 'direct') {
+            try {
+              await connectDirectProvider(provider);
+              return;
+            } catch (error) {
+              notice(error.message, true);
+            }
+          }
+        }
+      }
+      if (legacyStoredToken) {
+        try {
+          await connectToken(legacyStoredToken, config);
+        } catch (error) {
+          sessionStorage.removeItem(solution.tokenKey);
+          notice(error.message, true);
+          await login().catch(() => {});
+        }
+      }
+    } catch (error) {
       notice(error.message, true);
-      login();
-    });
+    }
+  })();
 }

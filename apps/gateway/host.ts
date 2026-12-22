@@ -1,4 +1,4 @@
-import { mountOntologyWorkbench } from './ontology-workbench.js';
+import { mountOntologyWorkbench, type WorkbenchOptions } from './ontology-workbench.js';
 import { mountWorkbenchAiFdeProxy, type WorkbenchAiFdeProxyOptions } from './workbench-aifde-proxy.js';
 import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
@@ -62,6 +62,15 @@ import { PARequests, paDispatchClaimSchema, paResponseSchema, paInboxSchema } fr
 import { Tasks, submitSchema, routeInputSchema, publicTask as projectTask, taskPlaceAmendmentSchema, placeSelectionSchema, taskInputAnswerSchema, type Task } from '../../packages/runtime/tasks.js';
 import { verifier, type VerifyToken } from './auth.js';
 import { Accounts, accountTaskScopes, agentTokenPattern, type Denial } from '../../packages/runtime/accounts.js';
+import {
+  parseCookieHeader,
+  PgWorkbenchSessions,
+  verifyWorkbenchCsrfToken,
+  WORKBENCH_CSRF_HEADER,
+  workbenchSessionCookieName,
+  type WorkbenchSessionRecord,
+  type WorkbenchSessionStore,
+} from '../../packages/runtime/workbench-sessions.js';
 import { A2A, AgentUser, agentCard, agentCardJsonWithContracts } from './a2a.js';
 import { publicError } from './public-error.js';
 import { CodeMode, codeModeInput } from './code-mode.js';
@@ -194,7 +203,7 @@ const describeOntologyToolConfig = {
 
 export interface HostAppOptions {
   /** Trusted host extension only. Solution bundles cannot supply code or asset locations. */
-  workbench?: Parameters<typeof mountOntologyWorkbench>[4];
+  workbench?: WorkbenchOptions;
   /** Staged configured Workflow admission requires the installed driver. */
   workflowLlmDriver?: import('../../packages/runtime/workflow-llm.js').WorkflowLlmDriver;
   /** Optional observability metrics handler (e.g. Prometheus text exposition). Unmounted when omitted. */
@@ -270,6 +279,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const publicTask = (task: Task) => projectTask(task, capabilities.projectTaskResult);
   const scenarios = new Scenarios(db), pa = new PARequests(tasks);
   const principals = new WeakMap<Request, Principal>();
+  const workbenchRequestSessions = new WeakMap<Request, WorkbenchSessionRecord>();
   const memberRequests = new WeakSet<Request>();
   const agentTokenHashes = new WeakMap<Request, string>();
   const mcpTiming = new WeakMap<Request, ReturnType<typeof startMcpTiming>>();
@@ -279,6 +289,33 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const publicUrl = new URL(config.PUBLIC_URL);
   const publicHostname = publicUrl.hostname;
   const isHttps = publicUrl.protocol === 'https:';
+  const workbenchSessions: WorkbenchSessionStore =
+    options?.workbench?.sessions ??
+    new PgWorkbenchSessions(db, {
+      ...(config.EIGOS_WORKBENCH_SESSION_IDLE_TTL_SECONDS !== undefined
+        ? { idleTtlSeconds: config.EIGOS_WORKBENCH_SESSION_IDLE_TTL_SECONDS }
+        : {}),
+      ...(config.EIGOS_WORKBENCH_SESSION_MAX_TTL_SECONDS !== undefined
+        ? { maxTtlSeconds: config.EIGOS_WORKBENCH_SESSION_MAX_TTL_SECONDS }
+        : {}),
+    });
+  const sessionCookieName = workbenchSessionCookieName(isHttps);
+  const sessionCookieBase = {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: 'strict',
+    path: '/',
+  } as const;
+  const readSingleHeader = (req: Request, name: string): string | undefined => {
+    const val = req.headers[name.toLowerCase()];
+    if (Array.isArray(val)) return val[0];
+    return typeof val === 'string' ? val : undefined;
+  };
+  const isCookieEligiblePath = (path: string) =>
+    !isMcpPath(path) &&
+    path !== '/a2a' &&
+    !path.startsWith('/a2a/') &&
+    !path.startsWith('/ingest/');
   const mcpResource = config.PUBLIC_URL + '/mcp';
   const mcpMetadataPath = '/.well-known/oauth-protected-resource/mcp';
   const challenge = members
@@ -488,8 +525,25 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     business!.mountPortal(app, members);
     app.get('/', (_req, res) => res.redirect(302, '/account'));
   }
+  const authorizeWorkbenchPrincipal = members && memberClient
+    ? async (candidate: Principal) => {
+        const result = await members.authorize(candidate, memberClient, existingClients);
+        if (result.kind !== 'existing') {
+          const reason: Denial = result.kind === 'denied' ? result.reason : 'client_not_allowed';
+          throw new PermissionDenied(refusal[reason]);
+        }
+      }
+    : undefined;
   if (business) business.mountWorkbench(app);
-  else mountOntologyWorkbench(app, config, verify, ontologyId, options?.workbench);
+  else {
+    mountOntologyWorkbench(app, config, verify, ontologyId, {
+      ...options?.workbench,
+      sessions: workbenchSessions,
+      ...(authorizeWorkbenchPrincipal && !options?.workbench?.authorizePrincipal
+        ? { authorizePrincipal: authorizeWorkbenchPrincipal }
+        : {}),
+    });
+  }
   app.use('/.well-known', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });
@@ -510,6 +564,40 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       }
     } else if (token) {
       try { verified = await verify(token); } catch { /* Return the transport challenge below. */ }
+    } else if (isCookieEligiblePath(req.path)) {
+      const sessionCookieToken = parseCookieHeader(req.headers.cookie, sessionCookieName);
+      if (sessionCookieToken) {
+        const secFetchSite = readSingleHeader(req, 'sec-fetch-site')?.toLowerCase();
+        if (secFetchSite === 'cross-site') {
+          res.status(403).json({ error: 'Cross-site workbench session requests are forbidden', code: 'csrf_rejected' });
+          return;
+        }
+        const verifiedSession = await workbenchSessions.verify(sessionCookieToken, { touch: true });
+        if (verifiedSession) {
+          if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+            const csrfHeader = readSingleHeader(req, WORKBENCH_CSRF_HEADER);
+            if (!verifyWorkbenchCsrfToken(sessionCookieToken, csrfHeader)) {
+              res.status(403).json({ error: 'Invalid or missing workbench CSRF token', code: 'csrf_invalid' });
+              return;
+            }
+          }
+          if (verifiedSession.touched) {
+            const maxAgeMs = Math.max(1000, verifiedSession.session.idleExpiresAt.getTime() - Date.now());
+            res.cookie(sessionCookieName, sessionCookieToken, { ...sessionCookieBase, maxAge: maxAgeMs });
+          }
+          verified = {
+            owner: verifiedSession.session.owner,
+            scopes: verifiedSession.session.scopes,
+            ...(verifiedSession.session.subject ? { subject: verifiedSession.session.subject } : {}),
+            ...(verifiedSession.session.clientId ? { clientId: verifiedSession.session.clientId } : {}),
+            issuedAt: Math.floor(verifiedSession.session.createdAt.getTime() / 1000),
+            expiresAt: Math.floor(verifiedSession.session.absoluteExpiresAt.getTime() / 1000),
+          };
+          workbenchRequestSessions.set(req, verifiedSession.session);
+        } else {
+          res.clearCookie(sessionCookieName, sessionCookieBase);
+        }
+      }
     }
     if (!verified) {
       const auth = isMcpPath(req.path) && config.OAUTH_ISSUER ? challenge : 'Bearer';
@@ -954,8 +1042,57 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.post('/tasks/:id/pa-response', async (req,res)=>res.json(publicTask(await pa.respond(principal(req),String(req.params.id),req.body))));
   app.get('/pa/requests',async(req,res)=>res.json(await pa.pending(principal(req),{...(typeof req.query.cursor==='string'?{cursor:req.query.cursor}:{}),...(typeof req.query.limit==='string'?{limit:Number(req.query.limit)}:{})})));
   app.get('/identity', (req, res) => {
-    const { owner, scopes, clientId } = principal(req);
-    res.json({ owner, scopes, clientId });
+    const { owner, scopes, clientId, subject } = principal(req);
+    const wbSession = workbenchRequestSessions.get(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      owner,
+      scopes,
+      clientId,
+      ...(subject ? { subject } : {}),
+      ...(wbSession
+        ? {
+            authMethod: wbSession.authMethod,
+            providerId: wbSession.providerId,
+            ...(wbSession.displayName ? { displayName: wbSession.displayName } : {}),
+            ...(wbSession.email ? { email: wbSession.email } : {}),
+            sessionId: wbSession.id,
+            idleExpiresAt: wbSession.idleExpiresAt.toISOString(),
+            absoluteExpiresAt: wbSession.absoluteExpiresAt.toISOString(),
+          }
+        : {}),
+    });
+  });
+  app.get('/workbench/sessions', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const p = principal(req);
+    const current = workbenchRequestSessions.get(req);
+    const sessionsList = await workbenchSessions.listActiveForOwner(p.owner, current?.id);
+    res.json({ sessions: sessionsList });
+  });
+  app.post('/workbench/sessions/revoke-others', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const p = principal(req);
+    const current = workbenchRequestSessions.get(req);
+    const revokedCount = current
+      ? await workbenchSessions.revokeOthersForOwner(current.id, p.owner, 'user_revoked_others')
+      : await workbenchSessions.revokeAllForOwner(p.owner, 'user_revoked_all');
+    res.json({ ok: true, revokedCount });
+  });
+  app.post('/workbench/sessions/:id/revoke', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const p = principal(req);
+    const sessionId = z.uuid().parse(req.params.id);
+    const revoked = await workbenchSessions.revokeById(sessionId, p.owner, 'user_revoked');
+    if (!revoked) {
+      res.status(404).json({ error: '会话不存在或已吊销。' });
+      return;
+    }
+    const current = workbenchRequestSessions.get(req);
+    if (current && current.id === sessionId) {
+      res.clearCookie(sessionCookieName, sessionCookieBase);
+    }
+    res.json({ ok: true, revoked: true, currentRevoked: Boolean(current && current.id === sessionId) });
   });
   app.post('/tasks', async (req, res) => res.json(publicTask(await tasks.submit(principal(req), req.body))));
   app.get('/tasks/:id', async (req, res) => res.json(publicTask(await tasks.get(principal(req), String(req.params.id)))));
@@ -1368,6 +1505,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     metadata,
     capabilities,
     datasets,
+    workbenchSessions,
     closeSubscriptions: () => subscriptionHub.closeAll(),
     activeSubscriptions: () => subscriptionHub.activeCount,
     kernelWarmUp,

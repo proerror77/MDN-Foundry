@@ -19,6 +19,10 @@ import {
 } from '../../packages/runtime/aifde-apply-outbox.js';
 import type { Database } from '../../packages/runtime/database.js';
 import {
+  deriveWorkbenchCsrfToken,
+  parseCookieHeader,
+} from '../../packages/runtime/workbench-sessions.js';
+import {
   checkFunctionSourceSafety,
   functionSandboxTestCaseSchema,
   functionSandboxTestSchema,
@@ -615,6 +619,8 @@ function invokeLocalFoundryOntologyService(
 
   const serialized = JSON.stringify(body ?? {});
   const authHeader = readSingleHeader(req, 'authorization');
+  const cookieHeader = readSingleHeader(req, 'cookie');
+  const csrfHeader = readSingleHeader(req, 'x-foundry-csrf');
   const hostHeader = readSingleHeader(req, 'host') ?? `127.0.0.1:${localPort}`;
   const headers: Record<string, string | number> = {
     Host: hostHeader,
@@ -624,6 +630,17 @@ function invokeLocalFoundryOntologyService(
   };
   if (authHeader) {
     headers.Authorization = authHeader;
+  } else {
+    if (cookieHeader) headers.Cookie = cookieHeader;
+    const effectiveCsrf =
+      csrfHeader ??
+      (() => {
+        const wbToken =
+          parseCookieHeader(cookieHeader, '__Host-foundry_wb') ??
+          parseCookieHeader(cookieHeader, 'foundry_wb');
+        return wbToken ? deriveWorkbenchCsrfToken(wbToken) : undefined;
+      })();
+    if (effectiveCsrf) headers['X-Foundry-CSRF'] = effectiveCsrf;
   }
 
   return new Promise<OntologyServiceInvocationResult>((resolve) => {
@@ -1534,6 +1551,7 @@ function fetchLocalFoundryOntology(
 
   const queryPath = ontology ? `/ontology?ontology=${encodeURIComponent(ontology)}` : '/ontology';
   const authHeader = readSingleHeader(req, 'authorization');
+  const cookieHeader = readSingleHeader(req, 'cookie');
   const hostHeader = readSingleHeader(req, 'host') ?? `127.0.0.1:${localPort}`;
   const headers: Record<string, string> = {
     Host: hostHeader,
@@ -1541,6 +1559,8 @@ function fetchLocalFoundryOntology(
   };
   if (authHeader) {
     headers.Authorization = authHeader;
+  } else if (cookieHeader) {
+    headers.Cookie = cookieHeader;
   }
 
   return new Promise<OntologyServiceInvocationResult>((resolve) => {
