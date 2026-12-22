@@ -816,8 +816,13 @@ const solutionReceiptTableDdl = (s: string, table: string, columns: string, priv
     ${afterCreate}
     -- Existing installations may already have tenant RLS and a separate runtime database role.
     IF (SELECT relrowsecurity FROM pg_class WHERE oid = '${s}.solution_installations'::regclass) THEN
-      CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
-        USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
+      IF to_regprocedure('${s}.rls_readable_scopes()') IS NOT NULL THEN
+        CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
+          USING (owner IS NOT NULL AND owner = ANY((SELECT ${s}.rls_readable_scopes())::text[])) WITH CHECK (${s}.rls_can_write_scope(owner));
+      ELSE
+        CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
+          USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
+      END IF;
       CREATE POLICY eigos_owner_isolation_write ON ${s}.${table} AS RESTRICTIVE FOR UPDATE
         USING (${s}.rls_can_write_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
       CREATE POLICY eigos_owner_isolation_delete ON ${s}.${table} AS RESTRICTIVE FOR DELETE

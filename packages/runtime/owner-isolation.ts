@@ -99,6 +99,16 @@ function resolveIsolationTables(extra?: readonly string[]) {
   return { allTables: [...all], strictTables: strict };
 }
 
+/**
+ * Returns an RLS read-scope predicate that evaluates `rls_readable_scopes()` once per statement
+ * via a PostgreSQL `InitPlan` instead of re-evaluating the `SECURITY DEFINER` helper per row on
+ * sequential scans or non-owner index filters, while still qualifying as an `owner = ANY($0)`
+ * B-tree Index Cond when an index on `owner` is chosen.
+ */
+export function ownerReadScopePredicate(schema: string, column = 'owner'): string {
+  return `${column} IS NOT NULL AND ${column} = ANY((SELECT ${schema}.rls_readable_scopes())::text[])`;
+}
+
 /** Resolves the exact RLS read/write/delete SQL predicates for a table in `schema`. */
 export function ownerIsolationPolicyForTable(
   schema: string,
@@ -112,7 +122,7 @@ export function ownerIsolationPolicyForTable(
   let writeExpr: string;
   let deleteExpr: string;
   if (table === 'materialized_objects' || table === 'materialized_links') {
-    readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_read_scope(snapshot.owner))`;
+    readExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${ownerReadScopePredicate(s, 'snapshot.owner')})`;
     writeExpr = `EXISTS(SELECT 1 FROM ${s}.materializations snapshot WHERE snapshot.id=materialization_id AND ${s}.rls_can_write_release_scope(snapshot.owner, snapshot.release))`;
     deleteExpr = writeExpr;
   } else if (table === 'query_usage_v1') {
@@ -130,27 +140,27 @@ export function ownerIsolationPolicyForTable(
     writeExpr = `${s}.rls_can_write_scenario_approval(scenario_id, owner, reviewer)`;
     deleteExpr = `${s}.rls_can_write_scenario_scope(scenario_id, owner)`;
   } else if (table === 'object_sets') {
-    readExpr = `${s}.rls_can_read_scope(owner) OR (readers ? ${currentOwner} AND owner NOT LIKE 'org:%')`;
+    readExpr = `(${ownerReadScopePredicate(s, 'owner')}) OR (readers ? ${currentOwner} AND owner NOT LIKE 'org:%')`;
     writeExpr = `${s}.rls_can_write_ontology_scope(owner, ontology)`;
     deleteExpr = writeExpr;
   } else if (projectionScopedTables.has(table)) {
-    readExpr = `${s}.rls_can_read_scope(owner)`;
+    readExpr = ownerReadScopePredicate(s, 'owner');
     writeExpr = `${s}.rls_can_write_projection_scope(owner, projection)`;
     deleteExpr = writeExpr;
   } else if (releaseScopedTables.has(table)) {
-    readExpr = `${s}.rls_can_read_scope(owner)`;
+    readExpr = ownerReadScopePredicate(s, 'owner');
     writeExpr = `${s}.rls_can_write_release_scope(owner, release)`;
     deleteExpr = writeExpr;
   } else if (ontologyReleaseScopedTables.has(table)) {
-    readExpr = `${s}.rls_can_read_scope(owner)`;
+    readExpr = ownerReadScopePredicate(s, 'owner');
     writeExpr = `${s}.rls_can_write_release_scope(owner, ontology_release)`;
     deleteExpr = writeExpr;
   } else if (ontologyScopedTables.has(table)) {
-    readExpr = `${s}.rls_can_read_scope(owner)`;
+    readExpr = ownerReadScopePredicate(s, 'owner');
     writeExpr = `${s}.rls_can_write_ontology_scope(owner, ontology)`;
     deleteExpr = writeExpr;
   } else {
-    readExpr = `${s}.rls_can_read_scope(owner)`;
+    readExpr = ownerReadScopePredicate(s, 'owner');
     writeExpr = `${s}.rls_can_write_scope(owner)`;
     deleteExpr = writeExpr;
   }
@@ -423,16 +433,16 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
 
   if (mode === 'online') {
     await db.query(installFunctionsSql);
-    const existingState = new Map<string, { rls: boolean; policies: Set<string>; writeChecks: string[] }>();
+    const existingState = new Map<string, { rls: boolean; policies: Set<string>; mainQual: string | null; writeChecks: string[] }>();
     const relRows = (await db.query<{ relname: string; relrowsecurity: boolean }>(
       `SELECT c.relname, c.relrowsecurity
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = ANY($2::text[])`,
       [schemaName, allTables],
     )).rows;
-    for (const r of relRows) existingState.set(r.relname, { rls: r.relrowsecurity, policies: new Set(), writeChecks: [] });
-    const polRows = (await db.query<{ tablename: string; policyname: string; permissive: string; with_check: string | null }>(
-      `SELECT tablename, policyname, permissive, with_check
+    for (const r of relRows) existingState.set(r.relname, { rls: r.relrowsecurity, policies: new Set(), mainQual: null, writeChecks: [] });
+    const polRows = (await db.query<{ tablename: string; policyname: string; permissive: string; qual: string | null; with_check: string | null }>(
+      `SELECT tablename, policyname, permissive, qual, with_check
          FROM pg_policies
         WHERE schemaname = $1 AND tablename = ANY($2::text[])`,
       [schemaName, allTables],
@@ -441,6 +451,9 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
       const entry = existingState.get(p.tablename);
       if (!entry) continue;
       entry.policies.add(`${p.policyname}:${p.permissive}`);
+      if (p.permissive === 'RESTRICTIVE' && p.policyname === policy) {
+        entry.mainQual = p.qual;
+      }
       if (p.permissive === 'RESTRICTIVE' && (p.policyname === policy || p.policyname === `${policy}_write`) && p.with_check) {
         entry.writeChecks.push(p.with_check);
       }
@@ -457,10 +470,13 @@ export async function installOwnerIsolation(db: Database, options: OwnerIsolatio
         'rls_can_write_release_scope',
         'rls_can_write_scenario_scope',
       ].find(helper => writeExpr.includes(helper));
+      const requiresInitPlanRead = readExpr.includes('rls_readable_scopes()');
       const st = existingState.get(table);
+      const readHelperSatisfied = !requiresInitPlanRead
+        || Boolean(st?.mainQual?.includes('rls_readable_scopes'));
       const writeHelperSatisfied = !requiredWriteHelper
         || (Boolean(st?.writeChecks.length) && st!.writeChecks.every(check => check.includes(requiredWriteHelper)));
-      if (st?.rls && [...expected].every(name => st.policies.has(name)) && writeHelperSatisfied) {
+      if (st?.rls && [...expected].every(name => st.policies.has(name)) && readHelperSatisfied && writeHelperSatisfied) {
         continue;
       }
       const relation = `${s}.${table}`;
