@@ -765,7 +765,7 @@ test('OntologyServiceCache enforces bounded LRU, precomputes mcpInputSchema, and
     // MCP client calling ontology_* tools across default and secondary ontologies plus static MCP tools.
     const mcp = new Client({ name: 'gateway-semantic-perf-test', version: '1' });
     try {
-      await mcp.connect(new StreamableHTTPClientTransport(new URL(`${obsBase}/mcp`), {
+      await mcp.connect(new StreamableHTTPClientTransport(new URL(`${obsBase}/mcp/admin`), {
         requestInit: { headers: { Authorization: `Bearer ${token}` } },
       }));
       const tools = await mcp.listTools();

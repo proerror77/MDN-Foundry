@@ -122,7 +122,7 @@ async function postJson(baseUrl: string, path: string, token: string, body: unkn
 }
 
 async function callMcp(baseUrl: string, token: string, method: string, params?: unknown) {
-  const res = await fetch(`${baseUrl}/mcp`, {
+  const res = await fetch(`${baseUrl}/mcp/admin`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${token}`,

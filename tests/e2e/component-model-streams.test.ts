@@ -144,7 +144,7 @@ test('a published component streams authorized model chunks to the PA before com
     const received:string[]=[];
     allowSecond = new Promise<void>(resolve=>{releaseSecond=resolve;});
     try {
-      await pa.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`),
+      await pa.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp/admin`),
         {requestInit:{headers:{Authorization:'Bearer '+token}}}));
       const reply=await pa.callTool({name:'stream_ontology_function',arguments:{function:'ModelWriter',input}},
         {signal:AbortSignal.timeout(20000),onprogress:({message})=>{

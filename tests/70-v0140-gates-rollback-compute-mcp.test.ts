@@ -1107,7 +1107,7 @@ test('IV.4: MCP Tasks (tasks/get, list, result, cancel) & governed Ontology Skil
 
   let rpcId = 1;
   async function mcpRpc<T = Record<string, unknown>>(token: string, method: string, params?: Record<string, unknown>) {
-    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/admin`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${token}`,
@@ -1563,7 +1563,7 @@ test('PR #38 review regressions: lease renewal, outputSchema snapshot, mid-fligh
 
   let seq = 1;
   const callListTasks = async (cursor?: string) => {
-    const resp = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+    const resp = await fetch(`http://127.0.0.1:${mcpPort}/mcp/admin`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${microToken}`,

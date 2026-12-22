@@ -244,5 +244,5 @@ export function resolveMcpProfile(
   if (configuredDefault !== undefined && configuredDefault.trim() !== '') {
     return parseMcpProfile(configuredDefault, 'FOUNDRY_MCP_DEFAULT_PROFILE');
   }
-  return 'admin';
+  return 'agent-core';
 }
