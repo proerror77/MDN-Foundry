@@ -421,7 +421,7 @@ async function captureSql<T>(db: Database, run: () => Promise<T>): Promise<{ val
 }
 
 async function callMcpTool(baseUrl: string, token: string, name: string, args: Record<string, unknown>) {
-  const res = await fetch(`${baseUrl}/mcp`, {
+  const res = await fetch(`${baseUrl}/mcp/admin`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,

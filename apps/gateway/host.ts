@@ -219,7 +219,7 @@ export interface HostAppOptions {
   warmKernel?: boolean;
   /** Optional per-ontology runtimeIds or implementation digests to register on `db` for co-hosted ontologies. */
   ontologyRuntimeIds?: OntologyRuntimeIdsInput;
-  /** Optional default MCP tool profile when callers do not specify one via path, query, or header (defaults to FOUNDRY_MCP_DEFAULT_PROFILE or 'admin'). */
+  /** Optional default MCP tool profile when callers do not specify one via path, query, or header (defaults to FOUNDRY_MCP_DEFAULT_PROFILE or 'agent-core'). */
   mcpDefaultProfile?: McpProfileInput;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */

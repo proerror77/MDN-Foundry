@@ -213,8 +213,8 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
   t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  // Verify MCP tool surface exposes new D4a + D1 sync + list tools
-  const mcpRes = await fetch(`${baseUrl}/mcp`, {
+  // Verify admin MCP tool surface exposes new D4a + D1 sync + list tools
+  const mcpRes = await fetch(`${baseUrl}/mcp/admin`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${devToken}`,
@@ -324,7 +324,7 @@ test('D1 http_json SSRF guard, automated Worker incremental PipelineSyncSchedule
   const paused = await orgSdk.setPipelineSyncScheduleEnabled<{ enabled: boolean }>({ pipelineId: pipe.id, enabled: false });
   assert.equal(paused.enabled, false);
 
-  const mcpDelete = async (token: string, path = '/mcp') => {
+  const mcpDelete = async (token: string, path = '/mcp/admin') => {
     const response = await fetch(baseUrl + path, {
       method: 'POST',
       headers: {

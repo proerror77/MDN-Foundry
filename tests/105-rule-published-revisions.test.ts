@@ -642,7 +642,7 @@ test('Gateway history reads exact persisted revisions and rollback provenance wi
   assert.equal((await call('get_workflow_revision', { ...selection, revision: 1 }, 200, token + '-read-only')).savedBy, principal.owner);
   const other = await call('save_workflow', body('other owner'), 200, token + '-manager');
   await call('list_workflow_revisions', { id: other.id, release, cursor: revisions.cursor }, 400, token + '-manager');
-  const mcp = await fetch(call.endpoint + '/mcp', {
+  const mcp = await fetch(call.endpoint + '/mcp/admin', {
     method: 'POST',
     headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/list', params: {} }),

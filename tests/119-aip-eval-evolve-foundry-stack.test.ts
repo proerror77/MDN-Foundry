@@ -361,7 +361,7 @@ async function startGateway(
   };
 
   const callMcp = async <T = any>(method: string, params: Record<string, unknown> = {}, cred = token): Promise<T> => {
-    const res = await fetch(`${origin}/mcp`, {
+    const res = await fetch(`${origin}/mcp/admin`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${cred}`,
@@ -5229,7 +5229,7 @@ if (process.env.MDN_AGENTS_DIR) test('two-repo Evolve uses the Workbench actor, 
   await withSyntheticWorkbench({
     provider: candidateModel.provider, model: candidateModel.name,
     modelURL: `http://127.0.0.1:${(advisor.address() as AddressInfo).port}/v1`,
-    endpoint: gateway.origin + '/mcp', bearer: token, ontology: f.model.document.id,
+    endpoint: gateway.origin + '/mcp/admin', bearer: token, ontology: f.model.document.id,
     workflow: saved.id, step: workflowBody().proposal.name, revision: String(saved.revision),
     cases: [{ name: 'consult', fixtureActions: [{ name: 'seed', action: 'SeedRecord', input: { id: 'fa-1', name: 'initial' }, as: 'rec' }],
       inputs: { object: { $ref: 'rec' } }, assertions: [{ kind: 'validation_passed', expected: true }] }],
