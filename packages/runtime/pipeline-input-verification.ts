@@ -39,16 +39,24 @@ const observation = z.strictObject({
   receipt: envelope,
   snapshotIds: z.array(z.uuid()).min(1),
   buildId: z.uuid(),
+  claim: z.uuid().optional(),
 });
 
 function verified(raw: unknown) {
   const parsed = envelope.safeParse(raw);
-  const pem = foundryEnv('PIPELINE_RECEIPT_PUBLIC_KEY');
+  const rawPem = foundryEnv('PIPELINE_RECEIPT_PUBLIC_KEY');
+  const pem = rawPem && !rawPem.includes('\n') && rawPem.includes('\\n')
+    ? rawPem.replace(/\\n/g, '\n')
+    : rawPem;
   if (!parsed.success || !pem?.startsWith('-----BEGIN PUBLIC KEY-----')) return false;
-  const key = createPublicKey(pem);
-  const signature = Buffer.from(parsed.data.signature, 'base64');
-  return key.asymmetricKeyType === 'ed25519' && signature.length === 64 &&
-    verify(null, Buffer.from(jcsCanonicalJson(parsed.data.payload)), key, signature);
+  try {
+    const key = createPublicKey(pem);
+    const signature = Buffer.from(parsed.data.signature, 'base64');
+    return key.asymmetricKeyType === 'ed25519' && signature.length === 64 &&
+      verify(null, Buffer.from(jcsCanonicalJson(parsed.data.payload)), key, signature);
+  } catch {
+    return false;
+  }
 }
 
 // The scheduler pins the receipt and the exact snapshots under its existing lease fence.
@@ -85,7 +93,9 @@ export async function verifiedInputTimes(
   const owner = access.principal.owner;
   const ontology = model.document.id;
   const { rows: [schedule] } = await db.query(
-    `SELECT sc.id, sc.created_by, sc.last_run_at, sc.input_verification, p.definition_digest, p.definition, p.target_datasource,
+    `SELECT sc.id, sc.created_by, sc.last_run_at, sc.input_verification,
+            sc.claim_token, (sc.claim_token IS NOT NULL AND sc.lease_until > clock_timestamp()) AS lease_active,
+            p.definition_digest, p.definition, p.target_datasource,
             b.input_snapshot_ids, b.output_classification
        FROM ${s}.pipeline_sync_schedules sc
        JOIN ${s}.pipeline_definitions p ON p.id=sc.pipeline_id AND p.owner=sc.owner AND p.ontology=sc.ontology
@@ -93,7 +103,7 @@ export async function verifiedInputTimes(
       WHERE sc.owner=$1 AND sc.ontology=$2 AND sc.pipeline_id=$3 AND sc.last_build_id=$4
         AND sc.skip_unchanged AND sc.enabled AND sc.last_error IS NULL
         AND sc.consecutive_failures=0 AND sc.input_verification IS NOT NULL
-        AND sc.last_run_at > b.finished_at AND sc.last_run_at <= $5 AND sc.claim_token IS NULL
+        AND sc.last_run_at > b.finished_at AND sc.last_run_at <= $5
         AND b.release=$6 AND b.state='succeeded' AND b.quarantined_rows=0 AND b.mode <> 'replay_quarantined'
         AND NOT EXISTS (SELECT 1 FROM unnest(b.index_tx_ids) AS x(id)
           LEFT JOIN ${s}.index_transactions t ON t.id=x.id WHERE t.state IS DISTINCT FROM 'applied')`,
@@ -142,6 +152,11 @@ export async function verifiedInputTimes(
   } catch {
     return null;
   }
+  const claimToken = schedule.claim_token === null ? null : String(schedule.claim_token);
+  if (claimToken === null ? parsed.data.claim !== undefined : parsed.data.claim !== claimToken) {
+    return null;
+  }
+  const activeClaim = claimToken !== null && schedule.lease_active === true;
   const { rows } = await db.query(
     `SELECT c.id, c.name, c.datasource, c.classification, i.snapshot_digest, i.row_count
        FROM ${s}.input_snapshots i
@@ -155,9 +170,24 @@ export async function verifiedInputTimes(
         AND i.classification=old.classification AND i.classification=c.classification
         AND i.watermark_from IS NOT DISTINCT FROM old.watermark_from
         AND i.watermark_to IS NOT DISTINCT FROM old.watermark_to
-        AND NOT EXISTS (SELECT 1 FROM ${s}.input_snapshots newer WHERE newer.connection_id=c.id
-          AND newer.owner=c.owner AND newer.ontology=c.ontology AND newer.observed_at>i.observed_at)`,
-    [owner, ontology, snapshotIds, schedule.input_snapshot_ids, scheduleCreator, schedule.last_run_at], client,
+        AND NOT EXISTS (
+          SELECT 1 FROM ${s}.input_snapshots newer
+           WHERE newer.connection_id=c.id AND newer.owner=c.owner AND newer.ontology=c.ontology
+             AND newer.observed_at>i.observed_at
+             AND (
+               NOT $7::boolean
+               OR newer.created_by IS DISTINCT FROM $5
+               OR newer.complete_input IS DISTINCT FROM true
+               OR newer.snapshot_digest IS DISTINCT FROM i.snapshot_digest
+               OR newer.schema_json IS DISTINCT FROM i.schema_json
+               OR newer.row_count IS DISTINCT FROM i.row_count
+               OR newer.capture_options IS DISTINCT FROM i.capture_options
+               OR newer.classification IS DISTINCT FROM i.classification
+               OR newer.watermark_from IS DISTINCT FROM i.watermark_from
+               OR newer.watermark_to IS DISTINCT FROM i.watermark_to
+             )
+        )`,
+    [owner, ontology, snapshotIds, schedule.input_snapshot_ids, scheduleCreator, schedule.last_run_at, activeClaim], client,
   );
   if (rows.length !== n || new Set(rows.map(r => r.id)).size !== n) return null;
   const verifiedAt = new Date(schedule.last_run_at).getTime();

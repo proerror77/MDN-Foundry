@@ -366,7 +366,10 @@ export class PipelineSyncScheduler {
       await this.db.query(
         `UPDATE ${s}.pipeline_sync_schedules
          SET claim_token=$2, lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now(),
-             input_verification=CASE WHEN skip_unchanged THEN jsonb_build_object('claim', $2::uuid) END
+             input_verification=CASE WHEN skip_unchanged
+               THEN (CASE WHEN jsonb_typeof(input_verification) = 'object' THEN input_verification ELSE '{}'::jsonb END)
+                    || jsonb_build_object('claim', $2::uuid)
+             END
          WHERE id=$1`,
         [schedule.id, claimToken, leaseDurationMs],
         client,
@@ -430,10 +433,8 @@ export class PipelineSyncScheduler {
         const datasetTransactions: Record<string, string> = {};
         const nextCheckpoints: Record<string, string> = { ...claimed.checkpoints };
         let datasetInputsUnchanged = true;
-        let hasDatasetInput = false;
         for (const inputDef of pipeline.definition.inputs) {
           if (inputDef.kind === 'dataset') {
-            hasDatasetInput = true;
             const view = await this.datasets.readBranchView(access, model, {
               datasetId: inputDef.datasetId!,
               ...(inputDef.branch !== undefined ? { branch: inputDef.branch } : {}),
@@ -475,11 +476,8 @@ export class PipelineSyncScheduler {
         }
 
         const connectionSnapshotValues = Object.values(inputSnapshots);
-        const unchanged = claimed.skipUnchanged && claimed.lastBuildId && datasetInputsUnchanged && (
-          hasDatasetInput && connectionSnapshotValues.length === 0
-            ? true
-            : await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, connectionSnapshotValues)
-        );
+        const unchanged = claimed.skipUnchanged && claimed.lastBuildId && datasetInputsUnchanged &&
+          await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, connectionSnapshotValues);
         if (unchanged && claimed.lastBuildId) {
           const verification = connectionSnapshotValues.length > 0
             ? await readInputVerification(claimed.id, claimed.lastBuildId, connectionSnapshotValues)

@@ -584,6 +584,36 @@ test('signed complete acquisitions can prove unchanged CSV freshness without rew
   ]);
   await access.refresh();
   assert.equal((await evaluate()).status, 'healthy');
+  // An active in-flight schedule claim preserves the prior verified receipt while capturing an
+  // unchanged snapshot (preventing STALE_DATA flaps), but a changed snapshot invalidates it.
+  const activeClaimToken = randomUUID();
+  await f.db.query(
+    `UPDATE ${s}.pipeline_sync_schedules
+     SET claim_token=$1, lease_until=clock_timestamp() + interval '60 seconds',
+         input_verification=coalesce(input_verification, '{}'::jsonb) || jsonb_build_object('claim', $1::uuid)
+     WHERE id=$2`,
+    [activeClaimToken, schedule.id],
+  );
+  const duringClaim = await evaluate();
+  assert.equal(duringClaim.status, 'healthy', JSON.stringify(duringClaim));
+  assert.equal(duringClaim.details.receiptDigest, fresh.details.receiptDigest);
+  const inFlightSame = await new InputSnapshots(f.db, options).capture(access, model, {
+    connectionName: 'verified', observedAt: new Date(now.getTime() + 500).toISOString(),
+  });
+  const duringSameSnap = await evaluate();
+  assert.equal(duringSameSnap.status, 'healthy', JSON.stringify(duringSameSnap));
+  await f.db.query(`UPDATE ${s}.input_snapshots SET snapshot_digest=$2 WHERE id=$1`, [inFlightSame.id, '0'.repeat(64)]);
+  await stale();
+  await f.db.query(`DELETE FROM ${s}.input_snapshots WHERE id=$1`, [inFlightSame.id]);
+  // A mismatched or orphaned claim marker must be rejected.
+  await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET claim_token=$1 WHERE id=$2`, [randomUUID(), schedule.id]);
+  await stale();
+  await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET claim_token=NULL, lease_until=NULL, input_verification=$1 WHERE id=$2`, [original, schedule.id]);
+  assert.equal((await evaluate()).status, 'healthy');
+  // Single-line \n-escaped PEM values from .env files also verify cleanly.
+  process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY = env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY.replace(/\n/g, '\\n');
+  assert.equal((await evaluate()).status, 'healthy');
+  process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY = env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY;
   // Reusing a receipt may advance the verification time but cannot renew the collection time.
   assert.equal((await tick()).reasonCode, 'STALE_DATA');
   for (const bad of [

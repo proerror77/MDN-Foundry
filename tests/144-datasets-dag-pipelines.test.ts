@@ -1149,6 +1149,34 @@ test('144.5: Multi-stage DAG pipelines — cycle rejection, Dataset -> Dataset -
   const tick2 = await scheduler.tickOne(env.metadata, new Date(Date.now() + 120_000));
   assert.ok(tick2?.ok);
   assert.equal(tick2?.skipped, true);
+
+  // Dataset-only skipUnchanged must still enforce inputsUnchanged() invariants:
+  // a failed index transaction or non-succeeded prior build must NOT be skipped.
+  const prevBuildId = tick1!.build!.id;
+  await env.db.query(
+    `UPDATE ${env.db.schema}.pipeline_builds SET state = 'failed' WHERE id = $1`,
+    [prevBuildId],
+  );
+  const tick3 = await scheduler.tickOne(env.metadata, new Date(Date.now() + 240_000));
+  assert.ok(tick3?.ok);
+  assert.notEqual(tick3?.skipped, true);
+  assert.notEqual(tick3?.build?.id, prevBuildId);
+
+  // If the prior succeeded build's index transaction failed, the next tick must rebuild rather than skip.
+  const latestBuildId = tick3!.build!.id;
+  const txIds = (await env.db.query<{ index_tx_ids: string[] }>(
+    `SELECT index_tx_ids FROM ${env.db.schema}.pipeline_builds WHERE id = $1`,
+    [latestBuildId],
+  )).rows[0]!.index_tx_ids;
+  assert.ok(txIds.length > 0);
+  await env.db.query(
+    `UPDATE ${env.db.schema}.index_transactions SET state = 'failed' WHERE id = $1`,
+    [txIds[0]],
+  );
+  const tick4 = await scheduler.tickOne(env.metadata, new Date(Date.now() + 360_000));
+  assert.ok(tick4?.ok);
+  assert.notEqual(tick4?.skipped, true);
+  assert.notEqual(tick4?.build?.id, latestBuildId);
 });
 
 test('144.6: All 4 relational transforms — aggregate, union (union + strict), true 1:N join (inner/left/right/full + row budget), window (row_number/rank/lag/lead/running_sum) in DAG & linear modes', async t => {
