@@ -129,6 +129,7 @@ function multiScopeProcessLogTables(
   if (!logs.length) return base;
   const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
   const config = bind(JSON.stringify(logs));
+  const objectTypes = bind([...new Set(logs.map(log => log.objectType))]);
   const projection = bind(model.projection);
   const scopesParam = bind([...scopes]);
   const release = bind(model.release);
@@ -146,7 +147,7 @@ function multiScopeProcessLogTables(
             'action',h.action,'requestId',h.request_id,'taskId',h.task_id,'source',h.source,'actor',h.actor,'release',h.release) AS properties
         FROM ${db.schema}.edit_history h JOIN process_releases r ON r.digest=h.release
         JOIN jsonb_to_recordset(${config}::jsonb) AS c(type text,"objectType" text,property text,link text) ON c."objectType"=h.type
-        WHERE h.owner=ANY(${scopesParam}::text[]) AND h.operation<>'bitemporal_backfill' AND ${stateChangedExpr('c.property')}
+        WHERE h.owner=ANY(${scopesParam}::text[]) AND h.type=ANY(${objectTypes}::text[]) AND h.operation<>'bitemporal_backfill' AND ${stateChangedExpr('c.property')}
       ), process_view_objects AS (
         SELECT projection,owner,type,id,revision,properties FROM ${base.objects}
         UNION ALL SELECT projection,owner,type,id,revision,properties FROM process_log_rows

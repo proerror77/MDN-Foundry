@@ -370,6 +370,7 @@ async function propagateOwnerRlsOnline(
     has_ont_fn: boolean;
     has_rel_fn: boolean;
     has_scn_fn: boolean;
+    has_readable_scopes_fn: boolean;
   }>(
     `WITH peers AS (
        SELECT c.relrowsecurity, c.relforcerowsecurity
@@ -387,7 +388,8 @@ async function propagateOwnerRlsOnline(
             (to_regprocedure($5) IS NOT NULL) AS has_proj_fn,
             (to_regprocedure($6) IS NOT NULL) AS has_ont_fn,
             (to_regprocedure($7) IS NOT NULL) AS has_rel_fn,
-            (to_regprocedure($8) IS NOT NULL AND to_regprocedure($9) IS NOT NULL) AS has_scn_fn
+            (to_regprocedure($8) IS NOT NULL AND to_regprocedure($9) IS NOT NULL) AS has_scn_fn,
+            (to_regprocedure($10) IS NOT NULL) AS has_readable_scopes_fn
        FROM (SELECT to_regclass($2) AS tgt_oid) refs
        LEFT JOIN pg_class tgt ON tgt.oid = refs.tgt_oid`,
     [
@@ -400,6 +402,7 @@ async function propagateOwnerRlsOnline(
       `${s}.rls_can_write_release_scope(text, text)`,
       `${s}.rls_can_read_scenario(uuid, text)`,
       `${s}.rls_can_write_scenario_scope(uuid, text)`,
+      `${s}.rls_readable_scopes()`,
     ],
   )).rows[0];
   if (requireOwnerPredicates && (!meta?.target_exists || (meta.peer_rls && !meta.has_rls_fns))) {
@@ -408,7 +411,8 @@ async function propagateOwnerRlsOnline(
   if (!meta?.target_exists || !meta.peer_rls || !meta.has_rls_fns) return;
 
   const desired = ownerIsolationPolicyForTable(s, safeTarget);
-  const canRead = desired.readExpr.includes('rls_can_read_scenario') && !meta.has_scn_fn
+  const canRead = (desired.readExpr.includes('rls_can_read_scenario') && !meta.has_scn_fn)
+    || (desired.readExpr.includes('rls_readable_scopes()') && !meta.has_readable_scopes_fn)
     ? `${s}.rls_can_read_scope(owner)`
     : desired.readExpr;
   const resolveWriteExpr = (expr: string) => {
@@ -440,10 +444,13 @@ async function propagateOwnerRlsOnline(
   const forceSatisfied = !meta.peer_force || Boolean(meta.target_force);
   const writePolicy = polRows.find(p => p.policyname === 'eigos_owner_isolation_write' && p.permissive === 'RESTRICTIVE');
   const mainPolicy = polRows.find(p => p.policyname === 'eigos_owner_isolation' && p.permissive === 'RESTRICTIVE');
+  const requiresInitPlanRead = canRead.includes('rls_readable_scopes()');
+  const readHelperSatisfied = !requiresInitPlanRead
+    || Boolean(mainPolicy?.qual?.includes('rls_readable_scopes'));
   const writeHelperSatisfied = !requiredWriteHelper
     || (Boolean(writePolicy?.with_check?.includes(requiredWriteHelper))
       && Boolean(mainPolicy?.with_check?.includes(requiredWriteHelper)));
-  if (meta.target_rls && forceSatisfied && expected.every(key => present.has(key)) && writeHelperSatisfied) {
+  if (meta.target_rls && forceSatisfied && expected.every(key => present.has(key)) && readHelperSatisfied && writeHelperSatisfied) {
     return;
   }
 

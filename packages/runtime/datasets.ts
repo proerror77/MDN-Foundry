@@ -753,7 +753,7 @@ export async function initializeDatasets(db: Database): Promise<void> {
         EXECUTE format('DROP POLICY IF EXISTS eigos_owner_isolation_access ON %I.%I', schema_name, tbl);
 
         EXECUTE format(
-          'CREATE POLICY eigos_owner_isolation ON %I.%I AS RESTRICTIVE USING (%I.rls_can_read_scope(owner)) WITH CHECK (%I.rls_can_write_ontology_scope(owner, ontology))',
+          'CREATE POLICY eigos_owner_isolation ON %I.%I AS RESTRICTIVE USING (owner IS NOT NULL AND owner = ANY((SELECT %I.rls_readable_scopes())::text[])) WITH CHECK (%I.rls_can_write_ontology_scope(owner, ontology))',
           schema_name, tbl, schema_name, schema_name
         );
         EXECUTE format(
