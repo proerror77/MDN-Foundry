@@ -56,6 +56,7 @@ import { initializeScenarioEvaluations } from './scenario-evaluation.js';
 import { initializeMachineryHistory } from './machinery-history.js';
 import { initializeExecutionTrace } from './execution-trace.js';
 import { initializeAccounts } from './accounts.js';
+import { initializeWorkbenchSessions } from './workbench-sessions.js';
 import { initializeOrganizations, memberCollaborationOrgPrefixes } from './organizations.js';
 
 export interface OwnerSessionOptions {
@@ -1158,6 +1159,7 @@ export class Database {
       END IF;
     END $migration$`);
     await initializeAccounts(this);
+    await initializeWorkbenchSessions(this);
     await this.query(`
       CREATE TABLE IF NOT EXISTS ${s}.scenarios (id uuid PRIMARY KEY, owner text NOT NULL, request_id text NOT NULL, name text NOT NULL,
         release text NOT NULL REFERENCES ${s}.releases(digest), revision bigint NOT NULL DEFAULT 1, state text NOT NULL DEFAULT 'open',

@@ -308,6 +308,8 @@ export async function executeSqlQuery({
   timeoutMs,
   explain = false,
   token,
+  csrfToken,
+  authHeaders,
   fetchImpl = globalThis.fetch,
 }) {
   const path = `/api/v2/ontologies/${encodeURIComponent(ontology)}/sql/query`;
@@ -320,11 +322,15 @@ export async function executeSqlQuery({
     ...(Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? { timeoutMs: Math.floor(Number(timeoutMs)) } : {}),
     explain: Boolean(explain),
   };
+  const resolvedAuth =
+    authHeaders ??
+    (token ? { Authorization: 'Bearer ' + token } : csrfToken ? { 'X-Foundry-CSRF': csrfToken } : {});
   const response = await fetchImpl(path, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...resolvedAuth,
     },
     body: JSON.stringify(payload),
   });
@@ -616,6 +622,8 @@ export async function renderSqlStudio(container, ctx, options = {}) {
         timeoutMs: Number(timeoutInput.value),
         explain,
         token: state.token,
+        csrfToken: state.csrfToken,
+        authHeaders: state.authHeaders?.('POST'),
         fetchImpl,
       });
       lastResult = result;

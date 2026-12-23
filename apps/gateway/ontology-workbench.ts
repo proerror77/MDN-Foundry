@@ -4,9 +4,26 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, extname, join, posix } from 'node:path';
 import type { Config } from '../../packages/core/config.js';
+import type { Principal } from '../../packages/core/identity.js';
 import type { VerifyToken } from './auth.js';
 import { z } from 'zod';
 import { implementationDigest } from '../../packages/runtime/implementation.js';
+import {
+  parseCookieHeader,
+  toPublicWorkbenchSession,
+  verifyWorkbenchCsrfToken,
+  WORKBENCH_CSRF_HEADER,
+  workbenchSessionCookieName,
+  type WorkbenchSessionStore,
+} from '../../packages/runtime/workbench-sessions.js';
+import {
+  createTailscaleIdentityProvider,
+  RESERVED_WORKBENCH_IDENTITY_PROVIDERS,
+  type TailscaleWhoIsFetcher,
+  type WorkbenchIdentityAssertion,
+  type WorkbenchIdentityProvider,
+  type WorkbenchIdentityPublicDescriptor,
+} from './workbench-identity.js';
 import { isWorkbenchAiFdeConfigured } from './workbench-aifde-proxy.js';
 import { precompressBuffer, sendPrecompressed, type PrecompressedPayload } from './http-compression.js';
 
@@ -84,7 +101,7 @@ function loadPrecompressedWorkbenchAssets(directory: string): Map<string, Precom
   walk(directory, '');
   return cache;
 }
-type WorkbenchOptions = {
+export type WorkbenchOptions = {
   brand?: string;
   pages?: ReadonlyArray<{ id: string; label: string }>;
   imports?: Record<string, string>;
@@ -93,6 +110,14 @@ type WorkbenchOptions = {
   wasm?: boolean;
   stylesheet?: string;
   mountAssets?(app: express.Express): void;
+  /** Persisted server-side BFF session store (automatically wired by createHostApp). */
+  sessions?: WorkbenchSessionStore;
+  /** Additional pluggable identity providers (e.g. Passkey/WebAuthn or OIDC Authorization Code + PKCE). */
+  identityProviders?: readonly WorkbenchIdentityProvider[];
+  /** Optional authorization hook enforced before minting a Workbench BFF session (e.g. account portal checks). */
+  authorizePrincipal?: (principal: Principal, req: express.Request) => Promise<void>;
+  /** Optional Tailscale LocalAPI WhoIs fetcher override for deterministic testing. */
+  tailscaleWhoIsFetcher?: TailscaleWhoIsFetcher;
   loginLimits?: {
     startRateLimit?: LoginRateLimit;
     pollRateLimit?: LoginRateLimit;
@@ -187,15 +212,98 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
   const htmlPayload = precompressBuffer(Buffer.from(html, 'utf8'), { brotliQuality: 6, gzipLevel: 6 });
   const issuer = config.OAUTH_ISSUER;
   const clientId = config.EIGOS_AUTH_MODE === 'jwt' ? config.OAUTH_WORKBENCH_CLIENT_ID : undefined;
+  const isHttps = new URL(config.PUBLIC_URL).protocol === 'https:';
   const cookieOptions = {
-    httpOnly: true, secure: new URL(config.PUBLIC_URL).protocol === 'https:',
+    httpOnly: true, secure: isHttps,
     sameSite: 'strict', path: '/workbench/login',
+  } as const;
+  const sessions = options.sessions;
+  const sessionCookieName = workbenchSessionCookieName(isHttps);
+  const sessionCookieOptions = {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: 'strict',
+    path: '/',
   } as const;
   const maxPendingTotal = Math.max(1, options.loginLimits?.maxPendingTotal ?? 100);
   const maxPendingPerIp = Math.max(1, Math.min(maxPendingTotal, options.loginLimits?.maxPendingPerIp ?? 5));
   const startLimiter = createIpRateLimiter(options.loginLimits?.startRateLimit ?? { max: 10, windowMs: 60_000 });
   const pollLimiter = createIpRateLimiter(options.loginLimits?.pollRateLimit ?? { max: 60, windowMs: 60_000 });
   const clientIp = (req: express.Request) => req.ip || req.socket?.remoteAddress || 'unknown';
+  const readHeader = (req: express.Request, name: string): string | undefined => {
+    const val = req.headers[name.toLowerCase()];
+    if (Array.isArray(val)) return val[0];
+    return typeof val === 'string' ? val : undefined;
+  };
+  const checkLoginRateLimit = (req: express.Request, res: express.Response): boolean => {
+    const check = startLimiter(clientIp(req));
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSeconds));
+      res.status(429).json({ error: '当前登录请求过多，请稍后重试。' });
+      return false;
+    }
+    return true;
+  };
+  const setSessionCookie = (res: express.Response, sessionToken: string, idleExpiresAt: Date) => {
+    const maxAgeMs = Math.max(1000, idleExpiresAt.getTime() - Date.now());
+    res.cookie(sessionCookieName, sessionToken, { ...sessionCookieOptions, maxAge: maxAgeMs });
+  };
+  const issueSession = async (
+    req: express.Request,
+    res: express.Response,
+    assertion: WorkbenchIdentityAssertion,
+  ) => {
+    if (!sessions) {
+      throw new Error('当前实例未启用服务端工作台会话存储。');
+    }
+    if (options.authorizePrincipal) {
+      await options.authorizePrincipal(
+        {
+          owner: assertion.owner,
+          scopes: assertion.scopes,
+          subject: assertion.subject,
+          clientId: assertion.clientId,
+          issuedAt: Math.floor(Date.now() / 1000),
+        },
+        req,
+      );
+    }
+    const created = await sessions.create({
+      owner: assertion.owner,
+      subject: assertion.subject,
+      displayName: assertion.displayName,
+      email: assertion.email,
+      authMethod: assertion.authMethod,
+      providerId: assertion.providerId,
+      clientId: assertion.clientId,
+      scopes: assertion.scopes,
+      maxExpiresAt: assertion.maxExpiresAt,
+      userAgent: readHeader(req, 'user-agent'),
+      ipAddress: clientIp(req),
+    });
+    setSessionCookie(res, created.sessionToken, created.session.idleExpiresAt);
+    return {
+      csrfToken: created.csrfToken,
+      session: toPublicWorkbenchSession(created.session, created.session.id),
+    };
+  };
+  const identityProviders: WorkbenchIdentityProvider[] = [];
+  const tailscaleProvider = createTailscaleIdentityProvider(config, {
+    whoIsFetcher: options.tailscaleWhoIsFetcher,
+  });
+  if (tailscaleProvider) identityProviders.push(tailscaleProvider);
+  for (const extra of options.identityProviders ?? []) {
+    if (extra.enabled && !identityProviders.some((existing) => existing.id === extra.id)) {
+      identityProviders.push(extra);
+    }
+  }
+  const hasPrimaryIdentityProvider = identityProviders.length > 0 || Boolean(clientId && issuer);
+  const tokenFallbackEnabled =
+    config.EIGOS_AUTH_MODE === 'development'
+      ? true
+      : config.EIGOS_WORKBENCH_TOKEN_FALLBACK !== undefined
+        ? config.EIGOS_WORKBENCH_TOKEN_FALLBACK === 'true'
+        : true;
   let starting = 0;
   const startingByIp = new Map<string, number>();
   const logins = new Map<
@@ -227,18 +335,174 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
   });
-  app.get('/workbench/config', (_req, res) =>
+  app.get('/workbench/config', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const providers: WorkbenchIdentityPublicDescriptor[] = [];
+    for (const provider of identityProviders) {
+      const detected = provider.probe ? await provider.probe(req).catch(() => ({ available: false })) : undefined;
+      providers.push({
+        id: provider.id,
+        kind: provider.kind,
+        label: provider.label,
+        description: provider.description,
+        enabled: provider.enabled,
+        autoSignIn: provider.autoSignIn,
+        flow: provider.flow,
+        ...(provider.loginPath ? { loginPath: provider.loginPath } : {}),
+        ...(detected ? { detected } : {}),
+      });
+    }
+    if (clientId && issuer) {
+      providers.push({
+        id: 'device_oauth',
+        kind: 'device_oauth',
+        label: 'OAuth 账户登录',
+        description: '通过外部账户服务授权并建立工作台会话',
+        enabled: true,
+        autoSignIn: false,
+        flow: 'device_code',
+        loginPath: '/workbench/login/start',
+      });
+    }
+    if (tokenFallbackEnabled) {
+      providers.push({
+        id: 'token',
+        kind: 'token',
+        label: config.EIGOS_AUTH_MODE === 'development' ? '本地访问密钥' : hasPrimaryIdentityProvider ? '访问令牌（降级模式）' : '已有账户访问令牌',
+        description: sessions
+          ? '验证一次性访问令牌并换取服务端 HttpOnly 会话'
+          : '使用已有访问令牌连接工作台',
+        enabled: true,
+        autoSignIn: false,
+        flow: 'token',
+        ...(sessions ? { loginPath: '/workbench/auth/token' } : {}),
+      });
+    }
+    const autoProvider = sessions
+      ? providers.find((item) => item.enabled && item.autoSignIn && item.detected?.available)?.id ?? null
+      : null;
+    const configuredKinds = new Set(providers.map((item) => item.kind));
+    const reservedProviders = RESERVED_WORKBENCH_IDENTITY_PROVIDERS.filter((kind) => !configuredKinds.has(kind));
     res.json({
       development: config.EIGOS_AUTH_MODE === 'development',
       deviceLogin: Boolean(clientId && issuer),
       scopes,
       aiFdeConfigured: isWorkbenchAiFdeConfigured(),
-    }),
-  );
-  app.use('/workbench/login', (_req, res, next) => {
+      sessionsEnabled: Boolean(sessions),
+      tokenFallbackEnabled,
+      autoLoginProvider: autoProvider,
+      providers,
+      reservedProviders,
+    });
+  });
+  app.use(['/workbench/login', '/workbench/auth', '/workbench/session'], (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     next();
   });
+  app.get('/workbench/session', async (req, res) => {
+    if (!sessions) {
+      res.json({ authenticated: false, sessionsEnabled: false });
+      return;
+    }
+    const sessionToken = parseCookieHeader(req.headers.cookie, sessionCookieName);
+    if (!sessionToken) {
+      res.json({ authenticated: false, sessionsEnabled: true });
+      return;
+    }
+    const verified = await sessions.verify(sessionToken, { touch: true });
+    if (!verified) {
+      res.clearCookie(sessionCookieName, sessionCookieOptions);
+      res.json({ authenticated: false, sessionsEnabled: true });
+      return;
+    }
+    if (verified.touched) {
+      setSessionCookie(res, sessionToken, verified.session.idleExpiresAt);
+    }
+    res.json({
+      authenticated: true,
+      sessionsEnabled: true,
+      csrfToken: verified.csrfToken,
+      session: toPublicWorkbenchSession(verified.session, verified.session.id),
+    });
+  });
+  app.post('/workbench/session/logout', async (req, res) => {
+    const sessionToken = parseCookieHeader(req.headers.cookie, sessionCookieName);
+    if (sessions && sessionToken) {
+      const secFetchSite = readHeader(req, 'sec-fetch-site')?.toLowerCase();
+      if (secFetchSite === 'cross-site') {
+        res.status(403).json({ error: '拒绝跨站退出请求。', code: 'csrf_rejected' });
+        return;
+      }
+      const csrfHeader = readHeader(req, WORKBENCH_CSRF_HEADER);
+      if (!verifyWorkbenchCsrfToken(sessionToken, csrfHeader)) {
+        res.status(403).json({ error: '缺少或无效的工作台 CSRF 校验令牌。', code: 'csrf_invalid' });
+        return;
+      }
+      await sessions.revokeByToken(sessionToken, 'user_logout');
+    }
+    res.clearCookie(sessionCookieName, sessionCookieOptions);
+    res.json({ ok: true, revoked: Boolean(sessions && sessionToken) });
+  });
+  const tokenLoginSchema = z.strictObject({
+    token: z.string().trim().min(1).max(16_384),
+  });
+  app.post('/workbench/auth/token', async (req, res) => {
+    if (!sessions) {
+      res.status(503).json({ error: '当前实例未启用服务端会话存储。' });
+      return;
+    }
+    if (!tokenFallbackEnabled) {
+      res.status(403).json({
+        error: '管理员已禁用手动访问令牌登录，请使用已配置的身份认证方式连接。',
+        code: 'token_fallback_disabled',
+      });
+      return;
+    }
+    if (!checkLoginRateLimit(req, res)) return;
+    const parsed = tokenLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: '请输入有效的访问令牌。' });
+      return;
+    }
+    const identity = await verify(parsed.data.token).catch(() => null);
+    if (!identity) {
+      res.status(401).json({ error: '访问令牌无效或已过期。' });
+      return;
+    }
+    if (!identity.scopes.includes('ontology:read') && !identity.scopes.includes('tasks:read')) {
+      res.status(403).json({ error: '此令牌没有可用于工作台的访问权限。' });
+      return;
+    }
+    const isDev = config.EIGOS_AUTH_MODE === 'development';
+    const subject = identity.subject ?? (isDev ? 'local-developer' : identity.owner.slice(0, 12));
+    try {
+      const issued = await issueSession(req, res, {
+        providerId: isDev ? 'development-token' : 'token',
+        authMethod: 'token',
+        owner: identity.owner,
+        subject,
+        displayName: isDev ? '本地开发身份' : identity.subject ?? undefined,
+        scopes: identity.scopes,
+        clientId: identity.clientId,
+        ...(identity.expiresAt ? { maxExpiresAt: new Date(identity.expiresAt * 1000) } : {}),
+      });
+      res.json({
+        authenticated: true,
+        csrfToken: issued.csrfToken,
+        session: issued.session,
+      });
+    } catch (error) {
+      res.status(403).json({ error: (error as Error).message || '无法为该令牌建立工作台会话。' });
+    }
+  });
+  for (const provider of identityProviders) {
+    provider.mountRoutes?.({
+      app,
+      checkLoginRateLimit,
+      issueSession,
+      authorizePrincipal: options.authorizePrincipal,
+    });
+  }
   const providerRequest = (path: string, fields: Record<string, string>) => fetch(new URL(path, issuer), {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -355,6 +619,26 @@ export function mountOntologyWorkbench(app: express.Express, config: Config, ver
       const identity = await verify(data.access_token).catch(() => null);
       if (identity?.clientId !== clientId || !identity.scopes.includes('ontology:read')) {
         res.status(403).json({ error: '此账户没有可用于工作台的访问权限。' });
+        return;
+      }
+      if (sessions) {
+        const issued = await issueSession(req, res, {
+          providerId: 'device_oauth',
+          authMethod: 'device_oauth',
+          owner: identity.owner,
+          subject: identity.subject ?? identity.owner.slice(0, 12),
+          displayName: identity.subject,
+          scopes: identity.scopes,
+          clientId: identity.clientId,
+          ...(identity.expiresAt ? { maxExpiresAt: new Date(identity.expiresAt * 1000) } : {}),
+        });
+        res.json({
+          authenticated: true,
+          csrfToken: issued.csrfToken,
+          session: issued.session,
+          accessToken: data.access_token,
+          expiresIn: data.expires_in,
+        });
         return;
       }
       res.json({ accessToken: data.access_token, expiresIn: data.expires_in });
