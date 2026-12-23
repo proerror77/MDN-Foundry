@@ -1339,14 +1339,20 @@ function resolveRelationNavLabel(fromTypeName, navName) {
   return navName;
 }
 
+function formatExactDecimalGrouping(rawAmount) {
+  const str = String(rawAmount ?? '').trim();
+  const m = str.match(/^(-?)(\d+)(\.\d+)?$/);
+  if (!m) return str;
+  const [, sign, intDigits, fracPart = ''] = m;
+  if (intDigits.length < 4) return str;
+  const groupedInt = intDigits.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${sign}${groupedInt}${fracPart}`;
+}
+
 function formatMoneyStruct(selected) {
   if (!selected || typeof selected !== 'object' || Array.isArray(selected)) return null;
   if (selected.amount === undefined || selected.amount === null || selected.amount === '') return null;
-  const num = Number(selected.amount);
-  const formattedAmt =
-    Number.isFinite(num) && Math.abs(num) >= 1000 && !String(selected.amount).includes('e')
-      ? new Intl.NumberFormat('en-US', { maximumFractionDigits: 8 }).format(num)
-      : String(selected.amount);
+  const formattedAmt = formatExactDecimalGrouping(selected.amount);
   return selected.assetId ? `${formattedAmt} ${selected.assetId}` : formattedAmt;
 }
 

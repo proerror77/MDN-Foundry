@@ -5100,7 +5100,7 @@ export function createAiFdeDrawer(ctx) {
             `当前在「${pageLabel}」，切换至推荐模式：${targetModeMeta.label}`,
             () => {
               drawerState.modePinnedInCurrentOpen = false;
-              setActiveMode(suggestedForPage, false);
+              setActiveMode(suggestedForPage, { userPinned: false });
             },
             'aifde-btn-sm',
           ),
@@ -6433,8 +6433,9 @@ export function createAiFdeDrawer(ctx) {
           drawerState.oeLoop.running ||
           drawerState.fnLoop.running ||
           drawerState.wsLoop.running;
+        const pageChanged = currentPage !== drawerState.lastObservedPage;
         if (
-          currentPage !== drawerState.lastObservedPage &&
+          pageChanged &&
           !drawerState.modePinnedInCurrentOpen &&
           !drawerState.sending &&
           !anyLoopRunning
@@ -6447,7 +6448,7 @@ export function createAiFdeDrawer(ctx) {
           drawerState.lastObservedPage = currentPage;
           if (
             drawerState.tab === 'actions' ||
-            (drawerState.tab === 'chat' && drawerState.activeMode === 'ontology_assistant')
+            (drawerState.tab === 'chat' && (pageChanged || drawerState.activeMode === 'ontology_assistant'))
           ) {
             renderBody();
           }

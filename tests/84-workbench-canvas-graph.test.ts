@@ -44,6 +44,21 @@ function canvasGraphOntology(): OntologyDocument {
           label_settlementAsset: '结算币种',
         },
       },
+      {
+        apiName: 'MoneyAmount',
+        description: '精确十进制金额',
+        fields: {
+          amount: { type: 'string' },
+          assetId: { type: 'string' },
+        },
+        required: ['amount', 'assetId'],
+        mainField: 'amount',
+        renderHints: {
+          displayStyle: 'money',
+          label_amount: '金额',
+          label_assetId: '币种',
+        },
+      },
     ],
     typeGroups: [
       {
@@ -101,6 +116,13 @@ function canvasGraphOntology(): OntologyDocument {
             schema: {},
             struct: { type: 'ContractTerms' },
             renderHints: { label: '衍生品条款' },
+          },
+          exactNotional: {
+            description: '超 53 位精确十进制金额',
+            required: false,
+            schema: {},
+            struct: { type: 'MoneyAmount' },
+            renderHints: { label: '精确名义本金' },
           },
         },
       },
@@ -434,6 +456,7 @@ test('Workbench Chrome E2E: Zero-SVG Canvas graph in Model & Relations views + s
       role: 'Founder',
       hiddenBackingRef: 'src:backing:should-not-render',
       terms: { multiplier: '1000', settlementAsset: 'USDT' },
+      exactNotional: { amount: '9007199254740993.00000001', assetId: 'USD' },
     },
   );
   await objects.create({ type: 'Person', id: 'person-cto' }, { id: 'person-cto', name: '林致远', role: 'Architect' });
@@ -716,6 +739,7 @@ test('Workbench Chrome E2E: Zero-SVG Canvas graph in Model & Relations views + s
   await graphInspector.locator('.inspector-struct-grid', { hasText: '合约乘数' }).waitFor({ state: 'visible' });
   await graphInspector.locator('.inspector-struct-grid', { hasText: '1000' }).waitFor({ state: 'visible' });
   await graphInspector.locator('.inspector-struct-grid', { hasText: '结算币种' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('dd', { hasText: '9,007,199,254,740,993.00000001 USD' }).waitFor({ state: 'visible' });
   assert.equal(await graphInspector.locator('dt', { hasText: '底层外键' }).count(), 0, 'hidden backing *Ref must not render in properties');
   assert.equal(await graphInspector.locator('dt', { hasText: '预测专属字段' }).count(), 0, 'mismatching visibleWhenField subtype property must be pruned');
   assert.equal(await graphInspector.locator('dt', { hasText: 'name' }).count(), 0, 'titleProperty must not duplicate inside inspector-props');
