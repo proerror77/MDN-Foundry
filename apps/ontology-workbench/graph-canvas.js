@@ -19,8 +19,8 @@ const FONT_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, mono
 const MIN_ZOOM = 0.22;
 const MAX_ZOOM = 2.8;
 const CARD_MIN_W = 152;
-const CARD_MAX_W = 244;
-const CARD_MAX_W_METRIC = 276;
+const CARD_MAX_W = 282;
+const CARD_MAX_W_METRIC = 304;
 const CARD_H_FULL = 56;
 const CARD_H_METRIC = 76;
 const CARD_H_RICH = 72;
@@ -1039,6 +1039,9 @@ export function createGraphCanvas(container, options = {}) {
     state.alpha *= 0.965;
     if (state.alpha < 0.008 && maxSpeed < 0.16 && !state.draggingNode) {
       state.alpha = 0;
+      if (!state.hasUserMovedCamera && state.nodes.length > 0 && state.nodes.length <= 16) {
+        fitToView(true);
+      }
       return false;
     }
     return true;
@@ -1112,10 +1115,12 @@ export function createGraphCanvas(container, options = {}) {
   function stepSpotlightAlphas(focus) {
     let changing = false;
     const rate = state.reducedMotion ? 1 : 0.24;
-    // In DAG mode without search filter, keep entire pipeline flow crisp & legible instead of washing out non-neighbors
+    // In DAG mode without search filter, keep entire pipeline flow crisp & legible instead of washing out non-neighbors.
+    // On sparse object graphs (<= 12 nodes), use gentle spotlight dimming so non-adjacent nodes never fade into 18%-alpha ghosts.
     const dagSoftDim = state.layout === 'dag' && focus?.kind !== 'search';
-    const dimNodeAlpha = dagSoftDim ? 0.92 : 0.18;
-    const dimEdgeAlpha = dagSoftDim ? 0.72 : 0.14;
+    const sparseSoftDim = state.nodes.length <= 12 && focus?.kind !== 'search';
+    const dimNodeAlpha = dagSoftDim ? 0.92 : sparseSoftDim ? 0.62 : 0.36;
+    const dimEdgeAlpha = dagSoftDim ? 0.72 : sparseSoftDim ? 0.44 : 0.24;
     for (const n of state.nodes) {
       let target = 1;
       if (focus) {

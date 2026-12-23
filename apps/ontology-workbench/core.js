@@ -1276,8 +1276,113 @@ function jsonSchemaForm(schema, initial = {}) {
     },
   };
 }
-function displayProperty(value, property, key, fmt, properties) {
+function resolvePropertyLabel(property, key) {
+  const hintLabel = property?.renderHints?.label;
+  return typeof hintLabel === 'string' && hintLabel.trim() ? hintLabel.trim() : key;
+}
+
+function isInspectorValueEmpty(val) {
+  return (
+    val === null ||
+    val === undefined ||
+    val === '' ||
+    (Array.isArray(val) && val.length === 0)
+  );
+}
+
+function isPropertySuppressedForObject(name, propDef, schema, objProps) {
+  if (!propDef) return false;
+  if (name === schema?.primaryKey || name === schema?.titleProperty) return true;
+  const hints = propDef.renderHints;
+  if (!hints) return false;
+  if (hints.hidden === true) return true;
+  const condField = hints.visibleWhenField;
+  if (typeof condField === 'string' && condField) {
+    const actual = String(objProps?.[condField] ?? '').trim();
+    const rawVal = objProps?.[name];
+    if (typeof hints.visibleWhenIn === 'string' && hints.visibleWhenIn.trim()) {
+      const allowed = hints.visibleWhenIn.split(',').map((s) => s.trim()).filter(Boolean);
+      if (!allowed.includes(actual) && isInspectorValueEmpty(rawVal)) return true;
+    }
+    if (typeof hints.visibleWhenNotIn === 'string' && hints.visibleWhenNotIn.trim()) {
+      const excluded = hints.visibleWhenNotIn.split(',').map((s) => s.trim()).filter(Boolean);
+      if (excluded.includes(actual) && isInspectorValueEmpty(rawVal)) return true;
+    }
+  }
+  return false;
+}
+
+function compactObjectIdForCard(typeName, rawId) {
+  const id = String(rawId ?? '');
+  const lowerType = String(typeName ?? '').toLowerCase();
+  const stripped = id.replace(/^src:/i, '');
+  if (lowerType && stripped.toLowerCase().startsWith(lowerType + ':')) {
+    return stripped.slice(lowerType.length + 1);
+  }
+  return stripped;
+}
+
+function resolveRelationNavLabel(fromTypeName, navName) {
+  const typeDef = state.model?.objectTypes?.find((t) => t.apiName === fromTypeName);
+  if (typeDef?.properties) {
+    for (const prop of Object.values(typeDef.properties)) {
+      if (prop?.renderHints?.navName === navName && typeof prop.renderHints.label === 'string') {
+        return prop.renderHints.label;
+      }
+    }
+  }
+  const meta = resolveLinkMetadata(fromTypeName, navName);
+  if (meta?.targetType) {
+    const targetDef = state.model?.objectTypes?.find((t) => t.apiName === meta.targetType);
+    if (targetDef?.displayName) return `${targetDef.displayName} (${navName})`;
+  }
+  return navName;
+}
+
+function formatExactDecimalGrouping(rawAmount) {
+  const str = String(rawAmount ?? '').trim();
+  const m = str.match(/^(-?)(\d+)(\.\d+)?$/);
+  if (!m) return str;
+  const [, sign, intDigits, fracPart = ''] = m;
+  if (intDigits.length < 4) return str;
+  const groupedInt = intDigits.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${sign}${groupedInt}${fracPart}`;
+}
+
+function formatMoneyStruct(selected) {
+  if (!selected || typeof selected !== 'object' || Array.isArray(selected)) return null;
+  if (selected.amount === undefined || selected.amount === null || selected.amount === '') return null;
+  const formattedAmt = formatExactDecimalGrouping(selected.amount);
+  return selected.assetId ? `${formattedAmt} ${selected.assetId}` : formattedAmt;
+}
+
+function displayProperty(value, property, key, fmt, properties, options = {}) {
   if (value == null || value === '') return fmt ? fmt.formatCellValue(element, value, { key }) : '—';
+
+  const hints = property?.renderHints;
+  const refTargetType =
+    hints?.refTargetType ||
+    (hints?.polymorphicTargetTypeField ? properties?.[hints.polymorphicTargetTypeField] : null);
+  if (refTargetType && typeof value === 'string' && value.trim() && typeof options.onNavigateRef === 'function') {
+    const targetSchema = state.model?.objectTypes?.find((t) => t.apiName === refTargetType);
+    const badgeLabel = targetSchema?.displayName || refTargetType;
+    const targetRef = { type: String(refTargetType), id: value.trim() };
+    return element(
+      'button',
+      {
+        type: 'button',
+        class: 'inspector-ref-chip',
+        title: `点击跳转到 ${refTargetType} / ${targetRef.id}`,
+        onclick: (ev) => {
+          ev.stopPropagation();
+          options.onNavigateRef(targetRef);
+        },
+      },
+      element('span', { class: 'inspector-ref-badge' }, badgeLabel),
+      element('span', { class: 'code' }, compactObjectIdForCard(refTargetType, targetRef.id)),
+    );
+  }
+
   const struct = property?.struct;
   if (struct && typeof value === 'object') {
     const structType = state.model.structTypes?.find((type) => type.apiName === struct.type);
@@ -1294,8 +1399,54 @@ function displayProperty(value, property, key, fmt, properties) {
             a[reducer.field] > b[reducer.field] ? 1 : a[reducer.field] < b[reducer.field] ? -1 : 0,
           ).at(reducer.op==='min'?0:-1);
     }
-    if (main)
-      return stringify(Array.isArray(selected) ? selected.map((item) => item?.[main]) : selected?.[main]);
+
+    if (structType?.renderHints?.displayStyle === 'money' || struct.type === 'MoneyAmount') {
+      if (Array.isArray(selected)) {
+        return selected.map((item) => formatMoneyStruct(item) ?? stringify(item)).join(', ');
+      }
+      const moneyText = formatMoneyStruct(selected);
+      if (moneyText) return element('span', { class: 'val-num' }, moneyText);
+    }
+
+    if (options.detailedStruct && selected && typeof selected === 'object' && !Array.isArray(selected)) {
+      const entries = Object.entries(selected).filter(([, v]) => v !== null && v !== undefined && v !== '');
+      if (!entries.length) return fmt ? fmt.formatCellValue(element, null, { key }) : '—';
+      return element(
+        'div',
+        { class: 'inspector-struct-grid' },
+        entries.map(([subKey, subVal]) => {
+          const subLabel = structType?.renderHints?.[`label_${subKey}`] || subKey;
+          const renderedVal =
+            typeof subVal === 'boolean'
+              ? subVal
+                ? '是'
+                : '否'
+              : fmt
+                ? fmt.formatCellValue(element, subVal, { key: subKey })
+                : stringify(subVal);
+          return element(
+            'div',
+            { class: 'inspector-struct-row', title: subKey },
+            element('span', { class: 'inspector-struct-key' }, subLabel),
+            element('span', { class: 'inspector-struct-val' }, renderedVal),
+          );
+        }),
+      );
+    }
+
+    if (main) {
+      const mainVal = Array.isArray(selected) ? selected.map((item) => item?.[main]) : selected?.[main];
+      if (mainVal !== undefined && mainVal !== null && mainVal !== '') {
+        return stringify(mainVal);
+      }
+    }
+    if (selected && typeof selected === 'object' && !Array.isArray(selected)) {
+      const compactPairs = Object.entries(selected)
+        .filter(([, v]) => v !== null && v !== undefined && v !== '')
+        .slice(0, 3)
+        .map(([k, v]) => `${structType?.renderHints?.[`label_${k}`] || k}: ${v}`);
+      if (compactPairs.length) return compactPairs.join(' · ');
+    }
   }
   const format = property?.format ?? property?.metadata?.format;
   if (typeof value === 'number' && format && ['number', 'percent'].includes(format.kind))
@@ -2060,14 +2211,22 @@ async function showObject(object, target, fmtArg, navStack = []) {
       'dl',
       { class: 'inspector-props' },
       (view.properties ?? [])
-        .filter((name) => type?.properties?.[name])
+        .filter((name) => type?.properties?.[name] && !isPropertySuppressedForObject(name, type.properties[name], type, object.properties))
         .map((name) => {
           const raw = object.properties[name];
+          const propDef = type.properties[name];
           return element(
             'div',
             { class: `inspector-prop${isWide(raw, name) ? ' wide' : ''}` },
-            element('dt', {}, name),
-            element('dd', {}, displayProperty(raw, type.properties[name], name, fmt, object.properties)),
+            element('dt', { title: `${name}${propDef?.description ? ' — ' + propDef.description : ''}` }, resolvePropertyLabel(propDef, name)),
+            element(
+              'dd',
+              {},
+              displayProperty(raw, propDef, name, fmt, object.properties, {
+                detailedStruct: true,
+                onNavigateRef: (targetRef) => navigateToLinkedObject({ ref: targetRef, properties: {} }),
+              }),
+            ),
           );
         }),
     ),
@@ -3997,7 +4156,7 @@ async function renderGraph() {
       ['2', '2 跳'],
       ['3', '3 跳'],
     ],
-    String(state.graphDepth ?? 1),
+    String(state.graphDepth ?? 2),
     (v) => {
       state.graphDepth = Number(v);
     },
@@ -4017,8 +4176,10 @@ async function renderGraph() {
   let graphLayout = state.relationsGraphLayout ?? 'force';
   let graphController = null;
   let currentObjects = new Map(); // refKey -> object
+  let currentRawEdges = [];
   let pickerCandidates = []; // [{ id, title, display }]
   let loadGeneration = 0;
+  let inspectorGeneration = 0;
 
   const truncateBanner = element('div', { class: 'graph-truncate-banner', role: 'status', hidden: true });
   const canvasHost = element('div', { class: 'relations-graph-canvas-host' });
@@ -4104,7 +4265,24 @@ async function renderGraph() {
     return trimmed;
   };
 
+  const navigateGraphToRef = async (targetRef) => {
+    if (!targetRef?.type || !targetRef?.id) return;
+    const targetKey = JSON.stringify(targetRef);
+    const onCanvas = currentObjects.get(targetKey);
+    if (onCanvas && graphController) {
+      graphController.focusNode(targetKey, { select: true });
+      await showNodeInspector(onCanvas);
+      return;
+    }
+    type.value = targetRef.type;
+    id.value = targetRef.id;
+    state.graphRoot = targetRef;
+    await populateObjectPicker(targetRef.type);
+    await load();
+  };
+
   const showNodeInspector = async (object) => {
+    const myGen = ++inspectorGeneration;
     if (!object) {
       inspector.replaceChildren(
         element(
@@ -4116,17 +4294,150 @@ async function renderGraph() {
       );
       return;
     }
-    const fmt = await loadFormat();
-    if (!inspector.isConnected) return;
+    const [fmt, view] = await Promise.all([
+      loadFormat(),
+      service('object_view', { type: object.ref.type }).catch(() => null),
+    ]);
+    if (myGen !== inspectorGeneration || !inspector.isConnected) return;
     state.selected = object;
     if (object?.ref?.type) state.activeType = object.ref.type;
     syncAiFdeContext();
+
     const schema = state.model.objectTypes.find((t) => t.apiName === object.ref.type);
-    const propKeys = Object.keys(schema?.properties ?? object.properties ?? {});
+    const candidateKeys =
+      view?.properties?.length > 0
+        ? view.properties.filter((k) => schema?.properties?.[k])
+        : Object.keys(schema?.properties ?? object.properties ?? {});
+    const visibleKeys = candidateKeys.filter(
+      (name) => !isPropertySuppressedForObject(name, schema?.properties?.[name], schema, object.properties),
+    );
+
+    const primaryKeys = [];
+    const emptyOptionalKeys = [];
+    for (const name of visibleKeys) {
+      const raw = object.properties?.[name];
+      const propDef = schema?.properties?.[name];
+      if (!isInspectorValueEmpty(raw) || propDef?.required) {
+        primaryKeys.push(name);
+      } else {
+        emptyOptionalKeys.push(name);
+      }
+    }
+
+    const renderPropEntry = (name) => {
+      const raw = object.properties?.[name];
+      const propDef = schema?.properties?.[name];
+      const isMoney =
+        propDef?.struct?.type === 'MoneyAmount' ||
+        state.model?.structTypes?.find((st) => st.apiName === propDef?.struct?.type)?.renderHints?.displayStyle === 'money';
+      const wide =
+        (typeof raw === 'object' && raw !== null && !isMoney) ||
+        (typeof raw === 'string' && raw.length > 26) ||
+        /summary|description|note|content|body|title|objective|problem|assessment|recommendations|formula/i.test(name);
+      return element(
+        'div',
+        { class: `inspector-prop${wide ? ' wide' : ''}` },
+        element(
+          'dt',
+          { title: `${name}${propDef?.description ? ' — ' + propDef.description : ''}` },
+          resolvePropertyLabel(propDef, name),
+        ),
+        element(
+          'dd',
+          {},
+          displayProperty(raw, propDef, name, fmt, object.properties, {
+            detailedStruct: true,
+            onNavigateRef: (targetRef) => {
+              void navigateGraphToRef(targetRef).catch((err) => notice(err.message, true));
+            },
+          }),
+        ),
+      );
+    };
+
+    // Collect immediate graph neighbors + hidden backing *Ref targets so relations appear as clickable chips
+    const neighborChips = [];
+    const seenNeighborKeys = new Set();
+    const selfKey = JSON.stringify(object.ref);
+    for (const edge of currentRawEdges) {
+      const fromKey = JSON.stringify(edge.from);
+      const toKey = JSON.stringify(edge.to);
+      if (fromKey !== selfKey && toKey !== selfKey) continue;
+      const peerRef = fromKey === selfKey ? edge.to : edge.from;
+      const peerKey = JSON.stringify(peerRef);
+      if (seenNeighborKeys.has(peerKey)) continue;
+      seenNeighborKeys.add(peerKey);
+      const peerObj = currentObjects.get(peerKey);
+      const navLabel = fromKey === selfKey
+        ? resolveRelationNavLabel(object.ref.type, edge.name || edge.type)
+        : (state.model?.objectTypes?.find((t) => t.apiName === peerRef.type)?.displayName || peerRef.type);
+      neighborChips.push({
+        roleLabel: navLabel,
+        peerRef,
+        title: peerObj ? titleOf(peerObj) : compactObjectIdForCard(peerRef.type, peerRef.id),
+        onCanvas: Boolean(peerObj),
+      });
+    }
+    if (schema?.properties) {
+      for (const [propName, propDef] of Object.entries(schema.properties)) {
+        const hints = propDef?.renderHints;
+        if (!hints?.hidden || !hints?.targetType) continue;
+        const rawRef = object.properties?.[propName];
+        const ids = Array.isArray(rawRef) ? rawRef : typeof rawRef === 'string' && rawRef ? [rawRef] : [];
+        for (const targetId of ids.slice(0, 6)) {
+          const peerRef = { type: String(hints.targetType), id: String(targetId) };
+          const peerKey = JSON.stringify(peerRef);
+          if (seenNeighborKeys.has(peerKey)) continue;
+          seenNeighborKeys.add(peerKey);
+          const peerObj = currentObjects.get(peerKey);
+          neighborChips.push({
+            roleLabel: resolvePropertyLabel(propDef, propName),
+            peerRef,
+            title: peerObj ? titleOf(peerObj) : compactObjectIdForCard(peerRef.type, peerRef.id),
+            onCanvas: Boolean(peerObj),
+          });
+        }
+      }
+    }
+
+    const relationsSection = neighborChips.length
+      ? element(
+          'section',
+          { class: 'graph-inspector-relations', 'aria-label': '关联对象导航' },
+          element(
+            'div',
+            { class: 'graph-inspector-relations-head' },
+            element('span', {}, `关联对象 (${neighborChips.length})`),
+            element('span', { class: 'subtle' }, '点击聚焦或切换中心展开'),
+          ),
+          element(
+            'div',
+            { class: 'graph-inspector-relations-list' },
+            neighborChips.map((item) =>
+              element(
+                'button',
+                {
+                  type: 'button',
+                  class: `inspector-ref-chip${item.onCanvas ? ' on-canvas' : ''}`,
+                  title: `${item.roleLabel} → ${item.peerRef.type} / ${item.peerRef.id}`,
+                  onclick: () => {
+                    void navigateGraphToRef(item.peerRef).catch((err) => notice(err.message, true));
+                  },
+                },
+                element('span', { class: 'inspector-ref-badge' }, item.roleLabel),
+                element('span', { class: 'inspector-ref-title' }, item.title),
+              ),
+            ),
+          ),
+        )
+      : null;
+
+    const applicableActions = getActionsForObject(object);
     const isRoot =
       state.graphRoot &&
       state.graphRoot.type === object.ref.type &&
       state.graphRoot.id === object.ref.id;
+
     inspector.replaceChildren(
       element(
         'div',
@@ -4142,7 +4453,12 @@ async function renderGraph() {
             isRoot && element('span', { class: 'badge' }, '当前中心'),
             element('p', { class: 'inspector-rev' }, `修订 ${object.revision ?? '—'}`),
           ),
-          element('div', { class: 'code subtle' }, `${object.ref.type} / ${object.ref.id}`),
+          element(
+            'div',
+            { class: 'inspector-meta-row' },
+            element('span', { class: 'code subtle' }, `${object.ref.type} / ${object.ref.id}`),
+            copyButton(object.ref.id, '复制 ID'),
+          ),
           element(
             'div',
             { class: 'inspector-actions' },
@@ -4158,7 +4474,7 @@ async function renderGraph() {
                 },
                 'primary',
               ),
-            button('执行操作', () => actionDialog(object)),
+            applicableActions.length > 0 && button('执行操作', () => actionDialog(object)),
             button('编辑历史', async () => {
               const history = await service('edit_history', { object: object.ref });
               modal(
@@ -4177,23 +4493,17 @@ async function renderGraph() {
             }),
           ),
         ),
-        element(
-          'dl',
-          { class: 'inspector-props' },
-          propKeys.map((name) => {
-            const raw = object.properties?.[name];
-            const wide =
-              typeof raw === 'object' ||
-              (typeof raw === 'string' && raw.length > 26) ||
-              /summary|description|note|content|body|title/i.test(name);
-            return element(
-              'div',
-              { class: `inspector-prop${wide ? ' wide' : ''}` },
-              element('dt', {}, name),
-              element('dd', {}, displayProperty(raw, schema?.properties?.[name], name, fmt, object.properties)),
-            );
-          }),
-        ),
+        relationsSection,
+        primaryKeys.length > 0
+          ? element('dl', { class: 'inspector-props' }, primaryKeys.map(renderPropEntry))
+          : element('p', { class: 'subtle' }, '当前对象无额外标量属性。'),
+        emptyOptionalKeys.length > 0 &&
+          element(
+            'details',
+            { class: 'inspector-empty-fold' },
+            element('summary', {}, `已折叠 ${emptyOptionalKeys.length} 项未填可选属性`),
+            element('dl', { class: 'inspector-props' }, emptyOptionalKeys.map(renderPropEntry)),
+          ),
       ),
     );
   };
@@ -4239,6 +4549,7 @@ async function renderGraph() {
     }
 
     currentObjects = new Map();
+    currentRawEdges = graph.edges ?? [];
     const rootKey = JSON.stringify(state.graphRoot);
     const canvasNodes = graph.nodes.map((obj) => {
       const key = JSON.stringify(obj.ref);
@@ -4247,13 +4558,21 @@ async function renderGraph() {
       const fullTitle = titleOf(obj);
       const isRoot = key === rootKey;
       const previewLines = Object.entries(obj.properties ?? {})
-        .filter(([k, v]) => v != null && v !== '' && k !== schema?.titleProperty && typeof v !== 'object')
+        .filter(
+          ([k, v]) =>
+            v != null &&
+            v !== '' &&
+            k !== schema?.titleProperty &&
+            k !== schema?.primaryKey &&
+            !isPropertySuppressedForObject(k, schema?.properties?.[k], schema, obj.properties) &&
+            typeof v !== 'object',
+        )
         .slice(0, 3)
-        .map(([k, v]) => `${k}: ${String(v).slice(0, 48)}`);
+        .map(([k, v]) => `${resolvePropertyLabel(schema?.properties?.[k], k)}: ${String(v).slice(0, 48)}`);
       return {
         id: key,
         label: fullTitle,
-        sublabel: `${obj.ref.type} · ${obj.ref.id}`,
+        sublabel: `${obj.ref.type} · ${compactObjectIdForCard(obj.ref.type, obj.ref.id)}`,
         badge: isRoot ? '中心' : schema?.displayName || obj.ref.type,
         category: obj.ref.type,
         isRoot,

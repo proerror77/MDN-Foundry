@@ -5083,6 +5083,30 @@ export function createAiFdeDrawer(ctx) {
 
   const renderChatTab = () => {
     const items = [];
+    const suggestedForPage = resolveDefaultModeForPage(state?.page);
+    if (
+      drawerState.modePinnedInCurrentOpen &&
+      suggestedForPage &&
+      suggestedForPage !== drawerState.activeMode &&
+      MODE_BY_ID.has(suggestedForPage)
+    ) {
+      const targetModeMeta = MODE_BY_ID.get(suggestedForPage);
+      const pageLabel = PAGE_LABELS[state?.page] || state?.page || '当前页面';
+      items.push(
+        element(
+          'div',
+          { class: 'aifde-inline-chips', 'data-testid': 'aifde-mode-suggest-bar' },
+          button(
+            `当前在「${pageLabel}」，切换至推荐模式：${targetModeMeta.label}`,
+            () => {
+              drawerState.modePinnedInCurrentOpen = false;
+              setActiveMode(suggestedForPage, { userPinned: false });
+            },
+            'aifde-btn-sm',
+          ),
+        ),
+      );
+    }
     if (drawerState.activeMode === 'ontology_assistant') {
       items.push(renderOntologyAssistantWorkspace());
     } else if (drawerState.activeMode === 'data_integration') {
@@ -6409,8 +6433,9 @@ export function createAiFdeDrawer(ctx) {
           drawerState.oeLoop.running ||
           drawerState.fnLoop.running ||
           drawerState.wsLoop.running;
+        const pageChanged = currentPage !== drawerState.lastObservedPage;
         if (
-          currentPage !== drawerState.lastObservedPage &&
+          pageChanged &&
           !drawerState.modePinnedInCurrentOpen &&
           !drawerState.sending &&
           !anyLoopRunning
@@ -6423,7 +6448,7 @@ export function createAiFdeDrawer(ctx) {
           drawerState.lastObservedPage = currentPage;
           if (
             drawerState.tab === 'actions' ||
-            (drawerState.tab === 'chat' && drawerState.activeMode === 'ontology_assistant')
+            (drawerState.tab === 'chat' && (pageChanged || drawerState.activeMode === 'ontology_assistant'))
           ) {
             renderBody();
           }
