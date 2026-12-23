@@ -107,6 +107,7 @@ export const configSchema = z.object({
   EIGOS_WORKBENCH_TAILSCALE_TRUSTED_PROXY_IPS: z.string().min(1).optional(),
   EIGOS_WORKBENCH_TAILSCALE_LOCALAPI_SOCKET: z.string().min(1).optional(),
   EIGOS_WORKBENCH_TAILSCALE_AUTO_LOGIN: z.enum(['true', 'false']).optional(),
+  EIGOS_WORKBENCH_DEFAULT_ORGANIZATION: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/).optional(),
   EIGOS_HARNESS_MODEL: z.string().default('gpt-6.1-sol'), EIGOS_HARNESS_REASONING_EFFORT: z.string().default('low'),
 });
 export type Config = z.infer<typeof configSchema>;

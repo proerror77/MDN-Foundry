@@ -1050,6 +1050,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       scopes,
       clientId,
       ...(subject ? { subject } : {}),
+      ...(config.EIGOS_WORKBENCH_DEFAULT_ORGANIZATION
+        ? { defaultOrganization: config.EIGOS_WORKBENCH_DEFAULT_ORGANIZATION }
+        : {}),
       ...(wbSession
         ? {
             authMethod: wbSession.authMethod,

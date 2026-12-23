@@ -892,7 +892,7 @@ async function connected() {
   perfCache?.invalidateAll();
   const identity = await request('/identity');
   // Validate/refresh saved organization before any org-scoped requests so suspended or removed orgs never block login.
-  await refreshOrganizations();
+  await refreshOrganizations(identity?.defaultOrganization ?? null);
   const membership = await service('workbench_access', { _organization: undefined });
   state.membership = membership;
   state.model = membership.role === 'member' ? null
@@ -5373,7 +5373,8 @@ async function renderProcesses(reviewPage = 1) {
     await loadMachinery(pendingProcess);
   }
 }
-async function refreshOrganizations() {
+const PERSONAL_ORG_SENTINEL = '__personal__';
+async function refreshOrganizations(defaultOrgId = state.identity?.defaultOrganization ?? null) {
   const scopeSelect = $('#organization-scope');
   if (!scopeSelect) return;
   try {
@@ -5382,9 +5383,16 @@ async function refreshOrganizations() {
   } catch {
     state.organizations = [];
   }
-  if (state.organization && !state.organizations.some((o) => o.id === state.organization)) {
+  const storedPref = sessionStorage.getItem('foundry_workbench_org');
+  if (state.organization && !state.organizations.some((o) => o.id === state.organization && (!o.status || o.status === 'active'))) {
     state.organization = null;
     sessionStorage.removeItem('foundry_workbench_org');
+  }
+  if (!state.organization && storedPref !== PERSONAL_ORG_SENTINEL && defaultOrgId) {
+    if (state.organizations.some((o) => o.id === defaultOrgId && (!o.status || o.status === 'active'))) {
+      state.organization = defaultOrgId;
+      sessionStorage.setItem('foundry_workbench_org', defaultOrgId);
+    }
   }
   scopeSelect.replaceChildren(
     element('option', { value: '' }, '个人私有空间'),
@@ -5412,7 +5420,7 @@ async function setOrganization(orgId) {
   }
   state.organization = next;
   if (state.organization) sessionStorage.setItem('foundry_workbench_org', state.organization);
-  else sessionStorage.removeItem('foundry_workbench_org');
+  else sessionStorage.setItem('foundry_workbench_org', PERSONAL_ORG_SENTINEL);
   const scopeSelect = $('#organization-scope');
   if (scopeSelect) scopeSelect.value = state.organization ?? '';
   if (changed && isWorkbenchAuthenticated() && state.ontology && state.membership?.role !== 'member') {
@@ -5710,7 +5718,8 @@ function startWorkbench(options = {}) {
   solution = { tokenKey: 'foundry_workbench_token', actionKey: 'foundry_workbench_action', ...options };
   Object.assign(pages, solution.pages);
   state.ontology = $('#ontology-name').value;
-  state.organization = sessionStorage.getItem('foundry_workbench_org') || null;
+  const initialStoredOrg = sessionStorage.getItem('foundry_workbench_org');
+  state.organization = initialStoredOrg && initialStoredOrg !== PERSONAL_ORG_SENTINEL ? initialStoredOrg : null;
   const legacyStoredToken = sessionStorage.getItem(solution.tokenKey);
   const scopeSelect = $('#organization-scope');
   if (scopeSelect) {
