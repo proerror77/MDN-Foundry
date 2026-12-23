@@ -29,6 +29,22 @@ function canvasGraphOntology(): OntologyDocument {
     functionTypes: [],
     actionTypes: [],
     dataSources: [],
+    structTypes: [
+      {
+        apiName: 'ContractTerms',
+        description: '结构化条款规格',
+        fields: {
+          multiplier: { type: 'string' },
+          settlementAsset: { type: 'string' },
+        },
+        required: ['multiplier'],
+        mainField: 'multiplier',
+        renderHints: {
+          label_multiplier: '合约乘数',
+          label_settlementAsset: '结算币种',
+        },
+      },
+    ],
     typeGroups: [
       {
         apiName: 'PeopleAndMatters',
@@ -60,7 +76,32 @@ function canvasGraphOntology(): OntologyDocument {
         properties: {
           id: { description: '标识', required: true, schema: { type: 'string' } },
           name: { description: '姓名', required: true, schema: { type: 'string' } },
-          role: { description: '角色', required: false, schema: { type: 'string' } },
+          role: { description: '角色', required: false, schema: { type: 'string' }, renderHints: { label: '核心职责' } },
+          hiddenBackingRef: {
+            description: '隐藏关系支撑外键',
+            required: false,
+            schema: { type: 'string' },
+            renderHints: { hidden: true, label: '底层外键' },
+          },
+          irrelevantSubtypeSpec: {
+            description: '不适用子类型专属空字段',
+            required: false,
+            schema: { type: 'string' },
+            renderHints: { label: '预测专属字段', visibleWhenField: 'role', visibleWhenIn: 'WorldEventOnly' },
+          },
+          optionalBio: {
+            description: '未填可选备注',
+            required: false,
+            schema: { type: 'string' },
+            renderHints: { label: '个人补充备注' },
+          },
+          terms: {
+            description: '结构化条款',
+            required: false,
+            schema: {},
+            struct: { type: 'ContractTerms' },
+            renderHints: { label: '衍生品条款' },
+          },
         },
       },
       {
@@ -387,7 +428,13 @@ test('Workbench Chrome E2E: Zero-SVG Canvas graph in Model & Relations views + s
   // Seed rich connected objects including long titles to verify clean rendering & inspector
   await objects.create(
     { type: 'Person', id: 'person-ceo' },
-    { id: 'person-ceo', name: '陈思远 · 首席产品与技术负责人（核心枢纽节点）', role: 'Founder' },
+    {
+      id: 'person-ceo',
+      name: '陈思远 · 首席产品与技术负责人（核心枢纽节点）',
+      role: 'Founder',
+      hiddenBackingRef: 'src:backing:should-not-render',
+      terms: { multiplier: '1000', settlementAsset: 'USDT' },
+    },
   );
   await objects.create({ type: 'Person', id: 'person-cto' }, { id: 'person-cto', name: '林致远', role: 'Architect' });
   await objects.link({
@@ -660,7 +707,20 @@ test('Workbench Chrome E2E: Zero-SVG Canvas graph in Model & Relations views + s
   await assertCanvasNonBlank('.relations-graph-canvas-host canvas.graph-canvas');
 
   // Verify full unwrapped long title renders cleanly in right-side inspector
-  await page.locator('.relations-graph-layout .inspector-card h2', { hasText: '陈思远' }).waitFor({ state: 'visible' });
+  const graphInspector = page.locator('.relations-graph-layout .inspector-card');
+  await graphInspector.locator('h2', { hasText: '陈思远' }).waitFor({ state: 'visible' });
+
+  // Verify Chinese renderHints labels, expanded StructType grid, clickable relation chips, hidden backing key suppression,
+  // subtype visibleWhenField pruning, and collapsed empty optional fields!
+  await graphInspector.locator('dt', { hasText: '核心职责' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-struct-grid', { hasText: '合约乘数' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-struct-grid', { hasText: '1000' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-struct-grid', { hasText: '结算币种' }).waitFor({ state: 'visible' });
+  assert.equal(await graphInspector.locator('dt', { hasText: '底层外键' }).count(), 0, 'hidden backing *Ref must not render in properties');
+  assert.equal(await graphInspector.locator('dt', { hasText: '预测专属字段' }).count(), 0, 'mismatching visibleWhenField subtype property must be pruned');
+  assert.equal(await graphInspector.locator('dt', { hasText: 'name' }).count(), 0, 'titleProperty must not duplicate inside inspector-props');
+  await graphInspector.locator('.graph-inspector-relations .inspector-ref-chip', { hasText: '林致远' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-empty-fold summary', { hasText: '已折叠 1 项未填可选属性' }).waitFor({ state: 'visible' });
 
   // Test wheel zoom + drag pan interaction without errors
   const box = await relCanvas.boundingBox();

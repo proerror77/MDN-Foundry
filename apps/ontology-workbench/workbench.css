@@ -1411,6 +1411,112 @@ tbody tr.selected td:first-child {
   padding-top: 4px;
 }
 
+.graph-inspector-relations {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--surface-subtle, #f8fafc);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 8px;
+}
+
+.graph-inspector-relations-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text, #0f172a);
+}
+
+.graph-inspector-relations-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.inspector-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px;
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text, #0f172a);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.inspector-ref-chip:hover {
+  border-color: var(--accent, #0f6258);
+  background: var(--accent-soft, #e6f3f0);
+}
+
+.inspector-ref-badge {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent-soft, #e6f3f0);
+  color: var(--accent, #0f6258);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.inspector-ref-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inspector-struct-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  padding: 6px 8px;
+  margin-top: 2px;
+  background: var(--surface-subtle, #f8fafc);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 6px;
+}
+
+.inspector-struct-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.inspector-struct-key {
+  font-size: 11px;
+  color: var(--muted, #64748b);
+}
+
+.inspector-struct-val {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text, #0f172a);
+  word-break: break-word;
+}
+
+.inspector-empty-fold {
+  margin-top: 10px;
+  border-top: 1px dashed var(--border, #e2e8f0);
+  padding-top: 8px;
+}
+
+.inspector-empty-fold > summary {
+  font-size: 12px;
+  color: var(--muted, #64748b);
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 8px;
+}
+
 .inspector-props {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
