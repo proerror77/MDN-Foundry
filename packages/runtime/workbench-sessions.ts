@@ -270,6 +270,15 @@ const SESSION_COLUMNS = `session_id, owner, subject, display_name, email, auth_m
   client_id, scopes, created_at, last_seen_at, idle_expires_at, absolute_expires_at,
   revoked_at, revoke_reason, user_agent, ip_address`;
 
+function resolveSessionTtls(options: WorkbenchSessionOptions): { idleTtlSeconds: number; maxTtlSeconds: number } {
+  const maxTtlSeconds = Math.max(60, Math.min(2_592_000, options.maxTtlSeconds ?? DEFAULT_WORKBENCH_SESSION_MAX_TTL_SECONDS));
+  const requestedIdle = Math.max(60, Math.min(604_800, options.idleTtlSeconds ?? DEFAULT_WORKBENCH_SESSION_IDLE_TTL_SECONDS));
+  return {
+    idleTtlSeconds: Math.min(requestedIdle, maxTtlSeconds),
+    maxTtlSeconds,
+  };
+}
+
 export class PgWorkbenchSessions implements WorkbenchSessionStore {
   readonly idleTtlSeconds: number;
   readonly maxTtlSeconds: number;
@@ -277,8 +286,9 @@ export class PgWorkbenchSessions implements WorkbenchSessionStore {
   private readonly nowFn: () => Date;
 
   constructor(private readonly db: Database, options: WorkbenchSessionOptions = {}) {
-    this.idleTtlSeconds = Math.max(60, Math.min(604_800, options.idleTtlSeconds ?? DEFAULT_WORKBENCH_SESSION_IDLE_TTL_SECONDS));
-    this.maxTtlSeconds = Math.max(this.idleTtlSeconds, Math.min(2_592_000, options.maxTtlSeconds ?? DEFAULT_WORKBENCH_SESSION_MAX_TTL_SECONDS));
+    const ttls = resolveSessionTtls(options);
+    this.idleTtlSeconds = ttls.idleTtlSeconds;
+    this.maxTtlSeconds = ttls.maxTtlSeconds;
     this.touchIntervalMs = Math.max(1_000, options.touchIntervalMs ?? DEFAULT_TOUCH_INTERVAL_MS);
     this.nowFn = options.now ?? (() => new Date());
   }
@@ -459,8 +469,9 @@ export class InMemoryWorkbenchSessions implements WorkbenchSessionStore {
   private readonly byHash = new Map<string, WorkbenchSessionRecord>();
 
   constructor(options: WorkbenchSessionOptions = {}) {
-    this.idleTtlSeconds = Math.max(60, Math.min(604_800, options.idleTtlSeconds ?? DEFAULT_WORKBENCH_SESSION_IDLE_TTL_SECONDS));
-    this.maxTtlSeconds = Math.max(this.idleTtlSeconds, Math.min(2_592_000, options.maxTtlSeconds ?? DEFAULT_WORKBENCH_SESSION_MAX_TTL_SECONDS));
+    const ttls = resolveSessionTtls(options);
+    this.idleTtlSeconds = ttls.idleTtlSeconds;
+    this.maxTtlSeconds = ttls.maxTtlSeconds;
     this.touchIntervalMs = Math.max(1_000, options.touchIntervalMs ?? DEFAULT_TOUCH_INTERVAL_MS);
     this.nowFn = options.now ?? (() => new Date());
   }

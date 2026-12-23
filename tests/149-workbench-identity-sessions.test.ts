@@ -21,6 +21,7 @@ import { businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import {
   deriveWorkbenchCsrfToken,
+  InMemoryWorkbenchSessions,
   PgWorkbenchSessions,
   verifyWorkbenchCsrfToken,
   WORKBENCH_CSRF_HEADER,
@@ -247,6 +248,34 @@ test('2. PgWorkbenchSessions persists hashed tokens, slides idle expiry, caps ab
     });
     assert.equal(bounded.session.absoluteExpiresAt.getTime(), shortBound.getTime());
     assert.equal(bounded.session.idleExpiresAt.getTime(), shortBound.getTime());
+
+    // Setting only maxTtlSeconds below the default 8h idle TTL must clamp idleTtlSeconds down,
+    // never silently raising absolute session lifetime in either PG or in-memory stores.
+    const shortMaxPg = new PgWorkbenchSessions(f.db, { maxTtlSeconds: 600, now: () => new Date(clockMs) });
+    assert.equal(shortMaxPg.maxTtlSeconds, 600);
+    assert.equal(shortMaxPg.idleTtlSeconds, 600);
+    const shortPgCreated = await shortMaxPg.create({
+      owner: OPERATOR_OWNER,
+      subject: 'operator',
+      authMethod: 'tailscale',
+      providerId: 'tailscale',
+      scopes: ['ontology:read'],
+    });
+    assert.equal(shortPgCreated.session.absoluteExpiresAt.getTime(), clockMs + 600_000);
+    assert.equal(shortPgCreated.session.idleExpiresAt.getTime(), clockMs + 600_000);
+
+    const shortMaxMem = new InMemoryWorkbenchSessions({ maxTtlSeconds: 600, now: () => new Date(clockMs) });
+    assert.equal(shortMaxMem.maxTtlSeconds, 600);
+    assert.equal(shortMaxMem.idleTtlSeconds, 600);
+    const shortMemCreated = await shortMaxMem.create({
+      owner: OPERATOR_OWNER,
+      subject: 'operator',
+      authMethod: 'tailscale',
+      providerId: 'tailscale',
+      scopes: ['ontology:read'],
+    });
+    assert.equal(shortMemCreated.session.absoluteExpiresAt.getTime(), clockMs + 600_000);
+    assert.equal(shortMemCreated.session.idleExpiresAt.getTime(), clockMs + 600_000);
   } finally {
     await f.close();
   }
@@ -689,9 +718,40 @@ test('5. Browser E2E: Tailscale zero-click auto-login, zero token in sessionStor
   await page.reload();
   await page.locator('#definition-status[data-release]').waitFor({ timeout: 10_000 });
 
-  // 5d. Clicking Logout revokes session and stays on Welcome screen with 1-click Tailscale reconnect (no infinite auto-login loop).
+  // 5c2. Another tab reauthenticates (replacing browser-wide HttpOnly cookie): Tab 1's stale CSRF token
+  //      must transparently recover via /workbench/session on POST (zero stuck 403 csrf_invalid loop).
+  const cookieBeforeReauth = (await context.cookies(baseUrl)).find((c) => c.name === 'foundry_wb')?.value;
+  const tab2 = await context.newPage();
+  await tab2.goto(`${baseUrl}/workbench/`);
+  await tab2.locator('#definition-status[data-release]').waitFor({ timeout: 10_000 });
+  const reauthOk = await tab2.evaluate(async () => {
+    const res = await fetch('/workbench/auth/tailscale/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    return res.ok;
+  });
+  assert.equal(reauthOk, true);
+  await tab2.close();
+  const cookieAfterReauth = (await context.cookies(baseUrl)).find((c) => c.name === 'foundry_wb')?.value;
+  assert.ok(cookieAfterReauth && cookieAfterReauth !== cookieBeforeReauth, 'Reauth in tab 2 must replace shared cookie');
+
+  // Clear expected single 403 csrf_invalid pre-recovery response from failedHttp tracker and prove
+  // Tab 1's subsequent POST (logout) recovers its CSRF token and revokes the replacement session cleanly!
+  failedHttp.length = 0;
   await page.locator('#logout').click();
   await page.locator('[data-testid="welcome-detected-identity"]').waitFor({ state: 'visible', timeout: 10_000 });
+  const postLogoutSession = await page.evaluate(async () => (await fetch('/workbench/session', { credentials: 'same-origin' })).json());
+  assert.equal(postLogoutSession.authenticated, false, 'Logout after cross-tab reauth must revoke replacement session');
+  assert.equal(
+    failedHttp.filter((entry) => !entry.startsWith('403 ') || !entry.includes('/workbench/session/logout')).length,
+    0,
+    `Unexpected HTTP errors during cross-tab CSRF recovery: ${failedHttp.join(', ')}`,
+  );
+  failedHttp.length = 0;
+
   const welcomeBtnText = await page.locator('#welcome-connect').textContent();
   assert.match(welcomeBtnText ?? '', /Tailscale/);
 
