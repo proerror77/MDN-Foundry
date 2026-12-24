@@ -15,12 +15,15 @@ import {
   foundryDerivedPropertyRid,
   foundryFunctionRid,
   foundryInterfaceRid,
+  foundryLinkTypeRid,
   foundryModelArtifactRid,
+  foundryObjectSetRid,
   foundryObjectTypeRid,
   foundryOntologyRid,
   foundryPipelineRid,
   foundryProcessRid,
   foundryPropertyRid,
+  foundryQueryRid,
   foundryTrainingRunRid,
   requireMdnRid,
 } from '../core/rid.js';
@@ -179,6 +182,13 @@ export class ResourceCatalog {
     });
 
     const knownObjectTypes = new Set(doc.objectTypes.map(ot => ot.apiName));
+    const knownLinkTypes = new Set(doc.linkTypes.map(lt => lt.apiName));
+    const linkNavToApiName = new Map<string, string>();
+    for (const lt of doc.linkTypes) {
+      linkNavToApiName.set(`${lt.from.type}.${lt.from.name}`, lt.apiName);
+      linkNavToApiName.set(`${lt.to.type}.${lt.to.name}`, lt.apiName);
+      linkNavToApiName.set(lt.apiName, lt.apiName);
+    }
     const knownInterfaces = new Set(doc.interfaceTypes.map(i => i.apiName));
     const knownDataSources = new Set(doc.dataSources.map(ds => ds.apiName));
     const knownFunctions = new Set(doc.functionTypes.map(fn => fn.apiName));
@@ -543,6 +553,28 @@ export class ResourceCatalog {
       });
     }
 
+    // 3b. LinkTypes
+    for (const lt of doc.linkTypes) {
+      const rid = foundryLinkTypeRid(ontologyId, lt.apiName);
+      const deps: string[] = [ontRid];
+      if (knownObjectTypes.has(lt.from.type)) deps.push(foundryObjectTypeRid(ontologyId, lt.from.type));
+      if (knownObjectTypes.has(lt.to.type)) deps.push(foundryObjectTypeRid(ontologyId, lt.to.type));
+      put({
+        rid,
+        kind: 'link-type',
+        name: lt.apiName,
+        ontology: ontologyId,
+        owner: scopeOwner,
+        version: model.release,
+        status: lt.status ?? 'active',
+        dependencies: deps,
+        metadata: {
+          from: lt.from,
+          to: lt.to,
+        },
+      });
+    }
+
     // 4. ObjectTypes (and Machinery ProcessLogs)
     for (const ot of doc.objectTypes) {
       const rid = foundryObjectTypeRid(ontologyId, ot.apiName);
@@ -566,11 +598,50 @@ export class ResourceCatalog {
         },
       });
 
+      const propertyRidFor = (objectTypeName: string, targetPropName: string): string => {
+        const targetPropDef = model.objects.get(objectTypeName)?.properties[targetPropName];
+        return targetPropDef?.derived
+          ? foundryDerivedPropertyRid(ontologyId, objectTypeName, targetPropName)
+          : foundryPropertyRid(ontologyId, objectTypeName, targetPropName);
+      };
+
       for (const [propName, propDef] of Object.entries(ot.properties)) {
         const isDerived = Boolean(propDef.derived);
         const propRid = isDerived
           ? foundryDerivedPropertyRid(ontologyId, ot.apiName, propName)
           : foundryPropertyRid(ontologyId, ot.apiName, propName);
+        const propDeps: string[] = [rid];
+        if (propDef.derived) {
+          const walkDerived = (expr: typeof propDef.derived) => {
+            if (!expr) return;
+            if (expr.op === 'property' || expr.op === 'timeseries') {
+              if (Object.hasOwn(ot.properties, expr.property)) {
+                propDeps.push(propertyRidFor(ot.apiName, expr.property));
+              }
+            } else if (expr.op === 'linked') {
+              let curType: string | null = ot.apiName;
+              for (const step of expr.path) {
+                if (!curType) break;
+                try {
+                  const nav = model.navigation(curType, step.link, step.as ?? curType);
+                  if (knownLinkTypes.has(nav.link)) propDeps.push(foundryLinkTypeRid(ontologyId, nav.link));
+                  curType = nav.target;
+                } catch {
+                  curType = null;
+                }
+              }
+              if (curType && expr.property) {
+                propDeps.push(propertyRidFor(curType, expr.property));
+              } else if (curType && knownObjectTypes.has(curType)) {
+                propDeps.push(foundryObjectTypeRid(ontologyId, curType));
+              }
+            } else if (expr.op === 'add' || expr.op === 'subtract' || expr.op === 'multiply' || expr.op === 'divide') {
+              walkDerived(expr.left);
+              walkDerived(expr.right);
+            }
+          };
+          walkDerived(propDef.derived);
+        }
         put({
           rid: propRid,
           kind: isDerived ? 'derived-property' : 'property',
@@ -579,7 +650,7 @@ export class ResourceCatalog {
           owner: scopeOwner,
           version: model.release,
           status: propDef.status ?? 'active',
-          dependencies: [rid],
+          dependencies: propDeps,
           metadata: {
             objectType: ot.apiName,
             property: propName,
@@ -629,6 +700,9 @@ export class ResourceCatalog {
       for (const i of fn.dependencies?.interfaceTypes ?? []) {
         if (knownInterfaces.has(i)) deps.push(foundryInterfaceRid(ontologyId, i));
       }
+      for (const l of fn.dependencies?.linkTypes ?? []) {
+        if (knownLinkTypes.has(l)) deps.push(foundryLinkTypeRid(ontologyId, l));
+      }
       for (const d of fn.dependencies?.dataSources ?? []) {
         if (knownDataSources.has(d)) deps.push(foundryDataSourceRid(ontologyId, d));
       }
@@ -674,8 +748,16 @@ export class ResourceCatalog {
         if (rule.op === 'createObject' && knownObjectTypes.has(rule.object.type)) {
           deps.push(foundryObjectTypeRid(ontologyId, rule.object.type));
         } else if (rule.op === 'addLink' || rule.op === 'removeLink') {
+          if (knownLinkTypes.has(rule.link)) deps.push(foundryLinkTypeRid(ontologyId, rule.link));
           if (knownObjectTypes.has(rule.from.type)) deps.push(foundryObjectTypeRid(ontologyId, rule.from.type));
           if (knownObjectTypes.has(rule.to.type)) deps.push(foundryObjectTypeRid(ontologyId, rule.to.type));
+        } else if (rule.op === 'applyScenario') {
+          for (const otName of rule.objectTypes) {
+            if (knownObjectTypes.has(otName)) deps.push(foundryObjectTypeRid(ontologyId, otName));
+          }
+          for (const ltName of rule.linkTypes) {
+            if (knownLinkTypes.has(ltName)) deps.push(foundryLinkTypeRid(ontologyId, ltName));
+          }
         }
       }
       put({
@@ -703,6 +785,9 @@ export class ResourceCatalog {
       }
       for (const i of prof.interfaces ?? []) {
         if (knownInterfaces.has(i)) deps.push(foundryInterfaceRid(ontologyId, i));
+      }
+      for (const l of prof.links ?? []) {
+        if (knownLinkTypes.has(l)) deps.push(foundryLinkTypeRid(ontologyId, l));
       }
       for (const fn of prof.functions ?? []) {
         if (knownFunctions.has(fn)) deps.push(foundryFunctionRid(ontologyId, fn));
@@ -764,6 +849,95 @@ export class ResourceCatalog {
           observationType: dp.observationType,
         },
       });
+    }
+
+    // 8b. Saved ObjectSets (linking saved queries to ObjectTypes, Interfaces, LinkTypes, and nested ObjectSets)
+    await this.db.withOwner(access.actorOwner, async () => {
+      const setRows = (await this.db.query<{ id: string; name: string; mode: string; revision: string | number; expression: unknown }>(
+        `SELECT id, name, mode, revision, expression
+         FROM ${this.db.schema}.object_sets
+         WHERE ontology=$1 AND (owner=$2 OR owner=ANY($3::text[]) OR (readers ? $4 AND (owner NOT LIKE 'org:%' OR owner=ANY($3::text[]))))
+         ORDER BY name, id`,
+        [ontologyId, scopeOwner, access.readableScopes, access.actorOwner],
+        client,
+      )).rows;
+      for (const row of setRows) {
+        const rid = foundryObjectSetRid(String(row.id));
+        const setDeps: string[] = [ontRid];
+        const visitSetExpr = (expr: unknown, depth = 0) => {
+          if (depth > 32 || !expr || typeof expr !== 'object') return;
+          const node = expr as Record<string, unknown>;
+          if (node.op === 'query' && node.query && typeof node.query === 'object') {
+            const qType = (node.query as Record<string, unknown>).type;
+            if (typeof qType === 'string') {
+              if (knownObjectTypes.has(qType)) setDeps.push(foundryObjectTypeRid(ontologyId, qType));
+              else if (knownInterfaces.has(qType)) setDeps.push(foundryInterfaceRid(ontologyId, qType));
+            }
+          } else if (node.op === 'traverse') {
+            if (Array.isArray(node.path)) {
+              for (const step of node.path) {
+                if (step && typeof step === 'object' && typeof (step as Record<string, unknown>).link === 'string') {
+                  const linkName = (step as Record<string, unknown>).link as string;
+                  for (const lt of doc.linkTypes) {
+                    if (lt.apiName === linkName || lt.from.name === linkName || lt.to.name === linkName) {
+                      setDeps.push(foundryLinkTypeRid(ontologyId, lt.apiName));
+                    }
+                  }
+                }
+              }
+            }
+            visitSetExpr(node.set, depth + 1);
+          } else if ((node.op === 'union' || node.op === 'intersection') && Array.isArray(node.sets)) {
+            for (const child of node.sets) visitSetExpr(child, depth + 1);
+          } else if (node.op === 'difference') {
+            visitSetExpr(node.left, depth + 1);
+            visitSetExpr(node.right, depth + 1);
+          } else if (node.op === 'saved' && typeof node.id === 'string') {
+            setDeps.push(foundryObjectSetRid(node.id));
+          } else if (node.op === 'machinery' && node.analysis && typeof node.analysis === 'object') {
+            const proc = (node.analysis as Record<string, unknown>).process;
+            if (typeof proc === 'string' && knownProcesses.has(proc)) {
+              setDeps.push(foundryProcessRid(ontologyId, proc));
+            }
+          }
+        };
+        visitSetExpr(row.expression);
+        put({
+          rid,
+          kind: 'object-set',
+          name: String(row.name),
+          ontology: ontologyId,
+          owner: scopeOwner,
+          version: String(row.revision),
+          status: String(row.mode),
+          dependencies: setDeps,
+          metadata: {
+            mode: String(row.mode),
+            revision: Number(row.revision),
+          },
+        });
+      }
+    });
+
+    // Expose query RIDs for ontology_sql functions
+    for (const fn of doc.functionTypes) {
+      if (fn.implementation?.kind === 'ontology_sql') {
+        const qRid = foundryQueryRid(ontologyId, fn.apiName);
+        put({
+          rid: qRid,
+          kind: 'query',
+          name: fn.apiName,
+          ontology: ontologyId,
+          owner: scopeOwner,
+          version: fn.version ?? model.release,
+          status: fn.status ?? 'active',
+          dependencies: [ontRid, foundryFunctionRid(ontologyId, fn.apiName)],
+          metadata: {
+            functionName: fn.apiName,
+            implementationKind: 'ontology_sql',
+          },
+        });
+      }
     }
 
     // 9. Persisted Automation Rules, Candidate Bundles, and Solution Installations (RLS-protected)

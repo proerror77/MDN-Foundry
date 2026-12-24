@@ -1,6 +1,6 @@
 import { checkPendingReservationContracts } from './resource-reservations.js';
 import { requireReleaseEvaluation, type ReleaseCheck } from './release-evaluation.js';
-import type { RequiredComponentBinding } from './candidate-bundles.js';
+import type { RequiredComponentBinding, RequiredPolicySpec } from './candidate-bundles.js';
 import { versionProblem } from '../ontology/function-versions.js';
 import { actionParametersCompatible } from '../ontology/action-compatibility.js';
 import { schemaSubset } from '../ontology/schema-compatibility.js';
@@ -1637,6 +1637,7 @@ export class Metadata {
       reviewedDwell?: ReviewedDwellContinuity;
       expectedBundleDigest?: string;
       requiredComponent?: RequiredComponentBinding;
+      additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[];
       online?: boolean;
       lockTimeoutMs?: number;
     },
@@ -1779,8 +1780,12 @@ export class Metadata {
         bindings,
         current ?? null,
         prepared.projection_fingerprint ?? digest({ projection: model.projection, definition: model.digest }),
-        options?.requiredComponent
-          ? { expectedBundleDigest: options.expectedBundleDigest, requiredComponent: options.requiredComponent }
+        options?.requiredComponent || options?.additionalRequiredPolicies?.length
+          ? {
+              expectedBundleDigest: options.expectedBundleDigest,
+              requiredComponent: options.requiredComponent,
+              additionalRequiredPolicies: options.additionalRequiredPolicies,
+            }
           : options?.expectedBundleDigest,
         expectedRuntimeId,
       );

@@ -18,6 +18,8 @@ import { ProcessNotifications, notificationsSchema, readNotificationSchema } fro
 import {digest} from '../core/identity.js';
 import { randomUUID } from 'node:crypto';
 import { isScenarioReviewAction, scenarioReviewActions } from '../ontology/scenario-definition.js';
+import { verifyCrossSolutionInterfaceCompatibility } from '../ontology/interface-compatibility.js';
+import { ontologySchema } from '../ontology/schema.js';
 import {resourceGroups} from '../ontology/resource-mapping.js';
 import {
   EntityResolution,
@@ -577,6 +579,10 @@ const bundleDigestSchema = z.strictObject({ bundleDigest: z.string().min(1).max(
 const evaluateBundleGateSchema = z.strictObject({
   bundleDigest: z.string().min(1).max(128),
   requiredPolicies: z.array(policyRequirementInputSchema).max(32).optional(),
+});
+const simulateBundleGateSchema = z.strictObject({
+  bundleDigest: z.string().min(1).max(128),
+  requiredPolicies: z.array(policyRequirementInputSchema).max(32),
 });
 const analyzeImpactServiceSchema = analyzeImpactSchema.safeExtend({
   ontologyRelease: z.string().min(1).max(128).optional(),
@@ -2036,10 +2042,31 @@ export function ontologyServices(
   );
   register(
     'evaluate_bundle_gate',
-    'Evaluate whether a Candidate Bundle currently satisfies all required activation policies.',
+    'Evaluate whether a Candidate Bundle currently satisfies the unified effective activation policies (Platform ∪ Installation ∪ Solution ∪ optional additional release requirements) and return effectivePolicyDigest.',
     evaluateBundleGateSchema,
     false,
     async (a, input) => candidateBundles.evaluateGate(a, await active(), input.bundleDigest, input.requiredPolicies),
+  );
+  register(
+    'simulate_bundle_gate',
+    'Simulate gate evaluation against an alternate policy set for dry-run analysis (explicitly non-credential; cannot authorize formal release).',
+    simulateBundleGateSchema,
+    false,
+    async (a, input) => candidateBundles.simulateGate(a, await active(), input.bundleDigest, input.requiredPolicies),
+  );
+  register(
+    'verify_interface_compatibility',
+    'Verify cross-solution and cross-version Interface contract compatibility between the active Ontology (or explicit baselineDocument) and a candidate OntologyDocument.',
+    z.strictObject({
+      candidateDocument: ontologySchema,
+      baselineDocument: ontologySchema.optional(),
+    }),
+    false,
+    async (a, input) => {
+      a.require(ontologyId, 'view_definition', ontologyId);
+      const baseDoc = input.baselineDocument ?? (await active()).document;
+      return verifyCrossSolutionInterfaceCompatibility(baseDoc, input.candidateDocument);
+    },
   );
   register(
     'diff_candidate_bundles',
@@ -2392,16 +2419,34 @@ export function ontologyServices(
   );
   register(
     'activate_solution_upgrade',
-    'Activate a prepared SolutionPackage upgrade installation once its bound Candidate Bundle satisfies all required activation policies.',
-    solutionInstallationIdSchema.extend({ evaluationEvidenceIds: evaluationEvidenceIds.optional() }),
+    'Activate a prepared SolutionPackage upgrade installation once its bound Candidate Bundle satisfies all effective activation policies.',
+    solutionInstallationIdSchema.extend({
+      evaluationEvidenceIds: evaluationEvidenceIds.optional(),
+      requiredPolicies: z.array(policyRequirementInputSchema).max(32).optional(),
+      expectedEffectivePolicyDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    }),
     true,
     async (a, input) => {
       const pending = await getSolutionInstallation(db, a, input.installationId);
       const targetMeta = pending.ontology === ontologyId ? metadata : new Metadata(db, pending.ontology);
-      const result = await requireSolutionInstaller().activateUpgrade(a, targetMeta, bindings, a, input.installationId, input.evaluationEvidenceIds);
+      const result = await requireSolutionInstaller().activateUpgrade(
+        a,
+        targetMeta,
+        bindings,
+        a,
+        input.installationId,
+        input.evaluationEvidenceIds,
+        undefined,
+        {
+          additionalRequiredPolicies: input.requiredPolicies,
+          expectedEffectivePolicyDigest: input.expectedEffectivePolicyDigest,
+        },
+      );
       return {
         installation: result.installation,
         ontologyRelease: result.model.release,
+        effectivePolicyDigest: result.effectivePolicyDigest,
+        effectivePolicies: result.effectivePolicies,
       };
     },
   );

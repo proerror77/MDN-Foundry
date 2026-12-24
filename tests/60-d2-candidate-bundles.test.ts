@@ -1394,6 +1394,73 @@ test('D2 regressions: pre-policy evaluator_mismatch gate, saved workflow UUIDs, 
       assert.match(String(evalOutcome.reason), /superseded/);
     }
     assert.equal(finalBundle.state, 'superseded', 'Superseded bundle must never be revived to approved/evaluated/draft');
+
+    // 5. P1-03: Unified effective policy set (additive-only evaluateGate, explicit non-credential simulateGate,
+    //    and matching effectivePolicyDigest across evaluateGate & activation).
+    const preparedV3 = await meta.prepare({ ...regDoc, version: '3.0.0' }, regBindings, f.publisher);
+    const bundleV3 = await bundles.create(access, preparedV3, {
+      name: 'effective-policy-v3',
+      ontologyRelease: preparedV3.release,
+      agentConfigDigest: sha256Hex('reg-agent-v3'),
+    });
+    await bundles.setPolicy(access, model, {
+      requiredPolicies: [{ policy: 'platform_mandatory', evaluatorKind: 'static_check' }],
+    });
+    // Record ONLY the additional caller policy, NOT the platform mandatory policy.
+    await bundles.recordEvaluation(access, preparedV3, {
+      bundleDigest: bundleV3.bundleDigest,
+      policy: 'release_extra',
+      evaluatorKind: 'human_signoff',
+      passed: true,
+      checks: [{ name: 'extra-ok', passed: true }],
+    });
+    // Passing additional requiredPolicies MUST NOT drop platform_mandatory!
+    const additiveGateBefore = await bundles.evaluateGate(access, preparedV3, bundleV3.bundleDigest, ['release_extra']);
+    assert.equal(additiveGateBefore.passed, false, 'evaluateGate must union caller policies with configured platform policies');
+    assert.match(additiveGateBefore.effectivePolicyDigest, /^[0-9a-f]{64}$/);
+    assert.deepEqual(
+      additiveGateBefore.effectivePolicies.map(p => p.policy).sort(),
+      ['platform_mandatory', 'release_extra'],
+    );
+    assert.equal(
+      additiveGateBefore.policies.find(p => p.policy === 'platform_mandatory')?.status,
+      'missing',
+    );
+    assert.equal(
+      additiveGateBefore.policies.find(p => p.policy === 'release_extra')?.status,
+      'passed',
+    );
+    // simulateGate evaluates alternate policy set explicitly as non-credential simulation.
+    const simGate = await bundles.simulateGate(access, preparedV3, bundleV3.bundleDigest, ['release_extra']);
+    assert.equal(simGate.simulation, true);
+    assert.equal(simGate.releaseCredentialEligible, false);
+    assert.equal(simGate.passed, true);
+    assert.equal(Object.hasOwn(simGate, 'evolve_provenance'), false);
+    assert.notEqual(simGate.simulatedPolicyDigest, simGate.effectivePolicyDigest);
+    // Once platform_mandatory passes, evaluateGate passes with the exact same effectivePolicyDigest and activation succeeds.
+    await bundles.recordEvaluation(access, preparedV3, {
+      bundleDigest: bundleV3.bundleDigest,
+      policy: 'platform_mandatory',
+      evaluatorKind: 'static_check',
+      passed: true,
+      checks: [{ name: 'platform-ok', passed: true }],
+    });
+    const additiveGateAfter = await bundles.evaluateGate(access, preparedV3, bundleV3.bundleDigest, ['release_extra']);
+    assert.equal(additiveGateAfter.passed, true);
+    assert.equal(additiveGateAfter.effectivePolicyDigest, additiveGateBefore.effectivePolicyDigest);
+    // Activation with an unsatisfied additionalRequiredPolicies fails closed even though DB policy passed!
+    await assert.rejects(
+      () => meta.activate(preparedV3.release, regBindings, f.publisher, undefined, {
+        expectedBundleDigest: bundleV3.bundleDigest,
+        additionalRequiredPolicies: ['missing_extra_policy'],
+      }),
+      /missing_extra_policy:missing/,
+    );
+    // Activation with matching additionalRequiredPolicies succeeds!
+    await meta.activate(preparedV3.release, regBindings, f.publisher, undefined, {
+      expectedBundleDigest: bundleV3.bundleDigest,
+      additionalRequiredPolicies: ['release_extra'],
+    });
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
     await f.close();

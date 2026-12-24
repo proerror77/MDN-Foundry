@@ -154,7 +154,12 @@ export async function withPreparedSolutionRecovery(bindings, {
           });
           const result = await solution.activateUpgrade(access, guardedMetadata, bindings, access, input.installationId,
             input.evaluationEvidenceIds);
-          return { installation: result.installation, ontologyRelease: result.model.release };
+          return {
+            installation: result.installation,
+            ontologyRelease: result.model.release,
+            effectivePolicyDigest: result.effectivePolicyDigest,
+            effectivePolicies: result.effectivePolicies,
+          };
         }, { httpOnly: true });
 
       register('supersede_prepared_solution_upgrade',
