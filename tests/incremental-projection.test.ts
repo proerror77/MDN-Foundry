@@ -658,6 +658,16 @@ test('2. Compatible in-place activation allows input-required tasks and waiting-
     assert.equal(taskAfterPublish.release, v2.release);
     assert.equal(taskAfterPublish.state, 'input-required');
 
+    // Confirm compatible waiting-approval workflow run's release pointer also advanced to v2.release on non-online activation.
+    const wfAfterPublish = (
+      await env.db.query<{ release: string; state: string }>(
+        `SELECT release, state FROM ${env.db.schema}.workflow_runs WHERE id=$1`,
+        [wfRunId],
+      )
+    ).rows[0]!;
+    assert.equal(wfAfterPublish.release, v2.release);
+    assert.equal(wfAfterPublish.state, 'waiting-approval');
+
     await tasks.answerInput(userPrincipal, submittedTask.id, { kind: 'city', city: 'Shanghai' });
     const worker2 = new Worker(
       tasks,
@@ -677,6 +687,8 @@ test('2. Compatible in-place activation allows input-required tasks and waiting-
 
     await t.test('online runtime switches keep historical approvals pinned and roll back pending work on dependency failure', async () => {
       const { db, metadata, publisher, schema } = env;
+      // Pin the waiting-approval run back onto retired v1.release to test online engine-switch historical pinning.
+      await db.query(`UPDATE ${schema}.workflow_runs SET release=$2 WHERE id=$1`, [wfRunId, v1.release]);
       const snapshot = async () => (await db.query(
         `SELECT to_jsonb(r) AS run, to_jsonb(s) AS scenario, to_jsonb(t) AS task
          FROM ${schema}.workflow_runs r JOIN ${schema}.scenarios s ON s.id=r.proposal_scenario

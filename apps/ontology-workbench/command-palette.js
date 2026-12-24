@@ -652,7 +652,8 @@ export function createCommandPalette({
   }
 
   async function refreshDynamicCatalog() {
-    if (!state.token || typeof getDynamicResources !== 'function') return;
+    const authed = state.isAuthenticated ? state.isAuthenticated() : Boolean(state.token || state.sessionInfo);
+    if (!authed || typeof getDynamicResources !== 'function') return;
     const seq = ++dynamicFetchSeq;
     try {
       const res = await getDynamicResources();
@@ -668,7 +669,8 @@ export function createCommandPalette({
   }
 
   function open() {
-    if (!state.token || !dialogEl) return;
+    const authed = state.isAuthenticated ? state.isAuthenticated() : Boolean(state.token || state.sessionInfo);
+    if (!authed || !dialogEl) return;
     if (dialogEl.open) {
       inputEl?.focus();
       inputEl?.select();
@@ -689,8 +691,9 @@ export function createCommandPalette({
   }
 
   function syncTriggerVisibility() {
+    const authed = state.isAuthenticated ? state.isAuthenticated() : Boolean(state.token || state.sessionInfo);
     if (triggerBtn) {
-      triggerBtn.hidden = !state.token;
+      triggerBtn.hidden = !authed;
     }
   }
 
@@ -707,7 +710,7 @@ export function createCommandPalette({
           'data-testid': 'command-palette-trigger',
           title: `全局快速跳转 (${shortcutLabel})`,
           'aria-label': `搜索 / 跳转 (${shortcutLabel})`,
-          hidden: !state.token,
+          hidden: !(state.isAuthenticated ? state.isAuthenticated() : Boolean(state.token || state.sessionInfo)),
           onclick: () => open(),
         },
         element('span', { class: 'cmd-trigger-label' }, '搜索 / 跳转'),
@@ -822,7 +825,8 @@ export function createCommandPalette({
     window.addEventListener(
       'keydown',
       (event) => {
-        if (!state.token) return;
+        const authed = state.isAuthenticated ? state.isAuthenticated() : Boolean(state.token || state.sessionInfo);
+        if (!authed) return;
         if (
           (event.metaKey || event.ctrlKey) &&
           !event.altKey &&

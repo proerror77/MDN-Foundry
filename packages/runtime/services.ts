@@ -1,7 +1,15 @@
 import { adjudicatePublishedRunSchema, inspectWorkflowEvidenceSchema, workflowEvidence } from './workflow-evidence.js';
 import { promoteWorkflowGraphSchema } from './workflow-graph-policy.js';
 import { evolveBranchSchema, prepareEvolveBranch } from './evolve-ontology-branch.js';
-import { installedSolutionViews, objectSyncStatus, saveWorkshopView, saveWorkshopViewSchema } from './solution-views.js';
+import {
+  installedSolutionViews,
+  listWorkshopApps,
+  objectSyncStatus,
+  saveWorkshopApp,
+  saveWorkshopView,
+  saveWorkshopViewSchema,
+  workshopAppSchema,
+} from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
@@ -10,6 +18,8 @@ import { ProcessNotifications, notificationsSchema, readNotificationSchema } fro
 import {digest} from '../core/identity.js';
 import { randomUUID } from 'node:crypto';
 import { isScenarioReviewAction, scenarioReviewActions } from '../ontology/scenario-definition.js';
+import { verifyCrossSolutionInterfaceCompatibility } from '../ontology/interface-compatibility.js';
+import { ontologySchema } from '../ontology/schema.js';
 import {resourceGroups} from '../ontology/resource-mapping.js';
 import {
   EntityResolution,
@@ -40,6 +50,7 @@ import {
 } from './model-egress.js';
 import { WorkflowTrials, trialWorkflowStepSchema, getTrialWorkflowReceiptSchema, listTrialWorkflowReceiptsSchema } from './workflow-trials.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
+import { mineOcpm, ocpmMineSchema } from './machinery-ocpm.js';
 import { ingestMachineryHistory, machineryHistorySchema } from './machinery-history.js';
 import { MachineryReviews, machineryReviewSchema } from './machinery-reviews.js';
 import { processStatusSchema } from './process-automation.js';
@@ -65,12 +76,12 @@ import { Tasks, publicTask, type TaskResultProjection } from './tasks.js';
 import type { Actions } from './actions.js';
 import { z } from 'zod';
 import type { Principal } from '../core/identity.js';
-import { Conflict, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
 import { machineryModelSchema, objectRefSchema, ontologyName } from '../ontology/schema.js';
 import { MachineryExecution, machineryNextActionsInput, machineryReplanInput } from './machinery-execution.js';
 import { Access } from './access.js';
 import { Database } from './database.js';
-import { Metadata } from './metadata.js';
+import { Metadata, type PublishedOntology } from './metadata.js';
 import { evaluationEvidenceIds, evaluationSuiteRef, solutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import { getWorkflowGraphReceipt, graphReceiptSchema, trialWorkflowGraph, trialWorkflowGraphSchema } from './workflow-graph-trial.js';
 import { ScenarioEvaluations, compareScenariosSchema, trialScenariosSchema, saveEvaluationSuiteSchema, runEvaluationSuiteSchema, promoteEvaluationSchema, evaluationCasesFromSetSchema } from './scenario-evaluation.js';
@@ -162,21 +173,37 @@ import {
   recordComputeOutcomeSchema,
   listComputeOutcomesSchema,
   summarizeComputeOutcomesSchema,
+  setEndpointTrafficSplitSchema,
+  compareCanaryOutcomesSchema,
+  computeModuleControlSchema,
 } from './compute-registry.js';
 import {
   SolutionInstaller,
+  alignmentMigrationSchema,
   alignSolutionInstallationSchema,
   prepareSolutionRollbackSchema,
   getSolutionInstallation,
   listSolutionInstallJobs,
   listSolutionInstallations,
   resolveSolutionForCustomer,
+  type AlignmentMigration,
 } from './solution-packages.js';
+import { residentSuccessor, type ResidentSuccessor } from './resident-alignment.js';
 import {
+  ComponentPackageApplier,
+  applyComponentPackageSchema,
   listAppliedComponentPackages,
   registerFunctionComponent,
   registerFunctionComponentSchema,
 } from './component-packages.js';
+import {
+  StagedOntologySqlService,
+  cancelStagedSqlJobSchema,
+  getStagedSqlJobSchema,
+  readStagedSqlResultSchema,
+  submitStagedSqlQuerySchema,
+  type StagedOntologySqlServiceOptions,
+} from './query-execution/staged-sql.js';
 import { listAppliedSchemaMigrations } from './online-migration.js';
 import {
   DATA_HEALTH_DELIVERY_WRITE_SCOPE,
@@ -243,6 +270,38 @@ function extendMcpServiceSchema(schema: z.ZodType): McpServiceInputSchema {
   return extended;
 }
 
+export interface DatasetsServiceLike {
+  createDataset(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listDatasets(access: Access, model: PublishedOntology, raw?: unknown): Promise<unknown>;
+  getDataset(access: Access, model: PublishedOntology, datasetId: string): Promise<unknown>;
+  createBranch(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listBranches(access: Access, model: PublishedOntology, datasetId: string): Promise<unknown>;
+  mergeBranch(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  openTransaction(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  commitTransaction(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  abortTransaction(access: Access, model: PublishedOntology, transactionId: string): Promise<unknown>;
+  listTransactions(access: Access, model: PublishedOntology, datasetId: string, branch?: string): Promise<unknown>;
+  readBranchView(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  previewRows(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  diffSchemas(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+}
+
+export interface MediaSetsServiceLike {
+  createMediaSet(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listMediaSets(access: Access, model: PublishedOntology, raw?: unknown): Promise<unknown>;
+  getMediaSet(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  uploadMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  commitMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  getMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  listMediaItems(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  deleteMediaItem(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+}
+
+export interface FullTextSearchServiceLike {
+  search(access: Access, model: PublishedOntology, raw: unknown): Promise<unknown>;
+  reindex?(access: Access, model: PublishedOntology, raw?: unknown): Promise<unknown>;
+}
+
 export interface OntologyServicesOptions {
   listenerSecrets?: ListenerSecretResolver;
   dataConnections?: DataConnectionOptions;
@@ -250,6 +309,13 @@ export interface OntologyServicesOptions {
   computeRegistry?: ComputeRegistry;
   workflowLlmDriver?: WorkflowLlmDriver;
   modelEgress?: ModelEgressGateway;
+  componentApplier?: ComponentPackageApplier;
+  verifyResidentApproval?: (scope: ResidentSuccessor) => Promise<unknown>;
+  verifyAlignmentMigrationApproval?: (scope: AlignmentMigration) => Promise<unknown>;
+  stagedSql?: StagedOntologySqlServiceOptions;
+  datasets?: DatasetsServiceLike;
+  mediaSets?: MediaSetsServiceLike;
+  fullTextSearch?: FullTextSearchServiceLike;
 }
 
 export type OntologyService = {
@@ -515,6 +581,10 @@ const evaluateBundleGateSchema = z.strictObject({
   bundleDigest: z.string().min(1).max(128),
   requiredPolicies: z.array(policyRequirementInputSchema).max(32).optional(),
 });
+const simulateBundleGateSchema = z.strictObject({
+  bundleDigest: z.string().min(1).max(128),
+  requiredPolicies: z.array(policyRequirementInputSchema).max(32),
+});
 const analyzeImpactServiceSchema = analyzeImpactSchema.safeExtend({
   ontologyRelease: z.string().min(1).max(128).optional(),
 });
@@ -575,20 +645,25 @@ export function ontologyServices(
       }
     : undefined;
   const dataConnections = new DataConnections(db, {
+    ...(connOpts ?? {}),
     allowedInputRoots: connOpts?.allowedInputRoots ?? [],
-    snapshotStorageRoot: connOpts?.snapshotStorageRoot,
-    maxUploadBytes: connOpts?.maxUploadBytes,
-    secrets: connOpts?.secrets,
-    allowLocalHttp: resolvedAllowLocalHttp,
-    httpFetch: connOpts?.httpFetch,
-    dnsLookup: connOpts?.dnsLookup,
+    ...(resolvedAllowLocalHttp !== undefined ? { allowLocalHttp: resolvedAllowLocalHttp } : {}),
   });
   const inputSnapshots = connOpts ? new InputSnapshots(db, connOpts) : undefined;
   const pipelines = connOpts ? new Pipelines(db, { ...connOpts, functions }) : undefined;
   const pipelineSync = connOpts ? new PipelineSyncScheduler(db, { ...connOpts, functions }) : undefined;
-  const solutionInstaller = connOpts
-    ? new SolutionInstaller(db, { dataConnections: connOpts, pipelines: { ...connOpts, functions } })
-    : undefined;
+  const solutionInstaller = new SolutionInstaller(
+    db,
+    connOpts
+      ? { dataConnections: connOpts, pipelines: { ...connOpts, functions } }
+      : {},
+  );
+  const componentApplier = serviceOptions?.componentApplier ?? new ComponentPackageApplier(db, {
+    componentFunctions: functions.componentHost,
+    dataConnections: connOpts,
+    allowOfflineArtifactStore: !functions.componentHost,
+  });
+  const stagedSql = new StagedOntologySqlService(db, serviceOptions?.stagedSql);
   const candidateBundles = new CandidateBundles(db, connOpts ? { ...connOpts, functions } : undefined);
   const activeModelEgress = serviceOptions?.modelEgress ?? configuredModelEgress(db, { resilience: functions.providerResilience });
   const computeRegistry = serviceOptions?.computeRegistry ?? new ComputeRegistry(db, {
@@ -630,12 +705,7 @@ export function ontologyServices(
     }
     return pipelineSync;
   };
-  const requireSolutionInstaller = () => {
-    if (!solutionInstaller) {
-      throw new Conflict('Solution installer is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
-    }
-    return solutionInstaller;
-  };
+  const requireSolutionInstaller = () => solutionInstaller;
   const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
   const services: OntologyServiceMap = new Map();
   const register = <S extends z.ZodType>(
@@ -761,6 +831,10 @@ export function ontologyServices(
     emptyObjectSchema, false, async a => installedSolutionViews(db, a, await active()));
   register('save_workshop_view', 'Install or update a validated Workshop SolutionView bundle in the active scope.',
     saveWorkshopViewSchema, true, async (a, input) => saveWorkshopView(db, a, await active(), input));
+  register('save_workshop_app', 'Install or update a validated reactive WorkshopApp definition with DAG-checked variables and widgets in the active scope.',
+    workshopAppSchema, true, async (a, input) => saveWorkshopApp(db, a, await active(), input));
+  register('list_workshop_apps', 'List authorized reactive WorkshopApp definitions in the active scope with CBAC and property/action redaction.',
+    emptyObjectSchema, false, async a => listWorkshopApps(db, a, await active()));
   register('get_object_sync_status', 'Read captured and business-visible observation times for pipelines supplying an installed object view.',
     z.strictObject({ installationId: z.uuid(), objectType: z.string().min(1).max(120) }), false,
     async (a, input) => objectSyncStatus(db, a, await active(), input));
@@ -981,8 +1055,9 @@ export function ontologyServices(
     true,
     async (a, input) => indexing.submit(a, await active(), input),
   );
-  register('index_status', 'Read durable source indexing progress.', idSchema, false, async (a, input) =>
-    indexing.inspect(a, await active(), input.id),
+  register('index_status', 'Read a durable receipt. Set includeStream for head, backlog age, retry eligibility and projection evidence at the applied cursor.',
+    idSchema.extend({ includeStream: z.boolean().optional() }), false, async (a, input) =>
+      indexing.inspect(a, await active(), input.id, input.includeStream),
   );
   register(
     'retry_index',
@@ -1552,7 +1627,7 @@ export function ontologyServices(
   );
   register(
     'save_rule',
-    'Configure an object-set entry or field-change rule, or a committed process transition rule with optional related-object inputs.',
+    'Configure an object-set entry, field-change or due-time rule, or a committed process transition rule with optional related-object inputs.',
     saveRuleSchema,
     true,
     async (a, input) => automation.rule(a, await define(a), input),
@@ -1603,6 +1678,8 @@ export function ontologyServices(
     machineryReplanInput,false,async(a,input)=>new MachineryExecution(db,actions).replan(await active(),a,input), { mcpOperatorRead: true });
   register('machinery_analysis', 'Mine authorized process paths, compare observed transitions with a reference, and analyze dwell time.',
     machineryAnalysisSchema, false, async (a, input) => analyzeMachinery(db, a, await active(), input), { mcpOperatorRead: true });
+  register('ocpm_mine', 'Mine multi-object Object-Centric Process Mining (OCPM) graphs across linked ObjectTypes with AND/XOR gateway discovery, token-replay conformance fitness/precision, and p50/p90/p99 dwell bottlenecks.',
+    ocpmMineSchema, false, async (a, input) => mineOcpm(db, a, await active(), input), { mcpOperatorRead: true });
   register('ingest_machinery_history','Import idempotent observed transitions for an authorized history source.',
     machineryHistorySchema,true,async(a,input)=>ingestMachineryHistory(db,a,await active(),input));
   register('save_machinery_cases','Save the authorized matches of a Machinery filter as an Object Set: static keeps today\'s cases, dynamic analyzes again on each read.',
@@ -1974,10 +2051,31 @@ export function ontologyServices(
   );
   register(
     'evaluate_bundle_gate',
-    'Evaluate whether a Candidate Bundle currently satisfies all required activation policies.',
+    'Evaluate whether a Candidate Bundle currently satisfies the unified effective activation policies (Platform ∪ Installation ∪ Solution ∪ optional additional release requirements) and return effectivePolicyDigest.',
     evaluateBundleGateSchema,
     false,
     async (a, input) => candidateBundles.evaluateGate(a, await active(), input.bundleDigest, input.requiredPolicies),
+  );
+  register(
+    'simulate_bundle_gate',
+    'Simulate gate evaluation against an alternate policy set for dry-run analysis (explicitly non-credential; cannot authorize formal release).',
+    simulateBundleGateSchema,
+    false,
+    async (a, input) => candidateBundles.simulateGate(a, await active(), input.bundleDigest, input.requiredPolicies),
+  );
+  register(
+    'verify_interface_compatibility',
+    'Verify cross-solution and cross-version Interface contract compatibility between the active Ontology (or explicit baselineDocument) and a candidate OntologyDocument.',
+    z.strictObject({
+      candidateDocument: ontologySchema,
+      baselineDocument: ontologySchema.optional(),
+    }),
+    false,
+    async (a, input) => {
+      a.require(ontologyId, 'view_definition', ontologyId);
+      const baseDoc = input.baselineDocument ?? (await active()).document;
+      return verifyCrossSolutionInterfaceCompatibility(baseDoc, input.candidateDocument);
+    },
   );
   register(
     'diff_candidate_bundles',
@@ -2149,6 +2247,34 @@ export function ontologyServices(
     async (a, input) => computeRegistry.summarizeComputeOutcomes(a, await active(), input),
   );
   register(
+    'set_endpoint_traffic_split',
+    'Configure deterministic primary/canary weighted traffic splitting and optional async shadow evaluation across immutable ModelArtifacts on a ComputeRegistry endpoint.',
+    setEndpointTrafficSplitSchema,
+    true,
+    async (a, input) => computeRegistry.setEndpointTrafficSplit(a, await active(), input),
+  );
+  register(
+    'compare_canary_outcomes',
+    'Compare primary, canary, and shadow invocation latency, error rates, output parity, and prediction outcome metrics with automated regression verdict.',
+    compareCanaryOutcomesSchema,
+    false,
+    async (a, input) => computeRegistry.compareCanaryOutcomes(a, await active(), input),
+  );
+  register(
+    'get_compute_module_status',
+    'Inspect the live lifecycle, concurrency, and health state of a registered compute_module endpoint.',
+    computeModuleControlSchema,
+    false,
+    async (a, input) => computeRegistry.getComputeModuleStatus(a, await active(), input.endpointId),
+  );
+  register(
+    'stop_compute_module',
+    'Gracefully stop a running compute_module endpoint via the configured ComputeModuleRunner.',
+    computeModuleControlSchema,
+    true,
+    async (a, input) => computeRegistry.stopComputeModule(a, await active(), input.endpointId),
+  );
+  register(
     'analyze_change_impact',
     'Compute the cross-layer blast radius of changing upstream source fields, pipelines, Ontology properties, interfaces, functions, or actions across derived properties, interfaces, functions, actions, agents, processes, decision policies, automation rules, and canonical MDN RIDs.',
     analyzeImpactServiceSchema,
@@ -2227,6 +2353,49 @@ export function ontologyServices(
     async (a, input) => ({ alignment: await requireSolutionInstaller().getAlignment(a, metadata, input.installationId) ?? null }),
   );
   register(
+    'align_resident_successor',
+    'Maintenance-only: append an authenticated resident Solution alignment successor without retiring an upgrade or republishing an Ontology.',
+    residentSuccessor,
+    true,
+    async (a, input) => {
+      if (!serviceOptions?.verifyResidentApproval) {
+        throw new Conflict('Resident successor alignment requires a configured trusted approval verifier');
+      }
+      const targetMeta = input.ontology === ontologyId ? metadata : new Metadata(db, input.ontology);
+      return requireSolutionInstaller().alignResidentSuccessor(
+        a,
+        targetMeta,
+        bindings,
+        a,
+        input,
+        serviceOptions.verifyResidentApproval,
+      );
+    },
+    { httpOnly: true },
+  );
+  register(
+    'migrate_prepared_alignment',
+    'Maintenance-only: advance an aligned installation across a runtime-only release chain while retiring the superseded prepared upgrade under verified independent approval.',
+    alignmentMigrationSchema,
+    true,
+    async (a, input) => {
+      if (!serviceOptions?.verifyAlignmentMigrationApproval) {
+        throw new Conflict('Prepared alignment migration requires a configured trusted approval verifier');
+      }
+      const resolved = resolveSolutionForCustomer(input.package, input.overlay);
+      const targetMeta = resolved.resolvedDocument.id === ontologyId ? metadata : new Metadata(db, resolved.resolvedDocument.id);
+      return requireSolutionInstaller().migratePreparedAlignment(
+        a,
+        targetMeta,
+        bindings,
+        a,
+        input,
+        serviceOptions.verifyAlignmentMigrationApproval,
+      );
+    },
+    { httpOnly: true },
+  );
+  register(
     'prepare_solution_rollback',
     'Prepare a guarded, lossless successor of this active upgrade using its original baseline. Evaluate and activate the returned installation through the normal Solution gate.',
     prepareSolutionRollbackSchema,
@@ -2246,24 +2415,47 @@ export function ontologyServices(
         installation: result.installation,
         preparedRelease: result.preparedModel.release,
         bundleDigest: result.bundle.bundleDigest,
-        connections: result.connections.map(c => c.name),
-        pipelines: Object.keys(result.pipelines),
+        connections: result.installation.details.connectionNames,
+        pipelines: [
+          ...new Set([
+            ...Object.keys(result.pipelines),
+            ...(result.installation.details.stagedPipelines ?? []).map(p => p.alias),
+          ]),
+        ],
         solutionConfigDigest: result.resolved.solutionConfigDigest,
       };
     },
   );
   register(
     'activate_solution_upgrade',
-    'Activate a prepared SolutionPackage upgrade installation once its bound Candidate Bundle satisfies all required activation policies.',
-    solutionInstallationIdSchema.extend({ evaluationEvidenceIds: evaluationEvidenceIds.optional() }),
+    'Activate a prepared SolutionPackage upgrade installation once its bound Candidate Bundle satisfies all effective activation policies.',
+    solutionInstallationIdSchema.extend({
+      evaluationEvidenceIds: evaluationEvidenceIds.optional(),
+      requiredPolicies: z.array(policyRequirementInputSchema).max(32).optional(),
+      expectedEffectivePolicyDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    }),
     true,
     async (a, input) => {
       const pending = await getSolutionInstallation(db, a, input.installationId);
       const targetMeta = pending.ontology === ontologyId ? metadata : new Metadata(db, pending.ontology);
-      const result = await requireSolutionInstaller().activateUpgrade(a, targetMeta, bindings, a, input.installationId, input.evaluationEvidenceIds);
+      const result = await requireSolutionInstaller().activateUpgrade(
+        a,
+        targetMeta,
+        bindings,
+        a,
+        input.installationId,
+        input.evaluationEvidenceIds,
+        undefined,
+        {
+          additionalRequiredPolicies: input.requiredPolicies,
+          expectedEffectivePolicyDigest: input.expectedEffectivePolicyDigest,
+        },
+      );
       return {
         installation: result.installation,
         ontologyRelease: result.model.release,
+        effectivePolicyDigest: result.effectivePolicyDigest,
+        effectivePolicies: result.effectivePolicies,
       };
     },
   );
@@ -2306,6 +2498,70 @@ export function ontologyServices(
       a.require(ontologyId, 'view_definition', ontologyId);
       return { items: await listAppliedComponentPackages(db, ontologyId, input) };
     },
+  );
+  register(
+    'apply_component',
+    'Hot-apply a verified WASM Function (`mdn-function-v1`) or Customer Overlay (`mdn-overlay-v1`) component package in-place with zero process restarts.',
+    applyComponentPackageSchema,
+    true,
+    async (a, input) => {
+      const targetOntology = typeof input.manifest.ontology === 'string' && input.manifest.ontology
+        ? input.manifest.ontology
+        : ontologyId;
+      const targetMeta = targetOntology === ontologyId ? metadata : new Metadata(db, targetOntology);
+      if (input.kind === 'function') {
+        if (!input.wasmBase64) {
+          throw new InvalidInput('wasmBase64 is required when applying a function component package');
+        }
+        const wasmBytes = Buffer.from(input.wasmBase64, 'base64');
+        const receipt = await componentApplier.applyFunctionPackage(targetMeta, bindings, a, {
+          manifest: input.manifest,
+          wasmBytes,
+          archiveDigest: input.archiveDigest,
+          expectedBundleDigest: input.expectedBundleDigest,
+          evolve_provenance: input.evolve_provenance,
+        });
+        return { ok: true, receipt, ...receipt };
+      }
+      const receipt = await componentApplier.applyOverlayPackage(targetMeta, bindings, a, {
+        manifest: input.manifest,
+        archiveDigest: input.archiveDigest,
+        expectedBundleDigest: input.expectedBundleDigest,
+        evolve_provenance: input.evolve_provenance,
+      });
+      return { ok: true, receipt, ...receipt };
+    },
+  );
+  register(
+    'submit_staged_sql_query',
+    'Submit (and optionally execute immediately) an authorized read-only staged Ontology SQL query via QueryExecutionStore and the DataFusion Query Kernel.',
+    submitStagedSqlQuerySchema,
+    false,
+    async (a, input) => {
+      const model = await active();
+      return stagedSql.submit(a, model, new Objects(db, model, a), input);
+    },
+  );
+  register(
+    'get_staged_sql_job',
+    'Read the durable status and metadata of a staged Ontology SQL query job in the active scope.',
+    getStagedSqlJobSchema,
+    false,
+    async (a, input) => stagedSql.getJob(a, await active(), input),
+  );
+  register(
+    'read_staged_sql_result',
+    'Read a bounded page of results from a completed staged Ontology SQL query job after re-verifying scope and visibility policy.',
+    readStagedSqlResultSchema,
+    false,
+    async (a, input) => stagedSql.readResult(a, await active(), input),
+  );
+  register(
+    'cancel_staged_sql_query',
+    'Request cancellation of a staged Ontology SQL query job in the active scope.',
+    cancelStagedSqlJobSchema,
+    false,
+    async (a, input) => stagedSql.cancel(a, await active(), input),
   );
   register(
     'register_function_component',
@@ -2407,5 +2663,186 @@ export function ontologyServices(
     async (a, input) => dataHealth.recordAlertDeliveryOutcome(a, await active(), input),
     { httpOnly: true, requiredScopes: [DATA_HEALTH_DELIVERY_WRITE_SCOPE] },
   );
+  // Wave 2 Optional Service Hooks: Versioned Datasets, Media Sets, Full-Text Search
+  const passthroughObjectSchema = z.object({}).passthrough();
+  if (serviceOptions?.datasets) {
+    const datasets = serviceOptions.datasets;
+    const datasetIdSchema = z.strictObject({ datasetId: z.string().min(1).max(200) });
+    const datasetTxIdSchema = z.strictObject({ transactionId: z.string().min(1).max(200) });
+    const datasetTxListSchema = z.strictObject({
+      datasetId: z.string().min(1).max(200),
+      branch: z.string().min(1).max(120).optional(),
+    });
+    register(
+      'create_dataset',
+      'Create a versioned tabular Dataset with schema, primary key, classification, and default branch.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.createDataset(a, await active(), input),
+    );
+    register(
+      'list_datasets',
+      'List authorized versioned Datasets in the active scope.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.listDatasets(a, await active(), input),
+    );
+    register(
+      'get_dataset',
+      'Read metadata and schema for an authorized Dataset by datasetId.',
+      datasetIdSchema,
+      false,
+      async (a, input) => datasets.getDataset(a, await active(), input.datasetId),
+    );
+    register(
+      'create_dataset_branch',
+      'Create a new branch on a versioned Dataset from an existing branch head.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.createBranch(a, await active(), input),
+    );
+    register(
+      'list_dataset_branches',
+      'List branches and head transactions for an authorized Dataset.',
+      datasetIdSchema,
+      false,
+      async (a, input) => datasets.listBranches(a, await active(), input.datasetId),
+    );
+    register(
+      'merge_dataset_branch',
+      'Fast-forward or merge a source Dataset branch into a target branch with schema compatibility checks.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.mergeBranch(a, await active(), input),
+    );
+    register(
+      'open_dataset_transaction',
+      'Open an uncommitted Dataset transaction (SNAPSHOT, APPEND, UPDATE, or DELETE) on a branch.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.openTransaction(a, await active(), input),
+    );
+    register(
+      'commit_dataset_transaction',
+      'Commit a Dataset transaction (SNAPSHOT, APPEND, UPDATE, or DELETE) atomically advancing the branch head.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => datasets.commitTransaction(a, await active(), input),
+    );
+    register(
+      'abort_dataset_transaction',
+      'Abort an open Dataset transaction without modifying the branch head.',
+      datasetTxIdSchema,
+      true,
+      async (a, input) => datasets.abortTransaction(a, await active(), input.transactionId),
+    );
+    register(
+      'list_dataset_transactions',
+      'List transactions for an authorized Dataset, optionally filtered by branch.',
+      datasetTxListSchema,
+      false,
+      async (a, input) => datasets.listTransactions(a, await active(), input.datasetId, input.branch),
+    );
+    register(
+      'read_dataset_view',
+      'Resolve the materialized tabular view of a Dataset branch at head or a specified transaction.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.readBranchView(a, await active(), input),
+    );
+    register(
+      'preview_dataset_rows',
+      'Preview bounded rows from an authorized Dataset branch view.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.previewRows(a, await active(), input),
+    );
+    register(
+      'diff_dataset_schemas',
+      'Compute a structured schema diff (added, removed, changed columns) across two Dataset branches or transactions.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => datasets.diffSchemas(a, await active(), input),
+    );
+  }
+  if (serviceOptions?.mediaSets) {
+    const mediaSets = serviceOptions.mediaSets;
+    register(
+      'create_media_set',
+      'Create a governed MediaSet for binary artifacts with classification and MIME constraints.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.createMediaSet(a, await active(), input),
+    );
+    register(
+      'list_media_sets',
+      'List authorized MediaSets in the active scope.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.listMediaSets(a, await active(), input),
+    );
+    register(
+      'get_media_set',
+      'Read metadata for an authorized MediaSet.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.getMediaSet(a, await active(), input),
+    );
+    register(
+      'upload_media_item',
+      'Upload binary media content into an authorized MediaSet and receive a staged content digest.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.uploadMediaItem(a, await active(), input),
+    );
+    register(
+      'commit_media_item',
+      'Commit a staged MediaItem into an authorized MediaSet making it immutable and queryable.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.commitMediaItem(a, await active(), input),
+    );
+    register(
+      'get_media_item',
+      'Read metadata and authorized content reference for a MediaItem.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.getMediaItem(a, await active(), input),
+    );
+    register(
+      'list_media_items',
+      'List authorized MediaItems in a MediaSet.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => mediaSets.listMediaItems(a, await active(), input),
+    );
+    register(
+      'delete_media_item',
+      'Delete an authorized MediaItem from a MediaSet.',
+      passthroughObjectSchema,
+      true,
+      async (a, input) => mediaSets.deleteMediaItem(a, await active(), input),
+    );
+  }
+  if (serviceOptions?.fullTextSearch) {
+    const fullTextSearch = serviceOptions.fullTextSearch;
+    register(
+      'full_text_search',
+      'Execute a ranked BM25/FTS full-text search across authorized Ontology objects under row/column/CBAC security.',
+      passthroughObjectSchema,
+      false,
+      async (a, input) => fullTextSearch.search(a, await active(), input),
+    );
+    if (fullTextSearch.reindex) {
+      const reindexFn = fullTextSearch.reindex.bind(fullTextSearch);
+      register(
+        'reindex_full_text_search',
+        'Rebuild or refresh the full-text search index for authorized objects in the active Ontology.',
+        passthroughObjectSchema,
+        true,
+        async (a, input) => reindexFn(a, await active(), input),
+      );
+    }
+  }
   return services;
 }

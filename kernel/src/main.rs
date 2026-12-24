@@ -7,6 +7,7 @@
 mod arrow_util;
 mod checkpoint;
 mod derived;
+mod fulltext;
 mod funnel;
 mod overlay;
 mod pg;
@@ -30,19 +31,20 @@ use serde_json::json;
 use crate::checkpoint::{checkpoints, data_dir};
 use crate::funnel::follow;
 use crate::server::{router, shutdown, AppState};
+use crate::types::kernel_env;
 
 #[tokio::main]
 async fn main() {
   // Loopback only: the kernel holds every owner's data of the projection and has no authentication of its own.
-  let port: u16 = std::env::var("EIGOS_KERNEL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(0);
+  let port: u16 = kernel_env("PORT").and_then(|p| p.parse().ok()).unwrap_or(0);
   let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await.expect("bind loopback");
   println!("{}", json!({ "event": "kernel_listening", "port": listener.local_addr().unwrap().port() }));
 
   let state = AppState::new();
-  let poll_ms = std::env::var("EIGOS_KERNEL_POLL_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000);
+  let poll_ms = kernel_env("POLL_MS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000);
   if poll_ms > 0 { tokio::spawn(follow(state.clone(), Duration::from_millis(poll_ms))); }
 
-  let ckpt_s = std::env::var("EIGOS_KERNEL_CHECKPOINT_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
+  let ckpt_s = kernel_env("CHECKPOINT_S").and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
   if ckpt_s > 0 && data_dir().is_some() { tokio::spawn(checkpoints(state.clone(), Duration::from_secs(ckpt_s))); }
 
   let app = router(state.clone());

@@ -29,6 +29,37 @@ function canvasGraphOntology(): OntologyDocument {
     functionTypes: [],
     actionTypes: [],
     dataSources: [],
+    structTypes: [
+      {
+        apiName: 'ContractTerms',
+        description: '结构化条款规格',
+        fields: {
+          multiplier: { type: 'string' },
+          settlementAsset: { type: 'string' },
+        },
+        required: ['multiplier'],
+        mainField: 'multiplier',
+        renderHints: {
+          label_multiplier: '合约乘数',
+          label_settlementAsset: '结算币种',
+        },
+      },
+      {
+        apiName: 'MoneyAmount',
+        description: '精确十进制金额',
+        fields: {
+          amount: { type: 'string' },
+          assetId: { type: 'string' },
+        },
+        required: ['amount', 'assetId'],
+        mainField: 'amount',
+        renderHints: {
+          displayStyle: 'money',
+          label_amount: '金额',
+          label_assetId: '币种',
+        },
+      },
+    ],
     typeGroups: [
       {
         apiName: 'PeopleAndMatters',
@@ -60,7 +91,39 @@ function canvasGraphOntology(): OntologyDocument {
         properties: {
           id: { description: '标识', required: true, schema: { type: 'string' } },
           name: { description: '姓名', required: true, schema: { type: 'string' } },
-          role: { description: '角色', required: false, schema: { type: 'string' } },
+          role: { description: '角色', required: false, schema: { type: 'string' }, renderHints: { label: '核心职责' } },
+          hiddenBackingRef: {
+            description: '隐藏关系支撑外键',
+            required: false,
+            schema: { type: 'string' },
+            renderHints: { hidden: true, label: '底层外键' },
+          },
+          irrelevantSubtypeSpec: {
+            description: '不适用子类型专属空字段',
+            required: false,
+            schema: { type: 'string' },
+            renderHints: { label: '预测专属字段', visibleWhenField: 'role', visibleWhenIn: 'WorldEventOnly' },
+          },
+          optionalBio: {
+            description: '未填可选备注',
+            required: false,
+            schema: { type: 'string' },
+            renderHints: { label: '个人补充备注' },
+          },
+          terms: {
+            description: '结构化条款',
+            required: false,
+            schema: {},
+            struct: { type: 'ContractTerms' },
+            renderHints: { label: '衍生品条款' },
+          },
+          exactNotional: {
+            description: '超 53 位精确十进制金额',
+            required: false,
+            schema: {},
+            struct: { type: 'MoneyAmount' },
+            renderHints: { label: '精确名义本金' },
+          },
         },
       },
       {
@@ -387,7 +450,14 @@ test('Workbench Chrome E2E: Zero-SVG Canvas graph in Model & Relations views + s
   // Seed rich connected objects including long titles to verify clean rendering & inspector
   await objects.create(
     { type: 'Person', id: 'person-ceo' },
-    { id: 'person-ceo', name: '陈思远 · 首席产品与技术负责人（核心枢纽节点）', role: 'Founder' },
+    {
+      id: 'person-ceo',
+      name: '陈思远 · 首席产品与技术负责人（核心枢纽节点）',
+      role: 'Founder',
+      hiddenBackingRef: 'src:backing:should-not-render',
+      terms: { multiplier: '1000', settlementAsset: 'USDT' },
+      exactNotional: { amount: '9007199254740993.00000001', assetId: 'USD' },
+    },
   );
   await objects.create({ type: 'Person', id: 'person-cto' }, { id: 'person-cto', name: '林致远', role: 'Architect' });
   await objects.link({
@@ -660,7 +730,21 @@ test('Workbench Chrome E2E: Zero-SVG Canvas graph in Model & Relations views + s
   await assertCanvasNonBlank('.relations-graph-canvas-host canvas.graph-canvas');
 
   // Verify full unwrapped long title renders cleanly in right-side inspector
-  await page.locator('.relations-graph-layout .inspector-card h2', { hasText: '陈思远' }).waitFor({ state: 'visible' });
+  const graphInspector = page.locator('.relations-graph-layout .inspector-card');
+  await graphInspector.locator('h2', { hasText: '陈思远' }).waitFor({ state: 'visible' });
+
+  // Verify Chinese renderHints labels, expanded StructType grid, clickable relation chips, hidden backing key suppression,
+  // subtype visibleWhenField pruning, and collapsed empty optional fields!
+  await graphInspector.locator('dt', { hasText: '核心职责' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-struct-grid', { hasText: '合约乘数' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-struct-grid', { hasText: '1000' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-struct-grid', { hasText: '结算币种' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('dd', { hasText: '9,007,199,254,740,993.00000001 USD' }).waitFor({ state: 'visible' });
+  assert.equal(await graphInspector.locator('dt', { hasText: '底层外键' }).count(), 0, 'hidden backing *Ref must not render in properties');
+  assert.equal(await graphInspector.locator('dt', { hasText: '预测专属字段' }).count(), 0, 'mismatching visibleWhenField subtype property must be pruned');
+  assert.equal(await graphInspector.locator('dt', { hasText: 'name' }).count(), 0, 'titleProperty must not duplicate inside inspector-props');
+  await graphInspector.locator('.graph-inspector-relations .inspector-ref-chip', { hasText: '林致远' }).waitFor({ state: 'visible' });
+  await graphInspector.locator('.inspector-empty-fold summary', { hasText: '已折叠 1 项未填可选属性' }).waitFor({ state: 'visible' });
 
   // Test wheel zoom + drag pan interaction without errors
   const box = await relCanvas.boundingBox();
@@ -703,4 +787,118 @@ test('Workbench Chrome E2E: Zero-SVG Canvas graph in Model & Relations views + s
     (await page.locator('.upgrade-banner').textContent())?.includes('工作台已升级到新版本，请刷新页面加载最新界面'),
   );
   await page.locator('.upgrade-banner').getByRole('button', { name: '刷新页面', exact: true }).waitFor({ state: 'visible' });
+});
+
+test('FOUNDRY_WORKBENCH_DEFAULT_ORGANIZATION auto-selects configured org while respecting explicit personal opt-out and single-org object_view fallback', async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+
+  const doc = canvasGraphOntology();
+  const model = new Ontology(doc);
+  const adminPrincipal = { owner: 'user:default-org-admin', scopes: ['ontology:read', 'ontology:write'] };
+  await setGrants(f.db, adminPrincipal.owner, [
+    ...businessGrants(model),
+    { resource: doc.id, permission: 'edit_definition' as const },
+    { resource: doc.id, permission: 'manage_definition' as const },
+  ]);
+
+  const metadata = new Metadata(f.db, doc.id);
+  const capabilities = assembleRuntime(f.db, doc.functionTypes, new Map(), new Map());
+  const published = await metadata.publish(doc, capabilities, await Access.load(f.db, adminPrincipal));
+
+  const { Organizations } = await import('../packages/runtime/organizations.js');
+  const orgs = new Organizations(f.db);
+  const personalAccess = await Access.load(f.db, adminPrincipal);
+  await orgs.create(personalAccess, { id: 'monday-ops', displayName: 'Monday Quantitative' });
+  await personalAccess.refresh();
+
+  const apps = new Applications(f.db);
+  const orgAccess = personalAccess.forOrganization('monday-ops');
+  await apps.saveView(orgAccess, published, {
+    type: 'Person',
+    title: '组织级定制人物视图',
+    properties: ['role', 'optionalBio'],
+    links: ['ownsMatters'],
+    actions: [],
+    revision: 0,
+  });
+
+  // In personal scope with 0 personal views and 1 active org membership, view() falls back to org view with revision 0
+  const fallbackView = await apps.view(await Access.load(f.db, adminPrincipal), published, 'Person');
+  assert.equal(fallbackView.title, '组织级定制人物视图');
+  assert.deepEqual(fallbackView.properties, ['role', 'optionalBio']);
+  assert.equal(fallbackView.revision, 0);
+
+  // Personal scope can still save its own override cleanly at revision 0 -> 1 without conflicting with org view
+  const savedPersonal = await apps.saveView(await Access.load(f.db, adminPrincipal), published, {
+    ...fallbackView,
+    title: '个人覆盖人物视图',
+  });
+  assert.equal(savedPersonal.revision, 1);
+
+  const devToken = 'default-org-workbench-dev-token-0123456789abcdef';
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const config = readConfig({
+    DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
+    PUBLIC_URL: origin,
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: devToken,
+    FOUNDRY_WORKBENCH_DEFAULT_ORGANIZATION: 'monday-ops',
+  });
+
+  const host = createHostApp(
+    config,
+    f.db,
+    { ...capabilities, projectTaskResult: (value) => value },
+    doc.id,
+    async (presented) => {
+      if (presented === devToken) return adminPrincipal;
+      throw new Error('Invalid token');
+    },
+  );
+  server.on('request', host.app);
+
+  let browser;
+  try {
+    browser = await chromium.launch({
+      executablePath: process.env.WORKBENCH_CHROME || undefined,
+      headless: true,
+    });
+  } catch (err) {
+    if (!process.env.WORKBENCH_CHROME) {
+      t.skip(`Chromium unavailable without WORKBENCH_CHROME: ${(err as Error).message}`);
+      return;
+    }
+    throw err;
+  }
+  t.after(() => browser?.close());
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+
+  await page.goto(`${origin}/workbench/`);
+  await page.locator('#welcome-connect').click();
+  await page.locator('#login input[type=password]').fill(devToken);
+  await page.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('#login').waitFor({ state: 'hidden' });
+
+  // Fresh login automatically boots into the configured default organization ('monday-ops')
+  await page.waitForFunction(() => {
+    const el = document.querySelector('#organization-scope') as HTMLSelectElement | null;
+    return el?.value === 'monday-ops';
+  });
+  assert.equal(await page.locator('#organization-scope').inputValue(), 'monday-ops');
+
+  // Explicit user switch back to 个人私有空间 ('') is remembered across reloads within the session
+  await page.locator('#organization-scope').selectOption('');
+  assert.equal(await page.locator('#organization-scope').inputValue(), '');
+  await page.reload();
+  await page.locator('#connection').waitFor({ state: 'visible' });
+  await page.locator('#organization-scope').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#organization-scope').inputValue(), '');
+  await context.close();
 });

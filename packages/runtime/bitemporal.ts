@@ -1,9 +1,11 @@
 import { join } from 'node:path';
 import { z } from 'zod';
 import { Conflict, InvalidInput, LimitExceededError, NotFound, PermissionDenied, canonical, digest } from '../core/identity.js';
+import { combineClassification } from '../ontology/classification.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
+import { DerivedProperties, type DerivedGraph } from './derived.js';
 import {
   compareFollowObjects,
   compareUtf8,
@@ -129,10 +131,24 @@ interface RawLinkHistoryRow {
   from_id: string;
   to_type: string;
   to_id: string;
+  from_scope: string | null;
+  to_scope: string | null;
   operation: 'link' | 'unlink';
   happened_at: number;
   valid_from: number | null;
   valid_to: number | null;
+}
+
+interface HistoricalObjectEntry {
+  object: ObjectData;
+  raw: Record<string, unknown>;
+  owner: string;
+}
+
+interface ReleaseLineage {
+  entries: LineageEntry[];
+  releases: string[];
+  projections: string[];
 }
 
 async function fetchReleaseLineage(graph: Objects): Promise<{
@@ -248,7 +264,8 @@ async function fetchObjectHistory(
   asOf: AsOf,
   lineage: { releases: string[]; projections: string[] },
   objectIds?: string | readonly string[],
-): Promise<Map<string, RawHistoryRow[]>> {
+  preferredScopes?: ReadonlyMap<string, string>,
+): Promise<Map<string, { owner: string; rows: RawHistoryRow[] }>> {
   const { db, model, client } = graph;
   const scopes = graph.readScopesForTypes(types);
   if (!scopes.length) return new Map();
@@ -382,17 +399,25 @@ async function fetchObjectHistory(
       valid_to: r.valid_to ? (r.valid_to instanceof Date ? r.valid_to.getTime() : Date.parse(String(r.valid_to))) : null,
     });
   }
-  const grouped = new Map<string, RawHistoryRow[]>();
+  const grouped = new Map<string, { owner: string; rows: RawHistoryRow[] }>();
   const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
   for (const [key, ownerMap] of byOwnerObject) {
     for (const list of ownerMap.values()) {
       list.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
     }
-    let chosen: RawHistoryRow[] | undefined;
+    const preferred = preferredScopes?.get(key);
+    if (preferred !== undefined) {
+      const candidate = ownerMap.get(preferred);
+      if (candidate && resolveObjectHistory(candidate, validAtMs)) {
+        grouped.set(key, { owner: preferred, rows: candidate });
+      }
+      continue;
+    }
+    let chosen: { owner: string; rows: RawHistoryRow[] } | undefined;
     for (const scopeOwner of scopes) {
       const candidate = ownerMap.get(scopeOwner);
       if (candidate && resolveObjectHistory(candidate, validAtMs)) {
-        chosen = candidate;
+        chosen = { owner: scopeOwner, rows: candidate };
         break;
       }
     }
@@ -401,75 +426,234 @@ async function fetchObjectHistory(
   return grouped;
 }
 
-export async function readObjectAsOf(graph: Objects, input: ObjectRef, rawAsOf: AsOf): Promise<ObjectData> {
-  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf queries require the live Ontology');
-  const ref = objectRefSchema.parse(input);
-  const asOf = asOfSchema.parse(rawAsOf);
+function hasDerivedProperties(graph: Objects, type: string): boolean {
+  const objectDef = graph.model.objects.get(type);
+  return Boolean(objectDef && Object.values(objectDef.properties).some(property => property.derived));
+}
+
+async function loadHistoricalStored(
+  graph: Objects,
+  ref: ObjectRef,
+  asOf: AsOf,
+  lineage: ReleaseLineage,
+): Promise<HistoricalObjectEntry> {
   assertBitemporalTypeAllowed(graph, ref.type, asOf);
   graph.access.read(graph.model, ref.type);
-  const lineage = await fetchReleaseLineage(graph);
   const grouped = await fetchObjectHistory(graph, [ref.type], asOf, lineage, ref.id);
-  const rows = grouped.get(JSON.stringify([ref.type, ref.id])) ?? [];
+  const entry = grouped.get(JSON.stringify([ref.type, ref.id]));
+  const rows = entry?.rows ?? [];
   const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
   const resolved = resolveObjectHistory(rows, validAtMs);
-  if (!resolved) throw new NotFound('Object is unavailable at the requested asOf point');
+  if (!resolved || !entry) throw new NotFound('Object is unavailable at the requested asOf point');
   const parsed = normalizeHistoricalProperties(graph, ref, resolved.properties, resolved.release, lineage.entries);
   // Enforce CURRENT permissions without recording a live-row dependency (so deleted objects stay readable).
   const masked = graph.access.maskHistoricalSnapshot(graph.model, ref.type, parsed);
   if (!masked) throw new PermissionDenied('Object policy denied historical access');
-  return { ref, revision: resolved.revision, properties: masked };
+  return {
+    object: { ref, revision: resolved.revision, properties: masked },
+    raw: parsed,
+    owner: entry.owner,
+  };
+}
+
+async function enrichHistoricalObjects(
+  graph: Objects,
+  entries: readonly HistoricalObjectEntry[],
+  asOf: AsOf,
+  lineage: ReleaseLineage,
+): Promise<ObjectData[]> {
+  if (!entries.length) return [];
+  if (!entries.some(entry => hasDerivedProperties(graph, entry.object.ref.type))) {
+    return entries.map(entry => entry.object);
+  }
+  const cache = new Map<string, HistoricalObjectEntry>();
+  for (const entry of entries) cache.set(digest(entry.object.ref), entry);
+  const linkCache = new Map<string, ObjectData[]>();
+
+  const ensureLoaded = async (ref: ObjectRef): Promise<HistoricalObjectEntry> => {
+    const key = digest(ref);
+    const existing = cache.get(key);
+    if (existing) return existing;
+    const loaded = await loadHistoricalStored(graph, ref, asOf, lineage);
+    cache.set(key, loaded);
+    return loaded;
+  };
+
+  const historicalGraph: DerivedGraph = {
+    model: graph.model,
+    async readStored(ref) {
+      return (await ensureLoaded(ref)).object;
+    },
+    async propertyVisible(ref, name) {
+      const loaded = await ensureLoaded(ref);
+      return graph.access.snapshotCellAllowed(graph.model, ref.type, name, loaded.raw);
+    },
+    async propertyVisibility(items) {
+      const visibility = new Map<string, boolean>();
+      for (const item of items) {
+        const loaded = await ensureLoaded(item.ref);
+        for (const name of item.names) {
+          visibility.set(
+            digest([item.ref, name]),
+            graph.access.snapshotCellAllowed(graph.model, item.ref.type, name, loaded.raw),
+          );
+        }
+      }
+      return visibility;
+    },
+    async linkedTargets() {
+      return undefined;
+    },
+    async queryStored(input) {
+      const from = input.from;
+      const view = from.as ?? from.object.type;
+      const cacheKey = digest([from.object, from.link, view]);
+      let all = linkCache.get(cacheKey);
+      if (!all) {
+        const sourceEntry = await ensureLoaded(from.object);
+        if (view !== from.object.type) graph.access.definition(graph.model, 'interface', view);
+        const nav = graph.model.navigation(from.object.type, from.link, view);
+        assertBitemporalTypeAllowed(graph, nav.target, asOf);
+        graph.access.read(graph.model, nav.target);
+        graph.access.rowRule(graph.model, nav.target);
+        graph.access.definition(graph.model, 'link', nav.link);
+        const label = combineClassification(graph.model.document.classification, graph.model.links.get(nav.link)?.classification);
+        if (!graph.access.canSeeModelData(label)) {
+          all = [];
+        } else {
+          graph.access.observeClassification(label);
+          const targets = await resolveActiveHistoricalTargets(
+            graph,
+            from.object,
+            sourceEntry.owner,
+            nav,
+            asOf,
+            lineage,
+            MAX_BITEMPORAL_HISTORY_SCAN,
+          );
+          const loadedEntries: HistoricalObjectEntry[] = [];
+          for (let offset = 0; offset < targets.length; offset += 500) {
+            const slice = targets.slice(offset, offset + 500);
+            loadedEntries.push(...await readObjectsAsOfBatchRaw(graph, nav.target, slice, asOf, lineage));
+          }
+          for (const loaded of loadedEntries) cache.set(digest(loaded.object.ref), loaded);
+          all = loadedEntries.map(loaded => loaded.object);
+        }
+        linkCache.set(cacheKey, all);
+      }
+      const start = input.cursor ? Number(input.cursor) : 0;
+      const end = start + input.limit;
+      return {
+        items: all.slice(start, end),
+        cursor: end < all.length ? String(end) : undefined,
+      };
+    },
+    observeLinkedProperty() {
+      // Historical snapshot reads already recorded policy requirements without live row dependencies.
+    },
+  };
+
+  const evaluator = new DerivedProperties(historicalGraph);
+  const objects = entries.map(entry => entry.object);
+  await evaluator.prefetch(objects);
+  return Promise.all(objects.map(object => evaluator.enrich(object)));
+}
+
+async function readObjectAsOfWithOwner(
+  graph: Objects,
+  input: ObjectRef,
+  rawAsOf: AsOf,
+  lineage?: ReleaseLineage,
+): Promise<{ object: ObjectData; owner: string; lineage: ReleaseLineage }> {
+  if (graph.model.scenario) throw new Conflict('Bi-temporal asOf queries require the live Ontology');
+  const ref = objectRefSchema.parse(input);
+  const asOf = asOfSchema.parse(rawAsOf);
+  const resolvedLineage = lineage ?? await fetchReleaseLineage(graph);
+  const entry = await loadHistoricalStored(graph, ref, asOf, resolvedLineage);
+  const [enriched] = await enrichHistoricalObjects(graph, [entry], asOf, resolvedLineage);
+  return { object: enriched!, owner: entry.owner, lineage: resolvedLineage };
+}
+
+export async function readObjectAsOf(graph: Objects, input: ObjectRef, rawAsOf: AsOf): Promise<ObjectData> {
+  return (await readObjectAsOfWithOwner(graph, input, rawAsOf)).object;
 }
 
 /**
- * Batched historical object reconstruction for one target ObjectType, enforcing CURRENT permissions
- * while eliminating N+1 SQL queries when traversing historical relationships.
+ * Batched historical object reconstruction for one target ObjectType (stored properties + raw snapshot + owner),
+ * enforcing CURRENT permissions while eliminating N+1 SQL queries when traversing historical relationships.
  */
-async function readObjectsAsOfBatch(
+async function readObjectsAsOfBatchRaw(
   graph: Objects,
   type: string,
-  ids: readonly string[],
+  targets: readonly { id: string; targetScope?: string }[],
   asOf: AsOf,
-  lineage: { entries: LineageEntry[]; releases: string[]; projections: string[] },
-): Promise<ObjectData[]> {
-  if (!ids.length) return [];
-  let grouped: Map<string, RawHistoryRow[]>;
+  lineage: ReleaseLineage,
+): Promise<HistoricalObjectEntry[]> {
+  if (!targets.length) return [];
+  const ids = targets.map(target => target.id);
+  const preferredScopes = new Map<string, string>();
+  for (const target of targets) {
+    if (target.targetScope) preferredScopes.set(JSON.stringify([type, target.id]), target.targetScope);
+  }
+  let grouped: Map<string, { owner: string; rows: RawHistoryRow[] }>;
   try {
-    grouped = await fetchObjectHistory(graph, [type], asOf, lineage, ids);
+    grouped = await fetchObjectHistory(
+      graph,
+      [type],
+      asOf,
+      lineage,
+      ids,
+      preferredScopes.size ? preferredScopes : undefined,
+    );
   } catch (error) {
-    if (!(error instanceof ObjectHistoryScanLimitExceeded) || ids.length === 1) throw error;
+    if (!(error instanceof ObjectHistoryScanLimitExceeded) || targets.length === 1) throw error;
     // Keep the per-target allowance when several valid histories exceed the batch budget together.
-    const midpoint = Math.floor(ids.length / 2);
-    const left = await readObjectsAsOfBatch(graph, type, ids.slice(0, midpoint), asOf, lineage);
-    const right = await readObjectsAsOfBatch(graph, type, ids.slice(midpoint), asOf, lineage);
+    const midpoint = Math.floor(targets.length / 2);
+    const left = await readObjectsAsOfBatchRaw(graph, type, targets.slice(0, midpoint), asOf, lineage);
+    const right = await readObjectsAsOfBatchRaw(graph, type, targets.slice(midpoint), asOf, lineage);
     return [...left, ...right];
   }
   const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
-  const visible: ObjectData[] = [];
-  for (const id of ids) {
-    const rows = grouped.get(JSON.stringify([type, id]));
-    if (!rows?.length) continue;
-    const resolved = resolveObjectHistory(rows, validAtMs);
+  const visible: HistoricalObjectEntry[] = [];
+  for (const target of targets) {
+    const entry = grouped.get(JSON.stringify([type, target.id]));
+    if (!entry?.rows.length) continue;
+    const resolved = resolveObjectHistory(entry.rows, validAtMs);
     if (!resolved) continue;
-    const ref: ObjectRef = { type, id };
+    const ref: ObjectRef = { type, id: target.id };
     const parsed = normalizeHistoricalProperties(graph, ref, resolved.properties, resolved.release, lineage.entries);
     const masked = graph.access.maskHistoricalSnapshot(graph.model, type, parsed);
     if (!masked) continue;
-    visible.push({ ref, revision: resolved.revision, properties: masked });
+    visible.push({ object: { ref, revision: resolved.revision, properties: masked }, raw: parsed, owner: entry.owner });
   }
   return visible;
+}
+
+async function readObjectsAsOfBatch(
+  graph: Objects,
+  type: string,
+  targets: readonly { id: string; targetScope?: string }[],
+  asOf: AsOf,
+  lineage: ReleaseLineage,
+): Promise<ObjectData[]> {
+  const entries = await readObjectsAsOfBatchRaw(graph, type, targets, asOf, lineage);
+  return enrichHistoricalObjects(graph, entries, asOf, lineage);
 }
 
 async function resolveActiveHistoricalTargets(
   graph: Objects,
   ref: ObjectRef,
+  sourceOwner: string,
   nav: { link: string; target: string; forward: boolean },
   asOf: AsOf,
-  lineage: { entries: LineageEntry[]; releases: string[]; projections: string[] },
+  lineage: ReleaseLineage,
   scanCap: number,
-): Promise<ObjectRef[]> {
+): Promise<{ ref: ObjectRef; id: string; targetScope: string }[]> {
   const { db, client } = graph;
   const linkScopes = graph.effectiveReadScopes;
-  if (!linkScopes.length) return [];
+  const targetScopes = graph.readScopesForTypes([nav.target]);
+  if (!linkScopes.length || !targetScopes.length) return [];
+  const targetScopeRank = new Map(targetScopes.map((scope, index) => [scope, index]));
   const releaseSet = new Set(lineage.releases);
   const projectionSet = new Set(lineage.projections);
   const s = db.schema;
@@ -481,8 +665,9 @@ async function resolveActiveHistoricalTargets(
     'l.type=$4',
     `l.${from}_type=$5`,
     `l.${from}_id=$6`,
+    `COALESCE(l.${from}_scope, l.owner)=$7`,
   ];
-  const baseValues: unknown[] = [linkScopes, lineage.releases, lineage.projections, nav.link, ref.type, ref.id];
+  const baseValues: unknown[] = [linkScopes, lineage.releases, lineage.projections, nav.link, ref.type, ref.id, sourceOwner];
   if (asOf.knowledgeAt) {
     baseValues.push(asOf.knowledgeAt);
     baseClauses.push(`l.happened_at<=$${baseValues.length}::timestamptz`);
@@ -523,12 +708,14 @@ async function resolveActiveHistoricalTargets(
       from_id: string;
       to_type: string;
       to_id: string;
+      from_scope: string | null;
+      to_scope: string | null;
       operation: 'link' | 'unlink';
       happened_at: Date;
       valid_from: Date | null;
       valid_to: Date | null;
     }>(
-      `SELECT l.sequence::text,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.operation,l.happened_at,l.valid_from,l.valid_to
+      `SELECT l.sequence::text,l.owner,l.type,l.from_type,l.from_id,l.to_type,l.to_id,l.from_scope,l.to_scope,l.operation,l.happened_at,l.valid_from,l.valid_to
         FROM ${s}.link_history l ${commitJoin}
         WHERE ${clauses.join(' AND ')}
         ORDER BY l.sequence ASC
@@ -552,6 +739,8 @@ async function resolveActiveHistoricalTargets(
         from_id: r.from_id,
         to_type: r.to_type,
         to_id: r.to_id,
+        from_scope: r.from_scope ?? null,
+        to_scope: r.to_scope ?? null,
         operation: r.operation,
         happened_at: r.happened_at instanceof Date ? r.happened_at.getTime() : Date.parse(String(r.happened_at)),
         valid_from: r.valid_from ? (r.valid_from instanceof Date ? r.valid_from.getTime() : Date.parse(String(r.valid_from))) : null,
@@ -591,6 +780,10 @@ async function resolveActiveHistoricalTargets(
           if (knowledgeMs !== undefined && happened > knowledgeMs) continue;
           if (asOf.commitSeq !== undefined && r.commit_seq != null && Number(r.commit_seq) > asOf.commitSeq) continue;
           if (r.operation !== 'link' && r.operation !== 'unlink') continue;
+          const archivedFromScope = (r as { from_scope?: string | null }).from_scope ?? null;
+          const archivedToScope = (r as { to_scope?: string | null }).to_scope ?? null;
+          const archivedSourceScope = (from === 'from' ? archivedFromScope : archivedToScope) ?? scopeOwner;
+          if (archivedSourceScope !== sourceOwner) continue;
           pushLink({
             sequence: BigInt(r.sequence!),
             owner: scopeOwner,
@@ -599,6 +792,8 @@ async function resolveActiveHistoricalTargets(
             from_id: r.from_id!,
             to_type: r.to_type!,
             to_id: r.to_id!,
+            from_scope: archivedFromScope,
+            to_scope: archivedToScope,
             operation: r.operation,
             happened_at: happened,
             valid_from: r.valid_from ? Date.parse(r.valid_from) : null,
@@ -611,7 +806,7 @@ async function resolveActiveHistoricalTargets(
   combined.sort((a, b) => (a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0));
 
   const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
-  const activeScopedTargets = new Map<string, ObjectRef>();
+  const activeScopedTargets = new Map<string, { ref: ObjectRef; targetScope: string; linkOwner: string }>();
   for (const row of combined) {
     const eff = row.valid_from ?? row.happened_at;
     if (validAtMs !== undefined && eff > validAtMs) continue;
@@ -620,15 +815,27 @@ async function resolveActiveHistoricalTargets(
       type: to === 'to' ? row.to_type : row.from_type,
       id: to === 'to' ? row.to_id : row.from_id,
     };
-    const scopedKey = JSON.stringify([row.owner, targetRef.type, targetRef.id]);
-    if (row.operation === 'link') activeScopedTargets.set(scopedKey, targetRef);
-    else activeScopedTargets.delete(scopedKey);
+    const targetScope = (to === 'to' ? row.to_scope : row.from_scope) ?? row.owner;
+    if (!targetScopeRank.has(targetScope)) continue;
+    const scopedKey = JSON.stringify([row.owner, targetScope, targetRef.type, targetRef.id]);
+    if (row.operation === 'link') {
+      activeScopedTargets.set(scopedKey, { ref: targetRef, targetScope, linkOwner: row.owner });
+    } else {
+      activeScopedTargets.delete(scopedKey);
+    }
   }
-  const activeTargets = new Map<string, ObjectRef>();
-  for (const targetRef of activeScopedTargets.values()) {
-    activeTargets.set(JSON.stringify([targetRef.type, targetRef.id]), targetRef);
+  const activeTargets = new Map<string, { ref: ObjectRef; id: string; targetScope: string; rank: number }>();
+  for (const entry of activeScopedTargets.values()) {
+    const key = JSON.stringify([entry.ref.type, entry.ref.id]);
+    const rank = targetScopeRank.get(entry.targetScope) ?? Number.MAX_SAFE_INTEGER;
+    const prev = activeTargets.get(key);
+    if (!prev || rank < prev.rank) {
+      activeTargets.set(key, { ref: entry.ref, id: entry.ref.id, targetScope: entry.targetScope, rank });
+    }
   }
-  return [...activeTargets.values()].sort((a, b) => compareUtf8(a.id, b.id));
+  return [...activeTargets.values()]
+    .sort((a, b) => compareUtf8(a.id, b.id))
+    .map(({ ref: targetRef, id, targetScope }) => ({ ref: targetRef, id, targetScope }));
 }
 
 export async function followLinksAsOfPage(
@@ -646,11 +853,11 @@ export async function followLinksAsOfPage(
   if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
   const nav = graph.model.navigation(ref.type, link, view);
 
-  await readObjectAsOf(graph, ref, asOf);
+  const { owner: sourceOwner, lineage } = await readObjectAsOfWithOwner(graph, ref, asOf);
   graph.access.read(graph.model, nav.target);
   const targetRowRule = graph.access.rowRule(graph.model, nav.target);
   graph.access.definition(graph.model, 'link', nav.link);
-  const label = graph.model.links.get(nav.link)?.classification;
+  const label = combineClassification(graph.model.document.classification, graph.model.links.get(nav.link)?.classification);
   if (!graph.access.canSeeModelData(label) || targetRowRule.kind === 'deny') {
     return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
   }
@@ -679,10 +886,10 @@ export async function followLinksAsOfPage(
     return { items: [], truncated: false, limit, ...(!cursor ? { totalHint: 0 } : {}) };
   }
 
-  const lineage = await fetchReleaseLineage(graph);
   const sortedTargets = await resolveActiveHistoricalTargets(
     graph,
     ref,
+    sourceOwner,
     nav,
     asOf,
     lineage,
@@ -701,13 +908,7 @@ export async function followLinksAsOfPage(
     const batchSize = Math.min(200, Math.max(limit + 1, 64));
     for (let offset = 0; offset < eligibleTargets.length && collected.length <= limit; offset += batchSize) {
       const slice = eligibleTargets.slice(offset, offset + batchSize);
-      const batch = await readObjectsAsOfBatch(
-        graph,
-        nav.target,
-        slice.map(target => target.id),
-        asOf,
-        lineage,
-      );
+      const batch = await readObjectsAsOfBatch(graph, nav.target, slice, asOf, lineage);
       for (const item of batch) {
         collected.push(item);
         if (collected.length > limit) break;
@@ -735,13 +936,7 @@ export async function followLinksAsOfPage(
   const batchSize = 500;
   for (let offset = 0; offset < sortedTargets.length; offset += batchSize) {
     const slice = sortedTargets.slice(offset, offset + batchSize);
-    const batch = await readObjectsAsOfBatch(
-      graph,
-      nav.target,
-      slice.map(target => target.id),
-      asOf,
-      lineage,
-    );
+    const batch = await readObjectsAsOfBatch(graph, nav.target, slice, asOf, lineage);
     if (visible.length + batch.length > MAX_BITEMPORAL_ORDERED_CANDIDATES) {
       throw new LimitExceededError(`Ordered historical traversal exceeds ${MAX_BITEMPORAL_ORDERED_CANDIDATES} objects`, {
         details: { limit: MAX_BITEMPORAL_ORDERED_CANDIDATES, truncated: true },
@@ -785,22 +980,21 @@ export async function followLinksAsOf(
   const asOf = asOfSchema.parse(rawAsOf);
   if (view !== ref.type) graph.access.definition(graph.model, 'interface', view);
   const nav = graph.model.navigation(ref.type, link, view);
-  await readObjectAsOf(graph, ref, asOf);
+  const { owner: sourceOwner, lineage } = await readObjectAsOfWithOwner(graph, ref, asOf);
   assertBitemporalTypeAllowed(graph, nav.target, asOf);
   graph.access.read(graph.model, nav.target);
   graph.access.rowRule(graph.model, nav.target);
   graph.access.definition(graph.model, 'link', nav.link);
-  const label = graph.model.links.get(nav.link)?.classification;
+  const label = combineClassification(graph.model.document.classification, graph.model.links.get(nav.link)?.classification);
   if (!graph.access.canSeeModelData(label)) return [];
   graph.access.observeClassification(label);
   if (!graph.effectiveReadScopes.length) return [];
 
-  const lineage = await fetchReleaseLineage(graph);
-  const sortedTargets = await resolveActiveHistoricalTargets(graph, ref, nav, asOf, lineage, MAX_BITEMPORAL_HISTORY_SCAN);
+  const sortedTargets = await resolveActiveHistoricalTargets(graph, ref, sourceOwner, nav, asOf, lineage, MAX_BITEMPORAL_HISTORY_SCAN);
   const results: ObjectData[] = [];
   for (let offset = 0; offset < sortedTargets.length; offset += 500) {
     const slice = sortedTargets.slice(offset, offset + 500);
-    results.push(...await readObjectsAsOfBatch(graph, nav.target, slice.map(target => target.id), asOf, lineage));
+    results.push(...await readObjectsAsOfBatch(graph, nav.target, slice, asOf, lineage));
   }
   return results;
 }
@@ -826,10 +1020,9 @@ export async function queryObjectsAsOf(
   assertBitemporalTypeAllowed(graph, query.type, asOf);
   const contract = model.interfaces.get(query.type);
   access.definition(model, contract ? 'interface' : 'object', query.type);
-  if (contract) {
-    if (!access.canSeeModelData(contract.classification)) return { items: [] };
-    access.observeClassification(contract.classification);
-  }
+  const viewLabel = combineClassification(model.document.classification, contract?.classification);
+  if (!access.canSeeModelData(viewLabel)) return { items: [] };
+  access.observeClassification(viewLabel);
   const types = model
     .concreteTypes(query.type)
     .filter(t => t !== documentChunkType && !processLogTarget(model, t) && (asOf.validAt === undefined || Boolean(model.object(t).bitemporal)));
@@ -847,17 +1040,18 @@ export async function queryObjectsAsOf(
     const lineage = await fetchReleaseLineage(graph);
     const grouped = await fetchObjectHistory(graph, types, asOf, lineage);
     const validAtMs = asOf.validAt ? Date.parse(asOf.validAt) : undefined;
-    candidates = [];
-    for (const [key, rows] of grouped) {
+    const rawEntries: HistoricalObjectEntry[] = [];
+    for (const [key, entry] of grouped) {
       const [type, id] = JSON.parse(key) as [string, string];
       const ref: ObjectRef = { type, id };
-      const resolved = resolveObjectHistory(rows, validAtMs);
+      const resolved = resolveObjectHistory(entry.rows, validAtMs);
       if (!resolved) continue;
       const parsed = normalizeHistoricalProperties(graph, ref, resolved.properties, resolved.release, lineage.entries);
       const masked = access.maskHistoricalSnapshot(model, ref.type, parsed);
       if (!masked) continue;
-      candidates.push({ ref, revision: resolved.revision, properties: masked });
+      rawEntries.push({ object: { ref, revision: resolved.revision, properties: masked }, raw: parsed, owner: entry.owner });
     }
+    candidates = await enrichHistoricalObjects(graph, rawEntries, asOf, lineage);
   }
 
   // Project into query view (Object or Interface) before filtering/sorting, matching Objects.query semantics.
@@ -867,7 +1061,10 @@ export async function queryObjectsAsOf(
     properties: Object.fromEntries(
       Object.keys(definitions).map(field => {
         const local = model.propertyName(object.ref.type, query.type, field);
-        const label = contract?.properties[field]?.classification;
+        const label = combineClassification(
+          model.document.classification,
+          combineClassification(contract?.classification, contract?.properties[field]?.classification),
+        );
         const visible = Boolean(local) && access.canSeeModelData(label);
         if (visible) access.observeClassification(label);
         return [field, visible ? (object.properties[local!] ?? null) : null];
@@ -886,8 +1083,16 @@ export async function queryObjectsAsOf(
 
   matched.sort((left, right) => {
     for (const key of query.orderBy ?? []) {
-      const diff = compareValues(nestedValue(left.properties, key.property), nestedValue(right.properties, key.property));
-      if (diff !== 0) return key.direction === 'desc' ? -diff : diff;
+      const a = nestedValue(left.properties, key.property);
+      const b = nestedValue(right.properties, key.property);
+      const diff = compareValues(a, b);
+      if (diff !== 0) {
+        return a === null || a === undefined || b === null || b === undefined
+          ? diff
+          : key.direction === 'desc'
+            ? -diff
+            : diff;
+      }
     }
     const typeCmp = JSON.stringify(left.ref.type).localeCompare(JSON.stringify(right.ref.type));
     if (typeCmp !== 0) return typeCmp;

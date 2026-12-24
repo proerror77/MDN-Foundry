@@ -217,7 +217,7 @@ async function callJson(
 }
 
 async function callMcp(origin: string, token: string, toolName: string, args: Record<string, unknown>) {
-  const res = await fetch(origin + '/mcp', {
+  const res = await fetch(origin + '/mcp/admin', {
     method: 'POST',
     headers: {
       Authorization: 'Bearer ' + token,

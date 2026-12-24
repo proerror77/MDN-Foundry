@@ -917,12 +917,25 @@ test('Playwright Chrome E2E: ontology_assistant smart default, rich Person conte
   await page.locator('#ai-fde-drawer').waitFor({ state: 'visible' });
   assert.equal((await page.locator('[data-testid="aifde-mode-scope-pill"]').textContent())?.trim(), '隔离分支 · 不直写主干');
 
-  // Manually pin exploration -> navigating to pipelines keeps exploration pinned!
+  // Manually pin exploration on chat tab -> navigating to pipelines keeps exploration pinned AND renders recommendation chip!
+  await page.locator('[data-aifde-tab="chat"]').click();
   await page.locator('[data-aifde-mode="exploration"]').click();
   assert.equal((await page.locator('[data-testid="aifde-mode-scope-pill"]').textContent())?.trim(), '只读探索 · 问答/SQL');
   await page.locator('nav [data-page="pipelines"]').click();
   await page.waitForTimeout(200);
   assert.equal((await page.locator('[data-testid="aifde-mode-scope-pill"]').textContent())?.trim(), '只读探索 · 问答/SQL');
+  const suggestBtn = page.locator('[data-testid="aifde-mode-suggest-bar"] button');
+  await suggestBtn.waitFor({ state: 'visible' });
+  assert.ok((await suggestBtn.textContent())?.includes('数据集成'));
+  await suggestBtn.click();
+  assert.equal((await page.locator('[data-testid="aifde-mode-scope-pill"]').textContent())?.trim(), '隔离草稿 · 仅干跑');
+  // Because accepting the recommendation passes { userPinned: false }, subsequent page navigation auto-switches cleanly!
+  await page.locator('nav [data-page="objects"]').click();
+  await page.waitForTimeout(200);
+  assert.equal((await page.locator('[data-testid="aifde-mode-scope-pill"]').textContent())?.trim(), '业务查改 · 受控确认');
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  await page.locator('nav [data-page="pipelines"]').click();
+  await page.waitForTimeout(200);
 
   // Close & reopen on pipelines -> resets pin and auto-selects data_integration!
   await page.keyboard.press('Escape');

@@ -4,6 +4,7 @@ import { Conflict, InvalidInput, NotFound } from '../core/identity.js';
 import { Access, resource } from './access.js';
 import { SHARED_PUBLIC_SCOPE } from './organizations.js';
 import {
+  authorizeDatasourceAccess,
   DataConnections,
   HttpJsonUpstreamError,
   InputSnapshots,
@@ -11,8 +12,10 @@ import {
 } from './data-connections.js';
 import { DataHealthEngine } from './data-health.js';
 import type { Database, Sql } from './database.js';
+import { Datasets } from './datasets.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
-import { Pipelines, type PipelineBuildRecord, type PipelinesOptions } from './pipelines.js';
+import { Pipelines, pipelineDefinitionBodySchema, type PipelineBuildRecord, type PipelineDefinitionBody, type PipelineDefinitionRecord, type PipelinesOptions } from './pipelines.js';
+import { readInputVerification } from './pipeline-input-verification.js';
 import { pipelineVisibility, unknownVisibility, type SyncVisibility } from './pipeline-visibility.js';
 
 const DAILY_AT_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -295,7 +298,10 @@ export interface PipelineSyncScheduleRecord {
 
 const fencedMessage = 'Schedule lease expired or was superseded before completion';
 class ScheduleFenced extends Error {
-  constructor() { super(fencedMessage); }
+  constructor() {
+    super(fencedMessage);
+    this.name = 'ScheduleFenced';
+  }
 }
 
 const LEASE_DURATION_MS = 60_000;
@@ -340,6 +346,7 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
       claim_token uuid,
       lease_until timestamptz,
       skip_unchanged boolean NOT NULL DEFAULT false,
+      input_verification jsonb,
       pause_on_fatal_http_statuses integer[] NOT NULL DEFAULT '{}'::integer[],
       pause_on_fail_closed_header boolean NOT NULL DEFAULT true,
       created_by text NOT NULL,
@@ -354,6 +361,7 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS claim_token uuid;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS lease_until timestamptz;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS skip_unchanged boolean NOT NULL DEFAULT false;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS input_verification jsonb;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS pause_on_fatal_http_statuses integer[] NOT NULL DEFAULT '{}'::integer[];
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS pause_on_fail_closed_header boolean NOT NULL DEFAULT true;
     DO $pss_timing$
@@ -443,6 +451,7 @@ export interface PipelineSyncTickResult {
 export class PipelineSyncScheduler {
   private readonly connections: DataConnections;
   private readonly snapshots: InputSnapshots;
+  private readonly datasets: Datasets;
   private readonly pipelines: Pipelines;
 
   constructor(
@@ -451,7 +460,30 @@ export class PipelineSyncScheduler {
   ) {
     this.connections = new DataConnections(db, options);
     this.snapshots = new InputSnapshots(db, options);
+    this.datasets = options.datasets ?? new Datasets(db);
     this.pipelines = new Pipelines(db, options);
+  }
+
+  private targetDatasources(targetDatasource: string, definition?: PipelineDefinitionBody): string[] {
+    const out = new Set<string>();
+    if (targetDatasource && targetDatasource.length > 0) out.add(targetDatasource);
+    if (definition?.dag) {
+      for (const node of definition.dag.nodes) {
+        if (node.kind === 'ontology_output' && node.targetDatasource) out.add(node.targetDatasource);
+      }
+    }
+    return [...out];
+  }
+
+  private authorizeScheduleWrite(access: Access, model: PublishedOntology, pipeline: PipelineDefinitionRecord): void {
+    const targets = this.targetDatasources(pipeline.targetDatasource, pipeline.definition);
+    if (targets.length > 0) {
+      for (const ds of targets) {
+        access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', ds));
+      }
+    } else {
+      access.require(model.document.id, 'edit_definition', model.document.id);
+    }
   }
 
   async configure(
@@ -469,7 +501,7 @@ export class PipelineSyncScheduler {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
-    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
+    this.authorizeScheduleWrite(access, model, pipeline);
 
     const now = new Date();
     const intervalSeconds = input.intervalSeconds ?? null;
@@ -490,6 +522,9 @@ export class PipelineSyncScheduler {
          interval_seconds = excluded.interval_seconds,
          daily_at = excluded.daily_at,
          timezone = excluded.timezone,
+         input_verification = NULL,
+         claim_token = NULL,
+         lease_until = NULL,
          mode = excluded.mode,
          enabled = excluded.enabled,
          next_run_at = excluded.next_run_at,
@@ -523,16 +558,36 @@ export class PipelineSyncScheduler {
   async list(access: Access, model: PublishedOntology, client?: Sql): Promise<(PipelineSyncScheduleRecord & { visibility: SyncVisibility })[]> {
     const scopeOwner = access.principal.owner;
     access.requireReadScope(scopeOwner);
-    const res = await this.db.query(
-      `SELECT * FROM ${this.db.schema}.pipeline_sync_schedules
-       WHERE owner=$1 AND ontology=$2
-       ORDER BY created_at DESC`,
-      [scopeOwner, model.document.id],
-      client,
-    );
-    const schedules = res.rows.map(mapScheduleRow);
+    const rows = await this.db.withOwner(access.actorOwner, async () => {
+      const res = await this.db.query<Record<string, unknown>>(
+        `SELECT s.*, p.target_datasource, p.definition AS pipeline_definition
+         FROM ${this.db.schema}.pipeline_sync_schedules s
+         JOIN ${this.db.schema}.pipeline_definitions p
+           ON p.id = s.pipeline_id AND p.owner = s.owner AND p.ontology = s.ontology
+         WHERE s.owner=$1 AND s.ontology=$2
+         ORDER BY s.created_at DESC`,
+        [scopeOwner, model.document.id],
+        client,
+      );
+      return res.rows;
+    });
+    const schedules: PipelineSyncScheduleRecord[] = [];
+    for (const row of rows) {
+      try {
+        const defParsed = pipelineDefinitionBodySchema.safeParse(row.pipeline_definition);
+        const targets = this.targetDatasources(String(row.target_datasource ?? ''), defParsed.success ? defParsed.data : undefined);
+        if (targets.length > 0) {
+          for (const ds of targets) authorizeDatasourceAccess(access, model, ds, false);
+        } else {
+          access.require(model.document.id, 'view_definition', model.document.id);
+        }
+        schedules.push(mapScheduleRow(row));
+      } catch {
+        // Omit schedules whose target datasource the caller lacks permission to inspect
+      }
+    }
     const summaries = await pipelineVisibility(this.db, access, model, schedules.map(schedule => schedule.pipelineId), client);
-    return schedules.map(schedule => ({...schedule, visibility: summaries.get(schedule.pipelineId) ?? unknownVisibility}));
+    return schedules.map(schedule => ({ ...schedule, visibility: summaries.get(schedule.pipelineId) ?? unknownVisibility }));
   }
 
   async setEnabled(
@@ -545,7 +600,7 @@ export class PipelineSyncScheduler {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
-    access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', pipeline.targetDatasource));
+    this.authorizeScheduleWrite(access, model, pipeline);
     const run = async (tx: Sql) => {
       const existing = await this.db.query<Record<string, unknown>>(
         `SELECT * FROM ${this.db.schema}.pipeline_sync_schedules
@@ -560,7 +615,7 @@ export class PipelineSyncScheduler {
         const freshNextRunAt = computeNextScheduledRunAt(new Date(), current);
         const res = await this.db.query<Record<string, unknown>>(
           `UPDATE ${this.db.schema}.pipeline_sync_schedules
-           SET enabled=true, next_run_at=$4, updated_at=now()
+           SET enabled=true, next_run_at=$4, input_verification=NULL, updated_at=now()
            WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
            RETURNING *`,
           [scopeOwner, model.document.id, pipeline.id, freshNextRunAt],
@@ -570,7 +625,7 @@ export class PipelineSyncScheduler {
       }
       const res = await this.db.query<Record<string, unknown>>(
         `UPDATE ${this.db.schema}.pipeline_sync_schedules
-         SET enabled=false, updated_at=now()
+         SET enabled=false, input_verification=NULL, claim_token=NULL, lease_until=NULL, updated_at=now()
          WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
          RETURNING *`,
         [scopeOwner, model.document.id, pipeline.id],
@@ -588,8 +643,7 @@ export class PipelineSyncScheduler {
     return this.db.withOwner(access.actorOwner, () => this.db.transaction(async client => {
       access.requireWriteScope(owner);
       const pipeline = await this.pipelines.get(access, model, pipelineId, client);
-      const target = resource(ontology, 'datasource', pipeline.targetDatasource);
-      access.require(ontology, 'ingest_source', target);
+      this.authorizeScheduleWrite(access, model, pipeline);
       // Serialize with tickOne's claim and renewal. A live claim may already be building.
       const { rows } = await this.db.query<{ id: string; busy: boolean }>(
         `SELECT id, lease_until > clock_timestamp() AS busy FROM ${s}.pipeline_sync_schedules
@@ -600,7 +654,7 @@ export class PipelineSyncScheduler {
       if (!schedule) throw new NotFound('Pipeline sync schedule not found');
       await access.refresh(client);
       access.requireWriteScope(owner);
-      access.require(ontology, 'ingest_source', target);
+      this.authorizeScheduleWrite(access, model, pipeline);
       if (schedule.busy) throw new Conflict('Pipeline sync schedule is running');
       await this.db.query(
         `WITH removed AS (
@@ -647,7 +701,11 @@ export class PipelineSyncScheduler {
       const schedule = mapScheduleRow(rows[0]);
       await this.db.query(
         `UPDATE ${s}.pipeline_sync_schedules
-         SET claim_token=$2, lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now()
+         SET claim_token=$2, lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now(),
+             input_verification=CASE WHEN skip_unchanged
+               THEN (CASE WHEN jsonb_typeof(input_verification) = 'object' THEN input_verification ELSE '{}'::jsonb END)
+                    || jsonb_build_object('claim', $2::uuid)
+             END
          WHERE id=$1`,
         [schedule.id, claimToken, leaseDurationMs],
         client,
@@ -660,7 +718,7 @@ export class PipelineSyncScheduler {
       const result = await this.db.query(
         `WITH locked AS MATERIALIZED (
            SELECT id, lease_until FROM ${s}.pipeline_sync_schedules
-           WHERE id=$1 AND claim_token=$2 AND owner=$3 AND ontology=$4 AND pipeline_id=$5 FOR UPDATE
+           WHERE id=$1 AND claim_token=$2 AND owner=$3 AND ontology=$4 AND pipeline_id=$5 AND enabled=true FOR UPDATE
          ) SELECT id FROM locked WHERE lease_until > clock_timestamp()`,
         [claimed.id, claimToken, claimed.owner, claimed.ontology, claimed.pipelineId], client,
       );
@@ -677,7 +735,7 @@ export class PipelineSyncScheduler {
         const res = await this.db.query(
           `UPDATE ${s}.pipeline_sync_schedules
            SET lease_until=clock_timestamp() + $3 * interval '1 millisecond', updated_at=now()
-           WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+           WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
           [claimed.id, claimToken, leaseDurationMs], client,
         );
         if (!res.rowCount) leaseLost = true;
@@ -708,8 +766,28 @@ export class PipelineSyncScheduler {
 
         const pipeline = await this.pipelines.get(access, model, claimed.pipelineId);
         const inputSnapshots: Record<string, string> = {};
+        const datasetTransactions: Record<string, string> = {};
         const nextCheckpoints: Record<string, string> = { ...claimed.checkpoints };
+        let datasetInputsUnchanged = true;
         for (const inputDef of pipeline.definition.inputs) {
+          if (inputDef.kind === 'dataset') {
+            const view = await this.datasets.readBranchView(access, model, {
+              datasetId: inputDef.datasetId!,
+              ...(inputDef.branch !== undefined ? { branch: inputDef.branch } : {}),
+              limit: 1,
+              offset: 0,
+            });
+            const cpKey = `dataset:${inputDef.datasetId!}:${view.branch}`;
+            const currentMarker = view.headTransactionId ?? 'empty';
+            if (claimed.checkpoints[cpKey] !== currentMarker) {
+              datasetInputsUnchanged = false;
+            }
+            nextCheckpoints[cpKey] = currentMarker;
+            if (view.headTransactionId) {
+              datasetTransactions[inputDef.alias] = view.headTransactionId;
+            }
+            continue;
+          }
           const conn = await this.connections.get(access, model, inputDef.connectionName);
           const watermarkFrom =
             claimed.mode === 'incremental' && conn.syncMode === 'incremental'
@@ -718,7 +796,14 @@ export class PipelineSyncScheduler {
           const snap = await this.snapshots.capture(access, model, {
             connectionName: conn.name,
             observedAt,
-            ...(watermarkFrom ? { watermarkFrom } : {}),
+            ...(watermarkFrom
+              ? {
+                  watermarkFrom,
+                  ...(conn.kind === 'postgres_readonly'
+                    ? { watermarkInclusive: true, includeNullWatermarks: true }
+                    : {}),
+                }
+              : {}),
           }, undefined, lock);
           inputSnapshots[inputDef.alias] = snap.id;
           if (snap.watermarkTo) {
@@ -726,8 +811,13 @@ export class PipelineSyncScheduler {
           }
         }
 
-        if (claimed.skipUnchanged && claimed.lastBuildId
-          && await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, Object.values(inputSnapshots))) {
+        const connectionSnapshotValues = Object.values(inputSnapshots);
+        const unchanged = claimed.skipUnchanged && claimed.lastBuildId && datasetInputsUnchanged &&
+          await this.inputsUnchanged(access, model, pipeline.id, claimed.lastBuildId, connectionSnapshotValues);
+        if (unchanged && claimed.lastBuildId) {
+          const verification = connectionSnapshotValues.length > 0
+            ? await readInputVerification(claimed.id, claimed.lastBuildId, connectionSnapshotValues)
+            : null;
           const skippedRes = await this.db.query(
             `UPDATE ${s}.pipeline_sync_schedules
              SET last_run_at=$3,
@@ -735,11 +825,13 @@ export class PipelineSyncScheduler {
                  consecutive_failures=0,
                  checkpoints=$4,
                  next_run_at=$5,
+                 -- Reconfiguration clears the marker even if the original lease is still active.
+                 input_verification=CASE WHEN input_verification->>'claim'=$2::uuid::text THEN $6::jsonb END,
                  claim_token=NULL,
                  lease_until=NULL,
                  updated_at=now()
-             WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
-            [claimed.id, claimToken, effectiveNow, JSON.stringify(nextCheckpoints), computeNextScheduledRunAt(effectiveNow, claimed)],
+             WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
+            [claimed.id, claimToken, effectiveNow, JSON.stringify(nextCheckpoints), computeNextScheduledRunAt(effectiveNow, claimed), verification],
           );
           const fenced = skippedRes.rowCount !== 1;
           return {
@@ -756,6 +848,7 @@ export class PipelineSyncScheduler {
         const build = await this.pipelines.run(access, model, {
           pipelineId: pipeline.id,
           inputSnapshots,
+          ...(Object.keys(datasetTransactions).length > 0 ? { datasetTransactions } : {}),
           mode: claimed.mode,
           observedAt,
         }, {
@@ -768,6 +861,7 @@ export class PipelineSyncScheduler {
               `UPDATE ${s}.pipeline_sync_schedules
                SET last_run_at=$3,
                    last_build_id=$4,
+                   input_verification=NULL,
                    last_error=$5,
                    consecutive_failures=$6,
                    checkpoints=$7,
@@ -775,7 +869,7 @@ export class PipelineSyncScheduler {
                    claim_token=NULL,
                    lease_until=NULL,
                    updated_at=now()
-               WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+               WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
               [
                 claimed.id,
                 claimToken,
@@ -811,6 +905,7 @@ export class PipelineSyncScheduler {
            SET enabled=false,
                last_run_at=$3,
                last_error=$4,
+               input_verification=NULL,
                consecutive_failures=$5,
                claim_token=NULL,
                lease_until=NULL,
@@ -820,6 +915,7 @@ export class PipelineSyncScheduler {
              AND owner=$6
              AND ontology=$7
              AND pipeline_id=$8
+             AND enabled=true
              AND lease_until > clock_timestamp()`,
           [claimed.id, claimToken, effectiveNow, failClosedMessage, failures, claimed.owner, claimed.ontology, claimed.pipelineId],
         );
@@ -870,12 +966,13 @@ export class PipelineSyncScheduler {
         `UPDATE ${s}.pipeline_sync_schedules
          SET last_run_at=$3,
              last_error=$4,
+             input_verification=NULL,
              consecutive_failures=$5,
              next_run_at=$6,
              claim_token=NULL,
              lease_until=NULL,
              updated_at=now()
-         WHERE id=$1 AND claim_token=$2 AND lease_until > clock_timestamp()`,
+         WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
         [claimed.id, claimToken, effectiveNow, message, failures, nextRunAt],
       );
       return {
@@ -951,8 +1048,11 @@ export class PipelineSyncScheduler {
     return this.db.withOwner(access.actorOwner, async () => {
       const { rows: [row] } = await this.db.query<{ unchanged: boolean }>(
         `WITH previous_build AS (
-           SELECT b.input_snapshot_ids, b.index_tx_ids
+           SELECT b.input_snapshot_ids, b.index_tx_ids, b.started_at,
+                  d.target_datasource,
+                  (d.definition ? 'entityResolution') AS uses_entity_resolution
            FROM ${s}.pipeline_builds b
+           JOIN ${s}.pipeline_definitions d ON d.id = b.pipeline_id
            WHERE b.id = $1 AND b.owner = $2 AND b.ontology = $3 AND b.pipeline_id = $4 AND b.release = $5
              AND b.state = 'succeeded'
          ),
@@ -968,6 +1068,18 @@ export class PipelineSyncScheduler {
            AND NOT EXISTS (
              SELECT 1 FROM previous_build p JOIN ${s}.index_transactions t ON t.id = ANY(p.index_tx_ids)
              WHERE t.state IN ('failed', 'canceled')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM previous_build p
+             JOIN ${s}.entity_bindings eb
+               ON eb.ontology = $3 AND eb.owner = $2 AND eb.source = p.target_datasource
+             WHERE p.uses_entity_resolution AND eb.updated_at >= p.started_at
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM previous_build p
+             JOIN ${s}.entity_binding_history ebh
+               ON ebh.ontology = $3 AND ebh.owner = $2 AND ebh.source = p.target_datasource
+             WHERE p.uses_entity_resolution AND ebh.happened_at >= p.started_at
            )
            AND NOT EXISTS (SELECT * FROM previous_inputs EXCEPT SELECT * FROM current_inputs)
            AND NOT EXISTS (SELECT * FROM current_inputs EXCEPT SELECT * FROM previous_inputs) AS unchanged`,

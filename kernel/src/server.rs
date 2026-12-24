@@ -23,7 +23,7 @@ use crate::query::query;
 use crate::sql::{execute_sql_query, SqlQueryRequest};
 use crate::store::{ensure_scopes_loaded, load, max_bytes, Snapshot};
 use crate::timeseries::{execute_timeseries, TimeSeriesQueryRequest};
-use crate::types::{failure, internal, stale, Failure, LoadRequest, QueryRequest, ScenarioRequest, PROTOCOL};
+use crate::types::{failure, internal, kernel_env, stale, Failure, LoadRequest, QueryRequest, ScenarioRequest, PROTOCOL};
 
 /// Constant-time byte slice equality check for bearer token authentication.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -79,8 +79,8 @@ pub type Shared = Arc<AppState>;
 impl AppState {
   pub fn new() -> Shared {
     Self::with_auth(
-      std::env::var("EIGOS_KERNEL_AUTH_TOKEN").ok().filter(|v| !v.is_empty()),
-      std::env::var("EIGOS_KERNEL_DATABASE_URL").ok().filter(|v| !v.is_empty()),
+      kernel_env("AUTH_TOKEN").filter(|v| !v.is_empty()),
+      kernel_env("DATABASE_URL").filter(|v| !v.is_empty()),
     )
   }
 
@@ -139,6 +139,8 @@ pub async fn health(State(state): State<Shared>) -> Json<Value> {
         "loaded": true,
         "loads": state.metrics.loads.load(Ordering::Relaxed),
         "projection": s.request.projection,
+        "release": s.request.release,
+        "definitionDigest": s.request.definition_digest,
         "objects": s.objects,
         "edges": s.edge_count,
         "changed": s.changed_count(),

@@ -5,6 +5,7 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, diges
 import { foundryEnv, foundryHeader } from '../core/env-compat.js';
 import { ontologyName } from '../ontology/schema.js';
 import { Access, type Permission } from './access.js';
+import { isSharedScopeOwner } from './organizations.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
 import { Indexing, indexingStreamInputSchema } from './indexing.js';
@@ -16,7 +17,7 @@ import { ProviderBudgetExceeded } from './provider-budgets.js';
  * P1: Inbound Webhook Listeners & Stream Proxy (Palantir Data Connection Listeners + Stream Proxy).
  *
  * Security invariants:
- * - Auth kinds: `hmac_sha256` (mandatory ±300s timestamp replay window + constant-time signature over `${timestamp}.${rawBody}`)
+ * - Auth kinds: `hmac_sha256` (mandatory ±300s timestamp replay window + constant-time signature over `${timestamp}.${deliveryId}.${rawBody}`)
  *   and `bearer_token` (constant-time SHA-256 comparison).
  * - Mandatory `expiresAt` (future, <= 365 days) and mandatory per-listener token bucket rate limit.
  * - Independent `ingest_listener` permission on `<ontology>/listener/<datasource>` plus `ingest_source` on `<ontology>/datasource/<datasource>`,
@@ -77,6 +78,7 @@ export interface ListenerSecretResolver {
 interface ListenerRow {
   id: string;
   owner: string;
+  created_by: string | null;
   ontology: string;
   datasource: string;
   stream: string;
@@ -109,6 +111,7 @@ export async function initializeInboundListeners(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.inbound_listeners (
       id uuid PRIMARY KEY,
       owner text NOT NULL,
+      created_by text,
       ontology text NOT NULL,
       datasource text NOT NULL,
       stream text NOT NULL,
@@ -123,6 +126,7 @@ export async function initializeInboundListeners(db: Database) {
       expires_at timestamptz NOT NULL,
       created_at timestamptz NOT NULL DEFAULT now(),
       revoked_at timestamptz);
+    ALTER TABLE ${db.schema}.inbound_listeners ADD COLUMN IF NOT EXISTS created_by text;
     CREATE INDEX IF NOT EXISTS inbound_listeners_owner ON ${db.schema}.inbound_listeners(owner,ontology,datasource);
     CREATE TABLE IF NOT EXISTS ${db.schema}.inbound_listener_buckets (
       listener_id uuid PRIMARY KEY REFERENCES ${db.schema}.inbound_listeners(id) ON DELETE CASCADE,
@@ -237,6 +241,18 @@ function validateNormalizer(access: Access, model: PublishedOntology, name: stri
   return fn;
 }
 
+function listenerActorOwner(listener: ListenerRow): string {
+  return isSharedScopeOwner(listener.owner) && listener.created_by ? listener.created_by : listener.owner;
+}
+
+function listenerPrincipal(listener: ListenerRow) {
+  return {
+    owner: listener.owner,
+    ...(isSharedScopeOwner(listener.owner) && listener.created_by ? { actorOwner: listener.created_by } : {}),
+    scopes: listener.scopes,
+  };
+}
+
 function publicListener(row: ListenerRow) {
   return {
     id: String(row.id),
@@ -295,6 +311,7 @@ export class InboundListeners {
     if (!Number.isFinite(expiresMs) || expiresMs <= now + 1000) throw new InvalidInput('Listener expiresAt must be in the future');
     if (expiresMs - now > maxExpiryMs) throw new InvalidInput('Listener expiresAt cannot exceed 365 days');
     await access.refresh();
+    access.requireWriteScope(access.principal.owner);
     authorizeListener(access, model, input.datasource);
     if (input.normalizerFunction) validateNormalizer(access, model, input.normalizerFunction);
 
@@ -312,11 +329,12 @@ export class InboundListeners {
     const id = randomUUID();
     const row = (await this.db.query<ListenerRow>(
       `INSERT INTO ${this.db.schema}.inbound_listeners(
-          id,owner,ontology,datasource,stream,scopes,auth_kind,secret_ref,secret_hash,secret_material,normalizer_function,rate_limit,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+          id,owner,created_by,ontology,datasource,stream,scopes,auth_kind,secret_ref,secret_hash,secret_material,normalizer_function,rate_limit,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
       [
         id,
         access.principal.owner,
+        access.actorOwner,
         model.document.id,
         input.datasource,
         input.stream,
@@ -340,6 +358,7 @@ export class InboundListeners {
   async list(access: Access, model: PublishedOntology, raw: unknown = {}) {
     const input = listInboundListenersSchema.parse(raw);
     await access.refresh();
+    access.requireReadScope(access.principal.owner);
     if (input.datasource) {
       access.require(model.document.id, 'ingest_listener' as Permission, `${model.document.id}/listener/${input.datasource}`);
     }
@@ -364,6 +383,7 @@ export class InboundListeners {
   async revoke(access: Access, model: PublishedOntology, raw: unknown) {
     const { id } = revokeInboundListenerSchema.parse(raw);
     await access.refresh();
+    access.requireWriteScope(access.principal.owner);
     const existing = (await this.db.query<ListenerRow>(
       `SELECT * FROM ${this.db.schema}.inbound_listeners WHERE id=$1 AND owner=$2 AND ontology=$3`,
       [id, access.principal.owner, model.document.id],
@@ -380,13 +400,14 @@ export class InboundListeners {
   async deliveries(access: Access, model: PublishedOntology, raw: unknown) {
     const input = inboundDeliveriesQuerySchema.parse(raw);
     await access.refresh();
+    access.requireReadScope(access.principal.owner);
     const listener = (await this.db.query<ListenerRow>(
       `SELECT * FROM ${this.db.schema}.inbound_listeners WHERE id=$1 AND owner=$2 AND ontology=$3`,
       [input.listenerId, access.principal.owner, model.document.id],
     )).rows[0];
     if (!listener) throw new NotFound('Inbound listener is unavailable');
     access.require(model.document.id, 'ingest_listener' as Permission, `${model.document.id}/listener/${listener.datasource}`);
-    return this.db.withOwner(access.principal.owner, async () => {
+    return this.db.withOwner(access.actorOwner, async () => {
       const values: unknown[] = [access.principal.owner, input.listenerId];
       let filter = '';
       if (input.state) {
@@ -432,7 +453,8 @@ export class InboundListeners {
 
   private async resolveSecret(listener: ListenerRow): Promise<{ secret?: string; hash?: string }> {
     if (listener.secret_ref) {
-      const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
+      const access = await Access.load(this.db, listenerPrincipal(listener), undefined, [listener.ontology]);
+      access.requireWriteScope(listener.owner);
       authorizeListener(access, await this.metadata.active(listener.ontology), listener.datasource);
       const resolved = await this.externalCredential(
         access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref, 'deliver',
@@ -459,14 +481,23 @@ export class InboundListeners {
     if (listener.auth_kind === 'hmac_sha256') {
       const rawTs = foundryHeader(headers, 'timestamp');
       const sigHeader = foundryHeader(headers, 'signature');
-      if (!rawTs || !sigHeader) throw new Unauthorized('Webhook signature and timestamp headers are required');
+      const deliveryId = foundryHeader(headers, 'delivery-id')?.trim();
+      if (!rawTs || !sigHeader || !deliveryId || deliveryId.length > 200) {
+        throw new Unauthorized('Webhook signature, timestamp, and delivery-id headers are required');
+      }
       const tsMs = parseWebhookTimestamp(rawTs);
       if (Math.abs(Date.now() - tsMs) > replayWindowMs) {
         throw new Unauthorized('Webhook timestamp is outside the 5-minute replay window');
       }
       const match = /^sha256=([0-9a-f]{64})$/i.exec(sigHeader.trim());
       if (!match) throw new Unauthorized('Webhook signature must use sha256=<hex>');
-      const expected = createHmac('sha256', creds.secret!).update(rawTs, 'utf8').update('.').update(rawBody).digest('hex');
+      const expected = createHmac('sha256', creds.secret!)
+        .update(rawTs, 'utf8')
+        .update('.')
+        .update(deliveryId, 'utf8')
+        .update('.')
+        .update(rawBody)
+        .digest('hex');
       if (!constantTimeHexEqual(match[1]!, expected)) throw new Unauthorized('Invalid webhook signature');
       return;
     }
@@ -507,9 +538,11 @@ export class InboundListeners {
     if (!deliveryId || deliveryId.length > 200) throw new InvalidInput('x-foundry-delivery-id (or x-eigos-delivery-id) header is required');
     const payloadDigest = sha256Hex(rawBody);
 
-    return this.db.withOwner(listener.owner, async () => {
+    const actorOwner = listenerActorOwner(listener);
+    return this.db.withOwner(actorOwner, async () => {
       const model = await this.metadata.active(listener.ontology);
-      const access = await Access.load(this.db, { owner: listener.owner, scopes: listener.scopes }, undefined, [listener.ontology]);
+      const access = await Access.load(this.db, listenerPrincipal(listener), undefined, [listener.ontology]);
+      access.requireWriteScope(listener.owner);
       authorizeListener(access, model, listener.datasource);
       // Retain the binding on the Access refreshed by Indexing before enqueueing.
       if (listener.secret_ref) requireListenerSecret(access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref);
@@ -595,7 +628,7 @@ export class InboundListeners {
       const observedAt = normalized.observedAt ?? new Date().toISOString();
       try {
         return await this.db.transaction(async client => {
-          await this.db.setOwner(client, listener.owner);
+          await this.db.setOwner(client, actorOwner);
           await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
             this.db.lockKey('inbound-delivery', listener.id, deliveryId),
           ], client);
@@ -610,6 +643,7 @@ export class InboundListeners {
           if (!isDeepStrictEqual(current, listener)) throw new Unauthorized('Inbound listener configuration changed');
           // Refresh all recorded requirements, including the exact secret binding.
           await access.refresh(client);
+          access.requireWriteScope(listener.owner);
           // Re-check inside transaction for concurrent duplicate delivery safety.
           const raced = (await this.db.query<DeliveryRow>(
             `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3 FOR UPDATE`,
@@ -685,13 +719,15 @@ export class InboundListeners {
     const parsed = streamBatchSchema.parse(raw);
     const { batchId, ...streamInput } = parsed;
     const payloadDigest = digest(streamInput);
-    return this.db.withOwner(access.principal.owner, () =>
+    access.requireWriteScope(access.principal.owner);
+    return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
-        await this.db.setOwner(client, access.principal.owner);
+        await this.db.setOwner(client, access.actorOwner);
         await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
           this.db.lockKey('stream-batch', access.principal.owner, model.document.id, streamInput.source, streamInput.stream, batchId),
         ], client);
         await access.refresh(client);
+        access.requireWriteScope(access.principal.owner);
         const existing = (await this.db.query<{ payload_digest: string; index_transaction_id: string; offset_value: string }>(
           `SELECT payload_digest, index_transaction_id, offset_value::text FROM ${this.db.schema}.inbound_stream_batches
             WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 AND batch_id=$5 FOR UPDATE`,

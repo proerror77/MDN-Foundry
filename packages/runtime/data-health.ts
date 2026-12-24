@@ -1,12 +1,32 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, requireScope } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import { classificationSchema } from '../ontology/classification.js';
 import { ontologyName } from '../ontology/schema.js';
 import type { TimeSeriesRef } from '../ontology/time-series.js';
-import type { Access } from './access.js';
-import { consumerLag, latestCommit, type ConsumerLagEntry } from './change-feed.js';
+import { Access } from './access.js';
+import { latestCommit, type ConsumerLagEntry } from './change-feed.js';
+import {
+  authorizeDatasourceAccess,
+  defaultDnsLookup,
+  resolveValidatedAddresses,
+  validateHttpJsonUrlBase,
+} from './data-connections.js';
+import {
+  Datasets,
+  computeDatasetSchemaDiff,
+  datasetBranchNameSchema,
+  datasetSchemaSpec,
+} from './datasets.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { Metadata, PublishedOntology } from './metadata.js';
+import { SHARED_PUBLIC_SCOPE } from './organizations.js';
+import { verifiedInputTimes } from './pipeline-input-verification.js';
 import {
   timeSeriesWindowSchema,
   type TimeSeriesBucket,
@@ -132,11 +152,20 @@ export const dataHealthReasonCodeSchema = z.enum([
   'SCHEDULE_PAUSED',
   'QUARANTINE_THRESHOLD_EXCEEDED',
   'CONSUMER_LAG_EXCEEDED',
+  'DATASET_SCHEMA_DRIFT',
+  'DATASET_ROW_COUNT_OUT_OF_RANGE',
   'CHECK_EVALUATION_ERROR',
 ]);
 export type DataHealthReasonCode = z.infer<typeof dataHealthReasonCodeSchema>;
 
-export const dataHealthKindSchema = z.enum(['freshness', 'quarantine_spike', 'consumer_lag']);
+export const dataHealthKindSchema = z.enum([
+  'freshness',
+  'quarantine_spike',
+  'consumer_lag',
+  'dataset_freshness',
+  'dataset_schema_drift',
+  'dataset_row_count',
+]);
 export type DataHealthKind = z.infer<typeof dataHealthKindSchema>;
 
 export const dataHealthMetricNameSchema = z.enum([
@@ -147,6 +176,8 @@ export const dataHealthMetricNameSchema = z.enum([
   'quarantined_rows',
   'consumer_lag_commits',
   'consumer_lag_age_seconds',
+  'dataset_row_count',
+  'dataset_schema_drift',
 ]);
 export type DataHealthMetricName = z.infer<typeof dataHealthMetricNameSchema>;
 
@@ -212,7 +243,14 @@ export const consumerLagTargetSchema = z.discriminatedUnion('kind', [
 ]);
 export type ConsumerLagTarget = z.infer<typeof consumerLagTargetSchema>;
 
-export type DataHealthTarget = FreshnessTarget | QuarantineTarget | ConsumerLagTarget;
+export const datasetTargetSchema = z.strictObject({
+  kind: z.literal('dataset'),
+  datasetId: z.uuid(),
+  branch: datasetBranchNameSchema.default('master'),
+});
+export type DatasetTarget = z.output<typeof datasetTargetSchema>;
+
+export type DataHealthTarget = FreshnessTarget | QuarantineTarget | ConsumerLagTarget | DatasetTarget;
 
 // --- Config schemas ---
 
@@ -294,7 +332,90 @@ export const consumerLagConfigSchema = z
   });
 export type ConsumerLagConfig = z.output<typeof consumerLagConfigSchema>;
 
-export type DataHealthConfig = FreshnessConfig | QuarantineConfig | ConsumerLagConfig;
+export const datasetFreshnessConfigSchema = z
+  .strictObject({
+    maxStalenessSeconds: z.number().finite().positive().max(365 * 86_400),
+    warningStalenessSeconds: z.number().finite().positive().max(365 * 86_400).optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (cfg.warningStalenessSeconds !== undefined && cfg.warningStalenessSeconds >= cfg.maxStalenessSeconds) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningStalenessSeconds'],
+        message: 'warningStalenessSeconds must be strictly less than maxStalenessSeconds',
+      });
+    }
+  });
+export type DatasetFreshnessConfig = z.output<typeof datasetFreshnessConfigSchema>;
+
+export const datasetSchemaDriftConfigSchema = z.strictObject({
+  expectedSchemaDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  allowAdditiveChanges: z.boolean().default(false),
+});
+export type DatasetSchemaDriftConfig = z.output<typeof datasetSchemaDriftConfigSchema>;
+
+export const datasetRowCountConfigSchema = z
+  .strictObject({
+    minRows: z.number().int().min(0).max(100_000_000).optional(),
+    maxRows: z.number().int().min(0).max(100_000_000).optional(),
+    warningMinRows: z.number().int().min(0).max(100_000_000).optional(),
+    warningMaxRows: z.number().int().min(0).max(100_000_000).optional(),
+  })
+  .superRefine((cfg, ctx) => {
+    if (
+      cfg.minRows === undefined &&
+      cfg.maxRows === undefined &&
+      cfg.warningMinRows === undefined &&
+      cfg.warningMaxRows === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minRows'],
+        message: 'At least one of minRows, maxRows, warningMinRows, or warningMaxRows is required',
+      });
+    }
+    if (cfg.minRows !== undefined && cfg.maxRows !== undefined && cfg.minRows > cfg.maxRows) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minRows'],
+        message: 'minRows must be less than or equal to maxRows',
+      });
+    }
+    if (
+      cfg.warningMinRows !== undefined &&
+      cfg.warningMaxRows !== undefined &&
+      cfg.warningMinRows > cfg.warningMaxRows
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningMinRows'],
+        message: 'warningMinRows must be less than or equal to warningMaxRows',
+      });
+    }
+    if (cfg.minRows !== undefined && cfg.warningMinRows !== undefined && cfg.warningMinRows <= cfg.minRows) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningMinRows'],
+        message: 'warningMinRows must be strictly greater than minRows',
+      });
+    }
+    if (cfg.maxRows !== undefined && cfg.warningMaxRows !== undefined && cfg.warningMaxRows >= cfg.maxRows) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['warningMaxRows'],
+        message: 'warningMaxRows must be strictly less than maxRows',
+      });
+    }
+  });
+export type DatasetRowCountConfig = z.output<typeof datasetRowCountConfigSchema>;
+
+export type DataHealthConfig =
+  | FreshnessConfig
+  | QuarantineConfig
+  | ConsumerLagConfig
+  | DatasetFreshnessConfig
+  | DatasetSchemaDriftConfig
+  | DatasetRowCountConfig;
 
 // --- Service input schemas ---
 
@@ -329,6 +450,24 @@ export const registerDataHealthCheckSchema = z
       kind: z.literal('consumer_lag'),
       target: consumerLagTargetSchema,
       config: consumerLagConfigSchema,
+    }),
+    z.strictObject({
+      ...baseRegisterFields,
+      kind: z.literal('dataset_freshness'),
+      target: datasetTargetSchema,
+      config: datasetFreshnessConfigSchema,
+    }),
+    z.strictObject({
+      ...baseRegisterFields,
+      kind: z.literal('dataset_schema_drift'),
+      target: datasetTargetSchema,
+      config: datasetSchemaDriftConfigSchema,
+    }),
+    z.strictObject({
+      ...baseRegisterFields,
+      kind: z.literal('dataset_row_count'),
+      target: datasetTargetSchema,
+      config: datasetRowCountConfigSchema,
     }),
   ])
   .superRefine((val, ctx) => {
@@ -448,6 +587,38 @@ export const recordAlertDeliveryServiceSchema = z.strictObject({
 });
 
 export type DataHealthDeliveryOutcomeInput = z.output<typeof recordAlertDeliveryServiceSchema>['outcome'];
+export type DataHealthDeliveryOutcome = DataHealthDeliveryOutcomeInput;
+
+export interface DataHealthAlertDeliveryAttemptResult {
+  attemptId: string;
+  outcome: DataHealthDeliveryOutcome;
+  httpStatus?: number;
+  businessCode?: string | number;
+  receiptId?: string;
+  providerMessageId?: string;
+  errorCode?: string;
+  recordedAt?: string;
+}
+
+export interface DataHealthAlertDeliverer {
+  deliver(alert: DataHealthAlertRecord, signal?: AbortSignal): Promise<DataHealthAlertDeliveryAttemptResult>;
+}
+
+export interface DataHealthTickResult {
+  checkId: string;
+  owner: string;
+  ontology: string;
+  status: DataHealthStatus;
+  alertAction: 'none' | 'emitted' | 'suppressed';
+}
+
+export interface DataHealthAlertSweepResult {
+  swept: number;
+  delivered: number;
+  unknown: number;
+  rejected: number;
+  errors: number;
+}
 
 // --- Output record interfaces ---
 
@@ -830,8 +1001,11 @@ function metricUnit(metric: DataHealthMetricName): string | undefined {
     case 'consumer_lag_age_seconds':
       return 'seconds';
     case 'consecutive_failures': return 'builds';
-    case 'quarantined_rows': return 'rows';
+    case 'quarantined_rows':
+    case 'dataset_row_count':
+      return 'rows';
     case 'consumer_lag_commits': return 'commits';
+    case 'dataset_schema_drift': return 'flag';
   }
 }
 
@@ -858,6 +1032,12 @@ export function dataHealthTimeSeriesRefs(
   } else if (kind === 'consumer_lag') {
     base.consumer_lag_commits = ref('consumer_lag_commits');
     base.consumer_lag_age_seconds = ref('consumer_lag_age_seconds');
+  } else if (kind === 'dataset_freshness') {
+    base.staleness_seconds = ref('staleness_seconds');
+  } else if (kind === 'dataset_schema_drift') {
+    base.dataset_schema_drift = ref('dataset_schema_drift');
+  } else if (kind === 'dataset_row_count') {
+    base.dataset_row_count = ref('dataset_row_count');
   }
   return base;
 }
@@ -915,7 +1095,7 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
       ontology text NOT NULL,
       name text NOT NULL,
       description text,
-      kind text NOT NULL CHECK (kind IN ('freshness', 'quarantine_spike', 'consumer_lag')),
+      kind text NOT NULL CHECK (kind IN ('freshness', 'quarantine_spike', 'consumer_lag', 'dataset_freshness', 'dataset_schema_drift', 'dataset_row_count')),
       target jsonb NOT NULL,
       config jsonb NOT NULL,
       cooldown_seconds integer NOT NULL DEFAULT 300 CHECK (cooldown_seconds >= 0 AND cooldown_seconds <= 2592000),
@@ -947,7 +1127,7 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
       check_id uuid NOT NULL REFERENCES ${schema}.data_health_checks(id) ON DELETE CASCADE,
       check_name text NOT NULL DEFAULT '',
       check_kind text NOT NULL DEFAULT 'freshness'
-        CHECK (check_kind IN ('freshness', 'quarantine_spike', 'consumer_lag')),
+        CHECK (check_kind IN ('freshness', 'quarantine_spike', 'consumer_lag', 'dataset_freshness', 'dataset_schema_drift', 'dataset_row_count')),
       target_type text,
       target_id text,
       check_target jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -1068,15 +1248,451 @@ export const DATA_HEALTH_INDEXES: readonly { name: string; table: string; defini
   },
 ];
 
+/**
+ * Non-RLS worker dispatch index tables (mirroring `pipeline_sync_schedules` / `workflow_monitor_schedule`)
+ * so background workers can discover due checks and pending external alerts under `ENFORCE_OWNER_RLS=true`
+ * without storing sensitive check/alert content. All actual check evaluations and alert reads/writes execute
+ * strictly inside `db.withOwner(actorOwner, ...)` under PostgreSQL owner RLS.
+ */
+function dataHealthDispatchTableStatements(schema: string): readonly string[] {
+  return [
+    `CREATE TABLE IF NOT EXISTS ${schema}.data_health_check_dispatch (
+      check_id uuid PRIMARY KEY,
+      owner text NOT NULL,
+      actor_owner text NOT NULL,
+      ontology text NOT NULL,
+      enabled boolean NOT NULL DEFAULT true,
+      interval_seconds integer NOT NULL DEFAULT 60 CHECK (interval_seconds >= 1),
+      next_run_at timestamptz NOT NULL DEFAULT now(),
+      claim_token uuid,
+      lease_until timestamptz,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )`,
+    `CREATE INDEX IF NOT EXISTS data_health_check_dispatch_due
+      ON ${schema}.data_health_check_dispatch (enabled, next_run_at ASC, check_id ASC)
+      WHERE enabled = true`,
+    `CREATE TABLE IF NOT EXISTS ${schema}.data_health_alert_dispatch (
+      alert_id uuid PRIMARY KEY,
+      check_id uuid,
+      owner text NOT NULL,
+      actor_owner text NOT NULL,
+      ontology text NOT NULL,
+      delivery_state text NOT NULL CHECK (delivery_state IN ('pending', 'delivery_unknown')),
+      emitted_at timestamptz NOT NULL,
+      claim_token uuid,
+      lease_until timestamptz,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )`,
+    `CREATE INDEX IF NOT EXISTS data_health_alert_dispatch_pending
+      ON ${schema}.data_health_alert_dispatch (delivery_state, emitted_at ASC, alert_id ASC)`,
+  ];
+}
+
 export async function initializeDataHealth(db: Database): Promise<void> {
   const s = db.schema;
+  const rawSchema = s.replace(/^"|"$/g, '').replaceAll('""', '"');
   const statements = [
     ...dataHealthTableStatements(s),
     ...DATA_HEALTH_INDEXES.map(
       idx => `CREATE INDEX IF NOT EXISTS ${idx.name} ON ${s}.${idx.table} ${idx.definition}`,
     ),
+    ...dataHealthDispatchTableStatements(s),
+    `DO $dh_kind_widen$
+    DECLARE
+      schema_name text := '${rawSchema.replaceAll("'", "''")}';
+      def text;
+    BEGIN
+      SELECT pg_get_constraintdef(c.oid) INTO def
+      FROM pg_constraint c
+      JOIN pg_class r ON r.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = r.relnamespace
+      WHERE n.nspname = schema_name AND r.relname = 'data_health_checks' AND c.conname = 'data_health_checks_kind_check';
+      IF def IS NOT NULL AND position('dataset_freshness' IN def) = 0 THEN
+        EXECUTE format('ALTER TABLE %I.data_health_checks DROP CONSTRAINT data_health_checks_kind_check', schema_name);
+        EXECUTE format(
+          'ALTER TABLE %I.data_health_checks ADD CONSTRAINT data_health_checks_kind_check CHECK (kind IN (''freshness'', ''quarantine_spike'', ''consumer_lag'', ''dataset_freshness'', ''dataset_schema_drift'', ''dataset_row_count''))',
+          schema_name
+        );
+      END IF;
+
+      SELECT pg_get_constraintdef(c.oid) INTO def
+      FROM pg_constraint c
+      JOIN pg_class r ON r.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = r.relnamespace
+      WHERE n.nspname = schema_name AND r.relname = 'data_health_evaluations' AND c.conname = 'data_health_evaluations_check_kind_check';
+      IF def IS NOT NULL AND position('dataset_freshness' IN def) = 0 THEN
+        EXECUTE format('ALTER TABLE %I.data_health_evaluations DROP CONSTRAINT data_health_evaluations_check_kind_check', schema_name);
+        EXECUTE format(
+          'ALTER TABLE %I.data_health_evaluations ADD CONSTRAINT data_health_evaluations_check_kind_check CHECK (check_kind IN (''freshness'', ''quarantine_spike'', ''consumer_lag'', ''dataset_freshness'', ''dataset_schema_drift'', ''dataset_row_count''))',
+          schema_name
+        );
+      END IF;
+    END $dh_kind_widen$`,
   ];
   await db.query(statements.join(';\n') + ';');
+}
+
+interface EgressTargetEndpointConfig {
+  url: string;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  bearerToken?: string;
+}
+
+const egressTargetEntrySchema = z.union([
+  z.url().max(2048),
+  z.strictObject({
+    url: z.url().max(2048),
+    headers: z.record(z.string().min(1).max(64), z.string().max(1024)).optional(),
+    timeoutMs: z.number().int().min(500).max(30_000).optional(),
+    bearerToken: z.string().min(1).max(4096).optional(),
+  }),
+]);
+
+const FORBIDDEN_EGRESS_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization']);
+
+function parseWebhookEndpointConfig(raw: unknown, allowLocalHttp: boolean): EgressTargetEndpointConfig {
+  const parsed = egressTargetEntrySchema.parse(raw);
+  const cfg: EgressTargetEndpointConfig = typeof parsed === 'string' ? { url: parsed } : parsed;
+  validateHttpJsonUrlBase(cfg.url, allowLocalHttp);
+  for (const key of Object.keys(cfg.headers ?? {})) {
+    if (FORBIDDEN_EGRESS_HEADERS.has(key.toLowerCase())) {
+      throw new InvalidInput(`Header "${key}" is forbidden on Data Health egress webhook`);
+    }
+  }
+  return cfg;
+}
+
+async function pinnedWebhookPost(
+  url: URL,
+  bodyBytes: Buffer,
+  headers: Record<string, string>,
+  options: { timeoutMs: number; allowLocalHttp: boolean; signal?: AbortSignal },
+): Promise<{ statusCode: number; body: Buffer; headers: http.IncomingHttpHeaders }> {
+  const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
+  const transport = url.protocol === 'https:' ? https : http;
+  const customLookup: LookupFunction = (hostname, lookupOpts, cb) => {
+    const opts = typeof lookupOpts === 'number' ? { family: lookupOpts } : lookupOpts;
+    resolveValidatedAddresses(hostname, options.allowLocalHttp, defaultDnsLookup).then(
+      records => {
+        const filtered = opts.family && opts.family !== 0
+          ? records.filter(r => r.family === opts.family)
+          : records;
+        if (!filtered.length) {
+          cb(new InvalidInput('Data Health webhook host did not resolve to a compatible IP address') as NodeJS.ErrnoException, '', 4);
+          return;
+        }
+        if (opts.all) {
+          (cb as (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void)(null, filtered);
+        } else {
+          cb(null, filtered[0]!.address, filtered[0]!.family);
+        }
+      },
+      err => cb(err as NodeJS.ErrnoException, '', 4),
+    );
+  };
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let requestFlushed = false;
+    const finish = (err?: unknown, result?: { statusCode: number; body: Buffer; headers: http.IncomingHttpHeaders }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (options.signal) options.signal.removeEventListener('abort', onAbort);
+      if (err !== undefined) rejectPromise(err);
+      else resolvePromise(result!);
+    };
+
+    const req = transport.request(
+      {
+        protocol: url.protocol,
+        hostname: cleanHost,
+        port: url.port ? Number(url.port) : undefined,
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'content-length': String(bodyBytes.byteLength),
+        },
+        agent: false,
+        lookup: customLookup,
+        ...(url.protocol === 'https:'
+          ? {
+              rejectUnauthorized: true,
+              ...(isIP(cleanHost) ? {} : { servername: cleanHost }),
+            }
+          : {}),
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const maxResponseBytes = 256 * 1024;
+        res.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.byteLength;
+          if (total <= maxResponseBytes) chunks.push(buf);
+        });
+        res.on('end', () => {
+          if (!res.complete) {
+            const err = new Error('Webhook upstream terminated response prematurely');
+            (err as Error & { afterSend?: boolean }).afterSend = true;
+            finish(err);
+            return;
+          }
+          finish(undefined, {
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks),
+            headers: res.headers,
+          });
+        });
+        res.on('aborted', () => {
+          const err = new Error('Webhook upstream aborted response');
+          (err as Error & { afterSend?: boolean }).afterSend = true;
+          finish(err);
+        });
+        res.on('error', err => {
+          (err as Error & { afterSend?: boolean }).afterSend = true;
+          finish(err);
+        });
+      },
+    );
+
+    const onAbort = () => {
+      const err = new Error('Data Health alert delivery aborted');
+      (err as Error & { afterSend?: boolean }).afterSend = requestFlushed;
+      finish(err);
+      req.destroy(err);
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      const err = new Error(`Data Health webhook timed out after ${options.timeoutMs}ms`);
+      (err as Error & { afterSend?: boolean }).afterSend = requestFlushed;
+      finish(err);
+      req.destroy(err);
+    }, options.timeoutMs);
+    timer.unref();
+
+    req.on('error', err => {
+      (err as Error & { afterSend?: boolean }).afterSend = requestFlushed;
+      finish(err);
+    });
+    req.on('finish', () => {
+      requestFlushed = true;
+    });
+    req.end(bodyBytes);
+  });
+}
+
+/**
+ * Configures an SSRF-hardened HTTP(S) webhook deliverer for background Data Health alert sweeps
+ * from `FOUNDRY_DATA_HEALTH_WEBHOOK_URL` and/or `FOUNDRY_DATA_HEALTH_EGRESS_TARGETS_JSON`
+ * (and `MDN_FOUNDRY_*` / `EIGOS_*` aliases). Returns `undefined` if neither env var is configured.
+ */
+export function configuredDataHealthAlertDeliverer(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { allowLocalHttp?: boolean },
+): DataHealthAlertDeliverer | undefined {
+  const allowLocalHttp = options?.allowLocalHttp ?? false;
+  const defaultWebhookRaw = foundryEnv('DATA_HEALTH_WEBHOOK_URL', env)?.trim();
+  const targetsJsonRaw = foundryEnv('DATA_HEALTH_EGRESS_TARGETS_JSON', env)?.trim();
+  if (!defaultWebhookRaw && !targetsJsonRaw) return undefined;
+
+  const defaultEndpoint = defaultWebhookRaw
+    ? parseWebhookEndpointConfig(defaultWebhookRaw, allowLocalHttp)
+    : undefined;
+  const targetMap = new Map<string, EgressTargetEndpointConfig>();
+  if (targetsJsonRaw) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(targetsJsonRaw);
+    } catch (error) {
+      throw new InvalidInput(
+        `Invalid FOUNDRY_DATA_HEALTH_EGRESS_TARGETS_JSON: ${error instanceof Error ? error.message : 'parse error'}`,
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new InvalidInput('FOUNDRY_DATA_HEALTH_EGRESS_TARGETS_JSON must be a JSON object mapping egress targets to webhook configs');
+    }
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      targetMap.set(key, parseWebhookEndpointConfig(value, allowLocalHttp));
+    }
+  }
+
+  return {
+    async deliver(alert: DataHealthAlertRecord, signal?: AbortSignal): Promise<DataHealthAlertDeliveryAttemptResult> {
+      const attemptId = `dh_att_${randomUUID().replaceAll('-', '')}`;
+      const route = alert.egressTarget?.trim() ?? '';
+      const endpoint = (route ? targetMap.get(route) : undefined)
+        ?? targetMap.get('*')
+        ?? targetMap.get('default')
+        ?? defaultEndpoint;
+      if (!endpoint) {
+        return {
+          attemptId,
+          outcome: 'transport_rejected',
+          errorCode: 'NO_EGRESS_TARGET_CONFIGURED',
+          recordedAt: new Date().toISOString(),
+        };
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = validateHttpJsonUrlBase(endpoint.url, allowLocalHttp);
+      } catch (error) {
+        return {
+          attemptId,
+          outcome: 'transport_rejected',
+          errorCode: truncateMessage(error instanceof Error ? error.message : 'SSRF_BLOCKED', 120),
+          recordedAt: new Date().toISOString(),
+        };
+      }
+
+      const payload = Buffer.from(
+        JSON.stringify({
+          alertId: alert.id,
+          deliveryId: alert.deliveryId,
+          attemptId,
+          owner: alert.owner,
+          ontology: alert.ontology,
+          checkId: alert.checkId,
+          checkName: alert.checkName,
+          egressTarget: alert.egressTarget,
+          dedupKey: alert.dedupKey,
+          status: alert.status,
+          previousStatus: alert.previousStatus,
+          reasonCode: alert.reasonCode,
+          measuredValue: alert.measuredValue,
+          threshold: alert.threshold,
+          message: alert.message,
+          emittedAt: alert.emittedAt,
+          details: alert.details,
+        }),
+        'utf8',
+      );
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'x-foundry-delivery-id': alert.deliveryId,
+        'x-foundry-attempt-id': attemptId,
+        ...(endpoint.headers ?? {}),
+        ...(endpoint.bearerToken ? { authorization: `Bearer ${endpoint.bearerToken}` } : {}),
+      };
+
+      try {
+        const res = await pinnedWebhookPost(parsedUrl, payload, headers, {
+          timeoutMs: endpoint.timeoutMs ?? 10_000,
+          allowLocalHttp,
+          signal,
+        });
+        const recordedAt = new Date().toISOString();
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          return {
+            attemptId,
+            outcome: 'transport_rejected',
+            httpStatus: res.statusCode,
+            errorCode: res.statusCode >= 300 && res.statusCode < 400
+              ? `REDIRECT_FORBIDDEN_${res.statusCode}`
+              : `HTTP_${res.statusCode}`,
+            recordedAt,
+          };
+        }
+
+        let jsonBody: Record<string, unknown> | null = null;
+        const text = res.body.toString('utf8').trim();
+        if (text.startsWith('{')) {
+          try {
+            const parsedBody: unknown = JSON.parse(text);
+            if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+              jsonBody = parsedBody as Record<string, unknown>;
+            }
+          } catch {
+            // Non-JSON 2xx response
+          }
+        }
+
+        const dataObj = jsonBody?.data && typeof jsonBody.data === 'object' && !Array.isArray(jsonBody.data)
+          ? (jsonBody.data as Record<string, unknown>)
+          : undefined;
+        const headerReceipt = (typeof res.headers['x-foundry-receipt-id'] === 'string' && res.headers['x-foundry-receipt-id'].trim())
+          || (typeof res.headers['x-request-id'] === 'string' && res.headers['x-request-id'].trim())
+          || undefined;
+        const bodyReceipt = (typeof jsonBody?.receiptId === 'string' && jsonBody.receiptId.trim())
+          || (typeof jsonBody?.providerMessageId === 'string' && jsonBody.providerMessageId.trim())
+          || (typeof jsonBody?.message_id === 'string' && jsonBody.message_id.trim())
+          || (typeof dataObj?.message_id === 'string' && dataObj.message_id.trim())
+          || undefined;
+        const receiptId = bodyReceipt ?? headerReceipt ?? `http:${res.statusCode}:${attemptId}`;
+
+        const rawCode = jsonBody?.businessCode ?? jsonBody?.code ?? jsonBody?.StatusCode ?? jsonBody?.errcode;
+        const businessCode =
+          typeof rawCode === 'number' && Number.isInteger(rawCode)
+            ? rawCode
+            : typeof rawCode === 'string' && rawCode.trim()
+              ? rawCode.trim()
+              : undefined;
+
+        const isStructured = Boolean(route && requiresStructuredBusinessCode(route));
+        if (isStructured) {
+          if (typeof businessCode === 'number' && businessCode === 0) {
+            return {
+              attemptId,
+              outcome: 'delivered',
+              httpStatus: res.statusCode,
+              businessCode: 0,
+              receiptId,
+              recordedAt,
+            };
+          }
+          return {
+            attemptId,
+            outcome: 'business_rejected',
+            httpStatus: res.statusCode,
+            ...(businessCode !== undefined ? { businessCode } : {}),
+            receiptId,
+            errorCode: businessCode !== undefined ? `BUSINESS_REJECTED:${businessCode}` : 'MISSING_STRUCTURED_BUSINESS_CODE',
+            recordedAt,
+          };
+        }
+
+        if (typeof businessCode === 'number' && businessCode !== 0) {
+          return {
+            attemptId,
+            outcome: 'business_rejected',
+            httpStatus: res.statusCode,
+            businessCode,
+            receiptId,
+            errorCode: `BUSINESS_REJECTED:${businessCode}`,
+            recordedAt,
+          };
+        }
+        return {
+          attemptId,
+          outcome: 'delivered',
+          httpStatus: res.statusCode,
+          ...(businessCode !== undefined ? { businessCode } : {}),
+          receiptId,
+          recordedAt,
+        };
+      } catch (error) {
+        const afterSend = Boolean((error as { afterSend?: boolean })?.afterSend);
+        return {
+          attemptId,
+          outcome: afterSend ? 'disconnect_after_send' : 'transport_rejected',
+          errorCode: truncateMessage(error instanceof Error ? error.message : 'DELIVERY_ERROR', 120),
+          recordedAt: new Date().toISOString(),
+        };
+      }
+    },
+  };
 }
 
 // --- Row Mappers ---
@@ -1143,6 +1759,11 @@ function extractTargetIdentity(
       const ck = typeof rawTarget.consumerKind === 'string' ? rawTarget.consumerKind : '';
       const cid = typeof rawTarget.consumerId === 'string' ? rawTarget.consumerId : '';
       return { targetType: kind, targetId: ck && cid ? `${ck}:${cid}` : cid || ck || null };
+    }
+    case 'dataset': {
+      const dsId = typeof rawTarget.datasetId === 'string' ? rawTarget.datasetId : '';
+      const branch = typeof rawTarget.branch === 'string' && rawTarget.branch.trim() ? rawTarget.branch.trim() : 'master';
+      return { targetType: kind, targetId: dsId ? `${dsId}@${branch}` : null };
     }
     default:
       return { targetType: kind, targetId: null };
@@ -1344,6 +1965,387 @@ export class DataHealthEngine {
     }
   }
 
+  private async hasDispatchTable(
+    table: 'data_health_check_dispatch' | 'data_health_alert_dispatch',
+    client?: Sql,
+  ): Promise<boolean> {
+    const { rows } = await this.db.query<{ present: string | null }>(
+      `SELECT to_regclass($1)::text AS present`,
+      [`${this.db.schema}.${table}`],
+      client,
+    );
+    return Boolean(rows[0]?.present);
+  }
+
+  private async syncCheckDispatch(
+    params: {
+      checkId: string;
+      owner: string;
+      actorOwner: string;
+      ontology: string;
+      enabled: boolean;
+      intervalSeconds?: number;
+      nextRunAt?: Date;
+    },
+    client?: Sql,
+  ): Promise<void> {
+    if (!(await this.hasDispatchTable('data_health_check_dispatch', client))) return;
+    const s = this.db.schema;
+    const interval = params.intervalSeconds ?? 60;
+    const nextRunIso = (params.nextRunAt ?? this.clock()).toISOString();
+    await this.db.query(
+      `INSERT INTO ${s}.data_health_check_dispatch (
+         check_id, owner, actor_owner, ontology, enabled, interval_seconds, next_run_at, updated_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,now())
+       ON CONFLICT (check_id) DO UPDATE SET
+         owner = excluded.owner,
+         actor_owner = excluded.actor_owner,
+         ontology = excluded.ontology,
+         enabled = excluded.enabled,
+         interval_seconds = COALESCE($8, ${s}.data_health_check_dispatch.interval_seconds),
+         next_run_at = CASE
+           WHEN $9::timestamptz IS NOT NULL THEN $9::timestamptz
+           WHEN excluded.enabled AND NOT ${s}.data_health_check_dispatch.enabled THEN $7::timestamptz
+           ELSE ${s}.data_health_check_dispatch.next_run_at
+         END,
+         claim_token = CASE WHEN NOT excluded.enabled THEN NULL ELSE ${s}.data_health_check_dispatch.claim_token END,
+         lease_until = CASE WHEN NOT excluded.enabled THEN NULL ELSE ${s}.data_health_check_dispatch.lease_until END,
+         updated_at = now()`,
+      [
+        params.checkId,
+        params.owner,
+        params.actorOwner,
+        params.ontology,
+        params.enabled,
+        interval,
+        nextRunIso,
+        params.intervalSeconds ?? null,
+        params.nextRunAt ? params.nextRunAt.toISOString() : null,
+      ],
+      client,
+    );
+  }
+
+  private async deleteCheckDispatch(checkId: string, client?: Sql): Promise<void> {
+    if (!(await this.hasDispatchTable('data_health_check_dispatch', client))) return;
+    await this.db.query(
+      `DELETE FROM ${this.db.schema}.data_health_check_dispatch WHERE check_id = $1`,
+      [checkId],
+      client,
+    );
+  }
+
+  private async syncAlertDispatch(
+    params: {
+      alertId: string;
+      checkId: string | null;
+      owner: string;
+      actorOwner: string;
+      ontology: string;
+      deliveryState: DataHealthDeliveryState;
+      emittedAt: string;
+    },
+    client?: Sql,
+  ): Promise<void> {
+    if (!(await this.hasDispatchTable('data_health_alert_dispatch', client))) return;
+    const s = this.db.schema;
+    if (params.deliveryState === 'pending' || params.deliveryState === 'delivery_unknown') {
+      await this.db.query(
+        `INSERT INTO ${s}.data_health_alert_dispatch (
+           alert_id, check_id, owner, actor_owner, ontology, delivery_state, emitted_at, updated_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,now())
+         ON CONFLICT (alert_id) DO UPDATE SET
+           check_id = excluded.check_id,
+           owner = excluded.owner,
+           actor_owner = excluded.actor_owner,
+           ontology = excluded.ontology,
+           delivery_state = excluded.delivery_state,
+           claim_token = NULL,
+           lease_until = NULL,
+           updated_at = now()`,
+        [
+          params.alertId,
+          params.checkId,
+          params.owner,
+          params.actorOwner,
+          params.ontology,
+          params.deliveryState,
+          params.emittedAt,
+        ],
+        client,
+      );
+    } else {
+      await this.db.query(
+        `DELETE FROM ${s}.data_health_alert_dispatch WHERE alert_id = $1`,
+        [params.alertId],
+        client,
+      );
+    }
+  }
+
+  private async loadScopedWorkerAccess(
+    owner: string,
+    actorOwner: string,
+    scopes: string[],
+    ontology: string,
+  ): Promise<Access> {
+    const baseAccess = await Access.load(
+      this.db,
+      { owner: actorOwner, scopes },
+      undefined,
+      [ontology],
+    );
+    const scoped = owner.startsWith('org:')
+      ? baseAccess.forOrganization(owner.slice(4))
+      : owner === SHARED_PUBLIC_SCOPE
+        ? baseAccess.forSharedCatalog()
+        : baseAccess;
+    if (scoped.principal.owner !== owner) {
+      throw new Conflict('Data health worker actor scope does not match target owner');
+    }
+    return scoped;
+  }
+
+  private checkClassificationRow(access: Access, raw: unknown): void {
+    if (raw == null) return;
+    const parsed = classificationSchema.safeParse(raw);
+    if (parsed.success) {
+      access.requireDataClassification(parsed.data);
+    }
+  }
+
+  private async authorizeCheckTarget(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    rawKind: string,
+    rawTarget: unknown,
+    client?: Sql,
+  ): Promise<void> {
+    const s = this.db.schema;
+    if (rawKind === 'freshness') {
+      const targetParsed = freshnessTargetSchema.safeParse(rawTarget);
+      if (!targetParsed.success) return;
+      const target = targetParsed.data;
+      if (target.kind === 'pipeline') {
+        const pipeline = (
+          await this.db.query<{ id: string; target_datasource: string }>(
+            `SELECT id, target_datasource
+             FROM ${s}.pipeline_definitions
+             WHERE owner=$1 AND ontology=$2 AND id=$3`,
+            [scopeOwner, model.document.id, target.pipelineId],
+            client,
+          )
+        ).rows[0];
+        if (!pipeline) return;
+        authorizeDatasourceAccess(access, model, pipeline.target_datasource, false);
+        const clsRows = (
+          await this.db.query<{ output_classification: unknown }>(
+            `SELECT DISTINCT output_classification
+             FROM ${s}.pipeline_builds
+             WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
+               AND mode <> 'replay_quarantined'
+               AND output_classification IS NOT NULL`,
+            [scopeOwner, model.document.id, target.pipelineId],
+            client,
+          )
+        ).rows;
+        for (const r of clsRows) this.checkClassificationRow(access, r.output_classification);
+        return;
+      }
+      if (target.kind === 'data_connection') {
+        const conn = (
+          await this.db.query<{ id: string; datasource: string | null; classification: unknown }>(
+            `SELECT id, datasource, classification
+             FROM ${s}.data_connections
+             WHERE owner=$1 AND ontology=$2 AND name=$3`,
+            [scopeOwner, model.document.id, target.connectionName],
+            client,
+          )
+        ).rows[0];
+        if (!conn) return;
+        authorizeDatasourceAccess(access, model, conn.datasource, false);
+        this.checkClassificationRow(access, conn.classification);
+        const snapClsRows = (
+          await this.db.query<{ classification: unknown }>(
+            `SELECT DISTINCT classification
+             FROM ${s}.input_snapshots
+             WHERE owner=$1 AND ontology=$2 AND connection_id=$3
+               AND classification IS NOT NULL`,
+            [scopeOwner, model.document.id, conn.id],
+            client,
+          )
+        ).rows;
+        for (const r of snapClsRows) this.checkClassificationRow(access, r.classification);
+        return;
+      }
+      if (target.kind === 'object_type') {
+        if (!model.objects.has(target.objectType)) return;
+        access.readMetadata(model, target.objectType);
+        return;
+      }
+      return;
+    }
+
+    if (rawKind === 'quarantine_spike') {
+      const targetParsed = quarantineTargetSchema.safeParse(rawTarget);
+      if (!targetParsed.success) return;
+      const target = targetParsed.data;
+      if (target.kind === 'pipeline') {
+        const pipeline = (
+          await this.db.query<{ id: string; target_datasource: string }>(
+            `SELECT id, target_datasource
+             FROM ${s}.pipeline_definitions
+             WHERE owner=$1 AND ontology=$2 AND id=$3`,
+            [scopeOwner, model.document.id, target.pipelineId],
+            client,
+          )
+        ).rows[0];
+        if (!pipeline) return;
+        authorizeDatasourceAccess(access, model, pipeline.target_datasource, false);
+        const clsRows = (
+          await this.db.query<{ q_cls: unknown; b_cls: unknown }>(
+            `SELECT DISTINCT q.classification AS q_cls, b.output_classification AS b_cls
+             FROM ${s}.quarantined_rows q
+             JOIN ${s}.pipeline_builds b ON b.id = q.build_id AND b.owner = q.owner AND b.ontology = q.ontology
+             WHERE q.owner=$1 AND q.ontology=$2 AND b.pipeline_id=$3`,
+            [scopeOwner, model.document.id, target.pipelineId],
+            client,
+          )
+        ).rows;
+        for (const r of clsRows) {
+          this.checkClassificationRow(access, r.q_cls);
+          this.checkClassificationRow(access, r.b_cls);
+        }
+        const buildClsRows = (
+          await this.db.query<{ output_classification: unknown }>(
+            `SELECT DISTINCT output_classification
+             FROM ${s}.pipeline_builds
+             WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
+               AND output_classification IS NOT NULL`,
+            [scopeOwner, model.document.id, target.pipelineId],
+            client,
+          )
+        ).rows;
+        for (const r of buildClsRows) this.checkClassificationRow(access, r.output_classification);
+        return;
+      }
+      if (target.kind === 'datasource') {
+        if (!model.sources.has(target.datasource)) return;
+        authorizeDatasourceAccess(access, model, target.datasource, false);
+        const clsRows = (
+          await this.db.query<{ q_cls: unknown; b_cls: unknown }>(
+            `SELECT DISTINCT q.classification AS q_cls, b.output_classification AS b_cls
+             FROM ${s}.quarantined_rows q
+             LEFT JOIN ${s}.pipeline_builds b ON b.id = q.build_id AND b.owner = q.owner AND b.ontology = q.ontology
+             WHERE q.owner=$1 AND q.ontology=$2 AND q.datasource=$3`,
+            [scopeOwner, model.document.id, target.datasource],
+            client,
+          )
+        ).rows;
+        for (const r of clsRows) {
+          this.checkClassificationRow(access, r.q_cls);
+          this.checkClassificationRow(access, r.b_cls);
+        }
+        return;
+      }
+      if (target.kind === 'ontology') {
+        for (const ds of model.sources.keys()) {
+          authorizeDatasourceAccess(access, model, ds, false);
+        }
+        const clsRows = (
+          await this.db.query<{ datasource: string; q_cls: unknown; b_cls: unknown }>(
+            `SELECT DISTINCT q.datasource, q.classification AS q_cls, b.output_classification AS b_cls
+             FROM ${s}.quarantined_rows q
+             LEFT JOIN ${s}.pipeline_builds b ON b.id = q.build_id AND b.owner = q.owner AND b.ontology = q.ontology
+             WHERE q.owner=$1 AND q.ontology=$2`,
+            [scopeOwner, model.document.id],
+            client,
+          )
+        ).rows;
+        for (const r of clsRows) {
+          if (model.sources.has(r.datasource)) {
+            authorizeDatasourceAccess(access, model, r.datasource, false);
+          }
+          this.checkClassificationRow(access, r.q_cls);
+          this.checkClassificationRow(access, r.b_cls);
+        }
+        return;
+      }
+    }
+
+    if (
+      rawKind === 'dataset_freshness' ||
+      rawKind === 'dataset_schema_drift' ||
+      rawKind === 'dataset_row_count'
+    ) {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      if (!targetParsed.success) return;
+      const target = targetParsed.data;
+      const present = (
+        await this.db.query<{ present: string | null }>(
+          `SELECT to_regclass($1)::text AS present`,
+          [`${s}.datasets`],
+          client,
+        )
+      ).rows[0]?.present;
+      if (!present) return;
+
+      const ds = (
+        await this.db.query<{ id: string; classification: unknown }>(
+          `SELECT id, classification
+           FROM ${s}.datasets
+           WHERE owner=$1 AND ontology=$2 AND id=$3`,
+          [scopeOwner, model.document.id, target.datasetId],
+          client,
+        )
+      ).rows[0];
+      if (!ds) return;
+      this.checkClassificationRow(access, ds.classification);
+
+      const txClsRows = (
+        await this.db.query<{ classification: unknown }>(
+          `SELECT DISTINCT classification
+           FROM ${s}.dataset_transactions
+           WHERE owner=$1 AND ontology=$2 AND dataset_id=$3
+             AND branch=$4 AND state='committed'
+             AND classification IS NOT NULL`,
+          [scopeOwner, model.document.id, target.datasetId, target.branch],
+          client,
+        )
+      ).rows;
+      for (const r of txClsRows) this.checkClassificationRow(access, r.classification);
+      return;
+    }
+  }
+
+  private async canAccessCheckTarget(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    rawKind: string,
+    rawTarget: unknown,
+    cache: Map<string, boolean>,
+    client?: Sql,
+  ): Promise<boolean> {
+    const cacheKey = `${rawKind}:${JSON.stringify(rawTarget ?? null)}`;
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    try {
+      await this.authorizeCheckTarget(access, model, scopeOwner, rawKind, rawTarget, client);
+      cache.set(cacheKey, true);
+      return true;
+    } catch (error) {
+      if (error instanceof PermissionDenied) {
+        cache.set(cacheKey, false);
+        return false;
+      }
+      throw error;
+    }
+  }
+
   private async projectionLineage(model: PublishedOntology, client?: Sql): Promise<string[]> {
     const { rows } = await this.db.query<{ projection: string }>(
       `WITH RECURSIVE lineage(digest, projection, prepared_from, depth) AS (
@@ -1391,6 +2393,20 @@ export class DataHealthEngine {
     const id = randomUUID();
     return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
+        await this.authorizeCheckTarget(access, model, scopeOwner, input.kind, input.target, client);
+        const existingCheck = (
+          await this.db.query<{ kind: string; target: unknown }>(
+            `SELECT kind, target
+             FROM ${this.db.schema}.data_health_checks
+             WHERE owner=$1 AND ontology=$2 AND name=$3
+             FOR UPDATE`,
+            [scopeOwner, model.document.id, input.name],
+            client,
+          )
+        ).rows[0];
+        if (existingCheck) {
+          await this.authorizeCheckTarget(access, model, scopeOwner, existingCheck.kind, existingCheck.target, client);
+        }
         const res = await this.db.query<Record<string, unknown>>(
           `INSERT INTO ${this.db.schema}.data_health_checks AS existing (
              id, owner, ontology, name, description, kind, target, config, cooldown_seconds, enabled, egress_target, created_by
@@ -1447,8 +2463,20 @@ export class DataHealthEngine {
           ],
           client,
         );
+        const saved = mapCheckRow(res.rows[0]!);
+        await this.syncCheckDispatch(
+          {
+            checkId: saved.id,
+            owner: saved.owner,
+            actorOwner: access.actorOwner,
+            ontology: saved.ontology,
+            enabled: saved.enabled,
+            nextRunAt: existingCheck ? undefined : this.clock(),
+          },
+          client,
+        );
         this.db.recordTouchedScope(client, scopeOwner);
-        return mapCheckRow(res.rows[0]!);
+        return saved;
       }),
     );
   }
@@ -1476,6 +2504,7 @@ export class DataHealthEngine {
             [scopeOwner, model.document.id, input.name],
           );
       if (!res.rows[0]) throw new NotFound('Data health check not found');
+      await this.authorizeCheckTarget(access, model, scopeOwner, String(res.rows[0].kind), res.rows[0].target);
       return mapCheckRow(res.rows[0]);
     });
   }
@@ -1506,16 +2535,22 @@ export class DataHealthEngine {
       values.push(input.enabled);
       clauses.push(`enabled=$${values.length}`);
     }
-    values.push(input.limit);
     return this.db.withOwner(access.actorOwner, async () => {
       const res = await this.db.query<Record<string, unknown>>(
         `SELECT * FROM ${this.db.schema}.data_health_checks
          WHERE ${clauses.join(' AND ')}
-         ORDER BY created_at DESC, id DESC
-         LIMIT $${values.length}`,
+         ORDER BY created_at DESC, id DESC`,
         values,
       );
-      return res.rows.map(mapCheckRow);
+      const cache = new Map<string, boolean>();
+      const out: DataHealthCheckRecord[] = [];
+      for (const row of res.rows) {
+        if (await this.canAccessCheckTarget(access, model, scopeOwner, String(row.kind), row.target, cache)) {
+          out.push(mapCheckRow(row));
+          if (out.length >= input.limit) break;
+        }
+      }
+      return out;
     });
   }
 
@@ -1541,8 +2576,8 @@ export class DataHealthEngine {
     return this.db.withOwner(access.actorOwner, () =>
       this.db.transaction(async client => {
         const locked = (
-          await this.db.query<{ id: string }>(
-            `SELECT id
+          await this.db.query<{ id: string; kind: string; target: unknown }>(
+            `SELECT id, kind, target
              FROM ${this.db.schema}.data_health_checks
              WHERE owner=$1 AND ontology=$2 AND id=$3
              FOR UPDATE`,
@@ -1551,6 +2586,7 @@ export class DataHealthEngine {
           )
         ).rows[0];
         if (!locked) throw new NotFound('Data health check not found');
+        await this.authorizeCheckTarget(access, model, scopeOwner, locked.kind, locked.target, client);
 
         const activeAlerts = (
           await this.db.query<{ delivery_state: DataHealthDeliveryState }>(
@@ -1578,6 +2614,7 @@ export class DataHealthEngine {
           [scopeOwner, model.document.id, input.checkId],
           client,
         );
+        await this.deleteCheckDispatch(input.checkId, client);
         this.db.recordTouchedScope(client, scopeOwner);
         return { checkId: input.checkId, deleted: true as const };
       }),
@@ -1662,13 +2699,23 @@ export class DataHealthEngine {
       if (!input.includeDisabled && !input.checkIds) {
         clauses.push('enabled = true');
       }
-      const res = await this.db.query<{ id: string }>(
-        `SELECT id FROM ${this.db.schema}.data_health_checks
+      const res = await this.db.query<{ id: string; kind: string; target: unknown }>(
+        `SELECT id, kind, target FROM ${this.db.schema}.data_health_checks
          WHERE ${clauses.join(' AND ')}
          ORDER BY created_at ASC, id ASC`,
         values,
       );
-      return res.rows.map(r => r.id);
+      if (input.checkIds) {
+        return res.rows.map(r => r.id);
+      }
+      const cache = new Map<string, boolean>();
+      const allowed: string[] = [];
+      for (const row of res.rows) {
+        if (await this.canAccessCheckTarget(access, model, scopeOwner, row.kind, row.target, cache)) {
+          allowed.push(row.id);
+        }
+      }
+      return allowed;
     });
 
     const results: DataHealthEvaluationRecord[] = [];
@@ -1734,20 +2781,27 @@ export class DataHealthEngine {
         `SELECT e.*,
                 coalesce(nullif(e.check_name, ''), c.name, '') AS resolved_check_name,
                 coalesce(e.check_kind, c.kind, 'freshness') AS resolved_check_kind,
+                c.target AS live_check_target,
                 a.id AS alert_id, a.delivery_id AS alert_delivery_id,
                 a.delivery_state AS alert_delivery_state, a.egress_target AS joined_alert_egress_target
          FROM ${this.db.schema}.data_health_evaluations e
          LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = e.check_id
          LEFT JOIN ${this.db.schema}.data_health_alerts a ON a.evaluation_id = e.id
          WHERE ${clauses.join(' AND ')}
-         ORDER BY e.evaluated_at DESC, e.id DESC
-         LIMIT $${values.length}`,
-        values,
+         ORDER BY e.evaluated_at DESC, e.id DESC`,
+        values.slice(0, -1),
       );
-      return res.rows.map(row => {
+      const cache = new Map<string, boolean>();
+      const out: DataHealthEvaluationRecord[] = [];
+      for (const row of res.rows) {
         const checkId = String(row.check_id);
         const ontology = String(row.ontology);
         const kind = row.resolved_check_kind as DataHealthKind;
+        const targetSnap = asRecord(row.check_target);
+        const effectiveTarget = Object.keys(targetSnap).length > 0 ? targetSnap : row.live_check_target;
+        if (!(await this.canAccessCheckTarget(access, model, scopeOwner, kind, effectiveTarget, cache))) {
+          continue;
+        }
         const storedRefs = asRecord(row.time_series_refs);
         const timeSeriesRefs =
           Object.keys(storedRefs).length > 0
@@ -1764,7 +2818,7 @@ export class DataHealthEngine {
             : row.joined_alert_egress_target != null
               ? String(row.joined_alert_egress_target)
               : null;
-        return {
+        out.push({
           id: String(row.id),
           owner: String(row.owner),
           ontology,
@@ -1773,7 +2827,7 @@ export class DataHealthEngine {
           kind,
           targetType: row.target_type == null ? null : String(row.target_type),
           targetId: row.target_id == null ? null : String(row.target_id),
-          targetSnapshot: asRecord(row.check_target),
+          targetSnapshot: targetSnap,
           configSnapshot: asRecord(row.check_config),
           status: row.status as DataHealthStatus,
           previousStatus: (row.previous_status as DataHealthStatus | null) ?? null,
@@ -1801,8 +2855,10 @@ export class DataHealthEngine {
           timeSeriesRefs,
           evaluatedBy: String(row.evaluated_by),
           evaluatedAt: iso(row.evaluated_at)!,
-        };
-      });
+        });
+        if (out.length >= input.limit) break;
+      }
+      return out;
     });
   }
 
@@ -1820,12 +2876,13 @@ export class DataHealthEngine {
 
     return this.db.withOwner(access.actorOwner, async () => {
       const checkRow = (
-        await this.db.query<{ id: string }>(
-          `SELECT id FROM ${this.db.schema}.data_health_checks WHERE owner=$1 AND ontology=$2 AND id=$3`,
+        await this.db.query<{ id: string; kind: string; target: unknown }>(
+          `SELECT id, kind, target FROM ${this.db.schema}.data_health_checks WHERE owner=$1 AND ontology=$2 AND id=$3`,
           [scopeOwner, model.document.id, input.checkId],
         )
       ).rows[0];
       if (!checkRow) throw new NotFound('Data health check not found');
+      await this.authorizeCheckTarget(access, model, scopeOwner, checkRow.kind, checkRow.target);
 
       const sync = DATA_HEALTH_TIME_SERIES_SYNC;
       const seriesId = dataHealthSeriesId(model.document.id, input.checkId, input.metric);
@@ -1960,15 +3017,28 @@ export class DataHealthEngine {
 
     return this.db.withOwner(access.actorOwner, async () => {
       const res = await this.db.query<Record<string, unknown>>(
-        `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name
+        `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name,
+                coalesce(c.kind, e.check_kind) AS resolved_check_kind,
+                coalesce(c.target, e.check_target) AS resolved_check_target
          FROM ${this.db.schema}.data_health_alerts a
          LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
+         LEFT JOIN ${this.db.schema}.data_health_evaluations e ON e.id = a.evaluation_id
          WHERE ${clauses.join(' AND ')}
-         ORDER BY a.emitted_at DESC, a.alert_sequence DESC
-         LIMIT $${values.length}`,
-        values,
+         ORDER BY a.emitted_at DESC, a.alert_sequence DESC`,
+        values.slice(0, -1),
       );
-      return res.rows.map(mapAlertRow);
+      const cache = new Map<string, boolean>();
+      const out: DataHealthAlertRecord[] = [];
+      for (const row of res.rows) {
+        if (row.resolved_check_kind != null) {
+          if (!(await this.canAccessCheckTarget(access, model, scopeOwner, String(row.resolved_check_kind), row.resolved_check_target, cache))) {
+            continue;
+          }
+        }
+        out.push(mapAlertRow(row));
+        if (out.length >= input.limit) break;
+      }
+      return out;
     });
   }
 
@@ -2019,15 +3089,28 @@ export class DataHealthEngine {
 
     return this.db.withOwner(access.actorOwner, async () => {
       const res = await this.db.query<Record<string, unknown>>(
-        `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name
+        `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name,
+                coalesce(c.kind, e.check_kind) AS resolved_check_kind,
+                coalesce(c.target, e.check_target) AS resolved_check_target
          FROM ${this.db.schema}.data_health_alerts a
          LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
+         LEFT JOIN ${this.db.schema}.data_health_evaluations e ON e.id = a.evaluation_id
          WHERE ${clauses.join(' AND ')}
-         ORDER BY a.emitted_at ASC, a.alert_sequence ASC, a.id ASC
-         LIMIT $${values.length}`,
-        values,
+         ORDER BY a.emitted_at ASC, a.alert_sequence ASC, a.id ASC`,
+        values.slice(0, -1),
       );
-      return res.rows.map(mapAlertRow);
+      const cache = new Map<string, boolean>();
+      const out: DataHealthAlertRecord[] = [];
+      for (const row of res.rows) {
+        if (row.resolved_check_kind != null) {
+          if (!(await this.canAccessCheckTarget(access, model, scopeOwner, String(row.resolved_check_kind), row.resolved_check_target, cache))) {
+            continue;
+          }
+        }
+        out.push(mapAlertRow(row));
+        if (out.length >= input.limit) break;
+      }
+      return out;
     });
   }
 
@@ -2047,6 +3130,26 @@ export class DataHealthEngine {
     access.require(model.document.id, 'view_definition', model.document.id);
 
     return this.db.withOwner(access.actorOwner, async () => {
+      const alertMeta = (
+        await this.db.query<{ resolved_check_kind: string | null; resolved_check_target: unknown }>(
+          `SELECT coalesce(c.kind, e.check_kind) AS resolved_check_kind,
+                  coalesce(c.target, e.check_target) AS resolved_check_target
+           FROM ${this.db.schema}.data_health_alerts a
+           LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
+           LEFT JOIN ${this.db.schema}.data_health_evaluations e ON e.id = a.evaluation_id
+           WHERE a.owner=$1 AND a.ontology=$2 AND a.id=$3`,
+          [scopeOwner, model.document.id, alertId],
+        )
+      ).rows[0];
+      if (alertMeta?.resolved_check_kind) {
+        await this.authorizeCheckTarget(
+          access,
+          model,
+          scopeOwner,
+          alertMeta.resolved_check_kind,
+          alertMeta.resolved_check_target,
+        );
+      }
       const res = await this.db.query<Record<string, unknown>>(
         `SELECT *
          FROM ${this.db.schema}.data_health_delivery_attempts
@@ -2283,6 +3386,18 @@ export class DataHealthEngine {
             client,
           )
         ).rows[0]!;
+        await this.syncAlertDispatch(
+          {
+            alertId: input.alertId,
+            checkId: updated.check_id == null ? null : String(updated.check_id),
+            owner: scopeOwner,
+            actorOwner: access.actorOwner,
+            ontology: model.document.id,
+            deliveryState: nextAlertDeliveryState,
+            emittedAt: iso(updated.emitted_at) ?? attemptedAtIso,
+          },
+          client,
+        );
         this.db.recordTouchedScope(client, scopeOwner);
         return {
           ...mapAlertRow({ ...updated, check_name: existing.check_name }),
@@ -2291,6 +3406,362 @@ export class DataHealthEngine {
         };
       }),
     );
+  }
+
+  /**
+   * Worker tick: claims one due enabled Data Health check (via non-RLS dispatch index under
+   * `ENFORCE_OWNER_RLS=true`, or directly from `data_health_checks` when owner isolation is disabled),
+   * evaluates it under the check creator's live access & RLS scope, and advances its next run time.
+   */
+  async tickOne(
+    metadata: Metadata,
+    options?: { defaultIntervalSeconds?: number; now?: Date },
+  ): Promise<DataHealthTickResult | undefined> {
+    const s = this.db.schema;
+    const now = options?.now ? new Date(options.now.getTime()) : this.clock();
+    const nowIso = now.toISOString();
+    const defaultIntervalSeconds = Math.max(1, Math.floor(options?.defaultIntervalSeconds ?? 60));
+    const leaseUntilIso = new Date(now.getTime() + 30_000).toISOString();
+    const claimToken = randomUUID();
+
+    interface ClaimedCheck {
+      checkId: string;
+      owner: string;
+      actorOwner: string;
+      ontology: string;
+      intervalSeconds: number;
+      fromDispatch: boolean;
+    }
+
+    const useDispatch = await this.hasDispatchTable('data_health_check_dispatch');
+    let claimed: ClaimedCheck | undefined;
+
+    if (useDispatch) {
+      claimed = await this.db.transaction(async client => {
+        const { rows } = await this.db.query<{
+          check_id: string;
+          owner: string;
+          actor_owner: string;
+          ontology: string;
+          interval_seconds: number;
+        }>(
+          `WITH candidate AS (
+             SELECT check_id
+             FROM ${s}.data_health_check_dispatch
+             WHERE enabled = true
+               AND next_run_at <= $1::timestamptz
+               AND (lease_until IS NULL OR lease_until <= $1::timestamptz)
+             ORDER BY next_run_at ASC, check_id ASC
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED
+           )
+           UPDATE ${s}.data_health_check_dispatch d
+           SET claim_token = $2,
+               lease_until = $3::timestamptz,
+               updated_at = now()
+           FROM candidate
+           WHERE d.check_id = candidate.check_id
+           RETURNING d.check_id, d.owner, d.actor_owner, d.ontology, d.interval_seconds`,
+          [nowIso, claimToken, leaseUntilIso],
+          client,
+        );
+        const row = rows[0];
+        if (!row) return undefined;
+        return {
+          checkId: String(row.check_id),
+          owner: String(row.owner),
+          actorOwner: String(row.actor_owner),
+          ontology: String(row.ontology),
+          intervalSeconds: Math.max(1, Number(row.interval_seconds ?? defaultIntervalSeconds)),
+          fromDispatch: true,
+        };
+      });
+    }
+
+    if (!claimed && !this.db.ownerIsolation) {
+      const { rows } = await this.db.query<{
+        id: string;
+        owner: string;
+        created_by: string;
+        ontology: string;
+      }>(
+        `SELECT id, owner, created_by, ontology
+         FROM ${s}.data_health_checks
+         WHERE enabled = true
+           AND (last_evaluated_at IS NULL OR last_evaluated_at + ($1 * interval '1 second') <= $2::timestamptz)
+         ORDER BY last_evaluated_at ASC NULLS FIRST, id ASC
+         LIMIT 1`,
+        [defaultIntervalSeconds, nowIso],
+      );
+      const row = rows[0];
+      if (row) {
+        claimed = {
+          checkId: String(row.id),
+          owner: String(row.owner),
+          actorOwner: String(row.created_by),
+          ontology: String(row.ontology),
+          intervalSeconds: defaultIntervalSeconds,
+          fromDispatch: false,
+        };
+      }
+    }
+
+    if (!claimed) return undefined;
+
+    const effectiveInterval = options?.defaultIntervalSeconds !== undefined
+      ? defaultIntervalSeconds
+      : claimed.intervalSeconds;
+    const nextRunAtIso = new Date(now.getTime() + effectiveInterval * 1000).toISOString();
+
+    try {
+      const model = await metadata.active(claimed.ontology);
+      const access = await this.loadScopedWorkerAccess(
+        claimed.owner,
+        claimed.actorOwner,
+        ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+        claimed.ontology,
+      );
+      const evaluation = await this.evaluateCheck(access, model, { checkId: claimed.checkId }, { now });
+      if (claimed.fromDispatch) {
+        await this.db.query(
+          `UPDATE ${s}.data_health_check_dispatch
+           SET next_run_at = $3::timestamptz,
+               interval_seconds = $4,
+               claim_token = NULL,
+               lease_until = NULL,
+               updated_at = now()
+           WHERE check_id = $1 AND claim_token = $2`,
+          [claimed.checkId, claimToken, nextRunAtIso, effectiveInterval],
+        );
+      }
+      return {
+        checkId: evaluation.checkId,
+        owner: evaluation.owner,
+        ontology: evaluation.ontology,
+        status: evaluation.status,
+        alertAction: evaluation.alert.action,
+      };
+    } catch (error) {
+      if (claimed.fromDispatch) {
+        if (error instanceof NotFound) {
+          await this.db.query(
+            `DELETE FROM ${s}.data_health_check_dispatch WHERE check_id = $1 AND claim_token = $2`,
+            [claimed.checkId, claimToken],
+          );
+          return undefined;
+        }
+        await this.db.query(
+          `UPDATE ${s}.data_health_check_dispatch
+           SET next_run_at = $3::timestamptz,
+               claim_token = NULL,
+               lease_until = NULL,
+               updated_at = now()
+           WHERE check_id = $1 AND claim_token = $2`,
+          [claimed.checkId, claimToken, nextRunAtIso],
+        ).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Worker backlog sweep: claims pending / `delivery_unknown` external Data Health alerts across
+   * tenants (via non-RLS dispatch index under `ENFORCE_OWNER_RLS=true`, or directly when owner
+   * isolation is disabled), reads each alert strictly inside its owner's RLS session, delivers via
+   * `deliverer`, and records the cryptographically-bound attempt via `recordAlertDeliveryOutcome`.
+   */
+  async sweepPendingAlertsForWorker(
+    metadata: Metadata,
+    deliverer: DataHealthAlertDeliverer,
+    options?: {
+      limit?: number;
+      states?: ('pending' | 'delivery_unknown')[];
+      signal?: AbortSignal;
+    },
+  ): Promise<DataHealthAlertSweepResult> {
+    const s = this.db.schema;
+    const limit = Math.min(200, Math.max(1, Math.floor(options?.limit ?? 20)));
+    const states: ('pending' | 'delivery_unknown')[] = options?.states?.length
+      ? options.states
+      : ['pending', 'delivery_unknown'];
+    const now = this.clock();
+    const nowIso = now.toISOString();
+    const leaseUntilIso = new Date(now.getTime() + 30_000).toISOString();
+    const claimToken = randomUUID();
+
+    interface ClaimedAlert {
+      alertId: string;
+      owner: string;
+      actorOwner: string;
+      ontology: string;
+      fromDispatch: boolean;
+    }
+
+    const useDispatch = await this.hasDispatchTable('data_health_alert_dispatch');
+    let claimed: ClaimedAlert[] = [];
+
+    if (useDispatch) {
+      claimed = await this.db.transaction(async client => {
+        const { rows } = await this.db.query<{
+          alert_id: string;
+          owner: string;
+          actor_owner: string;
+          ontology: string;
+        }>(
+          `WITH candidates AS (
+             SELECT alert_id
+             FROM ${s}.data_health_alert_dispatch
+             WHERE delivery_state = ANY($1::text[])
+               AND (lease_until IS NULL OR lease_until <= $2::timestamptz)
+             ORDER BY emitted_at ASC, alert_id ASC
+             LIMIT $3
+             FOR UPDATE SKIP LOCKED
+           )
+           UPDATE ${s}.data_health_alert_dispatch d
+           SET claim_token = $4,
+               lease_until = $5::timestamptz,
+               updated_at = now()
+           FROM candidates
+           WHERE d.alert_id = candidates.alert_id
+           RETURNING d.alert_id, d.owner, d.actor_owner, d.ontology`,
+          [states, nowIso, limit, claimToken, leaseUntilIso],
+          client,
+        );
+        return rows.map(row => ({
+          alertId: String(row.alert_id),
+          owner: String(row.owner),
+          actorOwner: String(row.actor_owner),
+          ontology: String(row.ontology),
+          fromDispatch: true,
+        }));
+      });
+    }
+
+    if (!claimed.length && !this.db.ownerIsolation) {
+      const { rows } = await this.db.query<{
+        id: string;
+        owner: string;
+        actor_owner: string;
+        ontology: string;
+      }>(
+        `SELECT a.id, a.owner, coalesce(c.created_by, a.owner) AS actor_owner, a.ontology
+         FROM ${s}.data_health_alerts a
+         LEFT JOIN ${s}.data_health_checks c ON c.id = a.check_id
+         WHERE a.delivery_state = ANY($1::text[])
+           AND a.egress_target IS NOT NULL
+           AND a.check_id IS NOT NULL
+         ORDER BY a.emitted_at ASC, a.alert_sequence ASC, a.id ASC
+         LIMIT $2`,
+        [states, limit],
+      );
+      claimed = rows.map(row => ({
+        alertId: String(row.id),
+        owner: String(row.owner),
+        actorOwner: String(row.actor_owner),
+        ontology: String(row.ontology),
+        fromDispatch: false,
+      }));
+    }
+
+    const result: DataHealthAlertSweepResult = {
+      swept: 0,
+      delivered: 0,
+      unknown: 0,
+      rejected: 0,
+      errors: 0,
+    };
+
+    const releaseClaim = async (item: ClaimedAlert, remove: boolean): Promise<void> => {
+      if (!item.fromDispatch) return;
+      if (remove) {
+        await this.db.query(
+          `DELETE FROM ${s}.data_health_alert_dispatch WHERE alert_id = $1 AND claim_token = $2`,
+          [item.alertId, claimToken],
+        ).catch(() => {});
+      } else {
+        await this.db.query(
+          `UPDATE ${s}.data_health_alert_dispatch
+           SET claim_token = NULL, lease_until = NULL, updated_at = now()
+           WHERE alert_id = $1 AND claim_token = $2`,
+          [item.alertId, claimToken],
+        ).catch(() => {});
+      }
+    };
+
+    for (const item of claimed) {
+      if (options?.signal?.aborted) {
+        await releaseClaim(item, false);
+        continue;
+      }
+      try {
+        const model = await metadata.active(item.ontology);
+        const access = await this.loadScopedWorkerAccess(
+          item.owner,
+          item.actorOwner,
+          ['ontology:read', 'ontology:write', 'data:read', 'data:write', DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+          item.ontology,
+        );
+        const alertRow = await this.db.withOwner(access.actorOwner, async () => {
+          const { rows } = await this.db.query<Record<string, unknown>>(
+            `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name
+             FROM ${s}.data_health_alerts a
+             LEFT JOIN ${s}.data_health_checks c ON c.id = a.check_id
+             WHERE a.owner=$1 AND a.ontology=$2 AND a.id=$3`,
+            [item.owner, item.ontology, item.alertId],
+          );
+          return rows[0];
+        });
+        if (!alertRow || alertRow.egress_target == null || alertRow.check_id == null) {
+          await releaseClaim(item, true);
+          continue;
+        }
+        const liveState = String(alertRow.delivery_state) as DataHealthDeliveryState;
+        if (liveState === 'delivered' || liveState === 'rejected') {
+          await releaseClaim(item, true);
+          continue;
+        }
+        if (!states.includes(liveState)) {
+          await releaseClaim(item, false);
+          continue;
+        }
+
+        const alert = mapAlertRow(alertRow);
+        const attempt = await deliverer.deliver(alert, options?.signal);
+        const recorded = await this.recordAlertDeliveryOutcome(
+          access,
+          model,
+          {
+            alertId: alert.id,
+            deliveryId: alert.deliveryId,
+            attemptId: attempt.attemptId,
+            outcome: attempt.outcome,
+            ...(attempt.httpStatus !== undefined ? { httpStatus: attempt.httpStatus } : {}),
+            ...(attempt.businessCode !== undefined ? { businessCode: attempt.businessCode } : {}),
+            ...(attempt.receiptId !== undefined ? { receiptId: attempt.receiptId } : {}),
+            ...(attempt.providerMessageId !== undefined ? { providerMessageId: attempt.providerMessageId } : {}),
+            ...(attempt.errorCode !== undefined ? { error: attempt.errorCode } : {}),
+          },
+          attempt.recordedAt ? { now: new Date(attempt.recordedAt) } : undefined,
+        );
+        result.swept++;
+        if (recorded.deliveryState === 'delivered') result.delivered++;
+        else if (recorded.deliveryState === 'delivery_unknown') result.unknown++;
+        else if (recorded.deliveryState === 'rejected') result.rejected++;
+      } catch (error) {
+        if (
+          error instanceof DataHealthDeliveryConflictError &&
+          (error.reason === 'alert_already_delivered' || error.reason === 'check_deleted_alert_closed')
+        ) {
+          await releaseClaim(item, true);
+          continue;
+        }
+        result.swept++;
+        result.errors++;
+        await releaseClaim(item, false);
+      }
+    }
+
+    return result;
   }
 
   // --- Core Locked Evaluation + TimeSeries + Deterministic Alerting ---
@@ -2313,6 +3784,10 @@ export class DataHealthEngine {
     const cooldownSeconds = Number.isFinite(rawCooldown) && rawCooldown >= 0 ? Math.floor(rawCooldown) : 300;
     const revision = Math.max(1, Number(checkRow.revision ?? 1));
 
+    // Enforce target datasource / object-type / classification ACLs BEFORE probe & persistence
+    // so unauthorized callers fail closed with PermissionDenied without mutating check state or emitting alerts.
+    await this.authorizeCheckTarget(access, model, scopeOwner, rawKind, checkRow.target, client);
+
     // Fail-closed probe inside a SAVEPOINT so any target error or corrupt config
     // still cleanly persists the `error` evaluation, TimeSeries `3`, and alert!
     let outcome: ProbeOutcome;
@@ -2323,6 +3798,7 @@ export class DataHealthEngine {
     } catch (error) {
       await this.db.query('ROLLBACK TO SAVEPOINT dh_probe', [], client);
       await this.db.query('RELEASE SAVEPOINT dh_probe', [], client);
+      if (error instanceof PermissionDenied) throw error;
       const errMsg = error instanceof Error ? error.message : 'Unexpected evaluation error';
       outcome = {
         status: 'error',
@@ -2336,10 +3812,8 @@ export class DataHealthEngine {
       };
     }
 
-    const kind: DataHealthKind =
-      rawKind === 'freshness' || rawKind === 'quarantine_spike' || rawKind === 'consumer_lag'
-        ? rawKind
-        : 'freshness';
+    const kindParsed = dataHealthKindSchema.safeParse(rawKind);
+    const kind: DataHealthKind = kindParsed.success ? kindParsed.data : 'freshness';
     const statusCode = DATA_HEALTH_STATUS_CODE[outcome.status];
     const evaluationId = randomUUID();
     const isUnhealthy = outcome.status !== 'healthy';
@@ -2610,6 +4084,21 @@ export class DataHealthEngine {
         client,
       );
 
+      if (egressTarget !== null) {
+        await this.syncAlertDispatch(
+          {
+            alertId,
+            checkId,
+            owner: scopeOwner,
+            actorOwner: String(checkRow.created_by ?? access.actorOwner),
+            ontology: ontologyId,
+            deliveryState: alertDeliveryState,
+            emittedAt: tsIso,
+          },
+          client,
+        );
+      }
+
       // Broadcast an opaque, sensitive-free wake signal ONLY (no LLM involvement).
       // PostgreSQL NOTIFY bypasses table RLS and is visible to any cluster role executing
       // `LISTEN eigos_data_health`; consumers MUST query alert details via RLS-protected reads
@@ -2754,7 +4243,34 @@ export class DataHealthEngine {
       if (!targetParsed.success || !configParsed.success) {
         return this.configErrorOutcome('consumer_lag', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
       }
-      return this.probeConsumerLag(scopeOwner, targetParsed.data, configParsed.data, now, client);
+      return this.probeConsumerLag(model, scopeOwner, targetParsed.data, configParsed.data, now, client);
+    }
+
+    if (rawKind === 'dataset_freshness') {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      const configParsed = datasetFreshnessConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('dataset_freshness', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeDatasetFreshness(access, model, scopeOwner, targetParsed.data, configParsed.data, now, client);
+    }
+
+    if (rawKind === 'dataset_schema_drift') {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      const configParsed = datasetSchemaDriftConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('dataset_schema_drift', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeDatasetSchemaDrift(access, model, scopeOwner, targetParsed.data, configParsed.data, client);
+    }
+
+    if (rawKind === 'dataset_row_count') {
+      const targetParsed = datasetTargetSchema.safeParse(rawTarget);
+      const configParsed = datasetRowCountConfigSchema.safeParse(rawConfig);
+      if (!targetParsed.success || !configParsed.success) {
+        return this.configErrorOutcome('dataset_row_count', targetParsed.success ? null : targetParsed.error, configParsed.success ? null : configParsed.error);
+      }
+      return this.probeDatasetRowCount(access, model, scopeOwner, targetParsed.data, configParsed.data, client);
     }
 
     return {
@@ -2929,10 +4445,15 @@ export class DataHealthEngine {
 
       let stalenessSeconds: number | null = null;
       let lastSuccessAtIso: string | null = null;
+      let verification = null;
       if (latestSucceeded) {
         const lastSuccessAt = toDate(latestSucceeded.finished_at ?? latestSucceeded.started_at);
         lastSuccessAtIso = lastSuccessAt.toISOString();
-        stalenessSeconds = round3(Math.max(0, (now.getTime() - lastSuccessAt.getTime()) / 1000));
+        if (latestBuild?.id === latestSucceeded.id && !oldestRunning && consecutiveFailures === 0) {
+          verification = await verifiedInputTimes(this.db, client, access, model, pipeline.id, latestSucceeded.id, lastSuccessAt, now);
+        }
+        const effectiveAt = verification ? Date.parse(verification.upstreamCollectedAt) : lastSuccessAt.getTime();
+        stalenessSeconds = round3(Math.max(0, (now.getTime() - effectiveAt) / 1000));
         extraMetrics.push({ metric: 'staleness_seconds', value: stalenessSeconds });
       }
 
@@ -2952,6 +4473,7 @@ export class DataHealthEngine {
         latestBuildState: latestBuild?.state ?? null,
         latestSucceededBuildId: latestSucceeded?.id ?? null,
         lastSuccessAt: lastSuccessAtIso,
+        ...(verification ?? {}),
         stalenessSeconds,
         consecutiveFailures,
         runningBuildId: oldestRunning?.id ?? null,
@@ -3230,12 +4752,13 @@ export class DataHealthEngine {
       };
     }
     access.readMetadata(model, target.objectType);
+    const projections = await this.projectionLineage(model, client);
     const edit = (
       await this.db.query<{ latest_at: Date | null }>(
         `SELECT max(coalesce(observed_at, happened_at)) AS latest_at
          FROM ${s}.edit_history
-         WHERE owner=$1 AND projection=$2 AND type=$3`,
-        [scopeOwner, model.projection, target.objectType],
+         WHERE owner=$1 AND projection = ANY($2::text[]) AND type=$3`,
+        [scopeOwner, projections, target.objectType],
         client,
       )
     ).rows[0];
@@ -3368,7 +4891,7 @@ export class DataHealthEngine {
           extraMetrics: [],
         };
       }
-      access.definition(model, 'datasource', target.datasource);
+      authorizeDatasourceAccess(access, model, target.datasource, false);
       scopeLabel = `datasource ${target.datasource}`;
       const clauses = ['owner=$1', 'ontology=$2', 'datasource=$3'];
       const values: unknown[] = [scopeOwner, model.document.id, target.datasource];
@@ -3449,14 +4972,103 @@ export class DataHealthEngine {
     };
   }
 
+  private async consumerLagForOntology(
+    scopeOwner: string,
+    ontologyId: string,
+    client: Sql,
+  ): Promise<{ latestCommit: string; consumers: ConsumerLagEntry[] }> {
+    const s = this.db.schema;
+    const { rows } = await this.db.query<{
+      latest_commit: string;
+      kind: ConsumerLagEntry['kind'] | null;
+      id: string | null;
+      position: string | null;
+      lag: string | null;
+      oldest: Date | null;
+    }>(
+      `WITH ontology_commits AS (
+         SELECT cc.commit_seq, cc.committed_at
+         FROM ${s}.change_commits cc
+         WHERE cc.owner = $1
+           AND (
+             EXISTS (
+               SELECT 1
+               FROM ${s}.edit_history h
+               JOIN ${s}.releases r ON r.digest = h.release AND r.body->>'id' = $2
+               WHERE h.owner = cc.owner AND h.xact = cc.xact AND h.xact IS NOT NULL
+             )
+             OR EXISTS (
+               SELECT 1
+               FROM ${s}.link_history l
+               JOIN ${s}.releases r ON r.digest = l.release AND r.body->>'id' = $2
+               WHERE l.owner = cc.owner AND l.xact = cc.xact
+             )
+           )
+       ),
+       latest AS (
+         SELECT coalesce(max(commit_seq), 0)::bigint AS latest_commit FROM ontology_commits
+       ),
+       consumers AS (
+         SELECT 'subscription'::text AS kind, id::text AS id, position
+         FROM ${s}.change_subscriptions
+         WHERE owner=$1 AND ontology=$2 AND cancelled_at IS NULL
+         UNION ALL
+         SELECT 'observation'::text, id::text, watch_commit
+         FROM ${s}.observation_interests
+         WHERE owner=$1 AND ontology=$2 AND state='watching' AND watch_commit IS NOT NULL
+         UNION ALL
+         SELECT 'semantic_index'::text, c.name, c.position
+         FROM ${s}.semantic_index_cursors c
+         JOIN ${s}.ontology active ON active.id=c.ontology AND active.release=c.release
+         WHERE c.owner=$1 AND c.ontology=$2 AND c.state='active'
+         UNION ALL
+         SELECT 'object_rule'::text, id::text, CASE WHEN process_cursor IS NOT NULL THEN process_commit ELSE match_commit END
+         FROM ${s}.object_rules
+         WHERE owner=$1 AND ontology=$2 AND enabled AND NOT (body ? 'machineryReview')
+           AND (process_cursor IS NOT NULL OR match_commit IS NOT NULL)
+       )
+       SELECT l.latest_commit::text AS latest_commit,
+              c.kind,
+              c.id,
+              c.position::text AS position,
+              CASE WHEN c.kind IS NULL THEN NULL ELSE (
+                SELECT count(*)::text
+                FROM ontology_commits oc
+                WHERE oc.commit_seq > c.position AND oc.commit_seq <= l.latest_commit
+              ) END AS lag,
+              CASE WHEN c.kind IS NULL THEN NULL ELSE (
+                SELECT min(oc.committed_at)
+                FROM ontology_commits oc
+                WHERE oc.commit_seq > c.position AND oc.commit_seq <= l.latest_commit
+              ) END AS oldest
+       FROM latest l
+       LEFT JOIN consumers c ON true
+       ORDER BY c.kind, c.id`,
+      [scopeOwner, ontologyId],
+      client,
+    );
+    const latestCommitVal = rows[0]?.latest_commit ?? '0';
+    const consumers: ConsumerLagEntry[] = rows
+      .filter((row): row is { latest_commit: string; kind: ConsumerLagEntry['kind']; id: string; position: string; lag: string; oldest: Date | null } => row.kind !== null && row.id !== null)
+      .map(row => ({
+        kind: row.kind,
+        id: row.id,
+        position: row.position ?? '0',
+        lagCommits: Number(row.lag ?? 0),
+        oldestUnconsumedAt: row.oldest,
+      }));
+    return { latestCommit: latestCommitVal, consumers };
+  }
+
   private async probeConsumerLag(
+    model: PublishedOntology,
     scopeOwner: string,
     target: ConsumerLagTarget,
     config: ConsumerLagConfig,
     now: Date,
     client: Sql,
   ): Promise<ProbeOutcome> {
-    const snapshot = await consumerLag(this.db, scopeOwner, client);
+    const snapshot = await this.consumerLagForOntology(scopeOwner, model.document.id, client);
     let matching: ConsumerLagEntry[];
     if (target.kind === 'consumer') {
       matching = snapshot.consumers.filter(
@@ -3579,6 +5191,500 @@ export class DataHealthEngine {
       message: primaryCommits
         ? `Change consumer lag within bounds (${maxLagCommits} commits <= ${config.criticalLagCommits})`
         : `Change consumer lag age within bounds (${maxLagAgeSeconds}s <= ${config.criticalLagAgeSeconds}s)`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async loadDatasetBranchForProbe(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    client: Sql,
+  ): Promise<
+    | {
+        ok: true;
+        dataset: { id: string; name: string; schema: unknown; schemaDigest: string; classification: unknown };
+        branch: { name: string; headTransactionId: string | null };
+      }
+    | { ok: false; message: string; details: Record<string, unknown> }
+  > {
+    const s = this.db.schema;
+    const present = (
+      await this.db.query<{ present: string | null }>(
+        `SELECT to_regclass($1)::text AS present`,
+        [`${s}.datasets`],
+        client,
+      )
+    ).rows[0]?.present;
+    if (!present) {
+      return {
+        ok: false,
+        message: `Target dataset ${target.datasetId} not found (datasets storage not initialized)`,
+        details: { targetKind: 'dataset', datasetId: target.datasetId, branch: target.branch, missingTarget: true },
+      };
+    }
+
+    const ds = (
+      await this.db.query<{
+        id: string;
+        name: string;
+        schema: unknown;
+        schema_digest: string;
+        classification: unknown;
+      }>(
+        `SELECT id, name, schema, schema_digest, classification
+         FROM ${s}.datasets
+         WHERE owner=$1 AND ontology=$2 AND id=$3`,
+        [scopeOwner, model.document.id, target.datasetId],
+        client,
+      )
+    ).rows[0];
+    if (!ds) {
+      return {
+        ok: false,
+        message: `Target dataset ${target.datasetId} not found or deleted`,
+        details: { targetKind: 'dataset', datasetId: target.datasetId, branch: target.branch, missingTarget: true },
+      };
+    }
+    this.checkClassificationRow(access, ds.classification);
+
+    const branchRow = (
+      await this.db.query<{ name: string; head_transaction_id: string | null }>(
+        `SELECT name, head_transaction_id
+         FROM ${s}.dataset_branches
+         WHERE owner=$1 AND ontology=$2 AND dataset_id=$3 AND name=$4`,
+        [scopeOwner, model.document.id, target.datasetId, target.branch],
+        client,
+      )
+    ).rows[0];
+    if (!branchRow) {
+      return {
+        ok: false,
+        message: `Target dataset "${ds.name}" branch "${target.branch}" not found`,
+        details: {
+          targetKind: 'dataset',
+          datasetId: ds.id,
+          datasetName: ds.name,
+          branch: target.branch,
+          missingTarget: true,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      dataset: {
+        id: ds.id,
+        name: ds.name,
+        schema: ds.schema,
+        schemaDigest: ds.schema_digest,
+        classification: ds.classification,
+      },
+      branch: {
+        name: branchRow.name,
+        headTransactionId: branchRow.head_transaction_id ? String(branchRow.head_transaction_id) : null,
+      },
+    };
+  }
+
+  private async probeDatasetFreshness(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    config: DatasetFreshnessConfig,
+    now: Date,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const loaded = await this.loadDatasetBranchForProbe(access, model, scopeOwner, target, client);
+    if (!loaded.ok) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: loaded.message,
+        details: loaded.details,
+        extraMetrics: [],
+      };
+    }
+
+    const s = this.db.schema;
+    const { dataset, branch } = loaded;
+    if (!branch.headTransactionId) {
+      return {
+        status: 'critical',
+        reasonCode: 'NEVER_SYNCED',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}" branch "${branch.name}" has never committed a transaction`,
+        details: {
+          targetKind: 'dataset',
+          datasetId: dataset.id,
+          datasetName: dataset.name,
+          branch: branch.name,
+          headTransactionId: null,
+          maxStalenessSeconds: config.maxStalenessSeconds,
+          warningStalenessSeconds: config.warningStalenessSeconds ?? null,
+        },
+        extraMetrics: [],
+      };
+    }
+
+    const headTx = (
+      await this.db.query<{
+        id: string;
+        observed_at: Date;
+        committed_at: Date | null;
+        classification: unknown;
+      }>(
+        `SELECT id, observed_at, committed_at, classification
+         FROM ${s}.dataset_transactions
+         WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'`,
+        [branch.headTransactionId, dataset.id, scopeOwner, model.document.id],
+        client,
+      )
+    ).rows[0];
+    if (!headTx) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}" branch "${branch.name}" head transaction ${branch.headTransactionId} is missing`,
+        details: {
+          targetKind: 'dataset',
+          datasetId: dataset.id,
+          datasetName: dataset.name,
+          branch: branch.name,
+          headTransactionId: branch.headTransactionId,
+          missingTarget: true,
+        },
+        extraMetrics: [],
+      };
+    }
+    this.checkClassificationRow(access, headTx.classification);
+
+    const latestAt = toDate(headTx.observed_at ?? headTx.committed_at ?? now);
+    const stalenessSeconds = round3(Math.max(0, (now.getTime() - latestAt.getTime()) / 1000));
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'staleness_seconds', value: stalenessSeconds }];
+    const details = {
+      targetKind: 'dataset',
+      datasetId: dataset.id,
+      datasetName: dataset.name,
+      branch: branch.name,
+      headTransactionId: headTx.id,
+      lastObservedAt: latestAt.toISOString(),
+      stalenessSeconds,
+      maxStalenessSeconds: config.maxStalenessSeconds,
+      warningStalenessSeconds: config.warningStalenessSeconds ?? null,
+    };
+
+    if (stalenessSeconds > config.maxStalenessSeconds) {
+      return {
+        status: 'critical',
+        reasonCode: 'STALE_DATA',
+        measuredValue: stalenessSeconds,
+        threshold: config.maxStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}@${branch.name}" stale for ${stalenessSeconds}s (max ${config.maxStalenessSeconds}s)`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningStalenessSeconds !== undefined && stalenessSeconds > config.warningStalenessSeconds) {
+      return {
+        status: 'warning',
+        reasonCode: 'STALE_DATA',
+        measuredValue: stalenessSeconds,
+        threshold: config.warningStalenessSeconds,
+        unit: 'seconds',
+        message: `Dataset "${dataset.name}@${branch.name}" staleness ${stalenessSeconds}s exceeded warning threshold ${config.warningStalenessSeconds}s`,
+        details,
+        extraMetrics,
+      };
+    }
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: stalenessSeconds,
+      threshold: config.maxStalenessSeconds,
+      unit: 'seconds',
+      message: `Dataset "${dataset.name}@${branch.name}" fresh (${stalenessSeconds}s <= ${config.maxStalenessSeconds}s)`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async probeDatasetSchemaDrift(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    config: DatasetSchemaDriftConfig,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const loaded = await this.loadDatasetBranchForProbe(access, model, scopeOwner, target, client);
+    if (!loaded.ok) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: 0,
+        unit: 'flag',
+        message: loaded.message,
+        details: loaded.details,
+        extraMetrics: [],
+      };
+    }
+
+    const s = this.db.schema;
+    const { dataset, branch } = loaded;
+    const dsSchema = datasetSchemaSpec.parse(dataset.schema);
+
+    let currentSchema = dsSchema;
+    let currentDigest = dataset.schemaDigest;
+    let parentTxId: string | null = null;
+
+    if (branch.headTransactionId) {
+      const headTx = (
+        await this.db.query<{
+          id: string;
+          parent_transaction_id: string | null;
+          schema: unknown;
+          schema_digest: string;
+          classification: unknown;
+        }>(
+          `SELECT id, parent_transaction_id, schema, schema_digest, classification
+           FROM ${s}.dataset_transactions
+           WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'`,
+          [branch.headTransactionId, dataset.id, scopeOwner, model.document.id],
+          client,
+        )
+      ).rows[0];
+      if (!headTx) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: 0,
+          unit: 'flag',
+          message: `Dataset "${dataset.name}@${branch.name}" head transaction ${branch.headTransactionId} is missing`,
+          details: { targetKind: 'dataset', datasetId: dataset.id, branch: branch.name, missingTarget: true },
+          extraMetrics: [],
+        };
+      }
+      this.checkClassificationRow(access, headTx.classification);
+      currentSchema = datasetSchemaSpec.parse(headTx.schema);
+      currentDigest = headTx.schema_digest;
+      parentTxId = headTx.parent_transaction_id ? String(headTx.parent_transaction_id) : null;
+    }
+
+    let drifted = false;
+    let baselineDigest: string | null = config.expectedSchemaDigest ?? null;
+    let diffSummary: ReturnType<typeof computeDatasetSchemaDiff> | null = null;
+
+    if (config.expectedSchemaDigest) {
+      if (currentDigest !== config.expectedSchemaDigest) {
+        if (config.allowAdditiveChanges) {
+          let baselineSchema =
+            dataset.schemaDigest === config.expectedSchemaDigest ? dsSchema : null;
+          if (!baselineSchema) {
+            const matchedTx = (
+              await this.db.query<{ schema: unknown; classification: unknown }>(
+                `SELECT schema, classification
+                 FROM ${s}.dataset_transactions
+                 WHERE dataset_id=$1 AND owner=$2 AND ontology=$3 AND schema_digest=$4 AND state='committed'
+                 ORDER BY committed_at DESC NULLS LAST
+                 LIMIT 1`,
+                [dataset.id, scopeOwner, model.document.id, config.expectedSchemaDigest],
+                client,
+              )
+            ).rows[0];
+            if (matchedTx) {
+              this.checkClassificationRow(access, matchedTx.classification);
+              baselineSchema = datasetSchemaSpec.parse(matchedTx.schema);
+            }
+          }
+          if (baselineSchema) {
+            diffSummary = computeDatasetSchemaDiff(baselineSchema, currentSchema);
+            drifted = !(diffSummary.removed.length === 0 && diffSummary.changed.length === 0);
+          } else {
+            drifted = true;
+          }
+        } else {
+          drifted = true;
+        }
+      }
+    } else if (parentTxId) {
+      const prevTx = (
+        await this.db.query<{ schema: unknown; schema_digest: string; classification: unknown }>(
+          `SELECT schema, schema_digest, classification
+           FROM ${s}.dataset_transactions
+           WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'`,
+          [parentTxId, dataset.id, scopeOwner, model.document.id],
+          client,
+        )
+      ).rows[0];
+      if (prevTx) {
+        this.checkClassificationRow(access, prevTx.classification);
+        baselineDigest = prevTx.schema_digest;
+        if (currentDigest !== prevTx.schema_digest) {
+          const prevSchema = datasetSchemaSpec.parse(prevTx.schema);
+          diffSummary = computeDatasetSchemaDiff(prevSchema, currentSchema);
+          drifted = config.allowAdditiveChanges
+            ? !(diffSummary.removed.length === 0 && diffSummary.changed.length === 0)
+            : true;
+        }
+      }
+    }
+
+    const driftFlag = drifted ? 1 : 0;
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'dataset_schema_drift', value: driftFlag }];
+    const details = {
+      targetKind: 'dataset',
+      datasetId: dataset.id,
+      datasetName: dataset.name,
+      branch: branch.name,
+      headTransactionId: branch.headTransactionId,
+      currentSchemaDigest: currentDigest,
+      baselineSchemaDigest: baselineDigest,
+      allowAdditiveChanges: config.allowAdditiveChanges,
+      drifted,
+      ...(diffSummary ? { diff: diffSummary } : {}),
+    };
+
+    if (drifted) {
+      return {
+        status: 'critical',
+        reasonCode: 'DATASET_SCHEMA_DRIFT',
+        measuredValue: 1,
+        threshold: 0,
+        unit: 'flag',
+        message: `Dataset "${dataset.name}@${branch.name}" schema drifted (current=${currentDigest.slice(0, 12)}, expected=${baselineDigest ? baselineDigest.slice(0, 12) : 'baseline'})`,
+        details,
+        extraMetrics,
+      };
+    }
+
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: 0,
+      threshold: 0,
+      unit: 'flag',
+      message: `Dataset "${dataset.name}@${branch.name}" schema matches expected baseline (${currentDigest.slice(0, 12)})`,
+      details,
+      extraMetrics,
+    };
+  }
+
+  private async probeDatasetRowCount(
+    access: Access,
+    model: PublishedOntology,
+    scopeOwner: string,
+    target: DatasetTarget,
+    config: DatasetRowCountConfig,
+    client: Sql,
+  ): Promise<ProbeOutcome> {
+    const loaded = await this.loadDatasetBranchForProbe(access, model, scopeOwner, target, client);
+    if (!loaded.ok) {
+      return {
+        status: 'error',
+        reasonCode: 'CHECK_EVALUATION_ERROR',
+        measuredValue: null,
+        threshold: config.minRows ?? config.maxRows ?? config.warningMinRows ?? config.warningMaxRows ?? null,
+        unit: 'rows',
+        message: loaded.message,
+        details: loaded.details,
+        extraMetrics: [],
+      };
+    }
+
+    const { dataset, branch } = loaded;
+    const datasets = new Datasets(this.db, { now: this.clock });
+    const view = await datasets.readBranchView(
+      access,
+      model,
+      { datasetId: dataset.id, branch: branch.name, limit: 1, offset: 0 },
+      client,
+    );
+    const totalRows = view.totalRows;
+    const extraMetrics: MetricPointToEmit[] = [{ metric: 'dataset_row_count', value: totalRows }];
+    const details = {
+      targetKind: 'dataset',
+      datasetId: dataset.id,
+      datasetName: dataset.name,
+      branch: branch.name,
+      headTransactionId: view.headTransactionId,
+      rowCount: totalRows,
+      minRows: config.minRows ?? null,
+      maxRows: config.maxRows ?? null,
+      warningMinRows: config.warningMinRows ?? null,
+      warningMaxRows: config.warningMaxRows ?? null,
+    };
+
+    if (config.minRows !== undefined && totalRows < config.minRows) {
+      return {
+        status: 'critical',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.minRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} is below minRows ${config.minRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.maxRows !== undefined && totalRows > config.maxRows) {
+      return {
+        status: 'critical',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.maxRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} exceeds maxRows ${config.maxRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningMinRows !== undefined && totalRows < config.warningMinRows) {
+      return {
+        status: 'warning',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.warningMinRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} is below warningMinRows ${config.warningMinRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+    if (config.warningMaxRows !== undefined && totalRows > config.warningMaxRows) {
+      return {
+        status: 'warning',
+        reasonCode: 'DATASET_ROW_COUNT_OUT_OF_RANGE',
+        measuredValue: totalRows,
+        threshold: config.warningMaxRows,
+        unit: 'rows',
+        message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} exceeds warningMaxRows ${config.warningMaxRows}`,
+        details,
+        extraMetrics,
+      };
+    }
+
+    return {
+      status: 'healthy',
+      reasonCode: 'OK',
+      measuredValue: totalRows,
+      threshold: config.minRows ?? config.maxRows ?? config.warningMinRows ?? config.warningMaxRows ?? null,
+      unit: 'rows',
+      message: `Dataset "${dataset.name}@${branch.name}" row count ${totalRows} within configured bounds`,
       details,
       extraMetrics,
     };

@@ -595,11 +595,13 @@ export function openFdeImportWizard(ctx, hooks = {}) {
       const bytes = await file.arrayBuffer();
       const params = new URLSearchParams({ ontology: state.ontology });
       if (state.organization) params.set('organization', state.organization);
-      const token = state.token;
+      const authKey = state.authKey ? state.authKey() : state.token;
+      const authHdrs = state.authHeaders ? state.authHeaders('POST') : (state.token ? { Authorization: 'Bearer ' + state.token } : {});
       const response = await fetch(`/ontology/pipeline-uploads?${params.toString()}`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
-          ...(token ? { Authorization: 'Bearer ' + token } : {}),
+          ...authHdrs,
           'Content-Type': 'application/octet-stream',
           'x-upload-filename': encodeURIComponent(file.name),
           'x-upload-format': 'auto',
@@ -611,7 +613,7 @@ export function openFdeImportWizard(ctx, hooks = {}) {
       const body = await response.json().catch(() => ({ error: '上传响应无法解析' }));
       if (!response.ok) {
         if (response.status === 401) {
-          handleAuthExpired?.(token);
+          handleAuthExpired?.(authKey);
         }
         throw new Error(body.error || `上传失败（HTTP ${response.status}）`);
       }

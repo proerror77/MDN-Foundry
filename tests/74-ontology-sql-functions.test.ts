@@ -247,8 +247,8 @@ test('74: Declarative ontology_sql Functions — validation, immutable versionin
   assert.equal(scResult.rows[0]?.id, 'ord-1');
   assert.equal(scResult.rows[0]?.amount, 888);
 
-  // MCP evaluate_ontology invocation
-  const mcpRes = await fetch(`${baseUrl}/mcp`, {
+  // MCP evaluate_ontology invocation (admin profile)
+  const mcpRes = await fetch(`${baseUrl}/mcp/admin`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${devToken}`,

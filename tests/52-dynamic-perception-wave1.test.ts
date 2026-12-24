@@ -169,6 +169,10 @@ test('P2.2 + P2.3 + P2.4: unified Funnel 05.4 perception (SemanticIndexer, Obser
       { resource: model.document.id, permission: 'manage_definition' },
       { resource: `${model.document.id}/function/embedTextExternal`, permission: 'execute_function' },
     ]);
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES($1, 'marking', 'FINANCE') ON CONFLICT DO NOTHING`,
+      [principal.owner],
+    );
     await setGrants(f.db, 'owner-b', businessGrants(model));
     const access = await Access.load(f.db, principal);
     const graph = new Objects(f.db, model, access);
@@ -227,7 +231,7 @@ test('P2.2 + P2.3 + P2.4: unified Funnel 05.4 perception (SemanticIndexer, Obser
     const r1Rev = (await graph.readStored({ type: 'TestRecord', id: 'r1' })).revision;
     await graph.remove({ type: 'TestRecord', id: 'r1' }, r1Rev);
     assert.equal(await indexer.scanOne(true), true);
-    hits = await semantic.search(access, model, { name: 'RecordName', text: 'alpha', limit: 5 });
+    hits = await semantic.search(await Access.load(f.db, principal), model, { name: 'RecordName', text: 'alpha', limit: 5 });
     assert.equal(hits.items.length, 0);
 
     // 7. ObservationInterests.scanCommittedChanges(): ignores unrelated edits, accelerates next_scan on watched object edit.

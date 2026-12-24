@@ -687,6 +687,7 @@ test('Gap B: http_json timeoutMs <= 600_000 validation, Forge PR #59 contract, a
     snapshotStorageRoot: f.snapshotDir,
     allowLocalHttp: true,
     secrets,
+    allowedSecretRefs: ['xhs_source_agent_token'],
   };
 
   // Start Gateway to verify HTTP 400 validation via real HTTP service endpoint
@@ -993,8 +994,8 @@ test('Gap C1: wall-clock dailyAt+timezone math (DST, restart stability), validat
   const afterList = await sdk.listPipelineSyncSchedules<{ id: string; nextRunAt: string; dailyAt: string; timezone: string }>();
   assert.equal(afterList.items[0]!.nextRunAt, '2026-12-18T01:20:00.000Z', 'Wall-clock schedule must never drift after late start');
 
-  // Verify MCP tool surface still registers & accepts dailyAt + timezone cleanly
-  const mcpRes = await fetch(`${gwUrl}/mcp`, {
+  // Verify MCP tool surface (admin profile per PR #148) registers & accepts dailyAt + timezone cleanly
+  const mcpRes = await fetch(`${gwUrl}/mcp/admin`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${devToken}`,

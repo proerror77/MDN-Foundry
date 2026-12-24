@@ -11,6 +11,7 @@ import { readConfig } from '../packages/core/config.js';
 import type { Principal } from '../packages/core/identity.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { connectionSecretResource } from '../packages/runtime/data-connections.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Organizations } from '../packages/runtime/organizations.js';
@@ -121,7 +122,7 @@ async function postJson(baseUrl: string, path: string, token: string, body: unkn
 }
 
 async function callMcp(baseUrl: string, token: string, method: string, params?: unknown) {
-  const res = await fetch(`${baseUrl}/mcp`, {
+  const res = await fetch(`${baseUrl}/mcp/admin`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${token}`,
@@ -537,7 +538,7 @@ test('Gateway _organization scoping enforces member RBAC and classification-filt
       return p;
     },
     undefined,
-    { dataConnections: { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir } },
+    { dataConnections: { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir, allowLocalHttp: true } },
   );
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -703,6 +704,7 @@ test('Gateway regressions: cross-ontology externalRunId isolation, secretRef/wat
     { resource: 'OtherOps', permission: 'view_definition' },
     { resource: 'OtherOps', permission: 'edit_definition' },
     { resource: resource('GatewayOps', 'datasource', 'TestInventory'), permission: 'ingest_source' },
+    { resource: connectionSecretResource('GatewayOps', 'org:reg-org', 'postgres_readonly', 'pg-ro-dsn-secret'), permission: 'ingest_source' },
   ]);
   // `nosrc` is in the same org with PII marking + view_definition + apply_action, but NO read_source on TestInventory!
   await setGrants(f.db, 'nosrc', [
@@ -741,7 +743,7 @@ test('Gateway regressions: cross-ontology externalRunId isolation, secretRef/wat
       return p;
     },
     undefined,
-    { dataConnections: { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir } },
+    { dataConnections: { allowedInputRoots: [allowedDir], snapshotStorageRoot: snapshotDir, allowLocalHttp: true } },
   );
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');

@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
+import { createReadStream } from 'node:fs';
 import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Readable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import {
   brotliDecompressSync,
   createBrotliDecompress,
@@ -17,7 +19,7 @@ import {
 } from 'node:zlib';
 import pg from 'pg';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
+import { Conflict, digest, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
 import { foundryEnv } from '../core/env-compat.js';
 import {
   classificationSchema,
@@ -65,7 +67,7 @@ const postgresReadOnlyConfigSchema = z.strictObject({
   schema: sqlIdentifierSchema.default('public'),
   table: sqlIdentifierSchema.optional(),
   query: z.string().min(1).max(4096).optional(),
-  ssl: z.boolean().default(false),
+  ssl: z.boolean().optional(),
   statementTimeoutMs: z.number().int().min(100).max(60_000).default(10_000),
 }).refine(
   config => Boolean(config.table) !== Boolean(config.query),
@@ -140,6 +142,8 @@ export const captureInputSnapshotSchema = z.strictObject({
   observedAt: z.iso.datetime({ offset: true }).optional(),
   watermarkFrom: z.string().max(256).optional(),
   watermarkTo: z.string().max(256).optional(),
+  watermarkInclusive: z.boolean().optional(),
+  includeNullWatermarks: z.boolean().optional(),
   classification: classificationSchema.optional(),
   maxRows: z.number().int().min(1).max(100_000).default(50_000),
 });
@@ -241,11 +245,19 @@ export interface DataConnectionOptions {
   maxUploadBytes?: number;
   /** Encrypted secret resolver (e.g., ComponentSourceSecrets) for postgres_readonly and http_json credentials. */
   secrets?: DataConnectionSecretResolver;
-  /** Allow loopback hosts (127.0.0.1, ::1, localhost) and plain HTTP to loopback for http_json connections. Non-loopback private/link-local/metadata IPs remain strictly blocked. */
+  /**
+   * Explicit per-ontology / per-connection secretRef allowlist entries (`secretRef`,
+   * `${ontology}:${secretRef}`, `${ontology}:${connectionName}:${secretRef}`,
+   * `${owner}:${ontology}:${secretRef}`, or `${owner}:${ontology}:${kind}:${secretRef}`).
+   * When a connection uses `secretRef`, access requires EITHER a matching allowlist entry
+   * OR an explicit `ingest_source` grant on `connectionSecretResource(ontology, owner, kind, secretRef)`.
+   */
+  allowedSecretRefs?: readonly string[];
+  /** Allow loopback hosts (127.0.0.1, ::1, localhost) and plain HTTP/non-TLS PG to loopback for connections. Non-loopback private/link-local/metadata IPs remain strictly blocked. */
   allowLocalHttp?: boolean;
   /** Optional custom fetch implementation for http_json connections (bypasses built-in pinned HTTP client). */
   httpFetch?: typeof fetch;
-  /** Optional custom DNS resolver for http_json connect-time SSRF validation (defaults to `dns/promises.lookup`). */
+  /** Optional custom DNS resolver for connect-time SSRF validation (defaults to `dns/promises.lookup`). */
   dnsLookup?: DataConnectionDnsLookup;
 }
 
@@ -289,6 +301,53 @@ export function configuredAllowLocalHttp(env: NodeJS.ProcessEnv = process.env): 
   return false;
 }
 
+export function connectionSecretResource(
+  ontology: string,
+  owner: string,
+  kind: DataConnectionKind,
+  secretRef: string,
+): string {
+  const binding = digest([owner, kind, secretRef]);
+  return `${ontology}/connection-secret/${binding}`;
+}
+
+function authorizeConnectionSecretRef(
+  access: Access,
+  model: PublishedOntology,
+  connectionName: string,
+  kind: DataConnectionKind,
+  secretRef: string | null | undefined,
+  allowedSecretRefs?: readonly string[],
+): void {
+  if (!secretRef) return;
+  const ontology = model.document.id;
+  const owner = access.principal.owner;
+  if (allowedSecretRefs?.length) {
+    const allowed = new Set(allowedSecretRefs.map(entry => entry.trim()).filter(Boolean));
+    if (
+      allowed.has(secretRef) ||
+      allowed.has(`${ontology}:${secretRef}`) ||
+      allowed.has(`${ontology}:${connectionName}:${secretRef}`) ||
+      allowed.has(`${owner}:${ontology}:${secretRef}`) ||
+      allowed.has(`${owner}:${ontology}:${kind}:${secretRef}`)
+    ) {
+      return;
+    }
+  }
+  const target = connectionSecretResource(ontology, owner, kind, secretRef);
+  access.require(ontology, 'ingest_source', target);
+}
+
+export function configuredDataConnectionSecretAllowlist(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] | undefined {
+  const rawSecretAllowlist = foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST', env);
+  const allowedSecretRefs = rawSecretAllowlist
+    ? rawSecretAllowlist.split(',').map(s => s.trim()).filter(Boolean)
+    : undefined;
+  return allowedSecretRefs?.length ? allowedSecretRefs : undefined;
+}
+
 export function configuredDataConnectionOptions(
   env: NodeJS.ProcessEnv = process.env,
 ): DataConnectionOptions | undefined {
@@ -298,6 +357,7 @@ export function configuredDataConnectionOptions(
   const allowedInputRoots = rawInputRoots
     ? rawInputRoots.split(',').map(s => s.trim()).filter(Boolean)
     : [];
+  const allowedSecretRefs = configuredDataConnectionSecretAllowlist(env);
   const secrets = configuredComponentSourceSecrets(env);
   const hasAllowLocalHttpEnv = firstNonEmptyEnv(
     env.FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP,
@@ -309,23 +369,215 @@ export function configuredDataConnectionOptions(
   return {
     snapshotStorageRoot,
     allowedInputRoots,
+    ...(allowedSecretRefs?.length ? { allowedSecretRefs } : {}),
     ...(hasAllowLocalHttpEnv ? { allowLocalHttp } : {}),
     ...(secrets ? { secrets } : {}),
   };
 }
 
-const READONLY_FORBIDDEN_SQL = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|CALL|DO|SET|RESET|LOCK|VACUUM|ANALYZE|EXECUTE|PREPARE|DEALLOCATE|LISTEN|NOTIFY|DISCARD)\b/i;
+const READONLY_FORBIDDEN_KEYWORDS = new Set([
+  'insert', 'update', 'delete', 'merge', 'truncate', 'create', 'alter', 'drop',
+  'grant', 'revoke', 'copy', 'call', 'do', 'set', 'reset', 'lock', 'vacuum',
+  'analyze', 'execute', 'prepare', 'deallocate', 'listen', 'notify', 'discard',
+  'begin', 'commit', 'rollback', 'savepoint', 'explain', 'cluster', 'reindex',
+  'refresh', 'checkpoint', 'load', 'declare', 'fetch', 'move', 'close', 'into',
+  'security', 'comment', 'show', 'unlisten', 'reassign',
+]);
 
-function validateReadOnlySelectQuery(query: string): string {
+const READONLY_FORBIDDEN_SYSTEM_RELATIONS = new Set([
+  'pg_catalog', 'pg_shadow', 'pg_authid', 'pg_auth_members', 'pg_roles', 'pg_user',
+  'pg_settings', 'pg_file_settings', 'pg_hba_file_rules', 'pg_config',
+  'pg_stat_activity', 'pg_stat_replication', 'pg_stat_ssl', 'pg_stat_gssapi',
+  'pg_largeobject', 'pg_largeobject_metadata', 'pg_proc', 'pg_class',
+  'pg_namespace', 'pg_tables', 'pg_views', 'pg_matviews', 'pg_indexes',
+  'pg_locks', 'pg_prepared_statements', 'pg_prepared_xacts', 'pg_cursors',
+  'pg_temp', 'pg_toast', 'pg_shmem_allocations', 'pg_backend_memory_contexts',
+]);
+
+const READONLY_FORBIDDEN_FUNCTIONS = new Set([
+  'set_config', 'current_setting', 'nextval', 'setval', 'currval', 'lastval',
+  'txid_current', 'txid_current_if_assigned', 'inet_server_addr', 'inet_server_port',
+  'inet_client_addr', 'inet_client_port', 'brin_summarize_new_values',
+  'brin_desummarize_range', 'gin_clean_pending_list', 'xmlparse',
+]);
+
+function isForbiddenPgFunctionName(name: string): boolean {
+  if (READONLY_FORBIDDEN_FUNCTIONS.has(name)) return true;
+  if (name.startsWith('pg_')) return true;
+  if (name.startsWith('lo_')) return true;
+  if (name.startsWith('dblink')) return true;
+  if (name.includes('_to_xml')) return true;
+  return false;
+}
+
+interface SqlToken {
+  kind: 'word' | 'ident' | 'string' | 'paren_open' | 'paren_close' | 'punct';
+  value: string;
+}
+
+/**
+ * Lexer-based single-statement read-only SELECT validator for `postgres_readonly` queries.
+ * Rejects comments, semicolons, dollar-quoting, escape/unicode literals, unbalanced or
+ * subquery-breaking parentheses, row-locking clauses, DML/DDL/utility keywords, and
+ * dangerous PostgreSQL system functions/catalogs on both unquoted and double-quoted identifiers.
+ */
+export function validateReadOnlySelectQuery(query: string): string {
   const trimmed = query.trim();
-  if (!trimmed || trimmed.includes(';')) {
-    throw new InvalidInput('postgres_readonly query must be a single SELECT statement without semicolons');
+  if (!trimmed) {
+    throw new InvalidInput('postgres_readonly query must be a non-empty SELECT statement');
   }
-  if (!/^(?:SELECT|WITH)\b/i.test(trimmed)) {
+  const tokens: SqlToken[] = [];
+  let parenDepth = 0;
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i]!;
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === ';') {
+      throw new InvalidInput('postgres_readonly query must be a single SELECT statement without semicolons');
+    }
+    if (ch === '-' && trimmed[i + 1] === '-') {
+      throw new InvalidInput('postgres_readonly query must not contain SQL comments');
+    }
+    if ((ch === '/' && trimmed[i + 1] === '*') || (ch === '*' && trimmed[i + 1] === '/')) {
+      throw new InvalidInput('postgres_readonly query must not contain SQL block comments');
+    }
+    if (ch === '$') {
+      throw new InvalidInput('postgres_readonly query must not contain dollar-quoted strings or positional parameters');
+    }
+    if (ch === '\'') {
+      let j = i + 1;
+      let closed = false;
+      while (j < trimmed.length) {
+        if (trimmed[j] === '\'') {
+          if (trimmed[j + 1] === '\'') {
+            j += 2;
+            continue;
+          }
+          closed = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) {
+        throw new InvalidInput('postgres_readonly query contains an unterminated string literal');
+      }
+      tokens.push({ kind: 'string', value: trimmed.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let ident = '';
+      let closed = false;
+      while (j < trimmed.length) {
+        if (trimmed[j] === '"') {
+          if (trimmed[j + 1] === '"') {
+            ident += '"';
+            j += 2;
+            continue;
+          }
+          closed = true;
+          j += 1;
+          break;
+        }
+        ident += trimmed[j]!;
+        j += 1;
+      }
+      if (!closed) {
+        throw new InvalidInput('postgres_readonly query contains an unterminated quoted identifier');
+      }
+      tokens.push({ kind: 'ident', value: ident.toLowerCase() });
+      i = j;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      if (parenDepth > 32) {
+        throw new InvalidInput('postgres_readonly query exceeds maximum parenthesis nesting depth');
+      }
+      tokens.push({ kind: 'paren_open', value: '(' });
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth -= 1;
+      if (parenDepth < 0) {
+        throw new InvalidInput('postgres_readonly query has unbalanced parentheses');
+      }
+      tokens.push({ kind: 'paren_close', value: ')' });
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < trimmed.length && /[A-Za-z0-9_$]/.test(trimmed[j]!)) j += 1;
+      const rawWord = trimmed.slice(i, j);
+      if (rawWord.includes('$')) {
+        throw new InvalidInput('postgres_readonly query identifiers must not contain "$"');
+      }
+      const lower = rawWord.toLowerCase();
+      if (lower === 'e' && trimmed[j] === '\'') {
+        throw new InvalidInput('postgres_readonly query must not use backslash-escaped E\'...\' string literals');
+      }
+      if (lower === 'u' && trimmed[j] === '&') {
+        throw new InvalidInput('postgres_readonly query must not use unicode-escaped U& literals or identifiers');
+      }
+      tokens.push({ kind: 'word', value: lower });
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < trimmed.length && /[0-9._eE+-]/.test(trimmed[j]!)) {
+        if ((trimmed[j] === '+' || trimmed[j] === '-') && trimmed[j - 1] !== 'e' && trimmed[j - 1] !== 'E') break;
+        j += 1;
+      }
+      tokens.push({ kind: 'punct', value: trimmed.slice(i, j) });
+      i = j;
+      continue;
+    }
+    tokens.push({ kind: 'punct', value: ch });
+    i += 1;
+  }
+
+  if (parenDepth !== 0) {
+    throw new InvalidInput('postgres_readonly query has unbalanced parentheses');
+  }
+  if (!tokens.length || tokens[0]!.kind !== 'word' || (tokens[0]!.value !== 'select' && tokens[0]!.value !== 'with')) {
     throw new InvalidInput('postgres_readonly query must start with SELECT or WITH');
   }
-  if (READONLY_FORBIDDEN_SQL.test(trimmed)) {
-    throw new InvalidInput('postgres_readonly query contains a forbidden non-read-only keyword');
+
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const tok = tokens[idx]!;
+    const next = tokens[idx + 1];
+    if (tok.kind === 'word') {
+      if (READONLY_FORBIDDEN_KEYWORDS.has(tok.value)) {
+        throw new InvalidInput(`postgres_readonly query contains a forbidden non-read-only keyword: ${tok.value.toUpperCase()}`);
+      }
+      if (
+        tok.value === 'for' &&
+        next?.kind === 'word' &&
+        (next.value === 'update' || next.value === 'share' || next.value === 'no' || next.value === 'key')
+      ) {
+        throw new InvalidInput('postgres_readonly query must not contain row-locking FOR UPDATE/SHARE clauses');
+      }
+    }
+    if (tok.kind === 'word' || tok.kind === 'ident') {
+      if (
+        READONLY_FORBIDDEN_SYSTEM_RELATIONS.has(tok.value) ||
+        tok.value.startsWith('pg_temp') ||
+        tok.value.startsWith('pg_toast')
+      ) {
+        throw new InvalidInput(`postgres_readonly query references forbidden PostgreSQL system catalog "${tok.value}"`);
+      }
+      if (next?.kind === 'paren_open' && isForbiddenPgFunctionName(tok.value)) {
+        throw new InvalidInput(`postgres_readonly query calls forbidden PostgreSQL function "${tok.value}"`);
+      }
+    }
   }
   return trimmed;
 }
@@ -764,6 +1016,256 @@ function probeCsvContent(content: string, delimiter: string, hasHeader: boolean)
   return { schema: { format: 'csv', columns }, rowCount: objects.length, rows: objects, lineNumbers };
 }
 
+interface StreamCsvOptions {
+  delimiter: string;
+  hasHeader: boolean;
+  encoding?: BufferEncoding;
+  maxRows?: number;
+  maxRowsErrorPrefix?: string;
+  collectRows?: boolean;
+  sampleLimit?: number;
+  captureRawBytes?: boolean;
+  rowFilter?: (record: Record<string, unknown>, schemaColumns: ProbedColumn[]) => boolean;
+}
+
+interface StreamCsvResult {
+  schema: ProbedSchema;
+  rowCount: number;
+  totalScannedRows: number;
+  rows: Record<string, unknown>[];
+  lineNumbers: number[];
+  sampleRows: Record<string, unknown>[];
+  rawBytes?: Buffer;
+}
+
+/**
+ * Chunk-boundary-safe streaming RFC 4180 CSV parser bounded by `maxRows`.
+ * Stops reading and destroys the file stream immediately once `maxRows` is exceeded,
+ * preventing OOM when inspecting or capturing oversized CSV files.
+ */
+async function streamCsvFile(filePath: string, options: StreamCsvOptions): Promise<StreamCsvResult> {
+  const delimiter = options.delimiter;
+  const hasHeader = options.hasHeader;
+  const collectRows = options.collectRows ?? false;
+  const sampleLimit = options.sampleLimit ?? 0;
+  const captureRawBytes = options.captureRawBytes ?? false;
+  const maxRows = options.maxRows;
+  const maxRowsErrorPrefix = options.maxRowsErrorPrefix ?? 'Snapshot';
+
+  let headers: string[] | null = null;
+  let inferred: (ProbedColumnType | undefined)[] = [];
+  let nullable: boolean[] = [];
+  const objects: Record<string, unknown>[] = [];
+  const lineNumbers: number[] = [];
+  const sampleRows: Record<string, unknown>[] = [];
+  const rawChunks: Buffer[] = [];
+  let rowCount = 0;
+  let totalScannedRows = 0;
+
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let pendingQuote = false;
+  let pendingCR = false;
+  let inQuotedCR = false;
+  let sawQuoted = false;
+  let line = 1;
+  let recordStartLine = 1;
+  let recordStarted = false;
+  let isFirstChar = true;
+
+  const emitRecord = (fields: string[], startLine: number) => {
+    if (headers === null) {
+      if (hasHeader) {
+        headers = fields.map((name, idx) => name.trim() || `column_${idx + 1}`);
+        if (new Set(headers).size !== headers.length) {
+          throw new InvalidInput('CSV header contains duplicate column names');
+        }
+        inferred = headers.map(() => undefined);
+        nullable = headers.map(() => false);
+        return;
+      }
+      headers = fields.map((_, idx) => `column_${idx + 1}`);
+      inferred = headers.map(() => undefined);
+      nullable = headers.map(() => false);
+    }
+
+    totalScannedRows += 1;
+    const record: Record<string, unknown> = {};
+    for (let c = 0; c < headers.length; c++) {
+      const cell = fields[c];
+      if (cell === undefined || cell === '') {
+        nullable[c] = true;
+        record[headers[c]!] = null;
+      } else {
+        inferred[c] = widenType(inferred[c], classifyCsvValue(cell));
+        record[headers[c]!] = cell;
+      }
+    }
+
+    if (options.rowFilter) {
+      const currentCols: ProbedColumn[] = headers.map((name, idx) => ({
+        name,
+        type: inferred[idx] ?? 'string',
+        nullable: nullable[idx]!,
+      }));
+      if (!options.rowFilter(record, currentCols)) {
+        return;
+      }
+    }
+
+    rowCount += 1;
+    if (maxRows !== undefined && rowCount > maxRows) {
+      throw new Conflict(`${maxRowsErrorPrefix} exceeds maxRows limit (${maxRows})`);
+    }
+    if (collectRows) {
+      objects.push(record);
+      lineNumbers.push(startLine);
+    }
+    if (sampleLimit > 0 && sampleRows.length < sampleLimit) {
+      sampleRows.push(record);
+    }
+  };
+
+  const finishRecord = () => {
+    row.push(field);
+    field = '';
+    if (row.length > 1 || row[0] !== '' || sawQuoted) {
+      emitRecord(row, recordStartLine);
+    }
+    row = [];
+    sawQuoted = false;
+    recordStarted = false;
+  };
+
+  const feedText = (text: string) => {
+    let i = 0;
+    if (isFirstChar && text.length > 0) {
+      isFirstChar = false;
+      if (text.charCodeAt(0) === 0xfeff) i = 1;
+    }
+    while (i < text.length) {
+      const ch = text[i]!;
+
+      if (pendingCR) {
+        pendingCR = false;
+        if (ch === '\n') {
+          i += 1;
+          continue;
+        }
+      }
+
+      if (inQuotedCR) {
+        inQuotedCR = false;
+        if (ch === '\n') {
+          field += '\n';
+          i += 1;
+          continue;
+        }
+      }
+
+      if (pendingQuote) {
+        pendingQuote = false;
+        if (ch === '"') {
+          field += '"';
+          i += 1;
+          continue;
+        }
+        inQuotes = false;
+        // Fall through to process `ch` in unquoted mode
+      }
+
+      if (!recordStarted && !inQuotes && ch !== '\r' && ch !== '\n') {
+        recordStartLine = line;
+        recordStarted = true;
+      }
+
+      if (inQuotes) {
+        if (ch === '"') {
+          pendingQuote = true;
+          i += 1;
+        } else if (ch === '\r') {
+          field += '\r';
+          line += 1;
+          inQuotedCR = true;
+          i += 1;
+        } else if (ch === '\n') {
+          field += '\n';
+          line += 1;
+          i += 1;
+        } else {
+          field += ch;
+          i += 1;
+        }
+        continue;
+      }
+
+      if (ch === '"' && field.length === 0) {
+        inQuotes = true;
+        sawQuoted = true;
+        i += 1;
+      } else if (ch === delimiter) {
+        row.push(field);
+        field = '';
+        i += 1;
+      } else if (ch === '\r') {
+        finishRecord();
+        line += 1;
+        pendingCR = true;
+        i += 1;
+      } else if (ch === '\n') {
+        finishRecord();
+        line += 1;
+        i += 1;
+      } else {
+        field += ch;
+        i += 1;
+      }
+    }
+  };
+
+  const stream = createReadStream(filePath, { highWaterMark: 64 * 1024 });
+  const decoder = new StringDecoder(options.encoding ?? 'utf8');
+  try {
+    for await (const rawChunk of stream) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (captureRawBytes) rawChunks.push(buf);
+      feedText(decoder.write(buf));
+    }
+    const tail = decoder.end();
+    if (tail) feedText(tail);
+  } catch (error) {
+    stream.destroy();
+    throw error;
+  }
+
+  if (pendingQuote) {
+    pendingQuote = false;
+    inQuotes = false;
+  }
+  if (inQuotes) {
+    throw new InvalidInput('Malformed CSV: unterminated quoted field');
+  }
+  if (field.length > 0 || row.length > 0 || sawQuoted) {
+    finishRecord();
+  }
+
+  const columns: ProbedColumn[] = (headers ?? []).map((name, idx) => ({
+    name,
+    type: inferred[idx] ?? 'string',
+    nullable: nullable[idx]!,
+  }));
+  return {
+    schema: { format: 'csv', columns },
+    rowCount,
+    totalScannedRows,
+    rows: objects,
+    lineNumbers,
+    sampleRows,
+    ...(captureRawBytes ? { rawBytes: Buffer.concat(rawChunks) } : {}),
+  };
+}
+
 function mapPgOidToColumnType(oid: number): ProbedColumnType {
   switch (oid) {
     case 16: return 'boolean'; // bool
@@ -797,17 +1299,38 @@ const postgresSecretPayloadSchema = z.union([
   }),
 ]);
 
+function normalizeHostForCompare(host: string): string {
+  return host.trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+}
+
+async function validatePostgresHost(
+  host: string,
+  allowLocalHttp: boolean,
+  dnsLookup: DataConnectionDnsLookup,
+): Promise<LookupAddress[]> {
+  return resolveValidatedAddresses(host, allowLocalHttp, dnsLookup, 'postgres_readonly connection');
+}
+
 async function withReadOnlyPostgres<T>(
   config: z.infer<typeof postgresReadOnlyConfigSchema>,
   secretRef: string,
   secrets: DataConnectionSecretResolver | undefined,
+  options: {
+    allowLocalHttp: boolean;
+    dnsLookup?: DataConnectionDnsLookup;
+  },
   fn: (client: pg.Client) => Promise<T>,
 ): Promise<T> {
   if (!secrets) {
     throw new PermissionDenied('postgres_readonly connection requires a configured secret resolver');
   }
+  const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+  const cleanHost = config.host.trim().replace(/^\[|\]$/g, '');
+  const addresses = await validatePostgresHost(cleanHost, options.allowLocalHttp, dnsLookup);
+  const pinnedHost = addresses[0]!.address;
+  const isLocalTarget = addresses.every(a => isPrivateOrLoopbackIp(a.address));
+
   const rawSecret = await secrets.get(secretRef);
-  let clientConfig: pg.ClientConfig;
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(rawSecret);
@@ -815,32 +1338,64 @@ async function withReadOnlyPostgres<T>(
     parsedJson = rawSecret;
   }
   const secret = postgresSecretPayloadSchema.parse(parsedJson);
+  let user: string;
+  let password: string;
+  let secretSslMode: string | null = null;
   if (typeof secret === 'string') {
     if (secret.startsWith('postgres://') || secret.startsWith('postgresql://')) {
       const parsedUrl = new URL(secret);
-      clientConfig = {
-        host: config.host,
-        port: config.port,
-        database: config.database,
-        user: decodeURIComponent(parsedUrl.username),
-        password: decodeURIComponent(parsedUrl.password),
-        ssl: config.ssl ? { rejectUnauthorized: true } : false,
-        connectionTimeoutMillis: 5000,
-      };
+      const secretHost = normalizeHostForCompare(parsedUrl.hostname);
+      const configHost = normalizeHostForCompare(cleanHost);
+      const secretPort = parsedUrl.port ? Number(parsedUrl.port) : 5432;
+      const secretDb = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
+      if (!secretHost || secretHost !== configHost) {
+        throw new InvalidInput('postgres_readonly config host must match secret URL host');
+      }
+      if (secretPort !== config.port) {
+        throw new InvalidInput('postgres_readonly config port must match secret URL port');
+      }
+      if (secretDb && secretDb !== config.database) {
+        throw new InvalidInput('postgres_readonly config database must match secret URL database');
+      }
+      secretSslMode = parsedUrl.searchParams.get('sslmode')?.trim().toLowerCase() ?? null;
+      user = decodeURIComponent(parsedUrl.username);
+      password = decodeURIComponent(parsedUrl.password);
     } else {
       throw new InvalidInput('postgres_readonly secret must be a JSON {user,password} object or postgres URL');
     }
   } else {
-    clientConfig = {
-      host: config.host,
-      port: config.port,
-      database: config.database,
-      user: secret.user,
-      password: secret.password,
-      ssl: config.ssl ? { rejectUnauthorized: true } : false,
-      connectionTimeoutMillis: 5000,
-    };
+    user = secret.user;
+    password = secret.password;
   }
+
+  const secretRequiresSsl = Boolean(
+    secretSslMode && (secretSslMode === 'require' || secretSslMode === 'verify-ca' || secretSslMode === 'verify-full'),
+  );
+  if (secretRequiresSsl && config.ssl === false) {
+    throw new InvalidInput('postgres_readonly secret URL requires SSL; ssl: false is forbidden');
+  }
+  if (!options.allowLocalHttp && config.ssl === false) {
+    throw new InvalidInput('postgres_readonly connections require SSL (ssl: false is only permitted when allowLocalHttp is enabled)');
+  }
+  const useSsl = config.ssl === true
+    ? true
+    : config.ssl === false
+      ? false
+      : secretRequiresSsl
+        ? true
+        : !(options.allowLocalHttp && (isLocalTarget || secretSslMode === 'disable'));
+
+  const clientConfig: pg.ClientConfig = {
+    host: pinnedHost,
+    port: config.port,
+    database: config.database,
+    user,
+    password,
+    ssl: useSsl
+      ? { rejectUnauthorized: true, ...(isIP(cleanHost) ? {} : { servername: cleanHost }) }
+      : false,
+    connectionTimeoutMillis: 5000,
+  };
   const client = new pg.Client(clientConfig);
   await client.connect();
   try {
@@ -898,7 +1453,7 @@ function isPrivateOrLoopbackIp(address: string): boolean {
   if (family === 4) {
     const parts = address.split('.').map(Number);
     const [a, b] = parts as [number, number];
-    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
@@ -927,8 +1482,15 @@ function isPrivateOrLoopbackIp(address: string): boolean {
       const d = groups[7]! & 0xff;
       return isPrivateOrLoopbackIp(`${a}.${b}.${c}.${d}`);
     }
-    // Unique local (fc00::/7) and link-local (fe80::/10)
-    if ((groups[0]! & 0xfe00) === 0xfc00 || (groups[0]! & 0xffc0) === 0xfe80) return true;
+    // Unique local (fc00::/7), link-local (fe80::/10), site-local (fec0::/10), multicast (ff00::/8)
+    if (
+      (groups[0]! & 0xfe00) === 0xfc00 ||
+      (groups[0]! & 0xffc0) === 0xfe80 ||
+      (groups[0]! & 0xffc0) === 0xfec0 ||
+      (groups[0]! & 0xff00) === 0xff00
+    ) {
+      return true;
+    }
     return false;
   }
   return true;
@@ -1001,41 +1563,42 @@ export async function resolveValidatedAddresses(
   hostname: string,
   allowLocalHttp: boolean,
   dnsLookup: DataConnectionDnsLookup,
+  label = 'http_json connection',
 ): Promise<LookupAddress[]> {
   const cleanHost = hostname.replace(/^\[|\]$/g, '');
   const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
   if (normalizedHost.endsWith('.local')) {
-    throw new InvalidInput('http_json connection cannot target localhost or local domains');
+    throw new InvalidInput(`${label} cannot target localhost or local domains`);
   }
   const loopbackHost = isLoopbackHostname(cleanHost);
   if (!allowLocalHttp && loopbackHost) {
-    throw new InvalidInput('http_json connection cannot target localhost or local domains');
+    throw new InvalidInput(`${label} cannot target localhost or local domains`);
   }
   const ipFamily = isIP(cleanHost);
   if (ipFamily) {
     if (isDisallowedIp(cleanHost, allowLocalHttp)) {
       throw new InvalidInput(
         allowLocalHttp
-          ? 'http_json connection cannot target non-loopback private or link-local IP addresses'
-          : 'http_json connection cannot target private or loopback IP addresses',
+          ? `${label} cannot target non-loopback private or link-local IP addresses`
+          : `${label} cannot target private or loopback IP addresses`,
       );
     }
     return [{ address: cleanHost, family: ipFamily }];
   }
   const records = await dnsLookup(cleanHost);
   if (!records.length) {
-    throw new InvalidInput('http_json connection host did not resolve to any IP address');
+    throw new InvalidInput(`${label} host did not resolve to any IP address`);
   }
   if (loopbackHost) {
     // Even when allowLocalHttp is enabled, localhost must only resolve to loopback addresses (never metadata/RFC1918/external hijack).
     if (records.some(r => !isLoopbackIp(r.address))) {
-      throw new InvalidInput('http_json localhost connection resolved to a non-loopback IP address');
+      throw new InvalidInput(`${label} localhost resolved to a non-loopback IP address`);
     }
     return records;
   }
   // Non-loopback hostnames must NEVER resolve to loopback, RFC1918, link-local, or cloud metadata IPs — even when allowLocalHttp is true!
   if (records.some(r => isPrivateOrLoopbackIp(r.address))) {
-    throw new InvalidInput('http_json connection host resolved to a private or loopback IP address');
+    throw new InvalidInput(`${label} host resolved to a private or loopback IP address`);
   }
   return records;
 }
@@ -1833,18 +2396,20 @@ export class DataConnections {
   private readonly snapshotStorageRoot?: string;
   private readonly maxUploadBytes: number;
   private readonly secrets?: DataConnectionSecretResolver;
+  private readonly allowedSecretRefs?: readonly string[];
   private readonly allowLocalHttp: boolean;
   private readonly httpFetch?: typeof fetch;
   private readonly dnsLookup?: DataConnectionDnsLookup;
 
   constructor(
     private readonly db: Database,
-    options: Partial<Pick<DataConnectionOptions, 'snapshotStorageRoot' | 'maxUploadBytes'>> & Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowLocalHttp' | 'httpFetch' | 'dnsLookup'> = {},
+    options: Partial<Pick<DataConnectionOptions, 'snapshotStorageRoot' | 'maxUploadBytes'>> & Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowedSecretRefs' | 'allowLocalHttp' | 'httpFetch' | 'dnsLookup'> = {},
   ) {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
     this.snapshotStorageRoot = options.snapshotStorageRoot ? resolve(options.snapshotStorageRoot) : undefined;
     this.maxUploadBytes = options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
     this.secrets = options.secrets;
+    this.allowedSecretRefs = options.allowedSecretRefs ?? configuredDataConnectionSecretAllowlist();
     this.allowLocalHttp = options.allowLocalHttp ?? false;
     this.httpFetch = options.httpFetch;
     this.dnsLookup = options.dnsLookup;
@@ -1997,13 +2562,16 @@ export class DataConnections {
       throw new PermissionDenied('Draft staged upload preview requires an upload: reference');
     }
     const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, this.fileScope(access, model));
-    const content = await readFile(resolvedPath, 'utf8');
     const delimiter = config.delimiter ?? ',';
     const hasHeader = config.hasHeader ?? true;
-    const probed = probeCsvContent(content, delimiter, hasHeader);
-    if (probed.rowCount > maxRows) {
-      throw new Conflict(`Draft preview exceeds maxRows limit (${maxRows})`);
-    }
+    const probed = await streamCsvFile(resolvedPath, {
+      delimiter,
+      hasHeader,
+      encoding: 'utf8',
+      maxRows,
+      maxRowsErrorPrefix: 'Draft preview',
+      collectRows: true,
+    });
     const classification = combineClassification(model.document.classification, internalClassification);
     access.requireDataClassification(classification);
     return {
@@ -2026,15 +2594,26 @@ export class DataConnections {
     classification: Classification;
   }> {
     const connection = await this.get(access, model, name, client);
+    authorizeConnectionSecretRef(
+      access,
+      model,
+      connection.name,
+      connection.kind,
+      connection.secretRef,
+      this.allowedSecretRefs,
+    );
     const scope = this.fileScope(access, model);
     if (connection.kind === 'file_csv') {
       const config = fileCsvConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
-      const content = await readFile(resolvedPath, config.encoding);
-      const probed = probeCsvContent(content, config.delimiter, config.hasHeader);
-      if (probed.rowCount > maxRows) {
-        throw new Conflict(`Preview exceeds maxRows limit (${maxRows})`);
-      }
+      const probed = await streamCsvFile(resolvedPath, {
+        delimiter: config.delimiter,
+        hasHeader: config.hasHeader,
+        encoding: config.encoding,
+        maxRows,
+        maxRowsErrorPrefix: 'Preview',
+        collectRows: true,
+      });
       return {
         connection,
         schema: probed.schema,
@@ -2070,31 +2649,37 @@ export class DataConnections {
     }
     const config = postgresReadOnlyConfigSchema.parse(connection.config);
     const baseSql = buildPostgresSourceSql(config);
-    return withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
-      const res = await pgClient.query(`SELECT * FROM (${baseSql}) AS _src LIMIT $1`, [maxRows + 1]);
-      if (res.rows.length > maxRows) {
-        throw new Conflict(`Preview exceeds maxRows limit (${maxRows})`);
-      }
-      let nullableMap = new Map<string, boolean>();
-      if (config.table) {
-        const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
-          `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
-          [config.schema, config.table],
-        );
-        nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
-      }
-      const columns: ProbedColumn[] = res.fields.map(field => ({
-        name: field.name,
-        type: mapPgOidToColumnType(field.dataTypeID),
-        nullable: nullableMap.get(field.name) ?? true,
-      }));
-      return {
-        connection,
-        schema: { format: 'postgres' as const, columns },
-        rows: res.rows.map((row, idx) => ({ rowLocator: `ndjson:line=${idx + 1}`, data: row as Record<string, unknown> })),
-        classification: connection.classification,
-      };
-    });
+    return withReadOnlyPostgres(
+      config,
+      connection.secretRef!,
+      this.secrets,
+      { allowLocalHttp: this.allowLocalHttp, dnsLookup: this.dnsLookup },
+      async pgClient => {
+        const res = await pgClient.query(`SELECT * FROM (${baseSql}) AS _src LIMIT $1`, [maxRows + 1]);
+        if (res.rows.length > maxRows) {
+          throw new Conflict(`Preview exceeds maxRows limit (${maxRows})`);
+        }
+        let nullableMap = new Map<string, boolean>();
+        if (config.table) {
+          const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
+            `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
+            [config.schema, config.table],
+          );
+          nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
+        }
+        const columns: ProbedColumn[] = res.fields.map(field => ({
+          name: field.name,
+          type: mapPgOidToColumnType(field.dataTypeID),
+          nullable: nullableMap.get(field.name) ?? true,
+        }));
+        return {
+          connection,
+          schema: { format: 'postgres' as const, columns },
+          rows: res.rows.map((row, idx) => ({ rowLocator: `ndjson:line=${idx + 1}`, data: row as Record<string, unknown> })),
+          classification: connection.classification,
+        };
+      },
+    );
   }
 
   async register(access: Access, model: PublishedOntology, raw: unknown, client?: Sql): Promise<DataConnectionRecord> {
@@ -2105,11 +2690,25 @@ export class DataConnections {
     if (input.datasource) {
       authorizeDatasourceAccess(access, model, input.datasource, true);
     }
+    authorizeConnectionSecretRef(
+      access,
+      model,
+      input.name,
+      input.kind,
+      input.secretRef,
+      this.allowedSecretRefs,
+    );
     if (input.syncMode === 'incremental' && !input.watermarkColumn) {
       throw new InvalidInput('Incremental syncMode requires watermarkColumn');
     }
-    if (input.kind === 'postgres_readonly' && input.config.query) {
-      validateReadOnlySelectQuery(input.config.query);
+    if (input.kind === 'postgres_readonly') {
+      if (input.config.query) {
+        validateReadOnlySelectQuery(input.config.query);
+      }
+      if (!this.allowLocalHttp && input.config.ssl === false) {
+        throw new InvalidInput('postgres_readonly connections require SSL (ssl: false is only permitted when allowLocalHttp is enabled)');
+      }
+      await validatePostgresHost(input.config.host, this.allowLocalHttp, this.dnsLookup ?? defaultDnsLookup);
     }
     if (input.kind === 'file_csv' || input.kind === 'file_parquet') {
       await resolveContainedFile(input.config.path, this.allowedInputRoots, this.fileScope(access, model));
@@ -2126,7 +2725,29 @@ export class DataConnections {
     access.requireDataClassification(effectiveClassification);
 
     const id = randomUUID();
-    const row = await this.db.withOwner(access.actorOwner, async () => {
+    const upsert = async (tx: Sql): Promise<Record<string, unknown>> => {
+      const existing = (
+        await this.db.query<Record<string, unknown>>(
+          `SELECT * FROM ${this.db.schema}.data_connections
+           WHERE owner=$1 AND ontology=$2 AND name=$3
+           FOR UPDATE`,
+          [scopeOwner, model.document.id, input.name],
+          tx,
+        )
+      ).rows[0];
+      if (existing) {
+        const prev = mapConnectionRow(existing);
+        authorizeDatasourceAccess(access, model, prev.datasource, true);
+        access.requireDataClassification(prev.classification);
+        authorizeConnectionSecretRef(
+          access,
+          model,
+          prev.name,
+          prev.kind,
+          prev.secretRef,
+          this.allowedSecretRefs,
+        );
+      }
       const result = await this.db.query(
         `INSERT INTO ${this.db.schema}.data_connections
           (id, owner, ontology, name, datasource, kind, config, secret_ref, classification, sync_mode, watermark_column, created_by)
@@ -2155,10 +2776,13 @@ export class DataConnections {
           input.watermarkColumn ?? null,
           access.actorOwner,
         ],
-        client,
+        tx,
       );
       return result.rows[0]!;
-    });
+    };
+    const row = await this.db.withOwner(access.actorOwner, () =>
+      client ? upsert(client) : this.db.transaction(upsert),
+    );
     return mapConnectionRow(row);
   }
 
@@ -2213,13 +2837,26 @@ export class DataConnections {
     sampleRows: Record<string, unknown>[];
   }> {
     const connection = await this.get(access, model, name, client);
+    authorizeConnectionSecretRef(
+      access,
+      model,
+      connection.name,
+      connection.kind,
+      connection.secretRef,
+      this.allowedSecretRefs,
+    );
     const scope = this.fileScope(access, model);
     if (connection.kind === 'file_csv') {
       const config = fileCsvConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
-      const content = await readFile(resolvedPath, config.encoding);
-      const { schema, rowCount, rows } = probeCsvContent(content, config.delimiter, config.hasHeader);
-      return { connection, schema, rowCount, sampleRows: rows.slice(0, 10) };
+      const { schema, rowCount, sampleRows } = await streamCsvFile(resolvedPath, {
+        delimiter: config.delimiter,
+        hasHeader: config.hasHeader,
+        encoding: config.encoding,
+        collectRows: false,
+        sampleLimit: 10,
+      });
+      return { connection, schema, rowCount, sampleRows };
     }
     if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
@@ -2240,29 +2877,35 @@ export class DataConnections {
     }
     const config = postgresReadOnlyConfigSchema.parse(connection.config);
     const baseSql = buildPostgresSourceSql(config);
-    return withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
-      const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 10`);
-      const countRes = await pgClient.query<{ cnt: string }>(`SELECT count(*)::text AS cnt FROM (${baseSql}) AS _cnt`);
-      let nullableMap = new Map<string, boolean>();
-      if (config.table) {
-        const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
-          `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
-          [config.schema, config.table],
-        );
-        nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
-      }
-      const columns: ProbedColumn[] = probeRes.fields.map(field => ({
-        name: field.name,
-        type: mapPgOidToColumnType(field.dataTypeID),
-        nullable: nullableMap.get(field.name) ?? true,
-      }));
-      return {
-        connection,
-        schema: { format: 'postgres', columns },
-        rowCount: Number(countRes.rows[0]?.cnt ?? 0),
-        sampleRows: probeRes.rows as Record<string, unknown>[],
-      };
-    });
+    return withReadOnlyPostgres(
+      config,
+      connection.secretRef!,
+      this.secrets,
+      { allowLocalHttp: this.allowLocalHttp, dnsLookup: this.dnsLookup },
+      async pgClient => {
+        const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 10`);
+        const countRes = await pgClient.query<{ cnt: string }>(`SELECT count(*)::text AS cnt FROM (${baseSql}) AS _cnt`);
+        let nullableMap = new Map<string, boolean>();
+        if (config.table) {
+          const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
+            `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
+            [config.schema, config.table],
+          );
+          nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
+        }
+        const columns: ProbedColumn[] = probeRes.fields.map(field => ({
+          name: field.name,
+          type: mapPgOidToColumnType(field.dataTypeID),
+          nullable: nullableMap.get(field.name) ?? true,
+        }));
+        return {
+          connection,
+          schema: { format: 'postgres', columns },
+          rowCount: Number(countRes.rows[0]?.cnt ?? 0),
+          sampleRows: probeRes.rows as Record<string, unknown>[],
+        };
+      },
+    );
   }
 }
 
@@ -2271,6 +2914,7 @@ export class InputSnapshots {
   private readonly allowedInputRoots: readonly string[];
   private readonly snapshotStorageRoot: string;
   private readonly secrets?: DataConnectionSecretResolver;
+  private readonly allowedSecretRefs?: readonly string[];
   private readonly allowLocalHttp: boolean;
   private readonly httpFetch?: typeof fetch;
   private readonly dnsLookup?: DataConnectionDnsLookup;
@@ -2282,6 +2926,7 @@ export class InputSnapshots {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
     this.snapshotStorageRoot = resolve(options.snapshotStorageRoot);
     this.secrets = options.secrets;
+    this.allowedSecretRefs = options.allowedSecretRefs ?? configuredDataConnectionSecretAllowlist();
     this.allowLocalHttp = options.allowLocalHttp ?? false;
     this.httpFetch = options.httpFetch;
     this.dnsLookup = options.dnsLookup;
@@ -2297,6 +2942,14 @@ export class InputSnapshots {
     access.requireWriteScope(scopeOwner);
     const connection = await this.connections.get(access, model, input.connectionName, client);
     authorizeDatasourceAccess(access, model, connection.datasource, true);
+    authorizeConnectionSecretRef(
+      access,
+      model,
+      connection.name,
+      connection.kind,
+      connection.secretRef,
+      this.allowedSecretRefs,
+    );
 
     const effectiveClassification = combineClassification(
       model.document.classification,
@@ -2322,30 +2975,51 @@ export class InputSnapshots {
     if (connection.kind === 'file_csv') {
       const config = fileCsvConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, fileScope);
-      const rawBytes = await readFile(resolvedPath);
-      const probed = probeCsvContent(rawBytes.toString(config.encoding), config.delimiter, config.hasHeader);
-      let finalRows = probed.rows;
-      let bytesToStore: Buffer = rawBytes;
-      if (connection.watermarkColumn) {
-        const wmCol = connection.watermarkColumn;
-        const wmColType = probed.schema.columns.find(c => c.name === wmCol)?.type;
-        if (connection.syncMode === 'incremental' && (watermarkFrom !== null || watermarkTo !== null)) {
-          finalRows = probed.rows.filter(r => {
-            const rawVal = r[wmCol];
-            if (rawVal === null || rawVal === undefined) return false;
-            const s = String(rawVal);
-            if (watermarkFrom !== null && compareWatermark(s, watermarkFrom, wmColType) <= 0) return false;
-            if (watermarkTo !== null && compareWatermark(s, watermarkTo, wmColType) > 0) return false;
-            return true;
-          });
-          bytesToStore = encodeCsvSnapshot(
-            probed.schema.columns.map(c => c.name),
-            finalRows,
-            config.delimiter,
-            config.hasHeader,
-          );
-        }
-        const vals = finalRows
+      const isIncrementalFiltered = Boolean(
+        connection.watermarkColumn &&
+        connection.syncMode === 'incremental' &&
+        (watermarkFrom !== null || watermarkTo !== null),
+      );
+      const wmCol = connection.watermarkColumn;
+      const streamed = await streamCsvFile(resolvedPath, {
+        delimiter: config.delimiter,
+        hasHeader: config.hasHeader,
+        encoding: config.encoding,
+        maxRows: input.maxRows,
+        maxRowsErrorPrefix: 'Snapshot',
+        collectRows: isIncrementalFiltered || Boolean(wmCol),
+        captureRawBytes: !isIncrementalFiltered,
+        ...(isIncrementalFiltered && wmCol
+          ? {
+              rowFilter: (record, cols) => {
+                const rawVal = record[wmCol];
+                if (rawVal === null || rawVal === undefined) return false;
+                const wmColType = cols.find(c => c.name === wmCol)?.type;
+                const s = String(rawVal);
+                if (watermarkFrom !== null) {
+                  const cmp = compareWatermark(s, watermarkFrom, wmColType);
+                  if (input.watermarkInclusive ? cmp < 0 : cmp <= 0) return false;
+                }
+                if (watermarkTo !== null && compareWatermark(s, watermarkTo, wmColType) > 0) return false;
+                return true;
+              },
+            }
+          : {}),
+      });
+      let bytesToStore: Buffer;
+      if (isIncrementalFiltered) {
+        bytesToStore = encodeCsvSnapshot(
+          streamed.schema.columns.map(c => c.name),
+          streamed.rows,
+          config.delimiter,
+          config.hasHeader,
+        );
+      } else {
+        bytesToStore = streamed.rawBytes ?? Buffer.alloc(0);
+      }
+      if (wmCol) {
+        const wmColType = streamed.schema.columns.find(c => c.name === wmCol)?.type;
+        const vals = streamed.rows
           .map(r => r[wmCol])
           .filter(v => v !== null && v !== undefined)
           .map(String)
@@ -2355,8 +3029,8 @@ export class InputSnapshots {
           watermarkTo ??= vals[vals.length - 1]!;
         }
       }
-      schema = probed.schema;
-      rowCount = finalRows.length;
+      schema = streamed.schema;
+      rowCount = streamed.rowCount;
       snapshotDigest = createHash('sha256').update(bytesToStore).digest('hex');
       captureOptions = {
         storageFormat: 'csv',
@@ -2448,72 +3122,121 @@ export class InputSnapshots {
     } else {
       const config = postgresReadOnlyConfigSchema.parse(connection.config);
       const baseSql = buildPostgresSourceSql(config);
-      const captured = await withReadOnlyPostgres(config, connection.secretRef!, this.secrets, async pgClient => {
-        const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 0`);
-        const fieldTypes = new Map(probeRes.fields.map(field => [field.name, mapPgOidToColumnType(field.dataTypeID)]));
-        const params: unknown[] = [];
-        let querySql = `SELECT * FROM (${baseSql}) AS _src`;
-        if (connection.syncMode === 'incremental' && connection.watermarkColumn) {
-          const wmCol = quoteIdent(connection.watermarkColumn);
-          const wmType = fieldTypes.get(connection.watermarkColumn);
-          const cast = wmType === 'timestamp' ? '::timestamptz'
-            : wmType === 'integer' ? '::bigint'
-              : wmType === 'number' ? '::numeric'
-                : '::text';
-          const lhs = wmType === 'timestamp' || wmType === 'integer' || wmType === 'number' ? wmCol : `${wmCol}::text`;
-          const clauses: string[] = [];
-          if (watermarkFrom !== null) {
-            params.push(watermarkFrom);
-            clauses.push(`${lhs} > $${params.length}${cast}`);
+      const wmTextAlias = '__eigos_wm_text';
+      const captured = await withReadOnlyPostgres(
+        config,
+        connection.secretRef!,
+        this.secrets,
+        { allowLocalHttp: this.allowLocalHttp, dnsLookup: this.dnsLookup },
+        async pgClient => {
+          const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 0`);
+          const fieldTypes = new Map(probeRes.fields.map(field => [field.name, mapPgOidToColumnType(field.dataTypeID)]));
+          const fieldOids = new Map(probeRes.fields.map(field => [field.name, field.dataTypeID]));
+          const wmName = connection.watermarkColumn;
+          if (wmName && !fieldTypes.has(wmName)) {
+            throw new InvalidInput(`Missing PostgreSQL watermark column: ${wmName}`);
           }
-          if (watermarkTo !== null) {
-            params.push(watermarkTo);
-            clauses.push(`${lhs} <= $${params.length}${cast}`);
+          const wmType = wmName ? fieldTypes.get(wmName) : undefined;
+          const wmOid = wmName ? fieldOids.get(wmName) : undefined;
+          const params: unknown[] = [];
+          let wmTextSelect = '';
+          if (wmName) {
+            const wmCol = quoteIdent(wmName);
+            const wmExpr = wmOid === 1184
+              ? `to_char((_src.${wmCol}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+              : wmOid === 1114
+                ? `to_char(_src.${wmCol}, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+                : wmOid === 1082
+                  ? `to_char(_src.${wmCol}, 'YYYY-MM-DD')`
+                  : `(_src.${wmCol})::text`;
+            wmTextSelect = `, CASE WHEN _src.${wmCol} IS NULL THEN NULL ELSE ${wmExpr} END AS ${quoteIdent(wmTextAlias)}`;
           }
-          if (clauses.length) querySql += ` WHERE ${clauses.join(' AND ')}`;
-          querySql += ` ORDER BY ${wmCol} ASC`;
-        }
-        params.push(input.maxRows + 1);
-        querySql += ` LIMIT $${params.length}`;
-        const res = await pgClient.query(querySql, params);
-        if (res.rows.length > input.maxRows) {
-          throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
-        }
-        let nullableMap = new Map<string, boolean>();
-        if (config.table) {
-          const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
-            `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
-            [config.schema, config.table],
-          );
-          nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
-        }
-        const columns: ProbedColumn[] = res.fields.map(field => ({
-          name: field.name,
-          type: mapPgOidToColumnType(field.dataTypeID),
-          nullable: nullableMap.get(field.name) ?? true,
-        }));
-        const ndjson = res.rows.map(row => JSON.stringify(row)).join('\n') + (res.rows.length ? '\n' : '');
-        const bytes = Buffer.from(ndjson, 'utf8');
-        let observedMinWm = watermarkFrom;
-        let observedMaxWm = watermarkTo;
-        if (connection.watermarkColumn && res.rows.length > 0) {
-          const firstVal = res.rows[0]![connection.watermarkColumn];
-          const lastVal = res.rows[res.rows.length - 1]![connection.watermarkColumn];
-          if (observedMinWm === null && firstVal !== null && firstVal !== undefined) {
-            observedMinWm = firstVal instanceof Date ? firstVal.toISOString() : String(firstVal);
+          let querySql = `SELECT _src.*${wmTextSelect} FROM (${baseSql}) AS _src`;
+          if (connection.syncMode === 'incremental' && wmName) {
+            const wmCol = quoteIdent(wmName);
+            const cast = wmType === 'timestamp' ? '::timestamptz'
+              : wmType === 'integer' ? '::bigint'
+                : wmType === 'number' ? '::numeric'
+                  : '::text';
+            const lhs = wmType === 'timestamp' || wmType === 'integer' || wmType === 'number' ? `_src.${wmCol}` : `(_src.${wmCol})::text`;
+            const rangeClauses: string[] = [];
+            if (watermarkFrom !== null) {
+              params.push(watermarkFrom);
+              const op = input.watermarkInclusive ? '>=' : '>';
+              rangeClauses.push(`${lhs} ${op} $${params.length}${cast}`);
+            }
+            if (watermarkTo !== null) {
+              params.push(watermarkTo);
+              rangeClauses.push(`${lhs} <= $${params.length}${cast}`);
+            }
+            if (rangeClauses.length) {
+              const rangeExpr = rangeClauses.join(' AND ');
+              querySql += input.includeNullWatermarks
+                ? ` WHERE (${rangeExpr}) OR _src.${wmCol} IS NULL`
+                : ` WHERE ${rangeExpr}`;
+            }
+            querySql += ` ORDER BY _src.${wmCol} ASC NULLS LAST, md5(row_to_json(_src)::text) ASC`;
           }
-          if (lastVal !== null && lastVal !== undefined) {
-            observedMaxWm = lastVal instanceof Date ? lastVal.toISOString() : String(lastVal);
+          params.push(input.maxRows + 1);
+          querySql += ` LIMIT $${params.length}`;
+          const res = await pgClient.query(querySql, params);
+          if (res.rows.length > input.maxRows) {
+            throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
           }
-        }
-        return {
-          bytes,
-          schema: { format: 'postgres' as const, columns },
-          rowCount: res.rows.length,
-          watermarkFrom: observedMinWm,
-          watermarkTo: observedMaxWm,
-        };
-      });
+          let nullableMap = new Map<string, boolean>();
+          if (config.table) {
+            const meta = await pgClient.query<{ column_name: string; is_nullable: string }>(
+              `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2`,
+              [config.schema, config.table],
+            );
+            nullableMap = new Map(meta.rows.map(r => [r.column_name, r.is_nullable === 'YES']));
+          }
+          const columns: ProbedColumn[] = res.fields
+            .filter(field => field.name !== wmTextAlias)
+            .map(field => ({
+              name: field.name,
+              type: mapPgOidToColumnType(field.dataTypeID),
+              nullable: nullableMap.get(field.name) ?? true,
+            }));
+
+          const watermarkValues: string[] = [];
+          const cleanRows: Record<string, unknown>[] = [];
+          for (const rawRow of res.rows as Record<string, unknown>[]) {
+            if (wmName) {
+              const wmText = rawRow[wmTextAlias];
+              if (wmText !== null && wmText !== undefined && String(wmText) !== '') {
+                watermarkValues.push(String(wmText));
+              }
+            }
+            if (wmName && Object.hasOwn(rawRow, wmTextAlias)) {
+              const copy = { ...rawRow };
+              delete copy[wmTextAlias];
+              cleanRows.push(copy);
+            } else {
+              cleanRows.push(rawRow);
+            }
+          }
+
+          const ndjson = cleanRows.map(row => JSON.stringify(row)).join('\n') + (cleanRows.length ? '\n' : '');
+          const bytes = Buffer.from(ndjson, 'utf8');
+          let observedMinWm = watermarkFrom;
+          let observedMaxWm = watermarkTo;
+          if (wmName && watermarkValues.length > 0) {
+            watermarkValues.sort((a, b) => compareWatermark(a, b, wmType));
+            if (observedMinWm === null) {
+              observedMinWm = watermarkValues[0]!;
+            }
+            observedMaxWm = watermarkValues[watermarkValues.length - 1]!;
+          }
+          return {
+            bytes,
+            schema: { format: 'postgres' as const, columns },
+            rowCount: cleanRows.length,
+            watermarkFrom: observedMinWm,
+            watermarkTo: observedMaxWm,
+          };
+        },
+      );
       snapshotDigest = createHash('sha256').update(captured.bytes).digest('hex');
       schema = captured.schema;
       rowCount = captured.rowCount;

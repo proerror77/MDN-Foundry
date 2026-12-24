@@ -303,10 +303,13 @@ export async function executeSqlQuery({
   query,
   parameters,
   scenarioId,
+  organization,
   maxRows,
   timeoutMs,
   explain = false,
   token,
+  csrfToken,
+  authHeaders,
   fetchImpl = globalThis.fetch,
 }) {
   const path = `/api/v2/ontologies/${encodeURIComponent(ontology)}/sql/query`;
@@ -314,15 +317,20 @@ export async function executeSqlQuery({
     query,
     ...(parameters && Object.keys(parameters).length ? { parameters } : {}),
     ...(scenarioId ? { scenarioId } : {}),
+    ...(organization ? { organization } : {}),
     ...(Number.isFinite(Number(maxRows)) && Number(maxRows) > 0 ? { maxRows: Math.floor(Number(maxRows)) } : {}),
     ...(Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? { timeoutMs: Math.floor(Number(timeoutMs)) } : {}),
     explain: Boolean(explain),
   };
+  const resolvedAuth =
+    authHeaders ??
+    (token ? { Authorization: 'Bearer ' + token } : csrfToken ? { 'X-Foundry-CSRF': csrfToken } : {});
   const response = await fetchImpl(path, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...resolvedAuth,
     },
     body: JSON.stringify(payload),
   });
@@ -609,10 +617,13 @@ export async function renderSqlStudio(container, ctx, options = {}) {
         query: sql,
         parameters: parsedParams,
         scenarioId: scenarioSelect.value || undefined,
+        organization: state.organization || undefined,
         maxRows: Number(maxRowsInput.value),
         timeoutMs: Number(timeoutInput.value),
         explain,
         token: state.token,
+        csrfToken: state.csrfToken,
+        authHeaders: state.authHeaders?.('POST'),
         fetchImpl,
       });
       lastResult = result;

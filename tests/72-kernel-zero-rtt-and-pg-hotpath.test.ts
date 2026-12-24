@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { geopointFormat, geotemporalSeriesRefJsonSchema } from '../packages/ontology/geospatial.js';
 import { Ontology } from '../packages/ontology/model.js';
+import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { timeSeriesRefJsonSchema } from '../packages/ontology/time-series.js';
@@ -24,9 +25,10 @@ import { compileSet } from '../packages/runtime/kernel/plan.js';
 import { ontologyValues } from '../packages/runtime/kernel/routing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ObjectSets, type SetExpression } from '../packages/runtime/object-sets.js';
-import { Objects, querySchema } from '../packages/runtime/objects.js';
+import { Objects, querySchema, scopedViewTables } from '../packages/runtime/objects.js';
 import { Organizations, orgScopeOwner, SHARED_PUBLIC_SCOPE } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { processLogTables } from '../packages/runtime/process-logs.js';
 import { Scenarios } from '../packages/runtime/scenarios.js';
 import { objectPolicySchema } from '../packages/runtime/security.js';
 import { TimeSeriesSync } from '../packages/runtime/time-series-sync.js';
@@ -306,7 +308,12 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
     const grantsWithoutSecret = businessGrants(f.model).filter(g => g.resource !== secretRes);
     const fullPrincipal = { owner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'] };
     // Seed all rows (including denied-marking & inactive rows) before tightening property/row/cell policies.
+    // Grant 'SEC' compartment marking before seeding so unified CBAC allows writing the compartmented TelemetryNode row.
     await setGrants(f.db, owner, businessGrants(f.model));
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'SEC') ON CONFLICT DO NOTHING`,
+      [owner],
+    );
     const seedAccess = await Access.load(f.db, fullPrincipal, undefined, [f.model.document.id]);
     const seedGraph = new Objects(f.db, f.model, seedAccess);
 
@@ -376,7 +383,7 @@ test('Kernel serves hydrated pages, ordered queries, follows, and aggregations w
       [f.model.document.id],
     );
     await f.db.query(
-      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'MK-A'), ($1, 'group', 'ops')`,
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', 'MK-A'), ($1, 'marking', 'SEC'), ($1, 'group', 'ops') ON CONFLICT DO NOTHING`,
       [owner],
     );
     await f.db.query(
@@ -873,13 +880,13 @@ test('rls_can_read_scope compiles as inlinable LANGUAGE sql STABLE into objects_
     rlsDb = new Database(rlsUrl.href, f.schema, f.db.runtimeId, undefined, true);
     await assertOwnerIsolation(rlsDb);
 
-    // 2. Verify PostgreSQL planner INLINES rls_can_read_scope directly into B-tree Index Cond on objects_pkey!
+    // 2. Verify PostgreSQL planner evaluates rls_readable_scopes() once via InitPlan AND pushes owner = ANY($0) into objects_pkey Index Cond!
     const planText = await rlsDb.withOwner('user-alice', () =>
       rlsDb!.transaction(async client => {
         await rlsDb!.query('SET LOCAL enable_seqscan = off', [], client);
         const rows = (
           await rlsDb!.query<{ 'QUERY PLAN': string }>(
-            `EXPLAIN (COSTS OFF) SELECT id FROM ${rlsDb!.schema}.objects WHERE projection = $1 AND type = 'Sensor'`,
+            `EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM ${rlsDb!.schema}.objects WHERE projection = $1 AND type = 'Sensor'`,
             [f.model.projection],
             client,
           )
@@ -888,12 +895,38 @@ test('rls_can_read_scope compiles as inlinable LANGUAGE sql STABLE into objects_
       }),
     );
     assert(
-      planText.includes('Index') && planText.includes('rls_readable_scopes()'),
-      `Expected RLS predicate to inline rls_readable_scopes() into index scan, got:\n${planText}`,
+      planText.includes('Index') && planText.includes('InitPlan') && planText.includes('rls_readable_scopes()'),
+      `Expected RLS predicate to evaluate rls_readable_scopes() via InitPlan into index scan, got:\n${planText}`,
     );
     assert(
       !planText.includes('rls_can_read_scope'),
-      `Expected rls_can_read_scope() wrapper to be completely inlined away, got:\n${planText}`,
+      `Expected rls_can_read_scope() wrapper to be absent from RLS policy plan, got:\n${planText}`,
+    );
+
+    // 2b. Verify forced Seq Scan on edit_history evaluates rls_readable_scopes() ONCE via InitPlan (loops=1), never per row!
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.edit_history(projection, owner, type, id, release, operation, actor, before_values, after_values)
+       SELECT $1, $2, 'Sensor', 'noise-' || g, $3, 'update', 'user-alice', '{"weight":1}'::jsonb, '{"weight":2}'::jsonb
+       FROM generate_series(1, 500) g`,
+      [f.model.projection, orgScopeOwner('alpha'), f.model.release],
+    );
+    await f.db.query(`ANALYZE ${f.db.schema}.edit_history`);
+    const seqPlan = await rlsDb.withOwner('user-alice', () =>
+      rlsDb!.transaction(async client => {
+        await rlsDb!.query('SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off', [], client);
+        const rows = (
+          await rlsDb!.query<{ 'QUERY PLAN': string }>(
+            `EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) SELECT count(*) FROM ${rlsDb!.schema}.edit_history WHERE operation <> 'bitemporal_backfill'`,
+            [],
+            client,
+          )
+        ).rows;
+        return rows.map(r => r['QUERY PLAN']).join('\n');
+      }),
+    );
+    assert(
+      seqPlan.includes('Seq Scan on') && seqPlan.includes('InitPlan') && seqPlan.includes('rls_readable_scopes()') && /Result \(actual .*loops=1\)/.test(seqPlan),
+      `Expected Seq Scan RLS policy to run rls_readable_scopes() once via InitPlan (loops=1), got:\n${seqPlan}`,
     );
 
     // 3. Verify strict isolation: unset owner sees 0 rows; alice sees ONLY priv-alice, org-alpha-1, shared-1
@@ -933,7 +966,17 @@ test('rls_can_read_scope compiles as inlinable LANGUAGE sql STABLE into objects_
     );
     assert.deepEqual(aliceAfterSuspend, ['priv-alice', 'shared-1']);
 
-    // 4. Online installOwnerIsolation skips already-configured tables without blocking on active ROW EXCLUSIVE writer!
+    // 4. Online installOwnerIsolation upgrades legacy rls_can_read_scope(owner) policies cleanly,
+    //    and skips already-upgraded tables without blocking on active ROW EXCLUSIVE writer!
+    await f.db.query(`
+      DROP POLICY eigos_owner_isolation ON ${f.db.schema}.objects;
+      CREATE POLICY eigos_owner_isolation ON ${f.db.schema}.objects AS RESTRICTIVE
+        USING (${f.db.schema}.rls_can_read_scope(owner))
+        WITH CHECK (${f.db.schema}.rls_can_write_projection_scope(owner, projection));
+    `);
+    const upgradedOnline = await installOwnerIsolation(f.db, { mode: 'online', lockTimeoutMs: 500, maxLockAttempts: 2 });
+    assert.deepEqual(upgradedOnline.updatedTables, ['objects']);
+
     const writer = await f.db.pool.connect();
     try {
       await writer.query('BEGIN');
@@ -952,6 +995,178 @@ test('rls_can_read_scope compiles as inlinable LANGUAGE sql STABLE into objects_
     await rlsDb?.close();
     await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE IF EXISTS "${role}"`).catch(() => {});
     await f.close();
+  }
+});
+
+test('ProcessLog queries push down target objectType into edit_history_process_cursor index and evaluate RLS once via InitPlan', async () => {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+  const schema = 'eigos_plog_' + randomUUID().replaceAll('-', '');
+  const role = 'rls_plog_' + schema.slice(-12);
+  const db = new Database(url, schema);
+  let rlsDb: Database | undefined;
+  try {
+    await db.initialize();
+    const doc: OntologyDocument = {
+      id: 'ProcessLogPerfSuite',
+      version: '1',
+      interfaceTypes: [],
+      dataSources: [],
+      functionTypes: [],
+      objectTypes: [
+        {
+          apiName: 'Study',
+          displayName: 'Study',
+          description: 'Tracked state machine object',
+          primaryKey: 'id',
+          titleProperty: 'name',
+          interfaces: {},
+          properties: {
+            id: { description: 'ID', schema: { type: 'string' }, required: true },
+            name: { description: 'Name', schema: { type: 'string' }, required: true },
+            state: { description: 'State', schema: { type: 'string', enum: ['Draft', 'Active', 'Concluded'] }, required: true },
+          },
+        },
+        {
+          apiName: 'TelemetryTick',
+          displayName: 'Telemetry Tick',
+          description: 'High-volume unrelated object type',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          interfaces: {},
+          properties: {
+            id: { description: 'ID', schema: { type: 'string' }, required: true },
+            value: { description: 'Value', schema: { type: 'number' }, required: true },
+          },
+        },
+      ],
+      linkTypes: [],
+      actionTypes: [],
+    };
+    addProcessLogs(doc, [{ type: 'Study', property: 'state' }]);
+    const modelDoc = new Ontology(doc).document;
+    const metadata = new Metadata(db, modelDoc.id);
+    const runtime = assembleRuntime(db, new Ontology(modelDoc).resolvedDocument.functionTypes, new Map(), new Map());
+    await setGrants(db, 'plog-publisher', [{ resource: modelDoc.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(db, { owner: 'plog-publisher', scopes: [] });
+    const model = await metadata.publish(modelDoc, runtime, publisher);
+
+    const orgs = new Organizations(db);
+    await setGrants(db, 'plog-admin', [
+      { resource: 'Eigos', permission: 'manage_definition' },
+      { resource: modelDoc.id, permission: 'manage_definition' },
+    ]);
+    const adminAccess = await Access.load(db, { owner: 'plog-admin', scopes: [] }, undefined, [modelDoc.id]);
+    await orgs.create(adminAccess, { id: 'team', displayName: 'Team Org' });
+    await orgs.setMember(adminAccess, { organizationId: 'team', memberOwner: 'alice', role: 'editor' });
+    await setGrants(db, 'alice', businessGrants(model));
+    await setGrants(db, 'bob', businessGrants(model));
+
+    const aliceOrgAccess = (await Access.load(db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] }, undefined, [modelDoc.id])).forOrganization('team');
+    const bobAccess = await Access.load(db, { owner: 'bob', scopes: ['ontology:read', 'ontology:write'] }, undefined, [modelDoc.id]);
+    const aliceOrgObjects = new Objects(db, model, aliceOrgAccess);
+    await aliceOrgObjects.create({ type: 'Study', id: 'study-1' }, { id: 'study-1', name: 'Study 1', state: 'Draft' });
+    await aliceOrgObjects.edit({ type: 'Study', id: 'study-1' }, 1, { state: 'Active' });
+    await aliceOrgObjects.edit({ type: 'Study', id: 'study-1' }, 2, { state: 'Concluded' });
+    await new Objects(db, model, bobAccess).create({ type: 'Study', id: 'bob-study' }, { id: 'bob-study', name: 'Bob Study', state: 'Draft' });
+
+    // Seed 5,000 unrelated TelemetryTick edits so an unindexed ProcessLog scan would Seq Scan the table
+    await db.query(
+      `INSERT INTO ${db.schema}.edit_history(projection, owner, type, id, release, operation, actor, before_values, after_values)
+       SELECT $1, $2, 'TelemetryTick', 'tick-' || g, $3, 'update', 'alice', '{"value":0}'::jsonb, jsonb_build_object('value', g)
+       FROM generate_series(1, 5000) g`,
+      [model.projection, orgScopeOwner('team'), model.release],
+    );
+    await db.query(`ANALYZE ${db.schema}.edit_history`);
+
+    await installOwnerIsolation(db);
+    await db.query(`
+      CREATE ROLE "${role}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${db.schema} TO "${role}";
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${db.schema} TO "${role}";
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${db.schema} TO "${role}";
+      REVOKE SELECT ON ${db.schema}.organizations, ${db.schema}.organization_members FROM "${role}";
+    `);
+
+    const rlsUrl = new URL(url);
+    rlsUrl.username = role;
+    rlsDb = new Database(rlsUrl.href, schema, db.runtimeId, undefined, true);
+    await assertOwnerIsolation(rlsDb);
+
+    // 1. Live Objects.query returns exact StudyStateLog transitions for alice (excluding bob's private Study!)
+    const aliceRlsAccess = await Access.load(db, { owner: 'alice', scopes: ['ontology:read'] }, undefined, [modelDoc.id]);
+    const stateLogs = await rlsDb.withOwner('alice', () =>
+      new Objects(rlsDb!, model, aliceRlsAccess).query({ type: 'StudyStateLog', limit: 20 }),
+    );
+    assert.deepEqual(
+      stateLogs.items.map(item => [item.properties.processId, item.properties.oldState ?? null, item.properties.newState]),
+      [
+        ['study-1', null, 'Draft'],
+        ['study-1', 'Draft', 'Active'],
+        ['study-1', 'Active', 'Concluded'],
+      ],
+    );
+
+    // 2. EXPLAIN (ANALYZE, VERBOSE) proves both multiScopeProcessLogTables and processLogTables use
+    //    edit_history_process_cursor with type = ANY('{Study}') and single-shot InitPlan RLS!
+    const multiValues: unknown[] = [];
+    const multiView = scopedViewTables(rlsDb, model, 'alice', aliceRlsAccess.readableScopes, multiValues, ['StudyStateLog']);
+    const multiPlan = await rlsDb.withOwner('alice', () =>
+      rlsDb!.transaction(async client => {
+        const rows = (
+          await rlsDb!.query<{ 'QUERY PLAN': string }>(
+            `EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ${multiView.prefix}SELECT id FROM process_log_rows`,
+            multiValues,
+            client,
+          )
+        ).rows;
+        return rows.map(r => r['QUERY PLAN']).join('\n');
+      }),
+    );
+    assert(
+      multiPlan.includes('edit_history_process_cursor') && !multiPlan.includes('Seq Scan on ' + schema + '.edit_history'),
+      `Expected multiScopeProcessLogTables to index-scan edit_history_process_cursor, got:\n${multiPlan}`,
+    );
+    assert(
+      multiPlan.includes('InitPlan') && multiPlan.includes('rls_readable_scopes()') && /Result \(actual .*loops=1\)/.test(multiPlan),
+      `Expected multiScopeProcessLogTables to evaluate RLS via InitPlan once, got:\n${multiPlan}`,
+    );
+
+    const singleValues: unknown[] = [];
+    const singleView = processLogTables(
+      rlsDb,
+      model,
+      orgScopeOwner('team'),
+      singleValues,
+      { prefix: '', objects: `${rlsDb.schema}.objects`, links: `${rlsDb.schema}.links` },
+      ['StudyStateLog'],
+    );
+    const singlePlan = await rlsDb.withOwner('alice', () =>
+      rlsDb!.transaction(async client => {
+        const rows = (
+          await rlsDb!.query<{ 'QUERY PLAN': string }>(
+            `EXPLAIN (ANALYZE, VERBOSE, COSTS OFF) ${singleView.prefix}SELECT id FROM process_log_rows`,
+            singleValues,
+            client,
+          )
+        ).rows;
+        return rows.map(r => r['QUERY PLAN']).join('\n');
+      }),
+    );
+    assert(
+      singlePlan.includes('edit_history_process_cursor') && !singlePlan.includes('Seq Scan on ' + schema + '.edit_history'),
+      `Expected processLogTables to index-scan edit_history_process_cursor, got:\n${singlePlan}`,
+    );
+    assert(
+      singlePlan.includes('InitPlan') && singlePlan.includes('rls_readable_scopes()') && /Result \(actual .*loops=1\)/.test(singlePlan),
+      `Expected processLogTables to evaluate RLS via InitPlan once, got:\n${singlePlan}`,
+    );
+  } finally {
+    await rlsDb?.close();
+    await db.query(`DROP OWNED BY "${role}"; DROP ROLE IF EXISTS "${role}"`).catch(() => {});
+    await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`).catch(() => {});
+    await db.close();
   }
 });
 

@@ -24,6 +24,7 @@ use datafusion::common::{DataFusionError, ParamValues, Result as DfResult, Scala
 use datafusion::execution::memory_pool::{
   GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
 };
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{cast, lit, when, Expr, JoinType};
 use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
@@ -32,20 +33,21 @@ use serde_json::{json, Map, Number, Value};
 use tokio::sync::Semaphore;
 
 use crate::arrow_util::{array_value_to_json, empty_table};
+use crate::fulltext::{sql_ft_match_udf, sql_ft_score_udf};
 use crate::overlay::Overlay;
 use crate::predicate::predicate;
 use crate::query::{base, edges, kinds_of, objects, read_stats, Ctx};
 use crate::store::Snapshot;
 use crate::types::{
-  column, data_type, edge_schema, failure, internal, invalid, partitions, ColumnDef, DerivedSpec,
+  column, data_type, edge_schema, failure, internal, invalid, kernel_env, partitions, ColumnDef, DerivedSpec,
   Failure, Kind, MemberSpec, ParentFilter, Predicate, ScenarioRequest,
 };
 
-/// Default per-query SQL memory budget (128 MiB), overridable via `FOUNDRY_KERNEL_SQL_MAX_BYTES` / `EIGOS_KERNEL_SQL_MAX_BYTES`.
+/// Default per-query SQL memory budget (128 MiB), overridable via `FOUNDRY_KERNEL_SQL_MAX_BYTES` / `MDN_FOUNDRY_KERNEL_SQL_MAX_BYTES` / `EIGOS_KERNEL_SQL_MAX_BYTES`.
 const DEFAULT_SQL_MAX_BYTES: usize = 128 * 1024 * 1024;
-/// Default shared global SQL memory budget (512 MiB), overridable via `FOUNDRY_KERNEL_SQL_GLOBAL_MAX_BYTES` / `EIGOS_KERNEL_SQL_GLOBAL_MAX_BYTES`.
+/// Default shared global SQL memory budget (512 MiB), overridable via `FOUNDRY_KERNEL_SQL_GLOBAL_MAX_BYTES` / `MDN_FOUNDRY_KERNEL_SQL_GLOBAL_MAX_BYTES` / `EIGOS_KERNEL_SQL_GLOBAL_MAX_BYTES`.
 const DEFAULT_SQL_GLOBAL_MAX_BYTES: usize = 512 * 1024 * 1024;
-/// Default concurrent SQL queries allowed in flight, overridable via `FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY` / `EIGOS_KERNEL_SQL_MAX_CONCURRENCY`.
+/// Default concurrent SQL queries allowed in flight, overridable via `FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY` / `MDN_FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY` / `EIGOS_KERNEL_SQL_MAX_CONCURRENCY`.
 const DEFAULT_SQL_MAX_CONCURRENCY: usize = 8;
 const MAX_SQL_CONCURRENCY: usize = 64;
 const DEFAULT_MAX_ROWS: usize = 1_000;
@@ -54,35 +56,26 @@ const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 30_000;
 
-fn env_usize(primary: &str, legacy: &str) -> Option<usize> {
-  std::env::var(primary)
-    .ok()
-    .or_else(|| std::env::var(legacy).ok())
+fn env_usize(suffix: &str) -> Option<usize> {
+  kernel_env(suffix)
     .and_then(|v| v.parse::<usize>().ok())
     .filter(|&v| v > 0)
 }
 
 pub fn sql_max_bytes() -> usize {
-  env_usize("FOUNDRY_KERNEL_SQL_MAX_BYTES", "EIGOS_KERNEL_SQL_MAX_BYTES")
-    .unwrap_or(DEFAULT_SQL_MAX_BYTES)
+  env_usize("SQL_MAX_BYTES").unwrap_or(DEFAULT_SQL_MAX_BYTES)
 }
 
 pub fn sql_global_max_bytes() -> usize {
-  env_usize(
-    "FOUNDRY_KERNEL_SQL_GLOBAL_MAX_BYTES",
-    "EIGOS_KERNEL_SQL_GLOBAL_MAX_BYTES",
-  )
-  .unwrap_or(DEFAULT_SQL_GLOBAL_MAX_BYTES)
-  .max(sql_max_bytes())
+  env_usize("SQL_GLOBAL_MAX_BYTES")
+    .unwrap_or(DEFAULT_SQL_GLOBAL_MAX_BYTES)
+    .max(sql_max_bytes())
 }
 
 pub fn sql_max_concurrency() -> usize {
-  env_usize(
-    "FOUNDRY_KERNEL_SQL_MAX_CONCURRENCY",
-    "EIGOS_KERNEL_SQL_MAX_CONCURRENCY",
-  )
-  .unwrap_or(DEFAULT_SQL_MAX_CONCURRENCY)
-  .clamp(1, MAX_SQL_CONCURRENCY)
+  env_usize("SQL_MAX_CONCURRENCY")
+    .unwrap_or(DEFAULT_SQL_MAX_CONCURRENCY)
+    .clamp(1, MAX_SQL_CONCURRENCY)
 }
 
 /// Shared concurrency semaphore and memory ceilings for `/sql/query`.
@@ -439,20 +432,32 @@ async fn build_link_view(
     let from_base = base(snapshot, owner, &spec.from_type).await?;
     owner.read_full_base(&spec.from_type, false);
     let from_ids = from_base
-      .select(vec![column("$id").alias("$lfrom")])
+      .select(vec![column("$id").alias("$lfrom"), column("$scope").alias("$lfrom_scope")])
       .map_err(internal)?;
     frame = frame
-      .join(from_ids, JoinType::LeftSemi, &["from_id"], &["$lfrom"], None)
+      .join(
+        from_ids,
+        JoinType::LeftSemi,
+        &["from_id", "from_scope"],
+        &["$lfrom", "$lfrom_scope"],
+        None,
+      )
       .map_err(internal)?;
   }
   if !spec.to_type.is_empty() {
     let to_base = base(snapshot, owner, &spec.to_type).await?;
     owner.read_full_base(&spec.to_type, false);
     let to_ids = to_base
-      .select(vec![column("$id").alias("$lto")])
+      .select(vec![column("$id").alias("$lto"), column("$scope").alias("$lto_scope")])
       .map_err(internal)?;
     frame = frame
-      .join(to_ids, JoinType::LeftSemi, &["to_id"], &["$lto"], None)
+      .join(
+        to_ids,
+        JoinType::LeftSemi,
+        &["to_id", "to_scope"],
+        &["$lto", "$lto_scope"],
+        None,
+      )
       .map_err(internal)?;
   }
   Ok(frame.into_view())
@@ -526,6 +531,32 @@ fn format_data_type(dt: &DataType) -> String {
   }
 }
 
+/// Builds an isolated per-request `SessionContext` with layered per-query + global memory pool,
+/// NO local filesystem (`file://`) ObjectStore, `information_schema` disabled, and `range` / `generate_series` UDTFs removed.
+pub(crate) fn build_sandboxed_sql_context(limits: &SqlLimits) -> Result<SessionContext, Failure> {
+  let pool: Arc<dyn MemoryPool> = Arc::new(LayeredMemoryPool::new(
+    limits.per_query_bytes,
+    limits.global_pool.clone(),
+  ));
+  let runtime_env = RuntimeEnvBuilder::new()
+    .with_memory_pool(pool)
+    .build_arc()
+    .map_err(internal)?;
+  // Remove default LocalFileSystem (`file://`) ObjectStore so any filesystem URL fails closed.
+  let _ = runtime_env.deregister_object_store(ObjectStoreUrl::local_filesystem().as_ref());
+  let config = SessionConfig::new()
+    .with_information_schema(false)
+    .with_target_partitions(partitions());
+  let sql_ctx = SessionContext::new_with_config_rt(config, runtime_env);
+  // Unregister unbounded row-generator UDTFs (`range`, `generate_series`).
+  sql_ctx.deregister_udtf("range");
+  sql_ctx.deregister_udtf("generate_series");
+  // Register safe pure-Rust full-text scalar UDFs (`ft_match`, `ft_score`).
+  sql_ctx.register_udf(sql_ft_match_udf());
+  sql_ctx.register_udf(sql_ft_score_udf());
+  Ok(sql_ctx)
+}
+
 /// Executes an isolated, read-only Ontology SQL query against the in-memory Arrow `Snapshot`.
 pub async fn execute_sql_query(
   snapshot: &Snapshot,
@@ -586,20 +617,7 @@ pub async fn execute_sql_query_with_limits(
     scenario,
   };
 
-  // Create an isolated per-request SessionContext with layered per-query + shared global memory pool,
-  // zero local filesystem ObjectStore, and information_schema disabled.
-  let pool: Arc<dyn MemoryPool> = Arc::new(LayeredMemoryPool::new(
-    limits.per_query_bytes,
-    limits.global_pool.clone(),
-  ));
-  let runtime_env = RuntimeEnvBuilder::new()
-    .with_memory_pool(pool)
-    .build_arc()
-    .map_err(internal)?;
-  let config = SessionConfig::new()
-    .with_information_schema(false)
-    .with_target_partitions(partitions());
-  let sql_ctx = SessionContext::new_with_config_rt(config, runtime_env);
+  let sql_ctx = build_sandboxed_sql_context(limits)?;
 
   let catalog = sql_ctx
     .catalog("datafusion")
@@ -854,9 +872,13 @@ mod tests {
 
     let mut from_b = StringBuilder::new();
     let mut to_b = StringBuilder::new();
+    let mut from_scope_b = StringBuilder::new();
+    let mut to_scope_b = StringBuilder::new();
     from_b.append_value("o1");
     to_b.append_value("i1");
-    let (link_table, _) = strings_table(edge_schema(), vec![from_b, to_b]).unwrap();
+    from_scope_b.append_value("alice");
+    to_scope_b.append_value("alice");
+    let (link_table, _) = strings_table(edge_schema(), vec![from_b, to_b, from_scope_b, to_scope_b]).unwrap();
 
     let mut types = HashMap::new();
     let mut order_owners = HashMap::new();
@@ -901,6 +923,8 @@ mod tests {
         database: "postgres://unused".to_string(),
         schema: "public".to_string(),
         projection: "p1".to_string(),
+        release: None,
+        definition_digest: None,
         types: vec![order_def, item_def],
         links: vec!["HasItem".to_string()],
         ranks,
@@ -1323,5 +1347,193 @@ mod tests {
     assert_eq!(reads4[0]["count"], json!(1));
     assert_eq!(reads4[0]["rank"], json!(1));
     assert_eq!(reads4[0]["compartments"], json!(["A"]));
+  }
+
+  #[tokio::test]
+  async fn sql_sandbox_blocks_local_fs_and_generator_udtfs() {
+    let limits = SqlLimits::new(2, 1024 * 1024, 512 * 1024);
+    let sql_ctx = build_sandboxed_sql_context(&limits).unwrap();
+
+    // 1. Default LocalFileSystem (`file://`) object store must be removed from RuntimeEnv.
+    assert!(
+      sql_ctx
+        .runtime_env()
+        .object_store(ObjectStoreUrl::local_filesystem())
+        .is_err(),
+      "file:// LocalFileSystem object store must be deregistered in sandboxed SQL context"
+    );
+
+    // 2. Built-in generator UDTFs (`range`, `generate_series`) must be unregistered.
+    assert!(!sql_ctx.state().table_functions().contains_key("range"));
+    assert!(!sql_ctx.state().table_functions().contains_key("generate_series"));
+    assert!(sql_ctx.sql("SELECT * FROM range(1, 5)").await.is_err());
+    assert!(sql_ctx.sql("SELECT * FROM generate_series(1, 5)").await.is_err());
+    assert!(sql_ctx.sql("SELECT * FROM 'file:///etc/passwd'").await.is_err());
+
+    // 3. End-to-end execute_sql_query must reject generator UDTFs and file:// table references.
+    let snapshot = make_snapshot();
+    for bad_sql in [
+      "SELECT * FROM range(1, 10)",
+      "SELECT * FROM generate_series(1, 10)",
+      "SELECT * FROM 'file:///etc/passwd'",
+    ] {
+      let err = execute_sql_query(
+        &snapshot,
+        SqlQueryRequest {
+          owner: "alice".into(),
+          scopes: vec!["alice".into()],
+          type_scopes: HashMap::new(),
+          sql: bad_sql.into(),
+          parameters: HashMap::new(),
+          object_types: vec![],
+          interfaces: vec![],
+          link_types: vec![],
+          members: vec![],
+          rows: HashMap::new(),
+          derived: HashMap::new(),
+          parent_filters: HashMap::new(),
+          projection: None,
+          min_commit: None,
+          min_commits: HashMap::new(),
+          wait_ms: None,
+          scenario: None,
+          max_rows: Some(100),
+          timeout_ms: Some(5000),
+          explain: false,
+        },
+        None,
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(err.0, StatusCode::BAD_REQUEST, "expected 400 for {bad_sql}, got {err:?}");
+    }
+  }
+
+  #[tokio::test]
+  async fn sql_link_view_enforces_from_scope_and_to_scope() {
+    let mut snapshot = make_snapshot();
+    let order_def = snapshot.types["Order"].def.clone();
+    let item_def = snapshot.types["Item"].def.clone();
+    let order_schema = snapshot.types["Order"].schema.clone();
+    let item_schema = snapshot.types["Item"].schema.clone();
+    let ranks = HashMap::new();
+
+    // org:a has Order("o1") and Item("i1"); org:b ALSO has Item("i1") and Item("i2").
+    // alice queries scopes ["org:a", "org:b"], so "i1" resolves to scope "org:a" (shadowing "org:b"),
+    // while "i2" resolves to scope "org:b".
+    let mut ob_a = ObjectBuilder::new(&order_def);
+    ob_a.push(&order_def, "o1", &json!({"id":"o1","region":"US","amount":10}), &ranks);
+    let mut ib_a = ObjectBuilder::new(&item_def);
+    ib_a.push(&item_def, "i1", &json!({"id":"i1","title":"OrgA-Item","price":1.0}), &ranks);
+    let mut ib_b = ObjectBuilder::new(&item_def);
+    ib_b.push(&item_def, "i1", &json!({"id":"i1","title":"OrgB-Item","price":2.0}), &ranks);
+    ib_b.push(&item_def, "i2", &json!({"id":"i2","title":"OrgB-Only","price":3.0}), &ranks);
+
+    let mut order_owners = HashMap::new();
+    order_owners.insert(
+      "org:a".to_string(),
+      OwnerTypeStore::from_base_batches(&order_def, order_schema.clone(), vec![ob_a.finish(order_schema.clone()).unwrap()]).unwrap(),
+    );
+    snapshot.types.insert("Order".to_string(), Arc::new(TypeStore {
+      def: order_def,
+      empty: empty_table(order_schema.clone()).unwrap(),
+      schema: order_schema,
+      owners: order_owners,
+    }));
+
+    let mut item_owners = HashMap::new();
+    item_owners.insert(
+      "org:a".to_string(),
+      OwnerTypeStore::from_base_batches(&item_def, item_schema.clone(), vec![ib_a.finish(item_schema.clone()).unwrap()]).unwrap(),
+    );
+    item_owners.insert(
+      "org:b".to_string(),
+      OwnerTypeStore::from_base_batches(&item_def, item_schema.clone(), vec![ib_b.finish(item_schema.clone()).unwrap()]).unwrap(),
+    );
+    snapshot.types.insert("Item".to_string(), Arc::new(TypeStore {
+      def: item_def,
+      empty: empty_table(item_schema.clone()).unwrap(),
+      schema: item_schema,
+      owners: item_owners,
+    }));
+
+    // Edges in org:a:
+    //  1) o1 (org:a) -> i1 (org:b): MUST NOT match visible i1 (which is in org:a)!
+    //  2) o1 (org:a) -> i2 (org:b): MUST match visible i2 (which is in org:b)!
+    //  3) o1 (org:b) -> i1 (org:a): MUST NOT match visible o1 (which is in org:a)!
+    use datafusion::arrow::array::{ArrayRef, StringArray};
+    use datafusion::datasource::MemTable;
+    let es = edge_schema();
+    let edge_batch = RecordBatch::try_new(
+      es.clone(),
+      vec![
+        Arc::new(StringArray::from(vec!["o1", "o1", "o1"])) as ArrayRef,
+        Arc::new(StringArray::from(vec!["i1", "i2", "i1"])) as ArrayRef,
+        Arc::new(StringArray::from(vec!["org:a", "org:a", "org:b"])) as ArrayRef,
+        Arc::new(StringArray::from(vec!["org:b", "org:b", "org:a"])) as ArrayRef,
+      ],
+    ).unwrap();
+    let mut link_owners = HashMap::new();
+    link_owners.insert("org:a".to_string(), OwnerLinkStore {
+      base: Arc::new(MemTable::try_new(es.clone(), vec![vec![edge_batch]]).unwrap()),
+      base_rows: 3,
+      base_bytes: 0,
+      changed: Arc::default(),
+      overlay: None,
+      overlay_bytes: 0,
+    });
+    snapshot.edges.insert("HasItem".to_string(), Arc::new(LinkStore {
+      empty: empty_table(es).unwrap(),
+      owners: link_owners,
+    }));
+
+    let res = execute_sql_query(
+      &snapshot,
+      SqlQueryRequest {
+        owner: "alice".into(),
+        scopes: vec!["org:a".into(), "org:b".into()],
+        type_scopes: HashMap::new(),
+        sql: r#"SELECT "from_id", "to_id" FROM "links"."HasItem" ORDER BY "to_id""#.into(),
+        parameters: HashMap::new(),
+        object_types: vec![
+          SqlObjectTypeSpec {
+            name: "Order".into(),
+            columns: vec![SqlColumnSpec { name: "id".into(), kind: Kind::String, source: None, hidden: false, policy: None }],
+            denied: false,
+          },
+          SqlObjectTypeSpec {
+            name: "Item".into(),
+            columns: vec![SqlColumnSpec { name: "id".into(), kind: Kind::String, source: None, hidden: false, policy: None }],
+            denied: false,
+          },
+        ],
+        interfaces: vec![],
+        link_types: vec![SqlLinkTypeSpec {
+          name: "HasItem".into(),
+          denied: false,
+          from_type: "Order".into(),
+          to_type: "Item".into(),
+          from_denied: false,
+          to_denied: false,
+        }],
+        members: vec![],
+        rows: HashMap::new(),
+        derived: HashMap::new(),
+        parent_filters: HashMap::new(),
+        projection: None,
+        min_commit: None,
+        min_commits: HashMap::new(),
+        wait_ms: None,
+        scenario: None,
+        max_rows: Some(100),
+        timeout_ms: Some(5000),
+        explain: false,
+      },
+      None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["rows"], json!([{ "from_id": "o1", "to_id": "i2" }]));
   }
 }

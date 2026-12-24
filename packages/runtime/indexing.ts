@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type pg from 'pg';
+import pg from 'pg';
 import { z } from 'zod';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
@@ -45,6 +45,7 @@ export async function initializeIndexing(db: Database) {
     ALTER TABLE ${db.schema}.index_transactions ADD CONSTRAINT index_transactions_state_check CHECK(state IN('pending','applied','failed','canceled'));
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS actor_owner text;
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS applied_to_projection boolean;
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS retry_at timestamptz;
     CREATE INDEX IF NOT EXISTS index_transactions_queue ON ${db.schema}.index_transactions(state,submitted_at);`);
 }
 
@@ -165,14 +166,57 @@ export class Indexing {
     };
     return options.client ? run(options.client) : this.db.transaction(run);
   }
-  async inspect(access: Access, model: PublishedOntology, id: string) {
+  async inspect(access: Access, model: PublishedOntology, id: string, includeStream = false) {
     z.uuid().parse(id); await access.refresh();
-    const row = (await this.db.query(`SELECT t.id,t.source,t.stream,t.offset_value::text AS offset,t.mode,t.state,t.attempts,t.error,t.submitted_at,t.applied_at,t.release,t.digest,s.applied_offset::text
+    // Keep ordinary receipt polling point-only. A diagnostic read uses one snapshot, even while
+    // workers advance the cursor. Only the unacknowledged suffix contributes to age and depth.
+    const fields = includeStream ? `,
+      (s.applied_offset+1)::text AS next_offset, backlog.*,
+      h.id AS head_id,h.state AS head_state,h.attempts AS head_attempts,h.retry_at,
+      h.retry_at > statement_timestamp() AS waiting,
+      h.release=$4 AND h.release=live.release AS current_release,
+      CASE WHEN c.state='applied' AND c.applied_to_projection AND c.release=$4 AND c.release=live.release
+        THEN c.input->>'observedAt' END AS projected_observation` : '';
+    const joins = includeStream ? `
+      LEFT JOIN ${this.db.schema}.ontology live ON live.id=t.ontology
+      LEFT JOIN ${this.db.schema}.index_transactions h ON
+        (h.owner,h.ontology,h.source,h.stream,h.offset_value)=(t.owner,t.ontology,t.source,t.stream,s.applied_offset+1)
+      LEFT JOIN ${this.db.schema}.index_transactions c ON
+        (c.owner,c.ontology,c.source,c.stream,c.offset_value)=(t.owner,t.ontology,t.source,t.stream,s.applied_offset)
+      CROSS JOIN LATERAL (
+        SELECT count(*) AS outstanding, max(q.offset_value)::text AS highest,
+          floor(extract(epoch FROM statement_timestamp()-min(q.submitted_at))*1000) AS oldest_ms
+        FROM ${this.db.schema}.index_transactions q
+        WHERE (q.owner,q.ontology,q.source,q.stream)=(t.owner,t.ontology,t.source,t.stream)
+          AND q.offset_value>s.applied_offset
+      ) backlog` : '';
+    const params = [access.principal.owner, model.document.id, id];
+    if (includeStream) params.push(model.release);
+    const row = (await this.db.query(`SELECT t.id,t.source,t.stream,t.offset_value::text AS offset,t.mode,t.state,t.attempts,t.error,t.submitted_at,t.applied_at,t.release,t.digest,s.applied_offset::text${fields}
       FROM ${this.db.schema}.index_transactions t JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
-      WHERE t.owner=$1 AND t.ontology=$2 AND t.id=$3`,[access.principal.owner,model.document.id,id])).rows[0];
+      ${joins}
+      WHERE t.owner=$1 AND t.ontology=$2 AND t.id=$3`,params)).rows[0];
     if (!row) throw new NotFound('Index transaction is unavailable');
     authorize(access,model,row.source); await access.refresh();
-    return {id:String(row.id),source:String(row.source),stream:String(row.stream),offset:String(row.offset),mode:String(row.mode),state:String(row.state),attempts:Number(row.attempts),error:row.error as string|null,submittedAt:row.submitted_at as Date,appliedAt:row.applied_at as Date|null,release:String(row.release),digest:String(row.digest),applied_offset:String(row.applied_offset),provenance:'authenticated_producer'};
+    const streamStatus = includeStream ? {
+      status: !row.head_id ? (row.highest == null ? 'idle' : 'gap')
+        : row.head_state !== 'pending' ? row.head_state : row.waiting ? 'backoff' : 'ready',
+      nextOffset: String(row.next_offset),
+      highestSubmittedOffset: String(row.highest ?? row.applied_offset),
+      outstanding: Number(row.outstanding),
+      oldestOutstandingAgeMs: row.oldest_ms == null ? null : Math.max(0, Number(row.oldest_ms)),
+      head: row.head_id ? {
+        id: String(row.head_id), attempts: Number(row.head_attempts), retryAt: row.retry_at as Date | null,
+        // Eligibility is advisory. retry() rechecks the pinned release, permissions and original input.
+        retryEligible: row.head_state === 'failed' && row.current_release === true &&
+          access.principal.scopes.includes('ontology:write') && access.canWriteScope(access.principal.owner),
+      } : null,
+      // Canceled offsets, superseded data and pre-proof receipts do not certify a projection.
+      projectedAtCursor: row.projected_observation == null ? null : {
+        offset: String(row.applied_offset), observedAt: String(row.projected_observation),
+      },
+    } : undefined;
+    return { ...(streamStatus && { streamStatus }), id:String(row.id),source:String(row.source),stream:String(row.stream),offset:String(row.offset),mode:String(row.mode),state:String(row.state),attempts:Number(row.attempts),error:row.error as string|null,submittedAt:row.submitted_at as Date,appliedAt:row.applied_at as Date|null,release:String(row.release),digest:String(row.digest),applied_offset:String(row.applied_offset),provenance:'authenticated_producer'};
   }
   async retry(access: Access, model: PublishedOntology, id: string) {
     await this.inspect(access,model,id);
@@ -185,7 +229,7 @@ export class Indexing {
       if ((await this.metadata.active(model.document.id,client,true)).release !== model.release) throw new Conflict('Indexing publication changed');
       // Original input/digest remain immutable; a retry is only allowed for its pinned publication.
       if (row.release !== model.release) throw new Conflict('Retry the original publication or submit a new stream for the new publication');
-      await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='pending',error=NULL WHERE id=$1`,[id],client);
+      await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='pending',error=NULL,retry_at=NULL WHERE id=$1`,[id],client);
       await this.db.query("SELECT pg_notify('eigos_indexing','ready')",[],client);
     });
     return this.inspect(access,model,id);
@@ -199,7 +243,7 @@ export class Indexing {
       authorize(access,model,row.source);
       if (row.state === 'applied') throw new Conflict('Applied index transactions cannot be canceled');
       if (row.state === 'canceled') return;
-      await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='canceled',error=NULL WHERE id=$1`,[id],client);
+      await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='canceled',error=NULL,retry_at=NULL WHERE id=$1`,[id],client);
       await access.refresh(client);
       await this.db.query("SELECT pg_notify('eigos_indexing','ready')",[],client);
     });
@@ -263,15 +307,20 @@ export class Indexing {
   }
   private async applyOne(profile: DatabaseProfile): Promise<boolean> {
     let selected: string | undefined, source: string | undefined, objects: number | undefined, state = 'applied';
+    let sqlState: string | undefined, retryMs: number | undefined, attempt = 0;
     const started = performance.now();
     try {
       return await this.db.objectScopedTransaction(async client => {
         const row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
           JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
           WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
-          ORDER BY t.submitted_at FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`,[],client)).rows[0];
-        if (!row) return false;
+            AND (t.retry_at IS NULL OR t.retry_at <= now())
+            AND ($1::uuid IS NULL OR t.id=$1)
+          ORDER BY t.submitted_at FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`,[selected ?? null],client)).rows[0];
+        // The existing exclusive fallback reruns this callback. It must not switch to another stream.
+        if (!row) { selected = undefined; return false; }
         selected=String(row.id); source=String(row.source);
+        attempt = Number(row.attempts) + 1;
         if (row.state === 'canceled') {
           state='canceled';
           await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,row.offset_value],client);
@@ -290,37 +339,60 @@ export class Indexing {
         const graph=new Objects(this.db,model,access,client,{requestId:String(row.id),executor:{kind:'indexer',id:'eigos-indexer'}});
         // Replacement enumerates all current source-owned keys while ordinary object writes take the shared lock.
         if (input.replacement) this.db.requireExclusive(client, 'authoritative datasource replacement');
-        await graph.lockWrites();
-        const latest = (await this.db.query<{ replacement_at: Date; replacement_digest: string }>(
-          `SELECT replacement_at,replacement_digest FROM ${this.db.schema}.index_streams
-           WHERE owner=$1 AND ontology=$2 AND source=$3 AND replacement_at IS NOT NULL
-           ORDER BY replacement_at DESC LIMIT 1`, [graph.owner, model.document.id, input.source], client,
-        )).rows[0];
-        const observed = Date.parse(input.observedAt), watermark = latest?.replacement_at.getTime() ?? -Infinity;
-        if (latest && observed === watermark && input.replacement && latest.replacement_digest !== input.replacement.fingerprint)
-          throw new Conflict('One snapshot observation time contains different datasource outputs');
-        // Objects resolves source values with user edits and journals changes in this transaction.
-        const applyToProjection = observed > watermark;
-        if (applyToProjection) {
-          if (input.replacement) await this.applyReplacement(graph, input, input.replacement, String(row.id));
-          else {
-            const batch=mapRows(model,input); objects=batch.length;
-            await graph.ingestBatch(batch,input.source,input.observedAt);
+        // Keep the queue claim across rollback, but undo every projection and cursor write.
+        // The writer pool has a 10s statement budget. Never extend a shorter session lock timeout.
+        await this.db.query(`SAVEPOINT index_apply;
+          SELECT set_config('lock_timeout','2s',true)
+          WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1ms' AND interval '2s'`,[],client);
+        try {
+          await graph.lockWrites();
+          const latest = (await this.db.query<{ replacement_at: Date; replacement_digest: string }>(
+            `SELECT replacement_at,replacement_digest FROM ${this.db.schema}.index_streams
+             WHERE owner=$1 AND ontology=$2 AND source=$3 AND replacement_at IS NOT NULL
+             ORDER BY replacement_at DESC LIMIT 1`, [graph.owner, model.document.id, input.source], client,
+          )).rows[0];
+          const observed = Date.parse(input.observedAt), watermark = latest?.replacement_at.getTime() ?? -Infinity;
+          if (latest && observed === watermark && input.replacement && latest.replacement_digest !== input.replacement.fingerprint)
+            throw new Conflict('One snapshot observation time contains different datasource outputs');
+          // Objects resolves source values with user edits and journals changes in this transaction.
+          const applyToProjection = observed > watermark;
+          if (applyToProjection) {
+            if (input.replacement) await this.applyReplacement(graph, input, input.replacement, String(row.id));
+            else {
+              const batch=mapRows(model,input); objects=batch.length;
+              await graph.ingestBatch(batch,input.source,input.observedAt);
+            }
           }
+          await access.refresh(client,[String(row.ontology)]);
+          await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,input.offset],client);
+          await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,retry_at=NULL,applied_at=now(),applied_to_projection=$2 WHERE id=$1`,[row.id,applyToProjection],client);
+          return true;
+        } catch (error) {
+          // Never infer lock contention from cancellation (57014) or an ambiguous commit.
+          // Database.objectScopedTransaction already handles deadlocks and scope escalation.
+          if (!(error instanceof pg.DatabaseError) || error.code !== '55P03') throw error;
+          await this.db.query('ROLLBACK TO SAVEPOINT index_apply', [], client);
+          sqlState = error.code;
+          retryMs = attempt < 3 ? 1000 * 2 ** (attempt - 1) : undefined;
+          state = retryMs ? 'pending' : 'failed';
+          await this.db.query(`UPDATE ${this.db.schema}.index_transactions
+            SET state=$2,attempts=attempts+1,error='LockUnavailable',
+              retry_at=clock_timestamp()+$3::int * interval '1 millisecond'
+            WHERE id=$1`, [selected, state, retryMs ?? null], client);
+          return true;
         }
-        await access.refresh(client,[String(row.ontology)]);
-        await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,input.offset],client);
-        await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,applied_at=now(),applied_to_projection=$2 WHERE id=$1`,[row.id,applyToProjection],client);
-        return true;
       }, 'indexing.apply');
     } catch (error) {
       if (!selected) throw error;
       state='failed';
-      await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='failed',attempts=attempts+1,error=$2 WHERE id=$1 AND state='pending'`,[selected,error instanceof Error ? error.name : 'IndexingError']);
+      retryMs = undefined;
+      if (error instanceof pg.DatabaseError) sqlState = error.code;
+      await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='failed',attempts=attempts+1,error=$2,retry_at=NULL
+        WHERE id=$1 AND state='pending' AND attempts=$3`,[selected,error instanceof Error ? error.name : 'IndexingError',attempt - 1]);
       return true;
     } finally {
       if (selected) console.info(JSON.stringify({
-        event: 'index_apply', transactionId: selected, source, objects, state,
+        event: 'index_apply', transactionId: selected, source, objects, state, attempt, sqlState, retryMs,
         durationMs: Math.round(performance.now() - started), db: profileSummary(profile),
       }));
     }

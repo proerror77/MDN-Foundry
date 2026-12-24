@@ -127,7 +127,7 @@ export function processLogTables(db: Database, model: PublishedOntology, owner: 
   });
   if (!logs.length) return base;
   const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
-  const config = bind(JSON.stringify(logs)), projection = bind(model.projection), actor = bind(owner), release = bind(model.release);
+  const config = bind(JSON.stringify(logs)), objectTypes = bind([...new Set(logs.map(log => log.objectType))]), projection = bind(model.projection), actor = bind(owner), release = bind(model.release);
   const prefix = base.prefix ? base.prefix.replace(/^WITH /, 'WITH RECURSIVE ').trimEnd() + ', ' : 'WITH RECURSIVE ';
   return { objects: 'process_view_objects', links: 'process_view_links', prefix: `${prefix}
     ${processReleases(db, release)}, process_log_rows AS (
@@ -139,7 +139,7 @@ export function processLogTables(db: Database, model: PublishedOntology, owner: 
           'action',h.action,'requestId',h.request_id,'taskId',h.task_id,'source',h.source,'actor',h.actor,'release',h.release) AS properties
       FROM ${db.schema}.edit_history h JOIN process_releases r ON r.digest=h.release
       JOIN jsonb_to_recordset(${config}::jsonb) AS c(type text,"objectType" text,property text,link text) ON c."objectType"=h.type
-      WHERE h.owner=${actor} AND h.operation<>'bitemporal_backfill' AND ${stateChanged('c.property')}
+      WHERE h.owner=${actor} AND h.type=ANY(${objectTypes}::text[]) AND h.operation<>'bitemporal_backfill' AND ${stateChanged('c.property')}
         ${scope ? `AND h.happened_at < ${scope.before}::timestamptz
           AND (${scope.ids}::text[] IS NULL OR h.id=ANY(${scope.ids}::text[]))` : ''}
     ), process_view_objects AS (

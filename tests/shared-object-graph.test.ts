@@ -705,8 +705,14 @@ test('Private isolation, Organization viewer/editor/admin scopes, shared catalog
       properties: { priority: 1, secretInternalNote: 'VIP arrival gate' },
     });
 
+    // Grant `user-A` the `'EXEC'` compartment marking required by `TripPlaces.properties.secretInternalNote`.
+    await f.db.query(
+      `INSERT INTO ${f.db.schema}.security_memberships(subject, kind, name) VALUES ('user-A', 'marking', 'EXEC') ON CONFLICT DO NOTHING`,
+    );
+    const aPrivGraphExec = new Objects(f.db, f.model, await userA.loadAccess());
+
     // Verify `readLinks` returns validated edge properties and respects property classification clearance!
-    const aLinks = await aPrivGraph.readLinks({ type: 'EventTrip', id: 'trip-a-1' }, 'places');
+    const aLinks = await aPrivGraphExec.readLinks({ type: 'EventTrip', id: 'trip-a-1' }, 'places');
     assert.equal(aLinks.length, 1);
     assert.deepEqual(aLinks[0]!.target.ref, { type: 'Place', id: 'place-acme-hq' });
     assert.deepEqual(aLinks[0]!.properties, { priority: 1, secretInternalNote: 'VIP arrival gate' });
@@ -811,7 +817,8 @@ test('Shared Organization objects enforce Conjunctive Markings, Classifications,
          ('member-full', 'group', 'hr'),
          ('member-full', 'group', 'fin-analysts'),
          ('member-full', 'marking', 'ENG'),
-         ('member-full', 'marking', 'LEGAL')`,
+         ('member-full', 'marking', 'LEGAL'),
+         ('member-full', 'marking', 'FIN')`,
     );
 
     const orgWriter = async () => new Objects(f.db, f.model, (await engAndLegalFin.loadAccess()).forOrganization('acme'));
@@ -1000,14 +1007,27 @@ test('Collaborative Scenarios & shared ObjectSets avoid cross-owner write inject
     );
     assert.equal(injectedRows.rows[0]!.c, 0, 'OntologyScenario must never write-inject rows into objects table');
 
-    // `viewer-1` can read `OntologyScenario` virtually AND cannot see `editor-1`'s unstaged private `editor1-priv-trip`!
+    // `viewer-1` can read `OntologyScenario` virtually AND view/inspect the shared private Scenario's staged changes,
+    // while NEVER seeing `editor-1`'s unstaged private `editor1-priv-trip` and NEVER able to write to `privScn`!
     const viewerMeta = await new Objects(f.db, f.model, await viewer1.loadAccess()).read({
       type: 'OntologyScenario',
       id: privScn.id,
     });
     assert.equal(viewerMeta.properties.name, 'Shared Scenario Without Write Injection');
-    await assert.rejects(f.scenarios.view(await viewer1.loadAccess(), f.model, privScn.id), NotFound);
-    await assert.rejects(f.scenarios.inspect(await viewer1.loadAccess(), f.model, privScn.id), NotFound);
+    const viewerPrivView = await f.scenarios.view(await viewer1.loadAccess(), f.model, privScn.id);
+    const viewerPrivInspect = await f.scenarios.inspect(await viewer1.loadAccess(), f.model, privScn.id);
+    assert.equal(viewerPrivInspect.id, privScn.id);
+    await assert.rejects(
+      new Objects(f.db, viewerPrivView, await viewer1.loadAccess()).read({ type: 'EventTrip', id: 'editor1-priv-trip' }),
+      NotFound,
+    );
+    await assert.rejects(
+      new Objects(f.db, viewerPrivView, await viewer1.loadAccess()).create(
+        { type: 'EventTrip', id: 'viewer-unauthorized-priv-stage' },
+        { id: 'viewer-unauthorized-priv-stage', title: 'Should Fail', city: 'Tokyo' },
+      ),
+      PermissionDenied,
+    );
 
     // 3. Collaborative Organization Scenario (`organizationId: 'acme'`):
     //    - `editor-1` creates Scenario in `org:acme` and stages `CreatePlace` via `Actions.apply`.
@@ -1657,33 +1677,54 @@ test('Regression F1 & F2: Scenarios.share private owner isolation (RLS + inspect
       await rlsKernel.load(isolatedDb, f.model, rlsUrl);
     }
 
+    await isolatedDb.withOwner('f12-outsider', async () => {
+      // 1A. Direct PostgreSQL RLS check: uninvited `f12-outsider` MUST NOT read `f12-user-a`'s `scenario_objects` or `scenario_links`!
+      const rawOutsiderObjs = await isolatedDb!.query(
+        `SELECT * FROM ${isolatedDb!.schema}.scenario_objects WHERE scenario_id = $1`,
+        [privScnId],
+      );
+      assert.equal(rawOutsiderObjs.rowCount, 0, 'RLS must block uninvited user from reading private scenario_objects');
+      const rawOutsiderLinks = await isolatedDb!.query(
+        `SELECT * FROM ${isolatedDb!.schema}.scenario_links WHERE scenario_id = $1`,
+        [privScnId],
+      );
+      assert.equal(rawOutsiderLinks.rowCount, 0, 'RLS must block uninvited user from reading private scenario_links');
+      const outsiderAccess = await loadIsoAccess('f12-outsider');
+      await assert.rejects(isoScenarios.view(outsiderAccess, f.model, privScnId), NotFound);
+      await assert.rejects(isoScenarios.inspect(outsiderAccess, f.model, privScnId), NotFound);
+    });
+
     await isolatedDb.withOwner('f12-user-b', async () => {
-      // 1. Direct PostgreSQL RLS check: `f12-user-b` MUST NOT read `f12-user-a`'s `scenario_objects` or `scenario_links`!
+      // 1B. Invited reader `f12-user-b` CAN read `f12-user-a`'s shared private `scenario_objects`/`scenario_links` via RLS
+      //     and `view()`/`inspect()`, while NEVER reading `f12-user-a`'s unstaged private `objects` or writing to `privScnId`!
       const rawScnObjs = await isolatedDb!.query(
         `SELECT * FROM ${isolatedDb!.schema}.scenario_objects WHERE scenario_id = $1`,
         [privScnId],
       );
-      assert.equal(rawScnObjs.rowCount, 0, 'RLS must block reader from reading another user private scenario_objects');
+      assert.equal(rawScnObjs.rowCount, 1, 'RLS allows invited reader to read shared private scenario_objects');
       const rawScnLinks = await isolatedDb!.query(
         `SELECT * FROM ${isolatedDb!.schema}.scenario_links WHERE scenario_id = $1`,
         [privScnId],
       );
-      assert.equal(rawScnLinks.rowCount, 0, 'RLS must block reader from reading another user private scenario_links');
+      assert.equal(rawScnLinks.rowCount, 1, 'RLS allows invited reader to read shared private scenario_links');
 
-      // 2. Private Scenario `readers` ONLY receive `OntologyScenario` metadata: `view`, `inspect`, and forged `model.scoped` MUST reject with `NotFound`!
       const bAccess = await loadIsoAccess('f12-user-b');
-      await assert.rejects(isoScenarios.view(bAccess, f.model, privScnId), NotFound);
-      await assert.rejects(isoScenarios.inspect(bAccess, f.model, privScnId), NotFound);
-      const forgedView = f.model.scoped(privScnId, undefined);
+      const bView = await isoScenarios.view(bAccess, f.model, privScnId);
+      const bInspect = await isoScenarios.inspect(bAccess, f.model, privScnId);
+      assert.equal(bInspect.id, privScnId);
+      const stagedTrip = await new Objects(isolatedDb!, bView, bAccess).read({ type: 'EventTrip', id: 'trip-a1' });
+      assert.equal(stagedTrip.properties.title, 'Top Secret Executive Trip');
+      // Invited reader CANNOT write to the shared private Scenario!
       await assert.rejects(
-        new Objects(isolatedDb!, forgedView, await loadIsoAccess('f12-user-b')).query(
-          querySchema.parse({ type: 'EventTrip', limit: 10 }),
+        new Objects(isolatedDb!, bView, bAccess).create(
+          { type: 'EventTrip', id: 'trip-b-forged' },
+          { id: 'trip-b-forged', title: 'Unauthorized Write', budget: 1 },
         ),
-        NotFound,
+        PermissionDenied,
       );
-
+      // Forged `model.scoped` without ScenarioScopeContext MUST still not leak via Rust kernel!
+      const forgedView = f.model.scoped(privScnId, undefined);
       if (rlsKernel) {
-        // Even if a forged `model.scoped` or raw `/query` reaches kernel client / Rust kernel, private overlay rows NEVER leak!
         const kEvalForged = await evaluateWithKernel(
           rlsKernel,
           forgedView,
@@ -1724,12 +1765,13 @@ test('Regression F1 & F2: Scenarios.share private owner isolation (RLS + inspect
       }
     });
 
-    // Verify formal private Scenario review (`inviteReviewers` -> `inspectReview`) still works cleanly under RLS, while `view` remains denied!
+    // Verify formal private Scenario review (`inviteReviewers` -> `inspectReview`) works cleanly under RLS!
     await isolatedDb.withOwner('f12-user-a', async () => {
       await isoScenarios.inviteReviewers(await loadIsoAccess('f12-user-a'), f.model, privScnId, privScnRev, ['f12-user-b']);
     });
     await isolatedDb.withOwner('f12-user-b', async () => {
-      await assert.rejects(isoScenarios.view(await loadIsoAccess('f12-user-b'), f.model, privScnId), NotFound);
+      const bViewAfterReview = await isoScenarios.view(await loadIsoAccess('f12-user-b'), f.model, privScnId);
+      assert.equal(bViewAfterReview.scenario, privScnId);
       const review = await isoScenarios.inspectReview(await loadIsoAccess('f12-user-b'), f.model, privScnId);
       assert.equal(review.objects.length, 1);
       assert.equal(review.objects[0]?.ref.id, 'trip-a1');

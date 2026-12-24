@@ -13,8 +13,30 @@ The returned object revision is **current**, for pinning a new trial. The run ca
 generation, revision, actor, state and timestamps. `attribution.unattributed` counts executions lacking a
 matching historical publication, including drafts. Generation zero cannot establish adoption.
 
+For each visible current run, read `executionEvidence` alongside the exact release, revision,
+publication generation and run ID. The field is omitted for redacted steps and previous publications.
+
+- `effect: "verified"` requires a completed deterministic workflow and at least one visible property
+  change or creation of an Action result object. Each executed step must match the run's ordered result,
+  the Action executor, request, input digest, release and non-undone change journal. The check describes
+  a recorded mutation. It does not guarantee the value is still current or that an external effect arrived.
+- `effect: "no_op"` identifies zero verified property changes when all actions were skipped, journals
+  were empty or only the revision changed. A missing receipt, unsupported output, inaccessible snapshot,
+  or cognitive tail yields `unproven`. A link-only change is outside this check.
+- `consumption: "independent_review"` requires a verified effect and affirmative adjudication of this
+  run after completion by an independent reviewer. Other cases are `unproven`. Review is one specific
+  consumer. A downstream application, customer outcome or model improvement needs separate evidence.
+  Neither later activity on the same object nor a successful run alone establishes consumption.
+
 A definition manager with task read access may use the HTTP-only `adjudicate_published_workflow_run`
 to record a decision for one completed visible run, including the very first publication.
+Run the online `workflow-reviewed-effect-v1` expansion before enabling the new engine on an existing
+database. This adds a nullable review digest. Older verdicts and comparison-only adjudications remain
+readable without implying a review of the underlying writes. During adjudication, shared-scope inputs
+are re-authorized against the reviewer's current grants, row and field rules, and markings. This internal
+projection does not expose the executor's frozen step details. Only visible verified result changes
+receive a digest binding the reviewer, execution and publication to the ordered Action receipts.
+
 Supply `workflowId`, `baseRevision` (the current published revision), `expectedGeneration` (a string),
 `runId` and boolean `accepted`. A separate reviewer must act. A successful run alone yields no judgment.
 

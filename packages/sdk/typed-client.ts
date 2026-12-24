@@ -1,5 +1,32 @@
 import type { ObjectRef } from '../ontology/schema.js';
-import type { OntologyClient, QueryResult } from './client.js';
+import {
+  ObjectSetBudgetError,
+  combineQueryPredicates,
+  compileQueryFilter,
+  filterAnd,
+  filterNot,
+  filterOr,
+  geoIntersects,
+  geoNear,
+  geoWithinBox,
+  geoWithinPolygon,
+  isWirePredicate,
+  splitWhereAndFilter,
+  type FieldFilterOperators,
+  type GeoBBoxInput,
+  type GeoDistanceInput,
+  type GeoIntersectsInput,
+  type GeoPolygonFilterInput,
+  type ObjectSetSubscribeHandlers,
+  type ObjectSetSubscribeOptions,
+  type ObjectSetSubscriptionEvent,
+  type ObjectSetSubscriptionHandle,
+  type OntologyClient,
+  type QueryPredicate,
+  type QueryResult,
+  type UntypedFilterClause,
+  type UntypedFilterExpression,
+} from './client.js';
 
 export type ScalarValue = string | number | boolean | null;
 
@@ -26,6 +53,25 @@ export type OntologyBindings = {
 };
 
 type Name<T> = Extract<keyof T, string>;
+type TypedPropertyName<Props extends Record<string, unknown>> = Name<Props> | (string & {});
+
+export type TypedPropertyFilter<Props extends Record<string, unknown>> = {
+  [P in Name<Props>]?: Extract<Props[P], ScalarValue> | null | FieldFilterOperators<Props[P]>;
+};
+
+export type TypedFilterExpression<Props extends Record<string, unknown>> =
+  string extends keyof Props
+    ? UntypedFilterExpression
+    : {
+        $and?: readonly TypedFilterClause<Props>[];
+        $or?: readonly TypedFilterClause<Props>[];
+        $not?: TypedFilterClause<Props>;
+      } & TypedPropertyFilter<Props>;
+
+export type TypedFilterClause<Props extends Record<string, unknown>> =
+  | QueryPredicate<TypedPropertyName<Props>>
+  | TypedFilterExpression<Props>;
+
 type BatchAction<Actions> = {
   [K in Name<Actions>]: { action: K; input: Actions[K]; requestId: string };
 }[Name<Actions>];
@@ -39,13 +85,13 @@ export type TypedObjectSetAllOptions = NonNullable<QueryOptions> & {
   maxBytes?: number;
 };
 
-export class TypedObjectSetBudgetError extends Error {
+export class TypedObjectSetBudgetError extends ObjectSetBudgetError {
   constructor(
-    readonly budget: 'maxObjects' | 'maxBytes',
-    readonly limit: number,
-    readonly attempted: number,
+    budget: 'maxObjects' | 'maxBytes',
+    limit: number,
+    attempted: number,
   ) {
-    super(`Object Set all() exceeded ${budget} (${attempted} > ${limit}). Use pages() or iterate() for incremental reads.`);
+    super(budget, limit, attempted);
     this.name = 'TypedObjectSetBudgetError';
   }
 }
@@ -87,6 +133,23 @@ type LinksOf<T extends OntologyBindings, K extends string> =
 type InterfaceActionTarget<T extends OntologyBindings, I extends string, A extends string> =
   ({ object: ObjectRef } | { implementation: Name<T['objects']> }) & { type: I; action: A };
 
+function normalizeTypedQuery(raw: Record<string, unknown>): Query {
+  const { where, filter, ...rest } = raw;
+  const split = where && typeof where === 'object' && !Array.isArray(where)
+    ? splitWhereAndFilter(where as Record<string, unknown>)
+    : undefined;
+  let compiledFilter: QueryPredicate | undefined = split?.filter;
+  if (filter !== undefined) {
+    const explicit = isWirePredicate(filter) ? filter : compileQueryFilter(filter as UntypedFilterClause);
+    compiledFilter = combineQueryPredicates(compiledFilter, explicit);
+  }
+  return {
+    ...rest,
+    ...(split?.where !== undefined ? { where: split.where } : {}),
+    ...(compiledFilter !== undefined ? { filter: compiledFilter } : {}),
+  } as Query;
+}
+
 /** Fluent, immutable typed ObjectSet query builder over OntologyClient.query(). */
 export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['objects']>> {
   constructor(
@@ -94,16 +157,88 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
     private readonly spec: Omit<Query, 'type'> & { type: K },
   ) {}
 
-  where(where: WhereFor<T, K>): TypedObjectSet<T, K> {
-    const merged: Record<string, ScalarValue> = { ...(this.spec.where ?? {}) };
-    for (const [key, value] of Object.entries(where as Record<string, ScalarValue | undefined>)) {
-      if (value !== undefined) merged[key] = value;
-    }
-    return new TypedObjectSet(this.client, { ...this.spec, where: merged });
+  where(where: WhereFor<T, K> | TypedFilterExpression<T['objects'][K]>): TypedObjectSet<T, K> {
+    const { where: nextWhere, filter: nextFilter } = splitWhereAndFilter(where as Record<string, unknown>);
+    const mergedWhere = nextWhere ? { ...(this.spec.where ?? {}), ...nextWhere } : this.spec.where;
+    const mergedFilter = nextFilter
+      ? combineQueryPredicates(this.spec.filter as QueryPredicate | undefined, nextFilter)
+      : this.spec.filter;
+    return new TypedObjectSet(this.client, {
+      ...this.spec,
+      ...(mergedWhere !== undefined ? { where: mergedWhere } : {}),
+      ...(mergedFilter !== undefined ? { filter: mergedFilter } : {}),
+    });
   }
 
-  filter(filter: NonNullable<Query['filter']>): TypedObjectSet<T, K> {
-    return new TypedObjectSet(this.client, { ...this.spec, filter });
+  filter(filter: TypedFilterClause<T['objects'][K]>): TypedObjectSet<T, K> {
+    const compiled = compileQueryFilter(filter as UntypedFilterClause);
+    const merged = combineQueryPredicates(this.spec.filter as QueryPredicate | undefined, compiled);
+    return new TypedObjectSet(this.client, { ...this.spec, filter: merged });
+  }
+
+  whereAnd(
+    ...clauses: [readonly TypedFilterClause<T['objects'][K]>[]] | TypedFilterClause<T['objects'][K]>[]
+  ): TypedObjectSet<T, K> {
+    return this.filter(filterAnd(...(clauses as [readonly UntypedFilterClause[]] | UntypedFilterClause[])));
+  }
+
+  and(
+    ...clauses: [readonly TypedFilterClause<T['objects'][K]>[]] | TypedFilterClause<T['objects'][K]>[]
+  ): TypedObjectSet<T, K> {
+    return this.whereAnd(...clauses);
+  }
+
+  whereOr(
+    ...clauses: [readonly TypedFilterClause<T['objects'][K]>[]] | TypedFilterClause<T['objects'][K]>[]
+  ): TypedObjectSet<T, K> {
+    return this.filter(filterOr(...(clauses as [readonly UntypedFilterClause[]] | UntypedFilterClause[])));
+  }
+
+  or(
+    ...clauses: [readonly TypedFilterClause<T['objects'][K]>[]] | TypedFilterClause<T['objects'][K]>[]
+  ): TypedObjectSet<T, K> {
+    return this.whereOr(...clauses);
+  }
+
+  whereNot(clause: TypedFilterClause<T['objects'][K]>): TypedObjectSet<T, K> {
+    return this.filter(filterNot(clause as UntypedFilterClause));
+  }
+
+  not(clause: TypedFilterClause<T['objects'][K]>): TypedObjectSet<T, K> {
+    return this.whereNot(clause);
+  }
+
+  near(property: TypedPropertyName<T['objects'][K]>, input: GeoDistanceInput): TypedObjectSet<T, K> {
+    return this.filter(geoNear(property, input));
+  }
+
+  withinDistanceMeters(property: TypedPropertyName<T['objects'][K]>, input: GeoDistanceInput): TypedObjectSet<T, K> {
+    return this.near(property, input);
+  }
+
+  within(property: TypedPropertyName<T['objects'][K]>, input: GeoPolygonFilterInput): TypedObjectSet<T, K> {
+    return this.filter(geoWithinPolygon(property, input));
+  }
+
+  withinPolygon(property: TypedPropertyName<T['objects'][K]>, input: GeoPolygonFilterInput): TypedObjectSet<T, K> {
+    return this.within(property, input);
+  }
+
+  withinBox(property: TypedPropertyName<T['objects'][K]>, input: GeoBBoxInput): TypedObjectSet<T, K> {
+    return this.filter(geoWithinBox(property, input));
+  }
+
+  withinBBox(property: TypedPropertyName<T['objects'][K]>, input: GeoBBoxInput): TypedObjectSet<T, K> {
+    return this.withinBox(property, input);
+  }
+
+  bbox(property: TypedPropertyName<T['objects'][K]>, input: GeoBBoxInput): TypedObjectSet<T, K> {
+    return this.withinBox(property, input);
+  }
+
+  /** Spatial intersection predicate (polygon -> withinPolygon, bbox -> withinBBox). */
+  intersects(property: TypedPropertyName<T['objects'][K]>, input: GeoIntersectsInput): TypedObjectSet<T, K> {
+    return this.filter(geoIntersects(property, input));
   }
 
   orderBy(orderBy: NonNullable<Query['orderBy']>): TypedObjectSet<T, K> {
@@ -127,6 +262,10 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
       ...this.spec,
       from: { object, link, ...(as ? { as } : {}) },
     });
+  }
+
+  toQuery(): Omit<Query, 'type'> & { type: K } {
+    return structuredClone(this.spec);
   }
 
   fetch(options?: QueryOptions): Promise<QueryResult<TypedObject<T['objects'][K]>>> {
@@ -170,6 +309,21 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
         yield item;
       }
     }
+  }
+
+  /** Stream real-time typed ObjectSet subscription events as an async generator. */
+  events(
+    options?: ObjectSetSubscribeOptions,
+  ): AsyncGenerator<ObjectSetSubscriptionEvent<TypedObject<T['objects'][K]>>, void> {
+    return this.client.objectSetEvents<TypedObject<T['objects'][K]>>(this.spec, options);
+  }
+
+  /** Subscribe to live typed initial/added/modified/removed/heartbeat ObjectSet events via SSE. */
+  subscribe(
+    handlers: ObjectSetSubscribeHandlers<TypedObject<T['objects'][K]>>,
+    options?: ObjectSetSubscribeOptions,
+  ): ObjectSetSubscriptionHandle {
+    return this.client.subscribeObjectSet<TypedObject<T['objects'][K]>>(this.spec, handlers, options);
   }
 
   /** Collect a complete result within both budgets or reject with TypedObjectSetBudgetError. */
@@ -217,10 +371,20 @@ function resolveLinkTargets(
 }
 
 type FollowQueryOptional<T extends OntologyBindings, Target extends Name<T['objects']>> =
-  Omit<Query, 'type' | 'from' | 'where'> & { type?: Target; as?: string; where?: WhereFor<T, Target> };
+  Omit<Query, 'type' | 'from' | 'where' | 'filter'> & {
+    type?: Target;
+    as?: string;
+    where?: WhereFor<T, Target> | TypedFilterExpression<T['objects'][Target]>;
+    filter?: TypedFilterClause<T['objects'][Target]>;
+  };
 
 type FollowQueryRequired<T extends OntologyBindings, Target extends Name<T['objects']>> =
-  Omit<Query, 'type' | 'from' | 'where'> & { type: Target; as?: string; where?: WhereFor<T, Target> };
+  Omit<Query, 'type' | 'from' | 'where' | 'filter'> & {
+    type: Target;
+    as?: string;
+    where?: WhereFor<T, Target> | TypedFilterExpression<T['objects'][Target]>;
+    filter?: TypedFilterClause<T['objects'][Target]>;
+  };
 
 /** A TypeScript view of the existing client, parameterized by a published definition's generated types. */
 export interface TypedOntologyClient<
@@ -228,7 +392,11 @@ export interface TypedOntologyClient<
   HasTargets extends boolean = false,
 > {
   query<K extends Name<T['objects']>>(
-    query: Omit<Query, 'type' | 'where'> & { type: K; where?: WhereFor<T, K> },
+    query: Omit<Query, 'type' | 'where' | 'filter'> & {
+      type: K;
+      where?: WhereFor<T, K> | TypedFilterExpression<T['objects'][K]>;
+      filter?: TypedFilterClause<T['objects'][K]>;
+    },
     options?: QueryOptions,
   ): Promise<QueryResult<TypedObject<T['objects'][K]>>>;
 
@@ -247,7 +415,11 @@ export interface TypedOntologyClient<
   ): Promise<QueryResult<TypedObject<T['objects'][Target]>>>;
 
   queryInterface<I extends Name<InterfacesOf<T>>>(
-    query: Omit<Query, 'type' | 'where'> & { type: I; where?: WhereFor<T, I> | DefaultWhere<InterfacesOf<T>[I]['properties']> },
+    query: Omit<Query, 'type' | 'where' | 'filter'> & {
+      type: I;
+      where?: WhereFor<T, I> | DefaultWhere<InterfacesOf<T>[I]['properties']> | TypedFilterExpression<InterfacesOf<T>[I]['properties']>;
+      filter?: TypedFilterClause<InterfacesOf<T>[I]['properties']>;
+    },
     options?: QueryOptions,
   ): Promise<QueryResult<TypedObject<InterfacesOf<T>[I]['properties']>>>;
 
@@ -309,10 +481,14 @@ class TypedOntologyClientImpl<T extends OntologyBindings> {
   }
 
   query<K extends Name<T['objects']>>(
-    query: Omit<Query, 'type' | 'where'> & { type: K; where?: WhereFor<T, K> },
+    query: Omit<Query, 'type' | 'where' | 'filter'> & {
+      type: K;
+      where?: WhereFor<T, K> | TypedFilterExpression<T['objects'][K]>;
+      filter?: TypedFilterClause<T['objects'][K]>;
+    },
     options?: QueryOptions,
   ) {
-    return this.client.query<TypedObject<T['objects'][K]>>(query as Query, options);
+    return this.client.query<TypedObject<T['objects'][K]>>(normalizeTypedQuery(query as Record<string, unknown>), options);
   }
 
   objectSet<K extends Name<T['objects']>>(type: K): TypedObjectSet<T, K> {
@@ -333,16 +509,23 @@ class TypedOntologyClientImpl<T extends OntologyBindings> {
     if (!targetType) throw new Error(`Target type is required to follow ${from.type}.${link}`);
     const { type: _type, as, ...rest } = query;
     return this.client.query<TypedObject<T['objects'][Target]>>(
-      { ...rest, type: targetType, from: { object: from, link, ...(as ? { as } : {}) } } as Query,
+      normalizeTypedQuery({ ...rest, type: targetType, from: { object: from, link, ...(as ? { as } : {}) } }),
       options,
     );
   }
 
   queryInterface<I extends Name<InterfacesOf<T>>>(
-    query: Omit<Query, 'type' | 'where'> & { type: I; where?: WhereFor<T, I> | DefaultWhere<InterfacesOf<T>[I]['properties']> },
+    query: Omit<Query, 'type' | 'where' | 'filter'> & {
+      type: I;
+      where?: WhereFor<T, I> | DefaultWhere<InterfacesOf<T>[I]['properties']> | TypedFilterExpression<InterfacesOf<T>[I]['properties']>;
+      filter?: TypedFilterClause<InterfacesOf<T>[I]['properties']>;
+    },
     options?: QueryOptions,
   ): Promise<QueryResult<TypedObject<InterfacesOf<T>[I]['properties']>>> {
-    return this.client.query<TypedObject<InterfacesOf<T>[I]['properties']>>(query as Query, options);
+    return this.client.query<TypedObject<InterfacesOf<T>[I]['properties']>>(
+      normalizeTypedQuery(query as Record<string, unknown>),
+      options,
+    );
   }
 
   applyInterfaceAction<

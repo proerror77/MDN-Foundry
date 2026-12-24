@@ -310,7 +310,7 @@ function makeBridgeOntology(): OntologyDocument {
   return doc;
 }
 
-async function createBridgeDb() {
+async function createBridgeDb(ontology = 'BridgeOntology') {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   assert.ok(url, 'EIGOS_TEST_DATABASE_URL must be set');
   assert.equal(new URL(url).hostname, '127.0.0.1');
@@ -318,7 +318,7 @@ async function createBridgeDb() {
   const schema = 'eigos_bridge_' + randomUUID().replaceAll('-', '');
   const db = new Database(url, schema);
   await db.initialize();
-  const doc = makeBridgeOntology();
+  const doc = { ...makeBridgeOntology(), id: ontology };
   const metadata = new Metadata(db, doc.id);
   const capabilities = assembleRuntime(db, [], new Map(), new Map());
   await setGrants(db, principal.owner, [{ resource: doc.id, permission: 'manage_definition' }]);
@@ -2987,4 +2987,183 @@ test('Private-network allowlist: fail-closed default, CIDR/host allowlists (IPv4
   } finally {
     await f.close();
   }
+});
+
+function wakeConfig(baseUrl: string) {
+  const tenant = randomUUID();
+  const company = {
+    ontology: 'MDNCompany', source_subject: 'mdn-company-readonly-wake', tenant_id: tenant,
+    owner: principal.owner, session_id: randomUUID(),
+    subscriptions: [{ id: String(randomUUID()), conversation_id: 'orders', after: '0' }],
+  };
+  const personal = {
+    ontology: 'PersonalLife', source_subject: 'mdn-personal-readonly-wake', tenant_id: tenant,
+    owner: principal.owner, session_id: randomUUID(),
+    subscriptions: [{ id: randomUUID(), conversation_id: 'private', after: '0' }],
+  };
+  const sessions = { orders: company.session_id, private: personal.session_id, machinery: randomUUID() };
+  const env = {
+    FOUNDRY_AGENTS_API_URL: baseUrl,
+    FOUNDRY_AGENTS_TENANT_ID: tenant,
+    FOUNDRY_AGENTS_API_TOKEN: 'legacy-synthetic',
+    FOUNDRY_AGENTS_SUBJECT: 'legacy-machinery',
+    FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN: Buffer.alloc(32, 1).toString('base64url'),
+    FOUNDRY_AGENTS_PERSONAL_READONLY_WAKE_TOKEN: Buffer.alloc(32, 2).toString('base64url'),
+    FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ [principal.owner]: sessions }),
+    FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: JSON.stringify([company, personal]),
+  };
+  return { env, sessions, company, personal };
+}
+
+test('Read-only routing requires distinct credentials and unambiguous scoped bindings before startup', () => {
+  const { env, sessions, company, personal } = wakeConfig('http://127.0.0.1:12345');
+  const secret = env.FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN;
+  const invalid = (changes: Record<string, string | undefined>) => assert.throws(
+    () => configuredMdnAgentsSessionBridge({ ...env, ...changes }),
+    error => error instanceof Error && !error.message.includes(secret),
+  );
+  assert.ok(configuredMdnAgentsSessionBridge(env));
+  assert.ok(configuredMdnAgentsSessionBridge({
+    ...env, FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: JSON.stringify([company]),
+    FOUNDRY_AGENTS_PERSONAL_READONLY_WAKE_TOKEN: undefined,
+  }));
+  invalid({ FOUNDRY_AGENTS_API_URL: undefined });
+  invalid({ FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: undefined });
+  invalid({ FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: secret });
+  invalid({ FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN: undefined });
+  invalid({ FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN: 'short' });
+  invalid({ FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN: secret + '==' });
+  invalid({ FOUNDRY_AGENTS_PERSONAL_READONLY_WAKE_TOKEN: secret });
+  invalid({ FOUNDRY_AGENTS_API_TOKEN: secret });
+  invalid({ FOUNDRY_AGENTS_SUBJECT: personal.source_subject });
+  invalid({ FOUNDRY_AGENTS_TENANT_ID: randomUUID() });
+  invalid({ FOUNDRY_AGENTS_SESSION_MAP: undefined, FOUNDRY_AGENTS_ALLOW_DIRECT_UUID: 'true' });
+  invalid({ FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ [principal.owner]: sessions, [principal.owner + '::orders']: sessions.orders }) });
+  invalid({ FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ [principal.owner]: { ...sessions, orders: sessions.machinery } }) });
+  for (const bindings of [
+    [], [company], [company, company], [company, { ...personal, source_subject: company.source_subject }],
+    [company, { ...personal, session_id: company.session_id }],
+    [company, { ...personal, subscriptions: [{ ...personal.subscriptions[0], id: company.subscriptions[0]!.id }] }],
+    [{ ...company, subscriptions: [...company.subscriptions, ...company.subscriptions] }, personal],
+    [{ ...company, owner: 'somebody-else' }, personal], [{ ...company, token: secret }, personal],
+  ]) invalid({ FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: JSON.stringify(bindings) });
+});
+
+test('Read-only startup checks the gateway owner and UTF-8 conversation limits with matching session maps', () => {
+  const { env, company } = wakeConfig('http://127.0.0.1:12345');
+  const configure = (owner: string, conversation_id: string) => configuredMdnAgentsSessionBridge({
+    ...env,
+    FOUNDRY_AGENTS_PERSONAL_READONLY_WAKE_TOKEN: undefined,
+    FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: JSON.stringify([{
+      ...company, owner, subscriptions: [{ ...company.subscriptions[0], conversation_id }],
+    }]),
+    FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ [owner]: { [conversation_id]: company.session_id } }),
+  });
+  const atLimit = '单'.repeat(85) + 'a';
+  assert.ok(configure('owner 1', atLimit));
+  assert.throws(() => configure('所有者', 'orders'), /Invalid read-only wake/);
+  assert.throws(() => configure('owner 1', atLimit + 'b'), /Invalid read-only wake/);
+  assert.throws(() => configure('owner 1', 'order\u200bs'), /Invalid read-only wake/);
+});
+
+test('Read-only delivery isolates domains and legacy machinery, rejects mixed batches and retries only on the bound route', async t => {
+  const mock = await startMockMdnAgentsServer();
+  t.after(() => mock.close());
+  const { env, sessions, company, personal } = wakeConfig(mock.baseUrl);
+  for (const session of Object.values(sessions)) mock.addSession(session);
+  const c = await createBridgeDb(company.ontology);
+  t.after(() => c.close());
+  const p = await createBridgeDb(personal.ontology);
+  t.after(() => p.close());
+  const prepare = async (f: typeof c, binding: typeof company) => {
+    const tasks = new Tasks(f.db, f.metadata);
+    const planner = new MachineryWatchPlanner(f.db, f.metadata, new MachineryExecution(f.db, f.capabilities.actions));
+    const subs = new ChangeSubscriptions(f.db, tasks, planner, f.metadata);
+    const graph = new Objects(f.db, f.model, f.access);
+    const order = { type: 'Order', id: 'fixture' };
+    await graph.create(order, { id: order.id, title: 'Synthetic', status: 'open' });
+    const sub = binding.subscriptions[0]!;
+    const current = await subs.subscribe(f.access, f.model, {
+      requestId: 'watch-types', conversationId: sub.conversation_id, types: ['Order'],
+    });
+    binding.subscriptions = [{ ...sub, id: current.id, after: current.position }];
+    if (f === c) await subs.watchMachinery(f.access, f.model, {
+      requestId: 'watch-machinery', conversationId: 'machinery', object: order,
+    });
+    await graph.edit(order, (await graph.read(order)).revision, { status: 'approved' });
+    assert.ok(await subs.scanOne(true));
+    if (f === c) assert.ok(await subs.scanOne(true));
+    await makeTasksImmediatelyAvailable(f.db);
+    return { tasks, subs };
+  };
+  const { tasks, subs } = await prepare(c, company);
+  const { tasks: personalTasks } = await prepare(p, personal);
+  env.FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS = JSON.stringify([company, personal]);
+  const bridge = configuredMdnAgentsSessionBridge(env, c.db)!;
+  const worker = new Worker(tasks, bridge);
+  assert.ok(await worker.runOne());
+  assert.ok(await worker.runOne());
+  const checkRequest = (request: RecordedRequest, session: string, subject: string, token: string) => {
+    assert.equal(request.path, '/api/sessions/' + session + '/events');
+    assert.equal(request.headers['x-foundry-owner'], principal.owner);
+    assert.equal(request.headers['x-mdn-agents-tenant-id'], company.tenant_id);
+    assert.equal(request.headers['x-mdn-agents-subject'], subject);
+    assert.ok(request.headers.authorization === 'Bearer ' + token);
+  };
+  assert.equal(mock.requests.length, 2);
+  checkRequest(mock.requests.find(r => r.path.includes(sessions.machinery))!, sessions.machinery,
+    env.FOUNDRY_AGENTS_SUBJECT, env.FOUNDRY_AGENTS_API_TOKEN);
+  checkRequest(mock.requests.find(r => r.path.includes(sessions.orders))!, sessions.orders,
+    company.source_subject, env.FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN);
+  assert.equal(mock.sessions.get(sessions.machinery)!.events[0]!.event_type, FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE);
+
+  mock.scriptedResponses.push({ kind: 'commit_then_fail', status: 503, body: {} });
+  const personalWorker = () => new Worker(personalTasks, configuredMdnAgentsSessionBridge(env, p.db)!);
+  assert.ok(await personalWorker().runOne());
+  await makeTasksImmediatelyAvailable(p.db);
+  assert.ok(await personalWorker().runOne());
+  const [retry] = (await p.db.query<Task>(`SELECT * FROM ${p.db.schema}.tasks`)).rows;
+  assert.equal(retry!.state, 'completed');
+  assert.equal(retry!.attempts, 2);
+  assert.equal(mock.requests.length, 4);
+  for (const request of mock.requests.slice(2)) {
+    checkRequest(request, sessions.private, personal.source_subject, env.FOUNDRY_AGENTS_PERSONAL_READONLY_WAKE_TOKEN);
+  }
+  assert.deepEqual(mock.requests[2], mock.requests[3]);
+  assert.equal(mock.sessions.get(sessions.private)!.loopAdvanceCount, 1);
+
+  const active = (await c.db.query<Task>(`SELECT * FROM ${c.db.schema}.tasks WHERE conversation_id='orders'`)).rows[0]!;
+  const machine = (await c.db.query<Task>(`SELECT * FROM ${c.db.schema}.tasks WHERE conversation_id='machinery'`)).rows[0]!;
+  const signal = new AbortController().signal;
+  const deny = async (task: Task, target = bridge) => assert.rejects(target.deliverTask(task, signal),
+    error => error instanceof PermanentDeliveryError && error.code === 'unauthorized_wake');
+  await deny({ ...active, ontology: personal.ontology });
+  await deny({ ...active, ontology: undefined });
+  await deny({ ...active, owner: 'other' });
+  const other = await subs.subscribe(c.access, c.model, { requestId: 'unbound', conversationId: 'orders', types: ['Order'] });
+  const wake = JSON.parse(active.input.message);
+  const simulate = (...messages: unknown[]) => ({
+    ...active, id: randomUUID(), input: { ...active.input, message: messages.map(x => JSON.stringify(x)).join('\n') },
+  });
+  const unbound = { ...wake, subscription: other.id };
+  await deny(simulate(unbound));
+  await deny(simulate(wake, unbound));
+  await deny(simulate(wake, { ...JSON.parse(machine.input.message), subscription: wake.subscription }));
+  // Even a valid legacy route cannot accept a relabelled ontology subscription.
+  await deny(simulate({ ...JSON.parse(machine.input.message), subscription: other.id }), configuredMdnAgentsSessionBridge({
+    ...env, FOUNDRY_AGENTS_READONLY_WAKE_BINDINGS: JSON.stringify([personal]),
+    FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN: undefined,
+  }, c.db)!);
+  await deny(simulate({ ...wake, commits: { after: '0', through: wake.commits.through } }));
+  await deny(simulate({ ...wake, commits: { after: wake.commits.after, through: wake.commits.after } }));
+  await deny(simulate({ ...wake, types: [] }));
+  await deny(machine, configuredMdnAgentsSessionBridge({
+    ...env, FOUNDRY_AGENTS_SESSION_MAP: JSON.stringify({ [principal.owner]: { ...sessions, machinery: sessions.orders } }),
+  }, c.db)!);
+  assert.equal(mock.requests.length, 4, 'No unauthorized batch left the bridge');
+  mock.scriptedResponses.push({ kind: 'http', status: 403, body: { echo: env.FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN } });
+  await assert.rejects(bridge.deliverTask(active, signal),
+    error => error instanceof PermanentDeliveryError && error.status === 403 && !error.message.includes(env.FOUNDRY_AGENTS_COMPANY_READONLY_WAKE_TOKEN));
+  assert.equal(mock.requests.length, 5, 'Rejected credential must not fall back to legacy');
+  assert.equal(mock.sessionCreationCalls, 0);
 });

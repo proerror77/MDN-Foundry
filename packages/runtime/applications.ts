@@ -132,6 +132,18 @@ export class Applications {
       ),
     });
     if (row) return visible({ ...row.body, revision: row.revision });
+    if (!access.principal.owner.startsWith('org:') && access.organizations.size === 1) {
+      const [soleOrgId] = access.organizations.keys();
+      if (soleOrgId) {
+        const orgRow = (
+          await this.db.query(
+            `SELECT body FROM ${this.db.schema}.object_views WHERE owner=$1 AND ontology=$2 AND type=$3`,
+            [`org:${soleOrgId}`, model.document.id, type],
+          )
+        ).rows[0];
+        if (orgRow) return visible({ ...orgRow.body, revision: 0 });
+      }
+    }
     return visible({
       type,
       title: model.object(type).displayName,

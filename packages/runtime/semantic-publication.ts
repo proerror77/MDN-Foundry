@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
+import type { OntologyDocument } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
 import type { BindingManifest } from './metadata.js';
 
@@ -75,6 +76,69 @@ export async function retireSemanticIndex(
   };
 }
 
+type FunctionDefinition = OntologyDocument['functionTypes'][number];
+
+/** Returns true when a Function definition declares any external source, remote model, or external egress route. */
+export function hasExternalEmbeddingEgress(definition: FunctionDefinition): boolean {
+  if (definition.source) return true;
+  if (definition.kind === 'model') return true;
+  if (definition.implementation?.kind === 'component' && Boolean(definition.implementation.models?.length)) return true;
+  if (
+    definition.typeClasses?.some(
+      tag =>
+        (tag.kind === 'egress' && (tag.name === 'external' || tag.name === 'remote' || tag.name === 'http')) ||
+        (tag.kind === 'embedding' && (tag.name === 'external' || tag.name === 'remote')),
+    )
+  ) {
+    return true;
+  }
+  if (
+    definition.renderHints?.egress === 'external' ||
+    definition.renderHints?.egress === 'remote' ||
+    definition.renderHints?.localEmbedding === false
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function declaresLocalEmbedding(definition: FunctionDefinition): boolean {
+  if (
+    definition.typeClasses?.some(
+      tag =>
+        (tag.kind === 'embedding' && tag.name === 'local') ||
+        (tag.kind === 'egress' && tag.name === 'none') ||
+        (tag.kind === 'capability' && tag.name === 'local_embedding'),
+    )
+  ) {
+    return true;
+  }
+  return definition.renderHints?.localEmbedding === true || definition.renderHints?.egress === 'none';
+}
+
+/**
+ * Verifies whether an embedding Function has real local non-egress capability:
+ * - ALWAYS rejects any Function declaring an external `source`, `kind: 'model'`, component `models`, or external egress
+ *   even if named `'embedTextLocal'`.
+ * - Allows sandboxed local implementations (`component` without source/models, `ontology_sql`), explicitly declared
+ *   local non-egress functions, runtime-allowlisted local embedders, and the legacy `'embedTextLocal'` name only when
+ *   verified free of any external egress capability.
+ */
+export function isLocalEmbeddingFunction(
+  model: Ontology,
+  embeddingFunction: string,
+  extraLocalFunctions?: ReadonlySet<string>,
+): boolean {
+  const definition = model.functions.get(embeddingFunction);
+  if (!definition) return false;
+  if (hasExternalEmbeddingEgress(definition)) return false;
+  if (definition.implementation?.kind === 'ontology_sql') return true;
+  if (definition.implementation?.kind === 'component') return true;
+  if (declaresLocalEmbedding(definition)) return true;
+  if (extraLocalFunctions?.has(embeddingFunction)) return true;
+  return embeddingFunction === 'embedTextLocal';
+}
+
 /** Configuration and publication use the same stored-text and versioned-model contract. */
 export function semanticIndexBinding(model: Ontology, bindings: BindingManifest, input: SemanticIndexInput) {
   const property = model.object(input.type).properties[input.property.split('.')[0]!];
@@ -92,11 +156,17 @@ export function semanticIndexBinding(model: Ontology, bindings: BindingManifest,
   const binding = bindings.functions[input.embeddingFunction];
   if (!definition?.version || definition.edits || !binding)
     throw new Conflict('Register and publish a versioned read-only embedding Function first');
+  if (declaresLocalEmbedding(definition) && hasExternalEmbeddingEgress(definition))
+    throw new Conflict('Local embedding Function cannot declare external Source or remote Model egress');
   const parameters = definition.parameters.properties as Record<string, { type?: string }> | undefined;
   if (parameters?.text?.type !== 'string' || definition.returns.type !== 'array'
     || (definition.returns.items as { type?: string } | undefined)?.type !== 'number')
     throw new Conflict('Embedding Function must accept text:string and return number[]');
-  return { binding, modelVersion: definition.version };
+  return {
+    binding,
+    modelVersion: definition.version,
+    local: isLocalEmbeddingFunction(model, input.embeddingFunction),
+  };
 }
 
 /** Validate that every configured semantic index on `from` remains contract-compatible on `model`. */

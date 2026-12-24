@@ -1,6 +1,6 @@
 import { checkPendingReservationContracts } from './resource-reservations.js';
 import { requireReleaseEvaluation, type ReleaseCheck } from './release-evaluation.js';
-import type { RequiredComponentBinding } from './candidate-bundles.js';
+import type { RequiredComponentBinding, RequiredPolicySpec } from './candidate-bundles.js';
 import { versionProblem } from '../ontology/function-versions.js';
 import { actionParametersCompatible } from '../ontology/action-compatibility.js';
 import { schemaSubset } from '../ontology/schema-compatibility.js';
@@ -21,6 +21,7 @@ import {
   validateSemanticIndexes,
 } from './semantic-publication.js';
 import { migrateProjectionState } from './projection-migration.js';
+import { isClockRun } from './due-clock.js';
 import { checkSavedObjectSets } from './object-set-compatibility.js';
 import { advanceReviewedDwellQueue, type ReviewedDwellContinuity } from './reviewed-dwell.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
@@ -30,6 +31,7 @@ import { digest, Conflict, NotFound, SolutionActivationConflict } from '../core/
 import { Ontology, validator } from '../ontology/model.js';
 import type { FunctionDependencies, ObjectRef } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
+import { defaultKernels } from './kernel/registry.js';
 import { resolveRuntimeId } from './runtime-id.js';
 import { Access } from './access.js';
 import { processLogTarget } from '../ontology/process-definition.js';
@@ -146,13 +148,51 @@ async function ensurePgOwnerContext(db: Database, client: Sql, owner: string) {
   }
 }
 
-async function collectKnownSemanticOwners(db: Database, client: Sql, fallbackOwner: string): Promise<string[]> {
+async function withPgOwnerContext<T>(
+  db: Database,
+  client: Sql,
+  owner: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  if (db.ownerIsolation) {
+    return db.withTransactionOwner(client, owner, operation);
+  }
+  const prior =
+    (
+      await db.query<{ owner: string }>(
+        `SELECT coalesce(current_setting('eigos.owner', true), '') AS owner`,
+        [],
+        client,
+      )
+    ).rows[0]?.owner ?? '';
+  if (owner === prior) return operation();
+  await db.query(`SELECT set_config('eigos.owner', $1, true)`, [owner], client);
+  try {
+    return await operation();
+  } finally {
+    await db.query(`SELECT set_config('eigos.owner', $1, true)`, [prior], client).catch(() => {});
+  }
+}
+
+async function collectKnownOwnersWithStatus(
+  db: Database,
+  client: Sql,
+  fallbackOwner: string,
+): Promise<{ owners: string[]; readableCatalogTables: number }> {
   const owners = new Set<string>([fallbackOwner, 'shared:public'].filter(Boolean));
   const candidates: [string, string][] = [
     [`${db.schema}.accounts`, `SELECT owner FROM ${db.schema}.accounts`],
     [`${db.schema}.resource_grants`, `SELECT DISTINCT subject AS owner FROM ${db.schema}.resource_grants WHERE subject NOT LIKE 'group:%'`],
     [`${db.schema}.organizations`, `SELECT 'org:' || id AS owner FROM ${db.schema}.organizations`],
+    [`${db.schema}.organization_members`, `SELECT DISTINCT member_owner AS owner FROM ${db.schema}.organization_members`],
+    [`${db.schema}.workflows`, `SELECT DISTINCT owner FROM ${db.schema}.workflows`],
+    [`${db.schema}.object_rules`, `SELECT DISTINCT owner FROM ${db.schema}.object_rules`],
+    [`${db.schema}.workflow_runs`, `SELECT DISTINCT owner FROM ${db.schema}.workflow_runs`],
+    [`${db.schema}.tasks`, `SELECT DISTINCT owner FROM ${db.schema}.tasks`],
+    [`${db.schema}.scenarios`, `SELECT DISTINCT owner FROM ${db.schema}.scenarios`],
+    [`${db.schema}.semantic_index_cursors`, `SELECT DISTINCT owner FROM ${db.schema}.semantic_index_cursors`],
   ];
+  let readableCatalogTables = 0;
   for (const [table, sql] of candidates) {
     const canRead = (
       await db.query<{ ok: boolean }>(
@@ -162,11 +202,16 @@ async function collectKnownSemanticOwners(db: Database, client: Sql, fallbackOwn
       )
     ).rows[0]?.ok;
     if (!canRead) continue;
+    readableCatalogTables++;
     for (const row of (await db.query<{ owner: string }>(sql, [], client)).rows) {
       if (row.owner) owners.add(row.owner);
     }
   }
-  return [...owners];
+  return { owners: [...owners].sort(), readableCatalogTables };
+}
+
+async function collectKnownSemanticOwners(db: Database, client: Sql, fallbackOwner: string): Promise<string[]> {
+  return (await collectKnownOwnersWithStatus(db, client, fallbackOwner)).owners;
 }
 
 async function assertCatalogUnrestricted(db: Database, client: Sql, operation: string, catalogRole?: string) {
@@ -312,6 +357,17 @@ function isActionContinuationCompatible(
   }
 }
 
+function stripDerivedTransform(model: Ontology, transform: ProjectionTransform): ProjectionTransform {
+  return (ref, properties) => {
+    const value = transform(ref, properties);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const fields = model.object(ref.type).properties;
+    return Object.fromEntries(
+      Object.entries(value).filter(([name]) => !fields[name]?.derived),
+    );
+  };
+}
+
 async function hashOrderedTable(
   db: Database,
   client: Sql,
@@ -374,12 +430,13 @@ async function migrateProjectionIdentities(
     const ref: ObjectRef = { type: identity.type, id: identity.id };
     const key = [to, identity.owner, ref.type, ref.id];
     const fields = model.object(ref.type).properties;
+    const storedField = (name: string) => Boolean(fields[name] && !fields[name]!.derived);
     const apply = (properties: Record<string, unknown>) => {
       const value = transform(ref, structuredClone(properties));
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new Conflict('Projection transformation must return object properties');
       }
-      return Object.fromEntries(Object.entries(value).filter(([name]) => fields[name]));
+      return Object.fromEntries(Object.entries(value).filter(([name]) => storedField(name)));
     };
     const sourceRows = (
       await db.query(
@@ -441,7 +498,7 @@ async function migrateProjectionIdentities(
     };
     const transformedEdits = Object.keys(edits.overrides).length ? apply(allEdits) : {};
     for (const [name, edit] of Object.entries(edits.overrides)) {
-      if (fields[name] && Object.hasOwn(transformedEdits, name)) {
+      if (storedField(name) && Object.hasOwn(transformedEdits, name)) {
         migratedOverrides[name] = { value: transformedEdits[name], at: edit.at };
       }
       const without = { ...allEdits };
@@ -456,7 +513,7 @@ async function migrateProjectionIdentities(
           migratedOverrides[mappedName] = { value, at: edit.at };
         }
       }
-      if (!fields[name] && digest(transformedWithout) === digest(transformedEdits)) {
+      if (!storedField(name) && digest(transformedWithout) === digest(transformedEdits)) {
         throw new Conflict(
           'Projection transformation cannot infer the target of an explicit edit; provide a compatible state migration',
         );
@@ -708,6 +765,7 @@ export class Metadata {
     client: Sql,
     pageSize = DEFAULT_PROJECTION_COPY_PAGE_SIZE,
     onlyIdentities?: readonly { owner: string; type: string; id: string }[],
+    rls?: { restricted: boolean; fallbackOwner?: string },
   ) {
     const limit = Math.max(1, Math.trunc(pageSize));
     const propertyValidators = new Map<string, ReturnType<typeof validator>>();
@@ -716,7 +774,7 @@ export class Metadata {
       const definition = model.object(type);
       for (const [name, value] of Object.entries(values)) {
         const property = definition.properties[name];
-        if (!property) continue;
+        if (!property || property.derived) continue;
         const key = `${type}\0${name}`;
         let check = propertyValidators.get(key);
         if (!check) {
@@ -728,6 +786,79 @@ export class Metadata {
         } catch {
           throw new Conflict('Candidate edit or source state needs migration for ' + type + '.' + name);
         }
+      }
+    };
+
+    const scanAll = async (ownerFilter?: string) => {
+      let sourceCursor: [string, string, string, string] | null = null;
+      for (;;) {
+        const rows: { owner: string; type: string; id: string; source: string; properties: Record<string, unknown> }[] = (
+          await db.query<{
+            owner: string; type: string; id: string; source: string; properties: Record<string, unknown>;
+          }>(
+            ownerFilter !== undefined
+              ? sourceCursor
+                ? `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
+                   WHERE projection=$1 AND owner=$3 AND properties IS NOT NULL AND (owner,type,id,source)>($4,$5,$6,$7)
+                   ORDER BY owner,type,id,source LIMIT $2`
+                : `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
+                   WHERE projection=$1 AND owner=$3 AND properties IS NOT NULL
+                   ORDER BY owner,type,id,source LIMIT $2`
+              : sourceCursor
+                ? `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
+                   WHERE projection=$1 AND properties IS NOT NULL AND (owner,type,id,source)>($3,$4,$5,$6)
+                   ORDER BY owner,type,id,source LIMIT $2`
+                : `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
+                   WHERE projection=$1 AND properties IS NOT NULL
+                   ORDER BY owner,type,id,source LIMIT $2`,
+            ownerFilter !== undefined
+              ? (sourceCursor ? [projection, limit, ownerFilter, ...sourceCursor] : [projection, limit, ownerFilter])
+              : (sourceCursor ? [projection, limit, ...sourceCursor] : [projection, limit]),
+            client,
+          )
+        ).rows;
+        if (!rows.length) break;
+        for (const row of rows) validate(row.type, row.properties);
+        if (rows.length < limit) break;
+        const last = rows.at(-1)!;
+        sourceCursor = [last.owner, last.type, last.id, last.source];
+      }
+      let editCursor: [string, string, string] | null = null;
+      for (;;) {
+        const rows: { owner: string; type: string; id: string; overrides: Record<string, { value: unknown }> }[] = (
+          await db.query<{
+            owner: string; type: string; id: string; overrides: Record<string, { value: unknown }>;
+          }>(
+            ownerFilter !== undefined
+              ? editCursor
+                ? `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
+                   WHERE projection=$1 AND owner=$3 AND (owner,type,id)>($4,$5,$6)
+                   ORDER BY owner,type,id LIMIT $2`
+                : `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
+                   WHERE projection=$1 AND owner=$3
+                   ORDER BY owner,type,id LIMIT $2`
+              : editCursor
+                ? `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
+                   WHERE projection=$1 AND (owner,type,id)>($3,$4,$5)
+                   ORDER BY owner,type,id LIMIT $2`
+                : `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
+                   WHERE projection=$1
+                   ORDER BY owner,type,id LIMIT $2`,
+            ownerFilter !== undefined
+              ? (editCursor ? [projection, limit, ownerFilter, ...editCursor] : [projection, limit, ownerFilter])
+              : (editCursor ? [projection, limit, ...editCursor] : [projection, limit]),
+            client,
+          )
+        ).rows;
+        if (!rows.length) break;
+        for (const row of rows) {
+          const values: Record<string, unknown> = {};
+          for (const [name, edit] of Object.entries(row.overrides)) values[name] = edit.value;
+          validate(row.type, values);
+        }
+        if (rows.length < limit) break;
+        const last = rows.at(-1)!;
+        editCursor = [last.owner, last.type, last.id];
       }
     };
 
@@ -766,56 +897,24 @@ export class Metadata {
       return;
     }
 
-    let sourceCursor: [string, string, string, string] | null = null;
-    for (;;) {
-      const rows: { owner: string; type: string; id: string; source: string; properties: Record<string, unknown> }[] = (
-        await db.query<{
-          owner: string; type: string; id: string; source: string; properties: Record<string, unknown>;
-        }>(
-          sourceCursor
-            ? `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
-               WHERE projection=$1 AND properties IS NOT NULL AND (owner,type,id,source)>($3,$4,$5,$6)
-               ORDER BY owner,type,id,source LIMIT $2`
-            : `SELECT owner,type,id,source,properties FROM ${db.schema}.source_values
-               WHERE projection=$1 AND properties IS NOT NULL
-               ORDER BY owner,type,id,source LIMIT $2`,
-          sourceCursor ? [projection, limit, ...sourceCursor] : [projection, limit],
-          client,
-        )
-      ).rows;
-      if (!rows.length) break;
-      for (const row of rows) validate(row.type, row.properties);
-      if (rows.length < limit) break;
-      const last = rows.at(-1)!;
-      sourceCursor = [last.owner, last.type, last.id, last.source];
-    }
-    let editCursor: [string, string, string] | null = null;
-    for (;;) {
-      const rows: { owner: string; type: string; id: string; overrides: Record<string, { value: unknown }> }[] = (
-        await db.query<{
-          owner: string; type: string; id: string; overrides: Record<string, { value: unknown }>;
-        }>(
-          editCursor
-            ? `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
-               WHERE projection=$1 AND (owner,type,id)>($3,$4,$5)
-               ORDER BY owner,type,id LIMIT $2`
-            : `SELECT owner,type,id,overrides FROM ${db.schema}.object_edits
-               WHERE projection=$1
-               ORDER BY owner,type,id LIMIT $2`,
-          editCursor ? [projection, limit, ...editCursor] : [projection, limit],
-          client,
-        )
-      ).rows;
-      if (!rows.length) break;
-      for (const row of rows) {
-        const values: Record<string, unknown> = {};
-        for (const [name, edit] of Object.entries(row.overrides)) values[name] = edit.value;
-        validate(row.type, values);
+    if (rls?.restricted) {
+      const { owners, readableCatalogTables } = await collectKnownOwnersWithStatus(
+        db,
+        client,
+        rls.fallbackOwner ?? '',
+      );
+      if (readableCatalogTables === 0) {
+        throw new Conflict(
+          'Validating candidate edit state under restrictive owner RLS requires SELECT access to owner catalog tables or a catalog/admin database role',
+        );
       }
-      if (rows.length < limit) break;
-      const last = rows.at(-1)!;
-      editCursor = [last.owner, last.type, last.id];
+      for (const owner of owners) {
+        await withPgOwnerContext(db, client, owner, () => scanAll(owner));
+      }
+      return;
     }
+
+    await scanAll();
   }
 
   async prepare(
@@ -933,7 +1032,15 @@ export class Metadata {
 
       if (inPlace && current && baseline) {
         await validateSemanticIndexes(targetDb, current.digest, model, manifest, client);
-        await this.validateEditState(targetDb, model, projection, client, DEFAULT_PROJECTION_COPY_PAGE_SIZE);
+        await this.validateEditState(
+          targetDb,
+          model,
+          projection,
+          client,
+          DEFAULT_PROJECTION_COPY_PAGE_SIZE,
+          undefined,
+          { restricted: rls.restricted, fallbackOwner: rls.currentOwner ?? access.actorOwner },
+        );
         let sourceFp: string;
         let projFp: string;
         if (rls.restricted) {
@@ -1071,7 +1178,9 @@ export class Metadata {
               if (!rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) {
                 throw new Conflict('Projection transformation must return object properties');
               }
-              const fields = Object.fromEntries(Object.entries(rawProps).filter(([name]) => allowed[name]));
+              const fields = Object.fromEntries(
+                Object.entries(rawProps).filter(([name]) => allowed[name] && !allowed[name]!.derived),
+              );
               return {
                 ...row,
                 properties: model.parseObject({ type: row.type, id: row.id }, fields),
@@ -1175,7 +1284,7 @@ export class Metadata {
             ).rows;
             await migrateProjectionIdentities(targetDb, current.projection, projection, model, transform, affectedIdentities, client);
           } else {
-            await migrateProjectionState(targetDb, current.projection, projection, model, transform, client);
+            await migrateProjectionState(targetDb, current.projection, projection, model, stripDerivedTransform(model, transform), client);
           }
         }
         await this.validateEditState(targetDb, model, projection, client);
@@ -1215,8 +1324,8 @@ export class Metadata {
     if (visibility?.restricted !== false)
       throw new Conflict('Online activation requires visibility of all Workflow owners and step receipts');
     const { rows: locked } = await db.query<{
-      id: string; release: string; body: unknown; target: string; trigger: unknown; untouched: boolean; awaitingReview: boolean;
-    }>(`SELECT id, release, body, object_ref->>'type' AS target, process_trigger AS trigger,
+      id: string; request_id: string; release: string; body: unknown; target: string; trigger: unknown; untouched: boolean; awaitingReview: boolean;
+    }>(`SELECT id, request_id, release, body, object_ref->>'type' AS target, process_trigger AS trigger,
         (state='waiting-approval' AND jsonb_typeof(body->'proposal')='object'
           AND proposal_task IS NOT NULL AND proposal_scenario IS NOT NULL AND proposal_deadline IS NOT NULL
           AND token IS NULL AND lease_until IS NULL AND error IS NULL
@@ -1232,6 +1341,10 @@ export class Metadata {
       throw error;
     });
     if (!locked.length) return;
+    // Both forward activation and rollback would invalidate the release-bound clock
+    // fingerprint while the persisted match still suppresses another admission.
+    if (locked.some(row => isClockRun(row.request_id)))
+      throw new Conflict('Quiesce incoming changes and drain due-time workflows on the current release before online activation or rollback');
     const blocked = () => new Conflict('Complete or cancel unfinished workflows before changing their publication; drain incompatible or started runs before online activation');
     // Review APIs are scoped to the live release. Never strand a current approval.
     // migrateCompatibleTasksAndWorkflows checks their dependencies in this transaction.
@@ -1312,6 +1425,7 @@ export class Metadata {
     release: string,
     client: Sql,
     online: boolean,
+    preserveWaitingRuns = online,
   ) {
     const s = db.schema;
     const taskStates = online ? ['input-required', 'submitted'] : ['input-required'];
@@ -1504,7 +1618,13 @@ export class Metadata {
         client,
       );
     }
-    void runsToAdvance;
+    if (!online && !preserveWaitingRuns && runsToAdvance.length) {
+      await db.query(
+        `UPDATE ${s}.workflow_runs SET release=$2 WHERE id=ANY($1::uuid[])`,
+        [runsToAdvance.map(r => r.id), release],
+        client,
+      );
+    }
   }
 
   async activate(
@@ -1517,6 +1637,7 @@ export class Metadata {
       reviewedDwell?: ReviewedDwellContinuity;
       expectedBundleDigest?: string;
       requiredComponent?: RequiredComponentBinding;
+      additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[];
       online?: boolean;
       lockTimeoutMs?: number;
     },
@@ -1528,6 +1649,7 @@ export class Metadata {
     const targetDb = transaction ? this.db : this.adminDb;
     const online = Boolean(options?.online);
     const lockTimeoutMs = options?.lockTimeoutMs ?? 5000;
+    let activatedInPlace = false;
     const activate = async (client: Sql) => {
       if (online) {
         await targetDb.query(`SET LOCAL lock_timeout = '${Math.max(100, Math.trunc(lockTimeoutMs))}ms'`, [], client);
@@ -1658,14 +1780,18 @@ export class Metadata {
         bindings,
         current ?? null,
         prepared.projection_fingerprint ?? digest({ projection: model.projection, definition: model.digest }),
-        options?.requiredComponent
-          ? { expectedBundleDigest: options.expectedBundleDigest, requiredComponent: options.requiredComponent }
+        options?.requiredComponent || options?.additionalRequiredPolicies?.length
+          ? {
+              expectedBundleDigest: options.expectedBundleDigest,
+              requiredComponent: options.requiredComponent,
+              additionalRequiredPolicies: options.additionalRequiredPolicies,
+            }
           : options?.expectedBundleDigest,
         expectedRuntimeId,
       );
 
       if (inPlace && live) {
-        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, online);
+        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, online, Boolean(online || review));
         const knownOwners = rls.restricted
           ? await collectKnownSemanticOwners(targetDb, client, access.actorOwner)
           : undefined;
@@ -1696,9 +1822,28 @@ export class Metadata {
       await targetDb.query(`UPDATE ${targetDb.schema}.releases SET state='active' WHERE digest=$1`, [release], client);
       this.syncWatermarks.delete(release);
       this.inPlaceBaselines.delete(release);
+      activatedInPlace = inPlace;
     };
     if (transaction) await activate(transaction);
     else await targetDb.transaction(activate);
+    if (activatedInPlace) {
+      const kernels = defaultKernels() as {
+        invalidateProjection?: (db: Database, projection: string) => Promise<void> | void;
+        reload(db: Database, model: PublishedOntology): Promise<void>;
+        lost?(db: Database, model: PublishedOntology): void;
+      };
+      try {
+        if (typeof kernels.invalidateProjection === 'function') {
+          await kernels.invalidateProjection(this.db, model.projection);
+        } else if (transaction) {
+          kernels.lost?.(this.db, model);
+        } else {
+          await kernels.reload(this.db, model);
+        }
+      } catch {
+        kernels.lost?.(this.db, model);
+      }
+    }
     return model;
   }
 
@@ -1748,7 +1893,15 @@ export class Metadata {
           await ensurePgOwnerContext(targetDb, client, access.actorOwner);
         }
         await validateSemanticIndexes(targetDb, live.release, candidate, candidate.bindings, client);
-        await this.validateEditState(targetDb, candidate, candidate.projection, client, DEFAULT_PROJECTION_COPY_PAGE_SIZE);
+        await this.validateEditState(
+          targetDb,
+          candidate,
+          candidate.projection,
+          client,
+          DEFAULT_PROJECTION_COPY_PAGE_SIZE,
+          undefined,
+          { restricted: rls.restricted, fallbackOwner: rls.currentOwner ?? access.actorOwner },
+        );
         const prior = this.inPlaceBaselines.get(release);
         const nowCommit = await this.currentCommitWatermark(targetDb, client);
         let objectsUpdated = 0;
@@ -1948,7 +2101,9 @@ export class Metadata {
                 if (!rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) {
                   throw new Conflict('Projection transformation must return object properties');
                 }
-                const fields = Object.fromEntries(Object.entries(rawProps).filter(([name]) => allowed[name]));
+                const fields = Object.fromEntries(
+                  Object.entries(rawProps).filter(([name]) => allowed[name] && !allowed[name]!.derived),
+                );
                 return {
                   ...row,
                   properties: candidate.parseObject({ type: row.type, id: row.id }, fields),
@@ -2147,7 +2302,7 @@ export class Metadata {
             ...row,
             properties: candidate.parseObject(
               { type: row.type, id: row.id },
-              Object.fromEntries(Object.entries(rawProps).filter(([name]) => allowed[name])),
+              Object.fromEntries(Object.entries(rawProps).filter(([name]) => allowed[name] && !allowed[name]!.derived)),
             ),
           };
         });
@@ -2269,7 +2424,7 @@ export class Metadata {
           live.projection,
           candidate.projection,
           candidate,
-          transform,
+          stripDerivedTransform(candidate, transform),
           client,
           affectedTypes,
         );

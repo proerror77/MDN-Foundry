@@ -86,11 +86,407 @@ export interface ClientOptions {
   baseUrl: string;
   token: string | (() => string | Promise<string>);
   ontology?: string;
-  /** Optional default Organization ID injected as `_organization` on scoped service calls. */
+  /** Optional default Organization ID forwarded on scoped query, SQL, function, action, describe, and service calls. */
   organization?: string;
   fetch?: typeof fetch;
 }
 export type ServiceCallOptions = AbortSignal | { signal?: AbortSignal; organization?: string };
+export type QueryCallOptions = { scenarioId?: string; taskId?: string; organization?: string; signal?: AbortSignal };
+
+export type ObjectSetSubscriptionEvent<T = ObjectData> =
+  | { type: 'initial'; commit: string; ontology: string; objectType: string; items: T[] }
+  | { type: 'added'; commit: string; object: T }
+  | { type: 'modified'; commit: string; object: T; previousRevision?: number }
+  | { type: 'removed'; commit: string; ref: ObjectRef; previousRevision?: number }
+  | { type: 'heartbeat'; commit: string; timestamp: string }
+  | { type: 'error'; code: string; message: string };
+
+export interface ObjectSetSubscribeHandlers<T = ObjectData> {
+  onInitial?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'initial' }>) => void | Promise<void>;
+  onAdded?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'added' }>) => void | Promise<void>;
+  onModified?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'modified' }>) => void | Promise<void>;
+  onRemoved?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'removed' }>) => void | Promise<void>;
+  onHeartbeat?: (event: Extract<ObjectSetSubscriptionEvent<T>, { type: 'heartbeat' }>) => void | Promise<void>;
+  onEvent?: (event: ObjectSetSubscriptionEvent<T>) => void | Promise<void>;
+  onError?: (error: Error) => void;
+}
+
+export interface ObjectSetSubscribeOptions {
+  ontology?: string;
+  organization?: string;
+  scenarioId?: string;
+  heartbeatMs?: number;
+  pollIntervalMs?: number;
+  maxBytes?: number;
+  signal?: AbortSignal;
+}
+
+export interface ObjectSetSubscriptionHandle {
+  /** Stop the subscription and close the underlying HTTP stream cleanly. */
+  close(): void;
+  /** Resolves once the SSE connection is established and the initial snapshot event has been delivered. */
+  readonly ready: Promise<void>;
+  /** Resolves when closed cleanly; rejects on unrecoverable stream or authorization error. */
+  readonly done: Promise<void>;
+}
+export type GeoCrs = 'WGS84' | 'GCJ-02';
+export type GeoPosition = [number, number];
+export interface GeoPolygon {
+  type: 'Polygon';
+  coordinates: GeoPosition[][];
+}
+export interface GeoMultiPolygon {
+  type: 'MultiPolygon';
+  coordinates: GeoPosition[][][];
+}
+export type GeoPolygonInput = GeoPolygon | GeoMultiPolygon;
+export interface GeoBBoxInput {
+  crs: GeoCrs;
+  minLat: number;
+  minLng: number;
+  maxLat: number;
+  maxLng: number;
+}
+export interface GeoDistanceInput {
+  crs: GeoCrs;
+  lat: number;
+  lng: number;
+  meters: number;
+}
+export interface GeoPolygonFilterInput {
+  crs: GeoCrs;
+  polygon: GeoPolygonInput;
+}
+export type GeoIntersectsInput = GeoPolygonFilterInput | GeoBBoxInput;
+export type QueryScalar = string | number | boolean | null;
+export type QueryPredicate<Prop extends string = string> =
+  | { op: 'all'; predicates: QueryPredicate<Prop>[] }
+  | { op: 'any'; predicates: QueryPredicate<Prop>[] }
+  | { op: 'not'; predicate: QueryPredicate<Prop> }
+  | { op: 'eq' | 'ne' | 'contains'; property: Prop; value: QueryScalar }
+  | { op: 'gt' | 'gte' | 'lt' | 'lte'; property: Prop; value: string | number }
+  | { op: 'text' | 'regex'; property: Prop; value: string }
+  | { op: 'in'; property: Prop; values: QueryScalar[] }
+  | ({ op: 'withinBBox'; property: Prop } & GeoBBoxInput)
+  | ({ op: 'withinDistanceMeters'; property: Prop } & GeoDistanceInput)
+  | ({ op: 'withinPolygon'; property: Prop } & GeoPolygonFilterInput);
+
+export type FieldFilterOperators<V = unknown> = {
+  $eq?: Extract<V, QueryScalar> extends never ? QueryScalar : Extract<V, QueryScalar> | null;
+  $ne?: Extract<V, QueryScalar> extends never ? QueryScalar : Extract<V, QueryScalar> | null;
+  $gt?: Extract<V, string | number> extends never ? string | number : Extract<V, string | number>;
+  $gte?: Extract<V, string | number> extends never ? string | number : Extract<V, string | number>;
+  $lt?: Extract<V, string | number> extends never ? string | number : Extract<V, string | number>;
+  $lte?: Extract<V, string | number> extends never ? string | number : Extract<V, string | number>;
+  $in?: readonly (Extract<V, QueryScalar> extends never ? QueryScalar : Extract<V, QueryScalar> | null)[];
+  $contains?: QueryScalar;
+  $text?: string;
+  $regex?: string;
+  $near?: GeoDistanceInput;
+  $withinDistanceMeters?: GeoDistanceInput;
+  $within?: GeoPolygonFilterInput;
+  $withinPolygon?: GeoPolygonFilterInput;
+  $withinBox?: GeoBBoxInput;
+  $withinBBox?: GeoBBoxInput;
+  $bbox?: GeoBBoxInput;
+  $intersects?: GeoIntersectsInput;
+};
+
+export type UntypedFilterExpression = {
+  $and?: readonly UntypedFilterClause[];
+  $or?: readonly UntypedFilterClause[];
+  $not?: UntypedFilterClause;
+  [property: string]:
+    | QueryScalar
+    | FieldFilterOperators
+    | readonly UntypedFilterClause[]
+    | UntypedFilterClause
+    | undefined;
+};
+export type UntypedFilterClause = QueryPredicate | UntypedFilterExpression;
+
+export type ObjectSetAllOptions = QueryCallOptions & {
+  /** Maximum total objects. Defaults to 1,000. */
+  maxObjects?: number;
+  /** Maximum UTF-8 bytes of the serialized result array. Defaults to 4 MiB. */
+  maxBytes?: number;
+};
+
+export class ObjectSetBudgetError extends Error {
+  constructor(
+    readonly budget: 'maxObjects' | 'maxBytes',
+    readonly limit: number,
+    readonly attempted: number,
+  ) {
+    super(`Object Set all() exceeded ${budget} (${attempted} > ${limit}). Use pages() or iterate() for incremental reads.`);
+    this.name = 'ObjectSetBudgetError';
+  }
+}
+
+const WIRE_PREDICATE_LEAF_OPS = new Set([
+  'eq',
+  'ne',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'contains',
+  'text',
+  'regex',
+  'in',
+  'withinBBox',
+  'withinDistanceMeters',
+  'withinPolygon',
+]);
+
+function isScalar(value: unknown): value is QueryScalar {
+  return value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+}
+
+export function isWirePredicate(value: unknown): value is QueryPredicate {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record.op !== 'string') return false;
+  if (record.op === 'all' || record.op === 'any') return Array.isArray(record.predicates);
+  if (record.op === 'not') return Boolean(record.predicate && typeof record.predicate === 'object' && !Array.isArray(record.predicate));
+  return WIRE_PREDICATE_LEAF_OPS.has(record.op) && typeof record.property === 'string';
+}
+
+export function geoNear<Prop extends string = string>(
+  property: Prop,
+  input: GeoDistanceInput,
+): QueryPredicate<Prop> {
+  return {
+    op: 'withinDistanceMeters',
+    property,
+    crs: input.crs,
+    lat: input.lat,
+    lng: input.lng,
+    meters: input.meters,
+  };
+}
+
+export const geoWithinDistanceMeters = geoNear;
+
+export function geoWithinBox<Prop extends string = string>(
+  property: Prop,
+  input: GeoBBoxInput,
+): QueryPredicate<Prop> {
+  return {
+    op: 'withinBBox',
+    property,
+    crs: input.crs,
+    minLat: input.minLat,
+    minLng: input.minLng,
+    maxLat: input.maxLat,
+    maxLng: input.maxLng,
+  };
+}
+
+export const geoWithinBBox = geoWithinBox;
+
+export function geoWithinPolygon<Prop extends string = string>(
+  property: Prop,
+  input: GeoPolygonFilterInput,
+): QueryPredicate<Prop> {
+  return {
+    op: 'withinPolygon',
+    property,
+    crs: input.crs,
+    polygon: input.polygon,
+  };
+}
+
+/**
+ * Spatial intersection helper for Foundry geopoint properties: maps polygon regions to
+ * `withinPolygon` and bounding boxes to `withinBBox` (inclusive of boundary edges).
+ */
+export function geoIntersects<Prop extends string = string>(
+  property: Prop,
+  input: GeoIntersectsInput,
+): QueryPredicate<Prop> {
+  if ('polygon' in input) return geoWithinPolygon(property, input);
+  return geoWithinBox(property, input);
+}
+
+function compileFieldOperators(property: string, operators: Record<string, unknown>): QueryPredicate[] {
+  const predicates: QueryPredicate[] = [];
+  for (const [opKey, opVal] of Object.entries(operators)) {
+    if (opVal === undefined) continue;
+    switch (opKey) {
+      case '$eq':
+        predicates.push({ op: 'eq', property, value: opVal as QueryScalar });
+        break;
+      case '$ne':
+        predicates.push({ op: 'ne', property, value: opVal as QueryScalar });
+        break;
+      case '$gt':
+        predicates.push({ op: 'gt', property, value: opVal as string | number });
+        break;
+      case '$gte':
+        predicates.push({ op: 'gte', property, value: opVal as string | number });
+        break;
+      case '$lt':
+        predicates.push({ op: 'lt', property, value: opVal as string | number });
+        break;
+      case '$lte':
+        predicates.push({ op: 'lte', property, value: opVal as string | number });
+        break;
+      case '$contains':
+        predicates.push({ op: 'contains', property, value: opVal as QueryScalar });
+        break;
+      case '$text':
+        predicates.push({ op: 'text', property, value: opVal as string });
+        break;
+      case '$regex':
+        predicates.push({ op: 'regex', property, value: opVal as string });
+        break;
+      case '$in':
+        if (!Array.isArray(opVal)) throw new Error(`$in operator on property "${property}" requires an array`);
+        predicates.push({ op: 'in', property, values: [...(opVal as QueryScalar[])] });
+        break;
+      case '$near':
+      case '$withinDistanceMeters':
+        if (!opVal || typeof opVal !== 'object') throw new Error(`${opKey} operator on property "${property}" requires an object`);
+        predicates.push(geoNear(property, opVal as GeoDistanceInput));
+        break;
+      case '$within':
+      case '$withinPolygon':
+        if (!opVal || typeof opVal !== 'object') throw new Error(`${opKey} operator on property "${property}" requires an object`);
+        predicates.push(geoWithinPolygon(property, opVal as GeoPolygonFilterInput));
+        break;
+      case '$withinBox':
+      case '$withinBBox':
+      case '$bbox':
+        if (!opVal || typeof opVal !== 'object') throw new Error(`${opKey} operator on property "${property}" requires an object`);
+        predicates.push(geoWithinBox(property, opVal as GeoBBoxInput));
+        break;
+      case '$intersects':
+        if (!opVal || typeof opVal !== 'object') throw new Error(`${opKey} operator on property "${property}" requires an object`);
+        predicates.push(geoIntersects(property, opVal as GeoIntersectsInput));
+        break;
+      default:
+        throw new Error(`Unsupported filter operator "${opKey}" on property "${property}"`);
+    }
+  }
+  if (!predicates.length) {
+    throw new Error(`Filter operator object on property "${property}" must specify at least one operator`);
+  }
+  return predicates;
+}
+
+export function compileQueryFilter(clause: UntypedFilterClause): QueryPredicate {
+  if (!clause || typeof clause !== 'object' || Array.isArray(clause)) {
+    throw new Error('Filter clause must be an object');
+  }
+  if (isWirePredicate(clause)) return clause;
+  const predicates: QueryPredicate[] = [];
+  for (const [key, value] of Object.entries(clause)) {
+    if (value === undefined) continue;
+    if (key === '$and') {
+      if (!Array.isArray(value) || value.length === 0) {
+        throw new Error('$and requires a non-empty array of filter clauses');
+      }
+      for (const item of value) {
+        const compiled = compileQueryFilter(item as UntypedFilterClause);
+        if (compiled.op === 'all') predicates.push(...compiled.predicates);
+        else predicates.push(compiled);
+      }
+    } else if (key === '$or') {
+      if (!Array.isArray(value) || value.length === 0) {
+        throw new Error('$or requires a non-empty array of filter clauses');
+      }
+      predicates.push({
+        op: 'any',
+        predicates: value.map(item => compileQueryFilter(item as UntypedFilterClause)),
+      });
+    } else if (key === '$not') {
+      predicates.push({
+        op: 'not',
+        predicate: compileQueryFilter(value as UntypedFilterClause),
+      });
+    } else if (key.startsWith('$')) {
+      throw new Error(`Unsupported filter combinator: ${key}`);
+    } else if (isScalar(value)) {
+      predicates.push({ op: 'eq', property: key, value });
+    } else if (typeof value === 'object' && !Array.isArray(value)) {
+      predicates.push(...compileFieldOperators(key, value as Record<string, unknown>));
+    } else {
+      throw new Error(`Invalid filter value for property "${key}"`);
+    }
+  }
+  if (!predicates.length) {
+    throw new Error('Filter expression must specify at least one condition');
+  }
+  return predicates.length === 1 ? predicates[0]! : { op: 'all', predicates };
+}
+
+export function combineQueryPredicates(
+  existing: QueryPredicate | undefined,
+  next: QueryPredicate,
+): QueryPredicate {
+  if (!existing) return next;
+  const left = existing.op === 'all' ? existing.predicates : [existing];
+  const right = next.op === 'all' ? next.predicates : [next];
+  return { op: 'all', predicates: [...left, ...right] };
+}
+
+export function splitWhereAndFilter(
+  input: Record<string, unknown>,
+): { where?: Record<string, QueryScalar>; filter?: QueryPredicate } {
+  const where: Record<string, QueryScalar> = {};
+  const complex: Record<string, unknown> = {};
+  let hasWhere = false;
+  let hasComplex = false;
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined) continue;
+    if (!key.startsWith('$') && isScalar(value)) {
+      where[key] = value;
+      hasWhere = true;
+    } else {
+      complex[key] = value;
+      hasComplex = true;
+    }
+  }
+  return {
+    ...(hasWhere ? { where } : {}),
+    ...(hasComplex ? { filter: compileQueryFilter(complex as UntypedFilterExpression) } : {}),
+  };
+}
+
+function unwrapClauses<C>(clauses: readonly (C | readonly C[])[]): C[] {
+  if (clauses.length === 1 && Array.isArray(clauses[0])) {
+    return [...clauses[0]];
+  }
+  return clauses as C[];
+}
+
+export function filterAnd(
+  ...clauses: [readonly UntypedFilterClause[]] | UntypedFilterClause[]
+): QueryPredicate {
+  const list = unwrapClauses<UntypedFilterClause>(clauses);
+  if (!list.length) throw new Error('filterAnd() requires at least one filter clause');
+  const predicates: QueryPredicate[] = [];
+  for (const clause of list) {
+    const compiled = compileQueryFilter(clause);
+    if (compiled.op === 'all') predicates.push(...compiled.predicates);
+    else predicates.push(compiled);
+  }
+  return predicates.length === 1 ? predicates[0]! : { op: 'all', predicates };
+}
+
+export function filterOr(
+  ...clauses: [readonly UntypedFilterClause[]] | UntypedFilterClause[]
+): QueryPredicate {
+  const list = unwrapClauses<UntypedFilterClause>(clauses);
+  if (!list.length) throw new Error('filterOr() requires at least one filter clause');
+  return { op: 'any', predicates: list.map(compileQueryFilter) };
+}
+
+export function filterNot(clause: UntypedFilterClause): QueryPredicate {
+  return { op: 'not', predicate: compileQueryFilter(clause) };
+}
+
 export interface QueryResult<T = ObjectData> {
   items: T[];
   cursor?: string;
@@ -98,6 +494,7 @@ export interface QueryResult<T = ObjectData> {
 export interface OntologySqlOptions {
   parameters?: Record<string, string | number | boolean | null>;
   scenarioId?: string;
+  organization?: string;
   maxRows?: number;
   timeoutMs?: number;
   explain?: boolean;
@@ -222,7 +619,7 @@ export class OntologyClient {
   }
   query<T = ObjectData>(
     query: Query,
-    options: { scenarioId?: string; taskId?: string; organization?: string; signal?: AbortSignal } = {},
+    options: QueryCallOptions = {},
   ): Promise<QueryResult<T>> {
     const { signal, organization, ...scope } = options;
     const org = organization ?? this.options.organization;
@@ -232,40 +629,209 @@ export class OntologyClient {
       signal,
     );
   }
+  objectSet<T = ObjectData>(type: string): ObjectSet<T> {
+    return new ObjectSet<T>(this, { type });
+  }
+  async *objectSetEvents<T = ObjectData>(
+    query: Query,
+    options: ObjectSetSubscribeOptions = {},
+  ): AsyncGenerator<ObjectSetSubscriptionEvent<T>, void> {
+    const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
+    const org = options.organization ?? this.options.organization;
+    const targetOntology = options.ontology ?? this.ontology ?? 'Eigos';
+    const response = await this.fetcher(
+      new URL(`api/v2/ontologies/${encodeURIComponent(targetOntology)}/object-sets/subscribe`, this.base),
+      {
+        method: 'POST',
+        signal: options.signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'text/event-stream',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          query,
+          ...(org !== undefined ? { organization: org } : {}),
+          ...(options.scenarioId !== undefined ? { scenarioId: options.scenarioId } : {}),
+          ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
+          ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+        }),
+      },
+    );
+    if (!response.ok) {
+      throw new OntologyHttpError(response.status, await response.json().catch(() => ({})), { headers: response.headers });
+    }
+    const maxBytes = options.maxBytes ?? (64 * 1024 * 1024);
+    for await (const raw of sseData(response, maxBytes)) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error('ObjectSet subscription stream returned invalid JSON');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('ObjectSet subscription stream returned invalid event payload');
+      }
+      const event = parsed as ObjectSetSubscriptionEvent<T>;
+      if (
+        event.type !== 'initial'
+        && event.type !== 'added'
+        && event.type !== 'modified'
+        && event.type !== 'removed'
+        && event.type !== 'heartbeat'
+        && event.type !== 'error'
+      ) {
+        continue;
+      }
+      yield event;
+      if (event.type === 'error') {
+        throw new Error(`ObjectSet subscription error (${event.code}): ${event.message}`);
+      }
+    }
+  }
+  subscribeObjectSet<T = ObjectData>(
+    query: Query,
+    handlers: ObjectSetSubscribeHandlers<T>,
+    options: ObjectSetSubscribeOptions = {},
+  ): ObjectSetSubscriptionHandle {
+    const internalController = new AbortController();
+    const externalSignal = options.signal;
+    const onExternalAbort = () => internalController.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        internalController.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    let resolveReady!: () => void;
+    let rejectReady!: (err: unknown) => void;
+    let readySettled = false;
+    const ready = new Promise<void>((resolve, reject) => {
+      resolveReady = () => {
+        if (!readySettled) {
+          readySettled = true;
+          resolve();
+        }
+      };
+      rejectReady = (err: unknown) => {
+        if (!readySettled) {
+          readySettled = true;
+          reject(err);
+        }
+      };
+    });
+    // Prevent unhandledRejection when caller only awaits `done` and does not observe `ready`.
+    ready.catch(() => {});
+
+    const done = (async () => {
+      try {
+        for await (const event of this.objectSetEvents<T>(query, { ...options, signal: internalController.signal })) {
+          await handlers.onEvent?.(event);
+          if (event.type === 'initial') {
+            await handlers.onInitial?.(event);
+            resolveReady();
+          } else if (event.type === 'added') {
+            await handlers.onAdded?.(event);
+          } else if (event.type === 'modified') {
+            await handlers.onModified?.(event);
+          } else if (event.type === 'removed') {
+            await handlers.onRemoved?.(event);
+          } else if (event.type === 'heartbeat') {
+            await handlers.onHeartbeat?.(event);
+          }
+        }
+        resolveReady();
+      } catch (error) {
+        if (internalController.signal.aborted) {
+          resolveReady();
+          return;
+        }
+        const err = error instanceof Error ? error : new Error(String(error));
+        rejectReady(err);
+        handlers.onError?.(err);
+        throw err;
+      } finally {
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+      }
+    })();
+
+    if (handlers.onError) {
+      // Prevent Node unhandledRejection crash for fire-and-forget callback subscribers; `await handle.done` still rejects.
+      done.catch(() => {});
+    }
+
+    return {
+      close: () => {
+        internalController.abort();
+      },
+      ready,
+      done,
+    };
+  }
   sql(query: string, options: OntologySqlOptions = {}): Promise<OntologySqlResult> {
-    const { signal, ontology, ...rest } = options;
+    const { signal, ontology, organization, ...rest } = options;
+    const org = organization ?? this.options.organization;
     const targetOntology = ontology ?? this.ontology ?? 'Eigos';
     return this.request<OntologySqlResult>(
       `api/v2/ontologies/${encodeURIComponent(targetOntology)}/sql/query`,
-      { query, ...rest },
+      { query, ...(org !== undefined ? { organization: org } : {}), ...rest },
       signal,
     );
   }
-  async *evaluateStream<T>(name: string, input: Record<string, unknown>,
-    options: { scenarioId?:string; taskId?:string; signal?:AbortSignal } = {}): AsyncGenerator<{type:'chunk';text:string}|{type:'result';value:T}> {
+  async *evaluateStream<T>(
+    name: string,
+    input: Record<string, unknown>,
+    options: { scenarioId?: string; taskId?: string; organization?: string; signal?: AbortSignal } = {},
+  ): AsyncGenerator<{ type: 'chunk'; text: string } | { type: 'result'; value: T }> {
     const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
-    const response = await this.fetcher(new URL('ontology/functions',this.base), {
-      method:'POST',signal:options.signal,headers:{Authorization:`Bearer ${token}`,Accept:'text/event-stream','Content-Type':'application/json'},
-      body:JSON.stringify({function:name,input,ontology:this.ontology,taskId:options.taskId,scenarioId:options.scenarioId}),
+    const org = options.organization ?? this.options.organization;
+    const response = await this.fetcher(new URL('ontology/functions', this.base), {
+      method: 'POST',
+      signal: options.signal,
+      headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        function: name,
+        input,
+        ontology: this.ontology,
+        ...(org !== undefined ? { organization: org } : {}),
+        taskId: options.taskId,
+        scenarioId: options.scenarioId,
+      }),
     });
-    if (!response.ok) throw new OntologyHttpError(response.status, await response.json().catch(()=>({})), { headers: response.headers });
-    for await (const raw of sseData(response,16<<20)) {
-      const item=JSON.parse(raw);
-      if (item.type==='chunk' && typeof item.text==='string') yield {type:'chunk',text:item.text};
-      else if (item.type==='result' && Object.hasOwn(item,'value')) { yield {type:'result',value:item.value as T}; return; }
-      else throw new Error('Function stream failed');
+    if (!response.ok) throw new OntologyHttpError(response.status, await response.json().catch(() => ({})), { headers: response.headers });
+    for await (const raw of sseData(response, 16 << 20)) {
+      let item: unknown;
+      try {
+        item = JSON.parse(raw);
+      } catch {
+        throw new Error('Function stream failed');
+      }
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const record = item as Record<string, unknown>;
+        if (record.type === 'chunk' && typeof record.text === 'string') {
+          yield { type: 'chunk', text: record.text };
+          continue;
+        }
+        if (record.type === 'result' && Object.hasOwn(record, 'value')) {
+          yield { type: 'result', value: record.value as T };
+          return;
+        }
+      }
+      throw new Error('Function stream failed');
     }
     throw new Error('Incomplete Function stream');
   }
   evaluate<T>(
     name: string,
     input: Record<string, unknown>,
-    options: { scenarioId?: string; taskId?: string; signal?: AbortSignal } = {},
+    options: { scenarioId?: string; taskId?: string; organization?: string; signal?: AbortSignal } = {},
   ): Promise<T> {
-    const { signal, ...scope } = options;
+    const { signal, organization, ...scope } = options;
+    const org = organization ?? this.options.organization;
     return this.request(
       'ontology/functions',
-      { function: name, input, ontology: this.ontology, ...scope },
+      { function: name, input, ontology: this.ontology, ...(org !== undefined ? { organization: org } : {}), ...scope },
       signal,
     );
   }
@@ -321,9 +887,15 @@ export class OntologyClient {
   scenario(id: string, sessionId?: string) {
     return new ScenarioClient(this, id, sessionId);
   }
-  describe(signal?: AbortSignal) {
+  describe(options?: ServiceCallOptions) {
+    const isSignal = options instanceof AbortSignal;
+    const signal = isSignal ? options : options?.signal;
+    const org = isSignal ? this.options.organization : (options?.organization ?? this.options.organization);
+    const params = new URLSearchParams();
+    if (this.ontology) params.set('ontology', this.ontology);
+    if (org !== undefined) params.set('organization', org);
     return this.request<OntologyDocument>(
-      'ontology' + (this.ontology ? '?ontology=' + encodeURIComponent(this.ontology) : ''),
+      'ontology' + (params.size ? '?' + params : ''),
       undefined,
       signal,
     );
@@ -537,6 +1109,18 @@ export class OntologyClient {
   ) {
     return this.service<T>('evaluate_bundle_gate', input, options);
   }
+  simulateBundleGate<T = Record<string, unknown>>(
+    input: { bundleDigest: string; requiredPolicies: ({ policy: string; evaluatorKind?: string } | string)[] },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('simulate_bundle_gate', input, options);
+  }
+  verifyInterfaceCompatibility<T = Record<string, unknown>>(
+    input: { candidateDocument: Record<string, unknown>; baselineDocument?: Record<string, unknown> },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('verify_interface_compatibility', input, options);
+  }
   diffCandidateBundles<T = Record<string, unknown>>(
     input: { baseBundleDigest: string; targetBundleDigest: string },
     options?: ServiceCallOptions,
@@ -575,9 +1159,15 @@ export class OntologyClient {
   }
   getComputeInvocation<T = Record<string, unknown>>(
     invocationId: string,
-    options?: ServiceCallOptions & { includeOutcomes?: boolean },
+    options?: AbortSignal | { signal?: AbortSignal; organization?: string; includeOutcomes?: boolean },
   ) {
-    const { includeOutcomes, ...svcOpts } = options ?? {};
+    const isSignal = options instanceof AbortSignal;
+    const includeOutcomes = isSignal ? undefined : options?.includeOutcomes;
+    const svcOpts: ServiceCallOptions | undefined = isSignal
+      ? options
+      : options
+        ? { signal: options.signal, organization: options.organization }
+        : undefined;
     return this.service<T>(
       'get_compute_invocation',
       includeOutcomes !== undefined ? { invocationId, includeOutcomes } : { invocationId },
@@ -885,5 +1475,192 @@ export class ScenarioClient {
   closeSession(signal?: AbortSignal) {
     if (!this.sessionId) throw new Error('This scenario is not attached to a temporary session');
     return this.client.closeSession(this.sessionId, signal);
+  }
+}
+
+/** Fluent, immutable ObjectSet query builder over OntologyClient.query() with logical & geospatial combinators. */
+export class ObjectSet<T = ObjectData> {
+  constructor(
+    private readonly client: OntologyClient,
+    private readonly spec: Query,
+  ) {}
+
+  where(where: UntypedFilterExpression): ObjectSet<T> {
+    const { where: nextWhere, filter: nextFilter } = splitWhereAndFilter(where as Record<string, unknown>);
+    const mergedWhere = nextWhere ? { ...(this.spec.where ?? {}), ...nextWhere } : this.spec.where;
+    const mergedFilter = nextFilter
+      ? combineQueryPredicates(this.spec.filter as QueryPredicate | undefined, nextFilter)
+      : this.spec.filter;
+    return new ObjectSet<T>(this.client, {
+      ...this.spec,
+      ...(mergedWhere !== undefined ? { where: mergedWhere } : {}),
+      ...(mergedFilter !== undefined ? { filter: mergedFilter } : {}),
+    });
+  }
+
+  filter(filter: UntypedFilterClause): ObjectSet<T> {
+    const compiled = compileQueryFilter(filter);
+    const merged = combineQueryPredicates(this.spec.filter as QueryPredicate | undefined, compiled);
+    return new ObjectSet<T>(this.client, { ...this.spec, filter: merged });
+  }
+
+  whereAnd(...clauses: [readonly UntypedFilterClause[]] | UntypedFilterClause[]): ObjectSet<T> {
+    return this.filter(filterAnd(...clauses));
+  }
+
+  and(...clauses: [readonly UntypedFilterClause[]] | UntypedFilterClause[]): ObjectSet<T> {
+    return this.whereAnd(...clauses);
+  }
+
+  whereOr(...clauses: [readonly UntypedFilterClause[]] | UntypedFilterClause[]): ObjectSet<T> {
+    return this.filter(filterOr(...clauses));
+  }
+
+  or(...clauses: [readonly UntypedFilterClause[]] | UntypedFilterClause[]): ObjectSet<T> {
+    return this.whereOr(...clauses);
+  }
+
+  whereNot(clause: UntypedFilterClause): ObjectSet<T> {
+    return this.filter(filterNot(clause));
+  }
+
+  not(clause: UntypedFilterClause): ObjectSet<T> {
+    return this.whereNot(clause);
+  }
+
+  near(property: string, input: GeoDistanceInput): ObjectSet<T> {
+    return this.filter(geoNear(property, input));
+  }
+
+  withinDistanceMeters(property: string, input: GeoDistanceInput): ObjectSet<T> {
+    return this.near(property, input);
+  }
+
+  within(property: string, input: GeoPolygonFilterInput): ObjectSet<T> {
+    return this.filter(geoWithinPolygon(property, input));
+  }
+
+  withinPolygon(property: string, input: GeoPolygonFilterInput): ObjectSet<T> {
+    return this.within(property, input);
+  }
+
+  withinBox(property: string, input: GeoBBoxInput): ObjectSet<T> {
+    return this.filter(geoWithinBox(property, input));
+  }
+
+  withinBBox(property: string, input: GeoBBoxInput): ObjectSet<T> {
+    return this.withinBox(property, input);
+  }
+
+  bbox(property: string, input: GeoBBoxInput): ObjectSet<T> {
+    return this.withinBox(property, input);
+  }
+
+  /** Spatial intersection predicate (polygon -> withinPolygon, bbox -> withinBBox). */
+  intersects(property: string, input: GeoIntersectsInput): ObjectSet<T> {
+    return this.filter(geoIntersects(property, input));
+  }
+
+  orderBy(orderBy: NonNullable<Query['orderBy']>): ObjectSet<T> {
+    return new ObjectSet<T>(this.client, { ...this.spec, orderBy });
+  }
+
+  select(select: string[]): ObjectSet<T> {
+    return new ObjectSet<T>(this.client, { ...this.spec, select });
+  }
+
+  limit(limit: number): ObjectSet<T> {
+    return new ObjectSet<T>(this.client, { ...this.spec, limit });
+  }
+
+  cursor(cursor: string): ObjectSet<T> {
+    return new ObjectSet<T>(this.client, { ...this.spec, cursor });
+  }
+
+  from(object: ObjectRef, link: string, as?: string): ObjectSet<T> {
+    return new ObjectSet<T>(this.client, {
+      ...this.spec,
+      from: { object, link, ...(as ? { as } : {}) },
+    });
+  }
+
+  toQuery(): Query {
+    return structuredClone(this.spec);
+  }
+
+  fetch(options?: QueryCallOptions): Promise<QueryResult<T>> {
+    return this.client.query<T>(this.spec, options);
+  }
+
+  /** Yield each page on demand, including empty pages with a continuation cursor. */
+  async *pages(options?: QueryCallOptions): AsyncGenerator<QueryResult<T>, void> {
+    let cursor = this.spec.cursor;
+    let checkpoint = cursor;
+    let checkpointInterval = 1;
+    let steps = 0;
+    for (;;) {
+      options?.signal?.throwIfAborted();
+      const page = await this.client.query<T>(
+        cursor === undefined ? this.spec : { ...this.spec, cursor },
+        options,
+      );
+      options?.signal?.throwIfAborted();
+      const next = page.cursor;
+      if (next) {
+        if (next === cursor || next === checkpoint) throw new Error('Object Set pagination cursor did not advance');
+        if (++steps === checkpointInterval) {
+          checkpoint = next;
+          checkpointInterval *= 2;
+          steps = 0;
+        }
+      }
+      yield page;
+      if (!next) return;
+      cursor = next;
+    }
+  }
+
+  /** Yield individual objects in page order, fetching a new page only when needed. */
+  async *iterate(options?: QueryCallOptions): AsyncGenerator<T, void> {
+    for await (const page of this.pages(options)) {
+      for (const item of page.items) {
+        options?.signal?.throwIfAborted();
+        yield item;
+      }
+    }
+  }
+
+  /** Collect a complete result within both budgets or reject with ObjectSetBudgetError. */
+  async all({
+    maxObjects = 1000,
+    maxBytes = 4 * 1024 * 1024,
+    ...options
+  }: ObjectSetAllOptions = {}): Promise<T[]> {
+    if (!Number.isSafeInteger(maxObjects) || maxObjects < 0) throw new RangeError('maxObjects must be a non-negative safe integer');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 2) throw new RangeError('maxBytes must be a safe integer of at least 2');
+    const items: T[] = [];
+    const encoder = new TextEncoder();
+    let bytes = 2;
+    for await (const item of this.iterate(options)) {
+      const count = items.length + 1;
+      if (count > maxObjects) throw new ObjectSetBudgetError('maxObjects', maxObjects, count);
+      bytes += encoder.encode(JSON.stringify(item)).byteLength + (items.length ? 1 : 0);
+      if (bytes > maxBytes) throw new ObjectSetBudgetError('maxBytes', maxBytes, bytes);
+      items.push(item);
+    }
+    return items;
+  }
+
+  /** Stream real-time ObjectSet subscription events as an async generator. */
+  events(options?: ObjectSetSubscribeOptions): AsyncGenerator<ObjectSetSubscriptionEvent<T>, void> {
+    return this.client.objectSetEvents<T>(this.spec, options);
+  }
+
+  /** Subscribe to live initial/added/modified/removed/heartbeat ObjectSet events via SSE. */
+  subscribe(
+    handlers: ObjectSetSubscribeHandlers<T>,
+    options?: ObjectSetSubscribeOptions,
+  ): ObjectSetSubscriptionHandle {
+    return this.client.subscribeObjectSet<T>(this.spec, handlers, options);
   }
 }

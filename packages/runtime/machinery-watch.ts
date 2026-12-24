@@ -47,15 +47,17 @@ async function affected(db: Database, client: Sql, owner: string, model: Publish
   const childEdit = (side: 'from' | 'to', other: 'from' | 'to', links: string) =>
     `EXISTS (SELECT 1 FROM ${s}.links l WHERE l.projection=$4 AND l.owner=$1 AND ${touches(side,links)}
        AND l.${other}_type=h.type AND l.${other}_id=h.id)`;
-  const { rows: [row] } = await db.query(`WITH commit_window AS MATERIALIZED (
-      SELECT commit_seq,xact FROM ${s}.change_commits WHERE owner=$1 AND commit_seq>$2 AND commit_seq<=$3 ORDER BY commit_seq LIMIT 500)
-    SELECT max(commit_seq)::text AS position,
+  const windowCommits = 500;
+  const { rows: [row] } = await db.query<{ position: string | null; count: number; touched: boolean }>(`WITH commit_window AS MATERIALIZED (
+      SELECT commit_seq,xact FROM ${s}.change_commits WHERE owner=$1 AND commit_seq>$2 AND commit_seq<=$3 ORDER BY commit_seq LIMIT ${windowCommits})
+    SELECT max(commit_seq)::text AS position, count(*)::int AS count,
       EXISTS(SELECT 1 FROM commit_window w JOIN ${s}.edit_history h ON h.owner=$1 AND h.xact=w.xact AND h.projection=$4
         WHERE (h.type=$5 AND h.id=$6) OR ${childEdit('from','to','$7')} OR ${childEdit('to','from','$8')})
       OR EXISTS(SELECT 1 FROM commit_window w JOIN ${s}.link_history l ON l.owner=$1 AND l.xact=w.xact AND l.projection=$4
         WHERE (${touches('from','$7')}) OR (${touches('to','$8')})) AS touched FROM commit_window`,
     [owner,after,through,model.projection,watch.object.type,watch.object.id,watch.forward,watch.reverse],client);
-  return { position: String(row!.position), touched: Boolean(row!.touched) };
+  const position = row && row.count >= windowCommits && row.position !== null ? row.position : through;
+  return { position, touched: Boolean(row?.touched) };
 }
 
 export class MachineryWatchPlanner {
@@ -76,7 +78,7 @@ export class MachineryWatchPlanner {
   async inspect(ontology: string, principal: Principal, watch: Watch, after: string, through: string, client: Sql) {
     const model = await this.metadata.active(ontology,client);
     if (model.release !== watch.release) return { stopped: true } as const;
-    if (after === through) return;
+    if (after === through || BigInt(after) >= BigInt(through)) return;
     const change = await affected(this.db,client,principal.owner,model,watch,after,through);
     if (!change.touched) return { end: change.position } as const;
     try {

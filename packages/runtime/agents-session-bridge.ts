@@ -274,6 +274,11 @@ export interface MdnAgentsSessionBridgeOptions {
   tenantId?: string;
   /** Optional subject for trusted identity ingress `x-mdn-agents-subject`. */
   subject?: string;
+  /** Opt-in, subscription-bound credentials. When set, only machinery uses the default identity. */
+  readonlyWake?: {
+    bindings: readonly ReadonlyWakeBinding[];
+    tokens: Partial<Record<ReadonlyWakeBinding['ontology'], string>>;
+  };
   /** Optional extra static headers (never overrides `Content-Type` or `Idempotency-Key`). */
   headers?: Readonly<Record<string, string>>;
   /**
@@ -392,8 +397,14 @@ function lookupOwnerScopedSessionMap(
   owner: string,
   conversationId: string,
   sessionMapOwner?: string,
+  rejectAmbiguous = false,
 ): string | undefined {
   if (!owner) return undefined;
+  let match: string | undefined;
+  const record = (value: string) => {
+    if (match !== undefined) throw new Error('Ambiguous read-only wake session mapping');
+    match = value;
+  };
   const recordMap = sessionMap instanceof Map
     ? undefined
     : (sessionMap as Readonly<Record<string, string | Readonly<Record<string, string>>>>);
@@ -401,30 +412,33 @@ function lookupOwnerScopedSessionMap(
     const ownerBucket = recordMap[owner];
     if (ownerBucket && typeof ownerBucket === 'object' && Object.hasOwn(ownerBucket, conversationId)) {
       const candidate = ownerBucket[conversationId];
-      if (typeof candidate === 'string') return candidate;
+      if (typeof candidate === 'string') record(candidate);
     }
   }
+  if (match !== undefined && !rejectAmbiguous) return match;
   if (!owner.includes(SESSION_MAP_OWNER_DELIMITER)) {
     const compositeKey = `${owner}${SESSION_MAP_OWNER_DELIMITER}${conversationId}`;
     if (sessionMap instanceof Map) {
       const candidate = sessionMap.get(compositeKey);
-      if (candidate !== undefined) return candidate;
+      if (candidate !== undefined) record(candidate);
     } else if (recordMap && Object.hasOwn(recordMap, compositeKey)) {
       const candidate = recordMap[compositeKey];
-      if (typeof candidate === 'string') return candidate;
+      if (typeof candidate === 'string') record(candidate);
     }
   }
+  if (match !== undefined && !rejectAmbiguous) return match;
   const scopedOwner = sessionMapOwner?.trim();
   if (scopedOwner && owner === scopedOwner && !conversationId.includes(SESSION_MAP_OWNER_DELIMITER)) {
     if (sessionMap instanceof Map) {
-      return sessionMap.get(conversationId);
+      const candidate = sessionMap.get(conversationId);
+      if (candidate !== undefined) record(candidate);
     }
     if (recordMap && Object.hasOwn(recordMap, conversationId)) {
       const candidate = recordMap[conversationId];
-      if (typeof candidate === 'string') return candidate;
+      if (typeof candidate === 'string') record(candidate);
     }
   }
-  return undefined;
+  return match;
 }
 
 /**
@@ -1361,6 +1375,70 @@ export interface TaskRunner {
   run(task: Task, signal: AbortSignal): Promise<unknown>;
 }
 
+const wakeSubjects = {
+  MDNCompany: 'mdn-company-readonly-wake',
+  PersonalLife: 'mdn-personal-readonly-wake',
+} as const;
+const bindingId = z.uuid().refine(id => id === id.toLowerCase());
+// The gateway compares the owner as an HTTP header and measures printable conversation IDs in UTF-8.
+const bindingName = z.string().min(1).max(128).refine(id => id.trim() === id);
+const wakeBindingSchema = z.strictObject({
+  ontology: z.enum(['MDNCompany', 'PersonalLife']),
+  source_subject: z.string(),
+  tenant_id: bindingId,
+  owner: bindingName.regex(/^[\x20-\x7e]+$/),
+  session_id: bindingId,
+  subscriptions: z.array(z.strictObject({
+    id: bindingId,
+    conversation_id: bindingName.regex(/^[\p{L}\p{M}\p{N}\p{P}\p{S} ]+$/u)
+      .refine(id => Buffer.byteLength(id, 'utf8') <= 256),
+    after: z.string().regex(/^\d{1,64}$/),
+  })).min(1),
+});
+type ReadonlyWakeBinding = z.output<typeof wakeBindingSchema>;
+type WakeRoute = ReadonlyWakeBinding & { authToken: string };
+
+function compileWakeRoutes(options: MdnAgentsSessionBridgeOptions): WakeRoute[] | undefined {
+  if (!options.readonlyWake) return undefined;
+  const { bindings, tokens } = options.readonlyWake;
+  const parsed = z.array(wakeBindingSchema).min(1).max(2).safeParse(bindings);
+  // Neither malformed JSON nor Zod errors may echo secrets from configuration.
+  const invalid = new Error('Invalid read-only wake bindings, credentials or session map');
+  const identityHeaders = ['authorization', 'x-mdn-agents-tenant-id', 'x-mdn-agents-subject'];
+  if (!parsed.success || !options.sessionMap
+      || Object.values(wakeSubjects).some(s => s === options.subject?.trim())
+      || Object.keys(options.headers ?? {}).some(name => identityHeaders.includes(name.toLowerCase()))) throw invalid;
+  const seenTokens = new Set([options.authToken?.trim()]);
+  const sessions = new Set<string>();
+  const subscriptions = new Set<string>();
+  // Distinct conversations prevent the task inbox coalescing different subscriptions.
+  const conversations = new Set<string>();
+  const routes: WakeRoute[] = [];
+  for (const binding of parsed.data) {
+    const token = tokens[binding.ontology];
+    if (binding.tenant_id !== options.tenantId?.trim().toLowerCase()
+        || binding.source_subject !== wakeSubjects[binding.ontology]
+        || !token || !/^[A-Za-z0-9_-]{43,256}$/.test(token) || seenTokens.has(token)
+        || Buffer.from(token, 'base64url').toString('base64url') !== token
+        || sessions.has(binding.session_id)) throw invalid;
+    seenTokens.add(token);
+    sessions.add(binding.session_id);
+    for (const sub of binding.subscriptions) {
+      const mapped = lookupOwnerScopedSessionMap(options.sessionMap, binding.owner, sub.conversation_id,
+        options.sessionMapOwner, true);
+      const conversation = JSON.stringify([binding.owner, sub.conversation_id]);
+      if (mapped?.toLowerCase() !== binding.session_id || subscriptions.has(sub.id) || conversations.has(conversation)) {
+        throw invalid;
+      }
+      subscriptions.add(sub.id);
+      conversations.add(conversation);
+    }
+    routes.push({ ...binding, authToken: token });
+  }
+  if (Object.values(tokens).filter(t => t !== undefined).length !== routes.length) throw invalid;
+  return routes;
+}
+
 /**
  * Default Foundry-side bridge delivering `ontology_changes` and `machinery_replanned` wake tasks
  * into the SAME MDN-Agents Session via `POST /api/sessions/{session_id}/events`.
@@ -1375,6 +1453,7 @@ export class MdnAgentsSessionBridge implements TaskRunner {
   private readonly authToken?: string;
   private readonly tenantId?: string;
   private readonly subject?: string;
+  private readonly wakeRoutes?: WakeRoute[];
   private readonly extraHeaders: Readonly<Record<string, string>>;
   private readonly sessionMap?: OwnerScopedSessionMap;
   private readonly sessionMapOwner?: string;
@@ -1411,6 +1490,7 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     this.authToken = options.authToken?.trim() || undefined;
     this.tenantId = options.tenantId ? normalizeUuid(options.tenantId) : undefined;
     this.subject = options.subject?.trim() || undefined;
+    this.wakeRoutes = compileWakeRoutes(options);
     this.extraHeaders = options.headers ? { ...options.headers } : {};
     this.sessionMap = options.sessionMap;
     this.sessionMapOwner = options.sessionMapOwner?.trim() || undefined;
@@ -1472,9 +1552,12 @@ export class MdnAgentsSessionBridge implements TaskRunner {
     const params: unknown[] = [subscriptionIds, task.owner, task.conversation_id];
     const ontologyClause = task.ontology ? ' AND ontology = $4' : '';
     if (task.ontology) params.push(task.ontology);
+    // A payload cannot relabel a machinery watch as a change subscription or vice versa.
+    const kindClause = this.wakeRoutes ? ` AND (footprint ? 'machinery') = $${params.length + 1}` : '';
+    if (this.wakeRoutes) params.push(entries[0]!.wake.event === 'machinery_replanned');
     const { rows } = await activeDb.query<{ id: string }>(
       `SELECT id::text AS id FROM ${activeDb.schema}.change_subscriptions
-       WHERE id = ANY($1::uuid[]) AND owner = $2 AND conversation_id = $3 AND cancelled_at IS NULL${ontologyClause}`,
+       WHERE id = ANY($1::uuid[]) AND owner = $2 AND conversation_id = $3 AND cancelled_at IS NULL${ontologyClause}${kindClause}`,
       params,
     );
     const validIds = new Set(rows.map(row => row.id.toLowerCase()));
@@ -1486,6 +1569,34 @@ export class MdnAgentsSessionBridge implements TaskRunner {
         );
       }
     }
+  }
+
+  private selectWakeRoute(task: Task, entries: readonly ParsedChangeWakeEntry[], sessionId: string): WakeRoute | undefined {
+    if (!this.wakeRoutes) return undefined;
+    const unauthorized = new PermanentDeliveryError('Wake does not match a single authorized delivery route', {
+      code: 'unauthorized_wake', conversationId: task.conversation_id ?? undefined,
+    });
+    const first = entries[0]!.wake;
+    if (first.event === 'machinery_replanned') {
+      if (entries.some(({ wake }) => wake.event !== 'machinery_replanned')) throw unauthorized;
+      const subscriptionIds = new Set(entries.map(({ wake }) => wake.subscription));
+      for (const route of this.wakeRoutes) {
+        if (route.session_id === sessionId || route.subscriptions.some(sub =>
+          subscriptionIds.has(sub.id) || (route.owner === task.owner && sub.conversation_id === task.conversation_id),
+        )) throw unauthorized;
+      }
+      return undefined;
+    }
+    const route = this.wakeRoutes.find(r => r.ontology === task.ontology && r.owner === task.owner && r.session_id === sessionId);
+    const sub = route?.subscriptions.find(s => s.id === first.subscription && s.conversation_id === task.conversation_id);
+    if (!route || !sub) throw unauthorized;
+    for (const { wake } of entries) {
+      const { after, through } = wake.commits;
+      if (wake.event !== 'ontology_changes' || wake.subscription !== sub.id
+          || after.length > 64 || through.length > 64 || BigInt(after) < BigInt(sub.after) || BigInt(through) <= BigInt(after)
+          || !(wake.types.length || wake.links.length || wake.geofenceTransitions?.length)) throw unauthorized;
+    }
+    return route;
   }
 
   private async syncTaskMaxAttempts(task: Task, db?: Database): Promise<void> {
@@ -1677,27 +1788,31 @@ export class MdnAgentsSessionBridge implements TaskRunner {
       owner: task.owner,
       taskId: task.id,
     });
+    const route = this.selectWakeRoute(task, parsed, sessionId);
     const verifiedAddresses = await this.resolveAndVerifyEgressHost(task, sessionId, conversationId);
     const built = buildMdnAgentsWakeEvents(sessionId, conversationId, parsed);
     const body: MdnAgentsSendSessionEventsRequest = {
       events: built.map(item => item.incomingEvent),
     };
+    // Static headers belong to the legacy route only.
     const headers = new Headers();
-    for (const [key, value] of Object.entries(this.extraHeaders)) {
-      headers.set(key, value);
+    if (!route) {
+      for (const [key, value] of Object.entries(this.extraHeaders)) headers.set(key, value);
     }
     headers.set('content-type', 'application/json');
     headers.set('accept', 'application/json');
     headers.set('x-foundry-task-id', task.id);
     headers.set('x-foundry-owner', task.owner);
-    if (this.authToken) {
-      headers.set('authorization', `Bearer ${this.authToken}`);
+    const token = route?.authToken ?? this.authToken;
+    const subject = route?.source_subject ?? this.subject;
+    if (token) {
+      headers.set('authorization', `Bearer ${token}`);
     }
     if (this.tenantId) {
       headers.set('x-mdn-agents-tenant-id', this.tenantId);
     }
-    if (this.subject) {
-      headers.set('x-mdn-agents-subject', this.subject);
+    if (subject) {
+      headers.set('x-mdn-agents-subject', subject);
     }
     if (built.length === 1) {
       headers.set('idempotency-key', built[0]!.incomingEvent.idempotency_key);
@@ -2098,11 +2213,28 @@ export function configuredMdnAgentsSessionBridge(
   db?: Database,
 ): MdnAgentsSessionBridge | undefined {
   const baseUrl = readBridgeEnv('AGENTS_API_URL', env)?.trim();
+  // Supply only the local worker's bindings as JSON. Tokens are injected separately,
+  // never embedded in session maps or subscription records.
+  const rawBindings = readBridgeEnv('AGENTS_READONLY_WAKE_BINDINGS', env);
+  const tokens = {
+    MDNCompany: readBridgeEnv('AGENTS_COMPANY_READONLY_WAKE_TOKEN', env),
+    PersonalLife: readBridgeEnv('AGENTS_PERSONAL_READONLY_WAKE_TOKEN', env),
+  };
+  let readonlyWake: MdnAgentsSessionBridgeOptions['readonlyWake'];
+  if (rawBindings !== undefined || Object.values(tokens).some(t => t !== undefined)) {
+    if (!baseUrl || !rawBindings) throw new Error('Missing read-only wake URL or bindings');
+    try {
+      readonlyWake = { bindings: JSON.parse(rawBindings), tokens };
+    } catch {
+      throw new Error('Invalid read-only wake bindings JSON');
+    }
+  }
   if (!baseUrl) return undefined;
   const rawMap = readBridgeEnv('AGENTS_SESSION_MAP', env)?.trim();
   const sessionMap = rawMap ? sessionMapSchema.parse(JSON.parse(rawMap)) : undefined;
   return new MdnAgentsSessionBridge({
     baseUrl,
+    readonlyWake,
     authToken: readBridgeEnv('AGENTS_API_TOKEN', env),
     tenantId: readBridgeEnv('AGENTS_TENANT_ID', env),
     subject: readBridgeEnv('AGENTS_SUBJECT', env),

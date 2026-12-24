@@ -15,7 +15,17 @@ export function kernelMode(): KernelMode {
 }
 
 /** `client` is set once the kernel runs; `closed` marks an instance set aside while its kernel was still starting. */
-type Instance = { client?: KernelClient; ready: Promise<void>; state: 'loading' | 'ready' | 'failed'; used: number; failedAt?: number; closed?: true };
+type Instance = {
+  database: string;
+  schema: string;
+  projection: string;
+  client?: KernelClient;
+  ready: Promise<void>;
+  state: 'loading' | 'ready' | 'failed';
+  used: number;
+  failedAt?: number;
+  closed?: true;
+};
 
 /**
  * The query kernels this process uses, each holding one projection that it loads on first use and then keeps current.
@@ -54,22 +64,37 @@ export class KernelRegistry {
   private open(key: string, db: Database, model: PublishedOntology, database: string): Instance {
     if (this.url) {
       // A kernel service holds one projection, so loading another replaces it.
-      for (const other of [...this.instances.keys()]) this.instances.delete(other);
+      for (const other of [...this.instances.keys()]) this.close(other);
     } else {
       while (this.instances.size >= Math.max(1, this.limit)) {
         const [oldest] = [...this.instances.entries()].sort(([, a], [, b]) => a.used - b.used)[0]!;
         this.close(oldest);
       }
     }
-    const instance: Instance = { state: 'loading', used: Date.now(), ready: Promise.resolve() };
+    const instance: Instance = {
+      database,
+      schema: db.schema,
+      projection: model.projection,
+      state: 'loading',
+      used: Date.now(),
+      ready: Promise.resolve(),
+    };
     this.instances.set(key, instance);
     const start = async () => {
       const client = this.url ? KernelClient.connect(this.url) : await KernelClient.start(this.binary!);
       instance.client = client;
       if (instance.closed) { await client.stop(); throw new Error('Kernel set aside while it started'); }
-      // A kernel service may already hold the projection, loaded by another process of this deployment; it keeps it
-      // current itself, so loading it again would only repeat the work.
-      if (this.url && (await client.health()).projection === model.projection) return;
+      // A kernel service may already hold the exact projection + release + definition digest, loaded by another
+      // process of this deployment; it keeps it current itself, so loading it again would only repeat the work.
+      if (this.url) {
+        const health = await client.health();
+        if (
+          health.loaded
+          && health.projection === model.projection
+          && health.release === model.release
+          && health.definitionDigest === model.digest
+        ) return;
+      }
       await client.load(db, model, database);
     };
     instance.ready = start().then(() => { instance.state = 'ready'; }, () => { instance.state = 'failed'; instance.failedAt = Date.now(); });
@@ -82,6 +107,17 @@ export class KernelRegistry {
     if (instance?.state === 'ready') await instance.client!.load(db, model, this.databaseOf(db)!);
   }
 
+  /** Closes and evicts every kernel instance holding `projection` of `db` across all releases and digests. */
+  invalidateProjection(db: Database, projection: string) {
+    const database = this.databaseOf(db);
+    if (!database) return;
+    for (const [key, instance] of [...this.instances.entries()]) {
+      if (instance.database === database && instance.schema === db.schema && instance.projection === projection) {
+        this.close(key);
+      }
+    }
+  }
+
   /**
    * Sets aside the kernel of the model's projection after it was lost, for example because the kernel service
    * restarted: queries go to the reference until the retry delay passes, and the next query then opens it again.
@@ -92,7 +128,9 @@ export class KernelRegistry {
   }
 
   private databaseOf(db: Database) { return this.database ?? (db.pool.options as { connectionString?: string }).connectionString; }
-  private key(db: Database, model: PublishedOntology) { return JSON.stringify([this.databaseOf(db), db.schema, model.projection]); }
+  private key(db: Database, model: PublishedOntology) {
+    return JSON.stringify([this.databaseOf(db), db.schema, model.projection, model.release, model.digest]);
+  }
 
   private close(key: string) {
     const instance = this.instances.get(key);

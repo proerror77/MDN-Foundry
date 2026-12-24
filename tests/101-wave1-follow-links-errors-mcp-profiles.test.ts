@@ -887,7 +887,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       callTool(client, `ontology_${operation}`, input);
 
     await t.test('HTTP and MCP preserve legacy arrays and support explicit pagination', async () => {
-      const client = await connectMcp('tok-alice');
+      const client = await connectMcp('tok-alice', '/admin');
       const mcp = mcpService(client);
       const live = { _organization: 'org-alpha', object: btHubRef, link: 'items' };
       const historical = { ...live, as: 'Hub', asOf: { knowledgeAt: k1Timestamp } };
@@ -1580,7 +1580,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       assert.ok((httpRateBody.retryAfter as number) >= 1 && (httpRateBody.retryAfter as number) <= 30);
       assert.equal(httpRateRes.headers.get('retry-after'), String(httpRateBody.retryAfter));
 
-      const mcpRateRes = await callMcpJsonRpc(`${baseUrl}/mcp`, 'tok-alice', {
+      const mcpRateRes = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-alice', {
         jsonrpc: '2.0',
         id: 103,
         method: 'tools/call',
@@ -1599,7 +1599,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       assert.ok((mcpRateResult.structuredContent.retryAfter as number) >= 1 && (mcpRateResult.structuredContent.retryAfter as number) <= 30);
 
       // 6d. 429 BUDGET_EXCEEDED (non-retryable) in MCP structuredContent
-      const mcpBudgetRes = await callMcpJsonRpc(`${baseUrl}/mcp`, 'tok-alice', {
+      const mcpBudgetRes = await callMcpJsonRpc(`${baseUrl}/mcp/admin`, 'tok-alice', {
         jsonrpc: '2.0',
         id: 104,
         method: 'tools/call',
@@ -1703,7 +1703,8 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       const task = await host.tasks.submit(alicePrincipal, { requestId: randomUUID(), message: 'Legacy unbound task' });
       try {
         assert.equal(task.input.paClient, undefined);
-        await assertTaskReads(`${baseUrl}/mcp`, 'tok-alice', task.id, 'submitted');
+        await assertTaskReads(`${baseUrl}/mcp/admin`, 'tok-alice', task.id, 'submitted');
+        await assertTaskReads(`${baseUrl}/mcp`, 'tok-alice', task.id, 'denied');
         await assertTaskReads(`${baseUrl}/mcp/agent-core`, 'tok-agent-client', task.id, 'denied');
         await assertTaskReads(`${baseUrl}/mcp/agent-core`, 'tok-alice', task.id, 'denied');
       } finally {
@@ -1740,8 +1741,8 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         const url = `http://127.0.0.1:${(listener.address() as AddressInfo).port}/mcp`;
         const rpc = (path: string, bearer: string, method: string, params: Record<string, unknown>) =>
           callMcpJsonRpc(url + path, bearer, { jsonrpc: '2.0', id: 1, method, params });
-        const submit = async (bearer: string) => {
-          const res = await rpc('', bearer, 'tools/call', {
+        const submit = async (bearer: string, path = '') => {
+          const res = await rpc(path, bearer, 'tools/call', {
             name: 'submit_task', arguments: { requestId: randomUUID(), message: 'Test task management' },
           });
           const result = res.json?.result as { content: { text: string }[]; isError?: boolean };
@@ -1749,7 +1750,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
           return (JSON.parse(result.content[0]!.text) as { id: string }).id;
         };
         const taskId = await submit(token);
-        const operatorId = await submit('operator-token');
+        const operatorId = await submit('operator-token', '/admin');
         const init = { protocolVersion: '2025-11-25', capabilities: { tasks: {} }, clientInfo: { name: 'member', version: '1' } };
         for (const path of ['/agent-core', '']) {
           const res = await rpc(path, token, 'initialize', init);
@@ -1769,11 +1770,12 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         const row = (await f.db.query(`SELECT state, input->>'paClient' AS binding FROM ${f.db.schema}.tasks WHERE owner=$1 AND id=$2`, [owner, taskId])).rows[0];
         assert.deepEqual(row, { state: 'submitted', binding: 'account-token' });
         assert.equal((await rpc('/admin', token, 'initialize', init)).status, 403);
-        for (const path of ['', '/admin']) {
-          await assertTaskReads(url + path, 'operator-token', taskId, 'submitted');
-          const listed = await rpc(path, 'operator-token', 'tasks/list', {});
-          assert.ok((listed.json?.result as { tasks: { taskId: string }[] }).tasks.some(t => t.taskId === operatorId));
-        }
+        // Bare /mcp defaults to agent-core even for operator tokens; explicit /admin grants admin access.
+        const opDefaultDenied = await rpc('', 'operator-token', 'tasks/list', {});
+        assert.equal((opDefaultDenied.json?.error as { data: { status: number; code: string } }).data.status, 403);
+        await assertTaskReads(url + '/admin', 'operator-token', taskId, 'submitted');
+        const listed = await rpc('/admin', 'operator-token', 'tasks/list', {});
+        assert.ok((listed.json?.result as { tasks: { taskId: string }[] }).tasks.some(t => t.taskId === operatorId));
         const canceled = await rpc('/admin', 'operator-token', 'tasks/cancel', { taskId: operatorId });
         assert.equal((canceled.json?.result as { status: string }).status, 'cancelled');
       } finally {
@@ -1860,8 +1862,15 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         assert.equal(sc.retryable, false);
       }
 
-      // 7c. Admin (default /mcp, /mcp/admin, /mcp/full, ?profile=full) exposes full ~220+ tool surface
-      for (const url of [`${baseUrl}/mcp`, `${baseUrl}/mcp/admin`, `${baseUrl}/mcp/full`, `${baseUrl}/mcp?profile=full`]) {
+      // 7c. Bare /mcp defaults to least-privilege agent-core; explicit /mcp/admin, /mcp/full, ?profile=full expose full ~220+ tool surface
+      const bareDefaultRes = await callMcpJsonRpc(`${baseUrl}/mcp`, 'tok-alice', { jsonrpc: '2.0', id: 2029, method: 'tools/list', params: {} });
+      assert.equal(bareDefaultRes.status, 200);
+      const bareDefaultTools = ((bareDefaultRes.json as { result: { tools: Array<{ name: string }> } }).result.tools).map(x => x.name);
+      assert.equal(bareDefaultTools.length, MCP_AGENT_CORE_TOOLS.size, `Bare /mcp must default to agent-core (${MCP_AGENT_CORE_TOOLS.size} tools), got ${bareDefaultTools.length}`);
+      assert.equal(bareDefaultTools.includes('ontology_migrate_data'), false);
+      assert.equal(bareDefaultTools.includes('ontology_register_compute_endpoint'), false);
+
+      for (const url of [`${baseUrl}/mcp/admin`, `${baseUrl}/mcp/full`, `${baseUrl}/mcp?profile=full`]) {
         const listRes = await callMcpJsonRpc(url, 'tok-alice', { jsonrpc: '2.0', id: 203, method: 'tools/list', params: {} });
         assert.equal(listRes.status, 200);
         const tools = ((listRes.json as { result: { tools: Array<{ name: string }> } }).result.tools).map(x => x.name);
@@ -1913,21 +1922,21 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       assert.equal(scopeEsc.status, 403);
       assert.equal(scopeEsc.json?.code, 'FORBIDDEN');
 
-      // 7f. FOUNDRY_MCP_DEFAULT_PROFILE=agent-core makes bare /mcp default to agent-core
-      const hostAgentDefault = createHostApp(
+      // 7f. Explicit FOUNDRY_MCP_DEFAULT_PROFILE=admin opts bare /mcp back into the full admin profile
+      const hostAdminDefault = createHostApp(
         readConfig({
           DATABASE_URL: rlsUrl.href,
           PUBLIC_URL: 'http://127.0.0.1',
           EIGOS_AUTH_MODE: 'development',
           EIGOS_DEV_TOKEN: 'dev-placeholder-token-1234567890abcdef',
-          FOUNDRY_MCP_DEFAULT_PROFILE: 'agent-core',
+          FOUNDRY_MCP_DEFAULT_PROFILE: 'admin',
         }),
         rlsDb!,
         rlsRuntime,
         wave1Ontology.id,
         async () => alicePrincipal,
       );
-      const serverDefault = hostAgentDefault.app.listen(0, '127.0.0.1');
+      const serverDefault = hostAdminDefault.app.listen(0, '127.0.0.1');
       await once(serverDefault, 'listening');
       try {
         const defaultPort = (serverDefault.address() as AddressInfo).port;
@@ -1938,7 +1947,8 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
           params: {},
         });
         assert.equal(listRes.status, 200);
-        assert.equal(((listRes.json as { result: { tools: unknown[] } }).result.tools).length, MCP_AGENT_CORE_TOOLS.size);
+        const adminTools = ((listRes.json as { result: { tools: unknown[] } }).result.tools).length;
+        assert.ok(adminTools > 200, `Expected FOUNDRY_MCP_DEFAULT_PROFILE=admin to expose >200 tools, got ${adminTools}`);
       } finally {
         await new Promise<void>(resolve => serverDefault.close(() => resolve()));
       }
@@ -2254,7 +2264,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       assert.equal(next.status, 200);
       assert.equal((next.body.items as Snapshot[])[0]?.ref.id, 'cap-item-09999');
 
-      const client = await connectMcp('tok-alice');
+      const client = await connectMcp('tok-alice', '/admin');
       try {
         for (const call of [http, mcpService(client)]) {
           for (const { input, limit, status } of [

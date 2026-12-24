@@ -1723,9 +1723,14 @@ export function createAiFdeDrawer(ctx) {
     document.documentElement.style.setProperty('--aifde-width', `${clamped}px`);
   };
 
+  const isAuthed = () => (state.isAuthenticated ? state.isAuthenticated() : Boolean(state.token || state.sessionInfo));
+  const getAuthKey = () => (state.authKey ? state.authKey() : state.token);
+  const getAuthHeaders = (method = 'POST') =>
+    state.authHeaders ? state.authHeaders(method) : (state.token ? { Authorization: 'Bearer ' + state.token } : {});
+
   const syncToggleVisual = () => {
     if (!toggleBtn || !toggleDot) return;
-    toggleBtn.hidden = !state.token;
+    toggleBtn.hidden = !isAuthed();
     toggleBtn.classList.toggle('active', drawerState.open);
     toggleBtn.setAttribute('aria-expanded', String(drawerState.open));
     const tone = drawerState.status.configured
@@ -1742,7 +1747,7 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const syncOpenClass = () => {
-    const isVisibleOpen = drawerState.open && Boolean(state.token);
+    const isVisibleOpen = drawerState.open && isAuthed();
     const workspace = document.querySelector('.workspace');
     if (workspace) {
       workspace.classList.toggle('ai-fde-open', isVisibleOpen);
@@ -2029,11 +2034,12 @@ export function createAiFdeDrawer(ctx) {
     const bytes = await file.arrayBuffer();
     const params = new URLSearchParams({ ontology: state.ontology });
     if (state.organization) params.set('organization', state.organization);
-    const token = state.token;
+    const authKey = getAuthKey();
     const response = await fetch(`/ontology/pipeline-uploads?${params.toString()}`, {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
-        ...(token ? { Authorization: 'Bearer ' + token } : {}),
+        ...getAuthHeaders('POST'),
         'Content-Type': 'application/octet-stream',
         'x-upload-filename': encodeURIComponent(file.name),
         'x-upload-format': opts.format,
@@ -2045,7 +2051,7 @@ export function createAiFdeDrawer(ctx) {
     const body = await response.json().catch(() => ({ error: '暂存上传响应无法解析' }));
     if (!response.ok) {
       if (response.status === 401) {
-        handleAuthExpired?.(token);
+        handleAuthExpired?.(authKey);
       }
       throw new Error(body.error || `暂存上传失败（HTTP ${response.status}）`);
     }
@@ -2071,7 +2077,7 @@ export function createAiFdeDrawer(ctx) {
   const handleIncomingFiles = async (fileList) => {
     const files = Array.from(fileList ?? []).filter(Boolean);
     if (!files.length) return;
-    if (!state.token) {
+    if (!isAuthed()) {
       notice('请先连接账户后再拖入文件。', true);
       return;
     }
@@ -2129,7 +2135,7 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const refreshModes = async () => {
-    if (!state.token) return;
+    if (!isAuthed()) return;
     try {
       const data = await request('/workbench/aifde/modes');
       const incoming = Array.isArray(data) ? data : Array.isArray(data?.modes) ? data.modes : null;
@@ -2158,7 +2164,7 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const refreshStatus = async () => {
-    if (!state.token) return;
+    if (!isAuthed()) return;
     drawerState.statusLoading = true;
     renderHeaderStatus();
     try {
@@ -2356,7 +2362,7 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const refreshProposals = async () => {
-    if (!state.token) return;
+    if (!isAuthed()) return;
     if (!drawerState.status.configured) {
       drawerState.proposals = [];
       drawerState.proposalsError = null;
@@ -2521,11 +2527,12 @@ export function createAiFdeDrawer(ctx) {
     drawerState.actionBusyId = `${pid}:apply`;
     renderBody();
     try {
-      const token = state.token;
+      const authKey = getAuthKey();
       const response = await fetch(`/workbench/aifde/proposals/${encodeURIComponent(pid)}/apply`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
-          ...(token ? { Authorization: 'Bearer ' + token } : {}),
+          ...getAuthHeaders('POST'),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -2538,7 +2545,7 @@ export function createAiFdeDrawer(ctx) {
       });
       const body = await response.json().catch(() => ({ error: '受控落地响应解析失败' }));
       if (response.status === 401) {
-        handleAuthExpired(token);
+        handleAuthExpired(authKey);
       }
       if (!response.ok || body?.ok === false) {
         const errCode = body?.code || `http_${response.status}`;
@@ -2735,7 +2742,7 @@ export function createAiFdeDrawer(ctx) {
 
   const runDataIntegrationAutonomousLoop = async (specificAttachment = null) => {
     if (drawerState.diLoop.running) return;
-    if (!state.token) {
+    if (!isAuthed()) {
       notice('请先连接账户后再运行管道生成自修循环。', true);
       return;
     }
@@ -3116,7 +3123,7 @@ export function createAiFdeDrawer(ctx) {
   // =========================================================================
   const runOntologyBranchAutonomousLoop = async () => {
     if (drawerState.oeLoop.running) return;
-    if (!state.token) {
+    if (!isAuthed()) {
       notice('请先连接账户后再在隔离分支起草本体变更。', true);
       return;
     }
@@ -3401,7 +3408,7 @@ export function createAiFdeDrawer(ctx) {
 
   const runFunctionsEditingAutonomousLoop = async () => {
     if (drawerState.fnLoop.running) return;
-    if (!state.token) {
+    if (!isAuthed()) {
       notice('请先连接账户后再起草函数并运行沙箱单测。', true);
       return;
     }
@@ -3543,11 +3550,12 @@ export function createAiFdeDrawer(ctx) {
         loop.draft = draft;
 
         // Strictly isolated sandbox compilation & unit test harness (zero side effects)
-        const token = state.token;
+        const authKey = getAuthKey();
         const response = await fetch('/workbench/aifde/functions/sandbox-test', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
-            ...(token ? { Authorization: 'Bearer ' + token } : {}),
+            ...getAuthHeaders('POST'),
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -3559,7 +3567,7 @@ export function createAiFdeDrawer(ctx) {
           }),
         });
         if (response.status === 401) {
-          handleAuthExpired(token);
+          handleAuthExpired(authKey);
         }
         const sandboxRes = await response.json().catch(() => ({
           ok: false,
@@ -3714,7 +3722,7 @@ export function createAiFdeDrawer(ctx) {
 
   const runWorkshopBuilderAutonomousLoop = async () => {
     if (drawerState.wsLoop.running) return;
-    if (!state.token) {
+    if (!isAuthed()) {
       notice('请先连接账户后再构建 Workshop 视图。', true);
       return;
     }
@@ -3835,11 +3843,12 @@ export function createAiFdeDrawer(ctx) {
         }
 
         loop.draft = rawViewSpec;
-        const token = state.token;
+        const authKey = getAuthKey();
         const response = await fetch('/workbench/aifde/workshop/validate-view', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
-            ...(token ? { Authorization: 'Bearer ' + token } : {}),
+            ...getAuthHeaders('POST'),
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -3849,7 +3858,7 @@ export function createAiFdeDrawer(ctx) {
           }),
         });
         if (response.status === 401) {
-          handleAuthExpired(token);
+          handleAuthExpired(authKey);
         }
         const valRes = await response.json().catch(() => ({
           ok: false,
@@ -4267,7 +4276,7 @@ export function createAiFdeDrawer(ctx) {
   const sendChatMessage = async (rawText, { attachmentsOverride } = {}) => {
     const text = String(rawText ?? drawerState.composerText).trim();
     if (!text || drawerState.sending) return;
-    if (!state.token) {
+    if (!isAuthed()) {
       notice('请先连接账户后再与 AI FDE 协作。', true);
       return;
     }
@@ -5074,6 +5083,30 @@ export function createAiFdeDrawer(ctx) {
 
   const renderChatTab = () => {
     const items = [];
+    const suggestedForPage = resolveDefaultModeForPage(state?.page);
+    if (
+      drawerState.modePinnedInCurrentOpen &&
+      suggestedForPage &&
+      suggestedForPage !== drawerState.activeMode &&
+      MODE_BY_ID.has(suggestedForPage)
+    ) {
+      const targetModeMeta = MODE_BY_ID.get(suggestedForPage);
+      const pageLabel = PAGE_LABELS[state?.page] || state?.page || '当前页面';
+      items.push(
+        element(
+          'div',
+          { class: 'aifde-inline-chips', 'data-testid': 'aifde-mode-suggest-bar' },
+          button(
+            `当前在「${pageLabel}」，切换至推荐模式：${targetModeMeta.label}`,
+            () => {
+              drawerState.modePinnedInCurrentOpen = false;
+              setActiveMode(suggestedForPage, { userPinned: false });
+            },
+            'aifde-btn-sm',
+          ),
+        ),
+      );
+    }
     if (drawerState.activeMode === 'ontology_assistant') {
       items.push(renderOntologyAssistantWorkspace());
     } else if (drawerState.activeMode === 'data_integration') {
@@ -5983,7 +6016,7 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const setOpen = (nextOpen) => {
-    if (!state.token && nextOpen) return;
+    if (!isAuthed() && nextOpen) return;
     const wasOpen = drawerState.open;
     drawerState.open = Boolean(nextOpen);
     if (drawerState.open && !wasOpen) {
@@ -6026,7 +6059,7 @@ export function createAiFdeDrawer(ctx) {
         id: 'ai-fde-toggle',
         type: 'button',
         class: 'aifde-toggle-btn',
-        hidden: !state.token,
+        hidden: !isAuthed(),
         'aria-expanded': 'false',
         'aria-controls': 'ai-fde-drawer',
         onclick: toggle,
@@ -6361,7 +6394,7 @@ export function createAiFdeDrawer(ctx) {
 
     // Global keyboard shortcuts
     window.addEventListener('keydown', (e) => {
-      if (!state.token) return;
+      if (!isAuthed()) return;
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         toggle();
@@ -6400,8 +6433,9 @@ export function createAiFdeDrawer(ctx) {
           drawerState.oeLoop.running ||
           drawerState.fnLoop.running ||
           drawerState.wsLoop.running;
+        const pageChanged = currentPage !== drawerState.lastObservedPage;
         if (
-          currentPage !== drawerState.lastObservedPage &&
+          pageChanged &&
           !drawerState.modePinnedInCurrentOpen &&
           !drawerState.sending &&
           !anyLoopRunning
@@ -6414,7 +6448,7 @@ export function createAiFdeDrawer(ctx) {
           drawerState.lastObservedPage = currentPage;
           if (
             drawerState.tab === 'actions' ||
-            (drawerState.tab === 'chat' && drawerState.activeMode === 'ontology_assistant')
+            (drawerState.tab === 'chat' && (pageChanged || drawerState.activeMode === 'ontology_assistant'))
           ) {
             renderBody();
           }

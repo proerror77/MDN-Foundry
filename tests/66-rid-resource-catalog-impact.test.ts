@@ -147,7 +147,7 @@ function catalogTestDoc(version = '1'): OntologyDocument {
 }
 
 async function callMcp(baseUrl: string, token: string, method: string, params?: unknown) {
-  const res = await fetch(`${baseUrl}/mcp`, {
+  const res = await fetch(`${baseUrl}/mcp/admin`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${token}`,

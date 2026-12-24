@@ -17,6 +17,7 @@ import {
   OutcomeUnknownError,
   configuredModelEgress,
   estimateCostMicrousd,
+  estimateTokensFromText,
   estimateTokensFromUnknown,
   type BudgetReconcileOutcome,
   type BudgetReservationStatus,
@@ -184,6 +185,7 @@ export class ComponentModels {
     let providerRequestId: string | null = null;
     let reported: z.output<typeof usage> | undefined;
     let chunksEmitted = false;
+    let emittedOutput = '';
     let responseReceived = false;
 
     try {
@@ -217,7 +219,7 @@ export class ComponentModels {
         if (data === '[DONE]') {
           if (reported && measurement) measurement.reportedCalls++;
           const finalInputTokens = reported?.prompt_tokens ?? estimatedInputTokens;
-          const finalOutputTokens = reported?.completion_tokens ?? 0;
+          const finalOutputTokens = reported?.completion_tokens ?? (emittedOutput.length > 0 ? estimateTokensFromText(emittedOutput) : 0);
           const finalCostMicrousd = estimateCostMicrousd(finalInputTokens, finalOutputTokens);
           const settlement = await egressSession.succeed({
             input_tokens: finalInputTokens,
@@ -259,6 +261,7 @@ export class ComponentModels {
         if (chunk) {
           chunksEmitted = true;
           await authorize();
+          emittedOutput += chunk;
           yield chunk;
         }
       }
@@ -345,6 +348,8 @@ export class ComponentModelSession {
     this.signal.throwIfAborted();
     await this.context.assertCurrent?.();
     const access = this.context.objects.access;
+    await access.refresh();
+    this.signal.throwIfAborted();
     if (!await access.canDisclose(access.requirements())) throw new PermissionDenied('Result permissions changed');
     await this.context.onChunk?.(text);
   }

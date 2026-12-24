@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { linkSync, readFileSync, readdirSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { PermissionDenied } from '../packages/core/identity.js';
+import { jcsCanonicalJson } from '../packages/core/canonical-json.js';
+import { DataHealthEngine } from '../packages/runtime/data-health.js';
+import { Indexing } from '../packages/runtime/indexing.js';
 import { Database } from '../packages/runtime/database.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { DeliveryArtifactRetention } from '../packages/runtime/log-retention.js';
@@ -397,8 +401,10 @@ test('an online upgrade adds the payload retention and unchanged-sync columns to
   // Match a 0.16 database from before payload retention.
   await f.db.query(`ALTER TABLE ${s}.input_snapshots DROP COLUMN payload_expired_at`);
   await f.db.query(`ALTER TABLE ${s}.pipeline_sync_schedules DROP COLUMN skip_unchanged`);
+  await f.db.query(`ALTER TABLE ${s}.pipeline_sync_schedules DROP COLUMN input_verification`);
   const upgraded = await upgradePublicationStorage(f.db, { mode: 'online', lockTimeoutMs: 250, maxLockAttempts: 2 });
   assert.equal(upgraded.mode, 'online');
+  await f.db.query(`SELECT input_verification FROM ${s}.pipeline_sync_schedules LIMIT 0`);
   await f.db.query(`SELECT payload_expired_at FROM ${s}.input_snapshots LIMIT 0`);
   const { rows: [column] } = await f.db.query<{ is_nullable: string; column_default: string }>(
     `SELECT is_nullable, column_default FROM information_schema.columns
@@ -476,4 +482,156 @@ test('rollback and restarted retention reconcile pending payloads without deleti
   } finally {
     await restarted.close();
   }
+});
+
+test('signed complete acquisitions can prove unchanged CSV freshness without rewriting builds', async t => {
+  const { f, metadata, model, access, options, owner, connect, inputDir } = await lab(t);
+  const s = f.db.schema;
+  const csv = 'id,code,etaHours\ns1,S-1,1\n';
+  const pipe = await connect('verified', csv);
+  const scheduler = new PipelineSyncScheduler(f.db, options);
+  const schedule = await scheduler.configure(access, model, {
+    pipelineId: pipe.id, intervalSeconds: 60, mode: 'incremental', startImmediately: true, skipUnchanged: true,
+  });
+  const health = new DataHealthEngine(f.db);
+  const check = await health.registerCheck(access, model, {
+    name: 'verified-freshness', kind: 'freshness', target: { kind: 'pipeline', pipelineId: pipe.id },
+    config: { maxStalenessSeconds: 60, warningStalenessSeconds: 30 },
+  });
+  let now = new Date(Date.now() + 1000);
+  const evaluate = () => health.evaluateCheck(access, model, { checkId: check.id }, { now });
+  const first = await scheduler.tickOne(metadata, now);
+  assert.equal(first?.build?.state, 'succeeded');
+  const indexing = new Indexing(f.db, metadata);
+  await indexing.runOne();
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const env = { FOUNDRY_PIPELINE_RECEIPT_DIR: inputDir,
+    FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'pem' }).toString() };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const connection = await new DataConnections(f.db, options).get(access, model, 'verified');
+  const receiptFile = join(inputDir, schedule.id + '.json');
+  const acquisition = {
+    connectionId: connection.id, contentSha256: createHash('sha256').update(csv).digest('hex'),
+    rows: 1, collectedAt: new Date(now.getTime() + 60_000).toISOString(), complete: true,
+  };
+  const payload = {
+    version: 1, owner, ontology: model.document.id, release: model.release, pipelineId: pipe.id,
+    definitionDigest: pipe.definitionDigest, scheduleId: schedule.id, actor: owner, inputs: [acquisition],
+  };
+  function attest(data: unknown, key = privateKey) {
+    const signature = sign(null, Buffer.from(jcsCanonicalJson(data)), key).toString('base64');
+    writeFileSync(receiptFile, JSON.stringify({ payload: data, signature }));
+  }
+  const tick = async () => {
+    now = new Date(now.getTime() + 61_000);
+    const result = await scheduler.tickOne(metadata, now);
+    assert.equal(result?.skipped, true);
+    return evaluate();
+  };
+  attest(payload);
+  const fresh = await tick();
+  assert.equal(fresh.status, 'healthy', JSON.stringify(fresh));
+  assert.equal(fresh.details.upstreamCollectedAt, acquisition.collectedAt);
+  assert.equal(fresh.details.inputVerifiedAt, now.toISOString());
+  assert.equal(fresh.details.latestSucceededBuildId, first!.build!.id);
+  assert.ok(Date.parse(String(fresh.details.lastSuccessAt)) < Date.parse(acquisition.collectedAt));
+  assert.equal(fresh.measuredValue, 1);
+  const stale = async () => assert.equal((await evaluate()).reasonCode, 'STALE_DATA');
+  for (const [column, value] of [['enabled', false], ['last_error', 'failed'], ['consecutive_failures', 1], ['skip_unchanged', false]] as const) {
+    const previous = (await f.db.query(`SELECT ${column} AS v FROM ${s}.pipeline_sync_schedules`)).rows[0]!.v;
+    await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET ${column}=$1`, [value]);
+    await stale();
+    await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET ${column}=$1`, [previous]);
+  }
+  const original = (await f.db.query(`SELECT input_verification FROM ${s}.pipeline_sync_schedules`)).rows[0]!.input_verification;
+  await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET input_verification=jsonb_set(input_verification,'{receipt,payload,inputs,0,rows}','2')`);
+  await stale();
+  await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET input_verification=$1`, [original]);
+  assert.equal((await evaluate()).status, 'healthy');
+  const captured = original.snapshotIds[0];
+  await f.db.query(`UPDATE ${s}.input_snapshots SET complete_input=false WHERE id=$1`, [captured]);
+  await stale();
+  await f.db.query(`UPDATE ${s}.input_snapshots SET complete_input=true WHERE id=$1`, [captured]);
+  await f.db.query(`UPDATE ${s}.data_connections SET sync_mode='incremental' WHERE id=$1`, [connection.id]);
+  await stale();
+  await f.db.query(`UPDATE ${s}.data_connections SET sync_mode='snapshot' WHERE id=$1`, [connection.id]);
+  const schema = (await f.db.query(`SELECT schema_json FROM ${s}.input_snapshots WHERE id=$1`, [captured])).rows[0]!.schema_json;
+  await f.db.query(`UPDATE ${s}.input_snapshots SET schema_json='{}' WHERE id=$1`, [captured]);
+  await stale();
+  await f.db.query(`UPDATE ${s}.input_snapshots SET schema_json=$2 WHERE id=$1`, [captured, schema]);
+  process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY = generateKeyPairSync('ed25519').publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  await stale();
+  delete process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY;
+  await stale();
+  process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY = env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY;
+  assert.equal((await evaluate()).status, 'healthy');
+  await setGrants(f.db, owner, [{ resource: ontology.id, permission: 'view_definition' }]);
+  const noSourceAccess = await Access.load(f.db, { owner, scopes: ['ontology:read', 'ontology:write'] });
+  await assert.rejects(() => health.evaluateCheck(noSourceAccess, model, { checkId: check.id }, { now }), PermissionDenied);
+  await setGrants(f.db, owner, [...businessGrants(model), { resource: ontology.id, permission: 'view_definition' }]);
+  const revoked = await Access.load(f.db, { owner, scopes: ['ontology:read', 'ontology:write'] });
+  assert.equal((await health.evaluateCheck(revoked, model, { checkId: check.id }, { now })).reasonCode, 'STALE_DATA');
+  await setGrants(f.db, owner, [
+    ...businessGrants(model),
+    { resource: ontology.id, permission: 'view_definition' },
+    { resource: ontology.id, permission: 'edit_definition' },
+    { resource: ontology.id, permission: 'manage_definition' },
+    { resource: resource(ontology.id, 'datasource', 'ShipmentFeed'), permission: 'ingest_source' },
+  ]);
+  await access.refresh();
+  assert.equal((await evaluate()).status, 'healthy');
+  // An active in-flight schedule claim preserves the prior verified receipt while capturing an
+  // unchanged snapshot (preventing STALE_DATA flaps), but a changed snapshot invalidates it.
+  const activeClaimToken = randomUUID();
+  await f.db.query(
+    `UPDATE ${s}.pipeline_sync_schedules
+     SET claim_token=$1, lease_until=clock_timestamp() + interval '60 seconds',
+         input_verification=coalesce(input_verification, '{}'::jsonb) || jsonb_build_object('claim', $1::uuid)
+     WHERE id=$2`,
+    [activeClaimToken, schedule.id],
+  );
+  const duringClaim = await evaluate();
+  assert.equal(duringClaim.status, 'healthy', JSON.stringify(duringClaim));
+  assert.equal(duringClaim.details.receiptDigest, fresh.details.receiptDigest);
+  const inFlightSame = await new InputSnapshots(f.db, options).capture(access, model, {
+    connectionName: 'verified', observedAt: new Date(now.getTime() + 500).toISOString(),
+  });
+  const duringSameSnap = await evaluate();
+  assert.equal(duringSameSnap.status, 'healthy', JSON.stringify(duringSameSnap));
+  await f.db.query(`UPDATE ${s}.input_snapshots SET snapshot_digest=$2 WHERE id=$1`, [inFlightSame.id, '0'.repeat(64)]);
+  await stale();
+  await f.db.query(`DELETE FROM ${s}.input_snapshots WHERE id=$1`, [inFlightSame.id]);
+  // A mismatched or orphaned claim marker must be rejected.
+  await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET claim_token=$1 WHERE id=$2`, [randomUUID(), schedule.id]);
+  await stale();
+  await f.db.query(`UPDATE ${s}.pipeline_sync_schedules SET claim_token=NULL, lease_until=NULL, input_verification=$1 WHERE id=$2`, [original, schedule.id]);
+  assert.equal((await evaluate()).status, 'healthy');
+  // Single-line \n-escaped PEM values from .env files also verify cleanly.
+  process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY = env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY.replace(/\n/g, '\\n');
+  assert.equal((await evaluate()).status, 'healthy');
+  process.env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY = env.FOUNDRY_PIPELINE_RECEIPT_PUBLIC_KEY;
+  // Reusing a receipt may advance the verification time but cannot renew the collection time.
+  assert.equal((await tick()).reasonCode, 'STALE_DATA');
+  for (const bad of [
+    { owner: 'other' }, { ontology: 'Other' }, { release: '0'.repeat(64) }, { definitionDigest: 'f'.repeat(64) },
+    { scheduleId: randomUUID() }, { actor: 'other' }, { inputs: [] }, { inputs: [acquisition, acquisition] },
+    ...[{ complete: false }, { contentSha256: '0'.repeat(64) }, { rows: 0 }, { collectedAt: '2100-01-01T00:00:00.000Z' }]
+      .map(change => ({ inputs: [{ ...acquisition, ...change }] })),
+  ]) {
+    acquisition.collectedAt = new Date(now.getTime() + 60_000).toISOString();
+    attest({ ...payload, ...bad });
+    const rejected = await tick();
+    assert.equal(rejected.reasonCode, 'STALE_DATA');
+    assert.equal(rejected.details.inputVerifiedAt, undefined);
+  }
+  acquisition.collectedAt = new Date(now.getTime() + 60_000).toISOString();
+  attest(payload, generateKeyPairSync('ed25519').privateKey);
+  assert.equal((await tick()).reasonCode, 'STALE_DATA');
+  rmSync(receiptFile);
+  assert.equal((await tick()).reasonCode, 'STALE_DATA');
+  assert.equal((await f.db.query(`SELECT count(*) FROM ${s}.pipeline_builds`)).rows[0]!.count, '1');
 });

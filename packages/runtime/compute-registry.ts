@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
@@ -12,6 +12,7 @@ import {
   foundryTrainingRunRid,
 } from '../core/rid.js';
 import {
+  allowsClassification,
   classificationSchema,
   combineClassification,
   internalClassification,
@@ -32,6 +33,8 @@ import { appendTrace } from './execution-trace.js';
 import type { FunctionInvocationMetrics } from './function-invocations.js';
 import type { PublishedOntology } from './metadata.js';
 import {
+  ModelEgress,
+  ModelEgressDenied,
   ModelEgressGateway,
   OutcomeUnknownError,
   configuredModelEgress,
@@ -60,8 +63,169 @@ export const computeEndpointKindSchema = z.enum([
   'optimizer',
   'gpu_compute',
   'vector_service',
+  'compute_module',
 ]);
 export type ComputeEndpointKind = z.infer<typeof computeEndpointKindSchema>;
+
+const ociImagePinnedSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(
+    /^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_.-]+)?@sha256:[a-f0-9]{64}$/,
+    'ociImage must be pinned to an immutable @sha256:<64-hex> digest',
+  );
+
+export const computeModuleHealthPathSchema = z
+  .string()
+  .regex(
+    /^(?!\/\/)(?!.*(?:^|\/)\.\.(?:\/|$))\/[A-Za-z0-9_./-]{0,200}$/,
+    'healthPath must be a single-slash same-origin path without ".." segments',
+  );
+
+export function resolveComputeModuleHealthUrl(endpointUrl: string, healthPath: string): string {
+  const safePath = computeModuleHealthPathSchema.parse(healthPath);
+  if (safePath.split('/').includes('..')) {
+    throw new InvalidInput(`Compute module healthPath "${healthPath}" must not contain ".." path segments`);
+  }
+  const base = new URL(endpointUrl);
+  const resolved = new URL(safePath, base);
+  if (resolved.origin !== base.origin) {
+    throw new InvalidInput(`Compute module healthPath "${healthPath}" resolves outside endpoint origin ${base.origin}`);
+  }
+  return resolved.toString();
+}
+
+export const computeModuleSpecSchema = z.strictObject({
+  ociImage: ociImagePinnedSchema,
+  entrypoint: z.array(z.string().min(1).max(256)).max(32).optional(),
+  cpuMillis: z.number().int().min(100).max(64_000).default(1000),
+  memoryMb: z.number().int().min(64).max(262_144).default(512),
+  maxConcurrency: z.number().int().min(1).max(1024).default(16),
+  healthPath: computeModuleHealthPathSchema.default('/health'),
+  envAllowlist: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/)).max(32).default([]),
+});
+export type ComputeModuleSpec = z.output<typeof computeModuleSpecSchema>;
+
+export const trafficSplitRoleSchema = z.enum(['primary', 'canary', 'shadow']);
+export type TrafficSplitRole = z.infer<typeof trafficSplitRoleSchema>;
+
+export const trafficSplitRouteInputSchema = z.strictObject({
+  artifactId: z.uuid(),
+  weight: z.number().int().min(0).max(100),
+  role: trafficSplitRoleSchema,
+  endpointUrl: z.url().max(2048).optional(),
+});
+
+export const setEndpointTrafficSplitSchema = z.strictObject({
+  endpointId: z.uuid(),
+  routes: z.array(trafficSplitRouteInputSchema).max(16),
+  routingKeyField: z.string().min(1).max(120).optional(),
+});
+export type SetEndpointTrafficSplitInput = z.input<typeof setEndpointTrafficSplitSchema>;
+
+export const compareCanaryOutcomesSchema = z.strictObject({
+  endpointId: z.uuid(),
+  primaryArtifactDigest: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
+  canaryArtifactDigest: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
+  sinceObservedAt: z.iso.datetime({ offset: true }).optional(),
+  untilObservedAt: z.iso.datetime({ offset: true }).optional(),
+  sampleLimit: z.number().int().min(1).max(10_000).default(2000),
+  maxErrorRateDelta: z.number().min(0).max(1).default(0.05),
+  maxLatencyP95Ratio: z.number().min(1).max(100).default(1.5),
+});
+export type CompareCanaryOutcomesInput = z.input<typeof compareCanaryOutcomesSchema>;
+
+export const computeModuleControlSchema = z.strictObject({
+  endpointId: z.uuid(),
+});
+
+export interface EndpointTrafficRoute {
+  artifactId: string;
+  artifactDigest: string;
+  modelName: string;
+  modelVersion: string;
+  weight: number;
+  role: TrafficSplitRole;
+  endpointUrl: string | null;
+}
+
+export interface EndpointTrafficSplitConfig {
+  routes: EndpointTrafficRoute[];
+  routingKeyField: string | null;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export type ComputeModuleLifecycleState = 'starting' | 'running' | 'unhealthy' | 'stopped';
+
+export interface ComputeModuleInstance {
+  endpointId: string;
+  ociImage: string;
+  state: ComputeModuleLifecycleState;
+  startedAt: string;
+  lastHealthAt: string | null;
+  healthy: boolean | null;
+  activeConcurrency: number;
+  totalInvocations: number;
+  spec: ComputeModuleSpec;
+}
+
+export interface ComputeModuleRunner {
+  ensureStarted(endpoint: ComputeEndpointRecord, spec: ComputeModuleSpec): Promise<ComputeModuleInstance>;
+  healthCheck(
+    endpoint: ComputeEndpointRecord,
+    spec: ComputeModuleSpec,
+  ): Promise<{ healthy: boolean; details?: Record<string, unknown> }>;
+  invoke(
+    endpoint: ComputeEndpointRecord,
+    spec: ComputeModuleSpec,
+    request: {
+      invocationId: string;
+      input: Record<string, unknown>;
+      headers: Record<string, string>;
+      timeoutMs: number;
+      maxResponseBytes: number;
+      modelArtifactDigest?: string | null;
+    },
+  ): Promise<{ statusCode: number; body: Buffer; headers: Record<string, string>; requestSent: boolean }>;
+  getStatus?(endpointId: string): ComputeModuleInstance | null;
+  stop?(endpointId: string): Promise<void>;
+}
+
+export interface CanaryRoleStats {
+  artifactDigest: string;
+  role: TrafficSplitRole;
+  invocationCount: number;
+  succeeded: number;
+  failed: number;
+  errorRate: number;
+  latencyMs: NumericMetricAggregate;
+  outcomeCount: number;
+  errorMetrics: Record<string, NumericMetricAggregate>;
+}
+
+export interface CanaryComparisonReport {
+  endpointId: string;
+  endpointName: string;
+  endpointVersion: string;
+  primary: CanaryRoleStats;
+  canary: CanaryRoleStats;
+  shadowComparison: {
+    pairedCount: number;
+    outputMatchCount: number;
+    outputMatchRate: number | null;
+    meanLatencyDeltaMs: number | null;
+  };
+  deltas: {
+    errorRateDelta: number;
+    latencyP50DeltaMs: number | null;
+    latencyP95Ratio: number | null;
+    metricDeltas: Record<string, { primaryMean: number; canaryMean: number; delta: number; relativeDelta: number | null }>;
+  };
+  verdict: 'healthy' | 'regression' | 'insufficient_data';
+  reasons: string[];
+}
 
 export const computeExecutionModeSchema = z.enum(['sync', 'async_callback']);
 export type ComputeExecutionMode = z.infer<typeof computeExecutionModeSchema>;
@@ -144,6 +308,7 @@ export const registerComputeEndpointSchema = z.strictObject({
   apolloDeliveryId: apolloDeliveryIdSchema.optional(),
   verifyReload: z.boolean().optional(),
   reloadIdempotencyKey: safeIdempotencyKeySchema.optional(),
+  moduleSpec: computeModuleSpecSchema.optional(),
 });
 
 export const probeComputeEndpointSchema = z.strictObject({
@@ -185,6 +350,7 @@ export const invokeComputeEndpointSchema = z.strictObject({
   functionName: z.string().min(1).max(120).optional(),
   input: z.record(z.string(), z.unknown()),
   idempotencyKey: z.string().min(1).max(128).optional(),
+  routingKey: z.string().min(1).max(256).optional(),
 }).refine(
   v => Boolean(v.endpointId || v.name),
   { message: 'Invoke compute endpoint requires either endpointId or name' },
@@ -610,6 +776,8 @@ export interface ComputeEndpointRecord {
   configDigest: string;
   status: ComputeEndpointStatus;
   activeModelBinding: ActiveEndpointModelBindingSummary | null;
+  moduleSpec?: ComputeModuleSpec | null;
+  trafficSplit?: EndpointTrafficSplitConfig | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -742,6 +910,7 @@ export interface ComputeInvocationRecord {
   modelBindingId: string | null;
   servedModelArtifactDigest?: string | null;
   servedDigestMismatch?: boolean;
+  trafficRole?: TrafficSplitRole | null;
   budgetReservationId?: string | null;
   ledgerEntryId?: string | null;
   durationMs: number;
@@ -763,6 +932,7 @@ export interface ComputeRegistryOptions {
   outcomeStore?: SqliteMlOutcomeStore;
   modelEgress?: ModelEgressGateway;
   resilience?: ProviderResilience;
+  moduleRunner?: ComputeModuleRunner;
 }
 
 const VALID_JSON_SCHEMA_TYPES = new Set([
@@ -1196,7 +1366,7 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       ontology text NOT NULL,
       name text NOT NULL,
       version text NOT NULL,
-      kind text NOT NULL CHECK (kind IN ('ml_model', 'llm_model', 'optimizer', 'gpu_compute', 'vector_service')),
+      kind text NOT NULL CHECK (kind IN ('ml_model', 'llm_model', 'optimizer', 'gpu_compute', 'vector_service', 'compute_module')),
       execution_mode text NOT NULL CHECK (execution_mode IN ('sync', 'async_callback')),
       endpoint_url text NOT NULL,
       reload_url text,
@@ -1214,6 +1384,8 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       input_schema jsonb NOT NULL DEFAULT '{"type":"object"}'::jsonb,
       output_schema jsonb NOT NULL DEFAULT '{"type":"object"}'::jsonb,
       bound_functions jsonb NOT NULL DEFAULT '[]'::jsonb,
+      module_spec jsonb,
+      traffic_split jsonb,
       config_digest text NOT NULL,
       status text NOT NULL CHECK (status IN ('active', 'deprecated', 'disabled')) DEFAULT 'active',
       created_by text NOT NULL,
@@ -1233,6 +1405,36 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       ADD COLUMN IF NOT EXISTS active_reload_lease_id uuid;
     ALTER TABLE ${s}.compute_endpoints
       ADD COLUMN IF NOT EXISTS active_reload_lease_expires_at timestamptz;
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS module_spec jsonb;
+    ALTER TABLE ${s}.compute_endpoints
+      ADD COLUMN IF NOT EXISTS traffic_split jsonb;
+    DO $ce_kind$
+    DECLARE
+      rec record;
+      has_valid boolean := false;
+    BEGIN
+      FOR rec IN
+        SELECT c.conname, pg_get_constraintdef(c.oid) AS def
+        FROM pg_constraint c
+        WHERE c.conrelid = to_regclass('${s}.compute_endpoints')
+          AND c.contype = 'c'
+          AND pg_get_constraintdef(c.oid) LIKE '%kind%'
+      LOOP
+        IF rec.def LIKE '%compute_module%' THEN
+          has_valid := true;
+        ELSE
+          EXECUTE format('ALTER TABLE ${s}.compute_endpoints DROP CONSTRAINT IF EXISTS %I', rec.conname);
+        END IF;
+      END LOOP;
+      IF NOT has_valid THEN
+        ALTER TABLE ${s}.compute_endpoints
+          ADD CONSTRAINT compute_endpoints_kind_check
+          CHECK (kind IN ('ml_model', 'llm_model', 'optimizer', 'gpu_compute', 'vector_service', 'compute_module')) NOT VALID;
+        ALTER TABLE ${s}.compute_endpoints
+          VALIDATE CONSTRAINT compute_endpoints_kind_check;
+      END IF;
+    END $ce_kind$;
     CREATE INDEX IF NOT EXISTS compute_endpoints_lookup
       ON ${s}.compute_endpoints (owner, ontology, kind, status);
 
@@ -1255,6 +1457,7 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       model_name text,
       model_version text,
       model_binding_id uuid,
+      traffic_role text,
       budget_reservation_id text,
       ledger_entry_id text,
       request_payload jsonb,
@@ -1282,6 +1485,8 @@ export async function initializeComputeRegistry(db: Database): Promise<void> {
       ADD COLUMN IF NOT EXISTS model_version text;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS model_binding_id uuid;
+    ALTER TABLE ${s}.compute_invocations
+      ADD COLUMN IF NOT EXISTS traffic_role text;
     ALTER TABLE ${s}.compute_invocations
       ADD COLUMN IF NOT EXISTS budget_reservation_id text;
     ALTER TABLE ${s}.compute_invocations
@@ -1390,6 +1595,8 @@ function mapEndpointRow(
     configDigest: String(row.config_digest),
     status: row.status as ComputeEndpointStatus,
     activeModelBinding,
+    ...(row.module_spec ? { moduleSpec: row.module_spec as ComputeModuleSpec } : {}),
+    ...(row.traffic_split ? { trafficSplit: row.traffic_split as EndpointTrafficSplitConfig } : {}),
     createdBy: String(row.created_by),
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
@@ -1420,6 +1627,7 @@ function mapInvocationRow(
     modelName: row.model_name ? String(row.model_name) : null,
     modelVersion: row.model_version ? String(row.model_version) : null,
     modelBindingId: row.model_binding_id ? String(row.model_binding_id) : null,
+    ...(row.traffic_role ? { trafficRole: row.traffic_role as TrafficSplitRole } : {}),
     ...(row.budget_reservation_id ? { budgetReservationId: String(row.budget_reservation_id) } : {}),
     ...(row.ledger_entry_id ? { ledgerEntryId: String(row.ledger_entry_id) } : {}),
     durationMs: Number(row.duration_ms),
@@ -2159,6 +2367,194 @@ function computeNumericStats(values: readonly number[]): NumericMetricAggregate 
   };
 }
 
+function routingBucket(key: string): number {
+  const hash = createHash('sha256').update(key).digest();
+  return hash.readUInt32BE(0) % 100;
+}
+
+function readNestedKey(obj: Record<string, unknown>, path: string): unknown {
+  let cur: unknown = obj;
+  for (const part of path.split('.')) {
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur) || !Object.hasOwn(cur, part)) {
+      return undefined;
+    }
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+/**
+ * Default governed ComputeModule runner adapter enforcing `maxConcurrency`, lifecycle tracking,
+ * health probing, and DNS-pinned HTTP dispatch (can be replaced with a container/OCI runtime adapter).
+ */
+export class LocalComputeModuleRunner implements ComputeModuleRunner {
+  private readonly instances = new Map<string, ComputeModuleInstance>();
+
+  constructor(
+    private readonly options: {
+      allowLocalHttp: boolean;
+      dnsLookup: DataConnectionDnsLookup;
+      handler?: (
+        endpoint: ComputeEndpointRecord,
+        spec: ComputeModuleSpec,
+        input: Record<string, unknown>,
+      ) => Promise<Record<string, unknown>>;
+    },
+  ) {}
+
+  async ensureStarted(endpoint: ComputeEndpointRecord, spec: ComputeModuleSpec): Promise<ComputeModuleInstance> {
+    const existing = this.instances.get(endpoint.id);
+    if (existing && existing.state === 'running' && existing.ociImage === spec.ociImage) {
+      return { ...existing };
+    }
+    const inst: ComputeModuleInstance = {
+      endpointId: endpoint.id,
+      ociImage: spec.ociImage,
+      state: 'running',
+      startedAt: new Date().toISOString(),
+      lastHealthAt: existing?.lastHealthAt ?? null,
+      healthy: existing?.healthy ?? true,
+      activeConcurrency: existing?.activeConcurrency ?? 0,
+      totalInvocations: existing?.totalInvocations ?? 0,
+      spec,
+    };
+    this.instances.set(endpoint.id, inst);
+    return { ...inst };
+  }
+
+  async healthCheck(
+    endpoint: ComputeEndpointRecord,
+    spec: ComputeModuleSpec,
+  ): Promise<{ healthy: boolean; details?: Record<string, unknown> }> {
+    const inst = await this.ensureStarted(endpoint, spec);
+    if (this.options.handler) {
+      const live = this.instances.get(endpoint.id)!;
+      live.lastHealthAt = new Date().toISOString();
+      live.healthy = live.state === 'running';
+      return {
+        healthy: live.healthy,
+        details: { ociImage: spec.ociImage, state: live.state, activeConcurrency: live.activeConcurrency },
+      };
+    }
+    const healthUrl = endpoint.healthUrl ?? resolveComputeModuleHealthUrl(endpoint.endpointUrl, spec.healthPath);
+    const parsedHealthUrl = validateHttpJsonUrlBase(healthUrl, this.options.allowLocalHttp);
+    try {
+      const resp = await pinnedHttpGetJson(
+        parsedHealthUrl,
+        { 'x-mdn-compute-module-image': spec.ociImage },
+        {
+          timeoutMs: endpoint.reloadTimeoutMs ?? endpoint.timeoutMs,
+          maxBytes: endpoint.maxResponseBytes,
+          allowLocalHttp: this.options.allowLocalHttp,
+          dnsLookup: this.options.dnsLookup,
+        },
+      );
+      const healthy = resp.statusCode >= 200 && resp.statusCode < 300;
+      const live = this.instances.get(endpoint.id)!;
+      live.lastHealthAt = new Date().toISOString();
+      live.healthy = healthy;
+      live.state = healthy ? 'running' : 'unhealthy';
+      return {
+        healthy,
+        details: { statusCode: resp.statusCode, ociImage: spec.ociImage, state: live.state },
+      };
+    } catch (error) {
+      const live = this.instances.get(endpoint.id)!;
+      live.lastHealthAt = new Date().toISOString();
+      live.healthy = false;
+      live.state = 'unhealthy';
+      return {
+        healthy: false,
+        details: {
+          ociImage: inst.ociImage,
+          state: live.state,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
+  }
+
+  async invoke(
+    endpoint: ComputeEndpointRecord,
+    spec: ComputeModuleSpec,
+    request: {
+      invocationId: string;
+      input: Record<string, unknown>;
+      headers: Record<string, string>;
+      timeoutMs: number;
+      maxResponseBytes: number;
+      modelArtifactDigest?: string | null;
+    },
+  ): Promise<{ statusCode: number; body: Buffer; headers: Record<string, string>; requestSent: boolean }> {
+    await this.ensureStarted(endpoint, spec);
+    const live = this.instances.get(endpoint.id)!;
+    if (live.activeConcurrency >= spec.maxConcurrency) {
+      throw new Conflict(
+        `Compute module "${endpoint.name}@${endpoint.version}" reached maxConcurrency (${spec.maxConcurrency})`,
+      );
+    }
+    live.activeConcurrency += 1;
+    live.totalInvocations += 1;
+    try {
+      if (this.options.handler) {
+        const result = await this.options.handler(endpoint, spec, request.input);
+        return {
+          statusCode: 200,
+          body: Buffer.from(JSON.stringify(result), 'utf8'),
+          headers: {
+            'content-type': 'application/json',
+            ...(request.modelArtifactDigest ? { 'x-mdn-served-model-digest': request.modelArtifactDigest } : {}),
+          },
+          requestSent: true,
+        };
+      }
+      const parsedUrl = validateHttpJsonUrlBase(endpoint.endpointUrl, this.options.allowLocalHttp);
+      const bodyBytes = Buffer.from(
+        JSON.stringify({
+          invocationId: request.invocationId,
+          ociImage: spec.ociImage,
+          input: request.input,
+        }),
+        'utf8',
+      );
+      const resp = await pinnedHttpPostJson(
+        parsedUrl,
+        {
+          ...request.headers,
+          'x-mdn-compute-module-image': spec.ociImage,
+          'x-mdn-compute-module-cpu-millis': String(spec.cpuMillis),
+          'x-mdn-compute-module-memory-mb': String(spec.memoryMb),
+        },
+        bodyBytes,
+        {
+          timeoutMs: request.timeoutMs,
+          maxBytes: request.maxResponseBytes,
+          allowLocalHttp: this.options.allowLocalHttp,
+          dnsLookup: this.options.dnsLookup,
+        },
+      );
+      return resp;
+    } finally {
+      live.activeConcurrency = Math.max(0, live.activeConcurrency - 1);
+    }
+  }
+
+  getStatus(endpointId: string): ComputeModuleInstance | null {
+    const inst = this.instances.get(endpointId);
+    return inst ? { ...inst } : null;
+  }
+
+  async stop(endpointId: string): Promise<void> {
+    const inst = this.instances.get(endpointId);
+    if (inst) {
+      inst.state = 'stopped';
+      inst.healthy = false;
+    }
+  }
+}
+
+const MAX_SHADOW_INFLIGHT = 16;
+
 export class ComputeRegistry {
   private readonly secrets?: DataConnectionSecretResolver;
   private readonly allowLocalHttp: boolean;
@@ -2166,6 +2562,8 @@ export class ComputeRegistry {
   private readonly sqliteOutcomeStore?: SqliteMlOutcomeStore;
   private readonly ownsSqliteOutcomeStore: boolean;
   private readonly modelEgress: ModelEgressGateway;
+  private readonly moduleRunner: ComputeModuleRunner;
+  private readonly pendingShadowTasks = new Set<Promise<void>>();
 
   constructor(private readonly db: Database, options: ComputeRegistryOptions = {}) {
     this.secrets = options.secrets;
@@ -2175,9 +2573,18 @@ export class ComputeRegistry {
       ?? (options.outcomeSqlitePath ? new SqliteMlOutcomeStore(options.outcomeSqlitePath) : undefined);
     this.ownsSqliteOutcomeStore = !options.outcomeStore && Boolean(options.outcomeSqlitePath);
     this.modelEgress = options.modelEgress ?? configuredModelEgress(db, { resilience: options.resilience });
+    this.moduleRunner = options.moduleRunner
+      ?? new LocalComputeModuleRunner({ allowLocalHttp: this.allowLocalHttp, dnsLookup: this.dnsLookup });
+  }
+
+  async flushShadowTasks(): Promise<void> {
+    while (this.pendingShadowTasks.size > 0) {
+      await Promise.allSettled([...this.pendingShadowTasks]);
+    }
   }
 
   async close(): Promise<void> {
+    await this.flushShadowTasks();
     if (this.ownsSqliteOutcomeStore && this.sqliteOutcomeStore) {
       await this.sqliteOutcomeStore.close();
     }
@@ -2959,6 +3366,16 @@ export class ComputeRegistry {
       throw new InvalidInput('apolloDeliveryId on registerComputeEndpoint requires modelArtifactDigest or (modelName, modelVersion)');
     }
 
+    if (input.kind === 'compute_module' && !input.moduleSpec) {
+      throw new InvalidInput('Compute endpoints of kind "compute_module" require a pinned moduleSpec (with ociImage @sha256:...)');
+    }
+    if (input.kind !== 'compute_module' && input.moduleSpec) {
+      throw new InvalidInput('moduleSpec is only supported on compute endpoints of kind "compute_module"');
+    }
+    if (input.moduleSpec) {
+      resolveComputeModuleHealthUrl(input.endpointUrl, input.moduleSpec.healthPath);
+    }
+
     if (FORBIDDEN_HEADERS.has(input.authHeader.toLowerCase())) {
       throw new InvalidInput(`Header "${input.authHeader}" cannot be configured as authHeader`);
     }
@@ -3009,6 +3426,7 @@ export class ComputeRegistry {
       inputSchema: input.inputSchema,
       outputSchema: input.outputSchema,
       boundFunctions,
+      ...(input.moduleSpec ? { moduleSpec: input.moduleSpec } : {}),
     });
 
     const newId = randomUUID();
@@ -3265,8 +3683,8 @@ export class ComputeRegistry {
             (id, owner, ontology, name, version, kind, execution_mode, endpoint_url,
              reload_url, health_url, reload_timeout_ms, require_verified_reload,
              secret_ref, auth_header, auth_prefix, timeout_ms, max_response_bytes, classification,
-             input_schema, output_schema, bound_functions, config_digest, status, created_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'active',$23)
+             input_schema, output_schema, bound_functions, module_spec, config_digest, status, created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,'active',$24)
            ON CONFLICT (owner, ontology, name, version) DO UPDATE SET
              kind=excluded.kind,
              execution_mode=excluded.execution_mode,
@@ -3286,6 +3704,7 @@ export class ComputeRegistry {
              input_schema=excluded.input_schema,
              output_schema=excluded.output_schema,
              bound_functions=excluded.bound_functions,
+             module_spec=excluded.module_spec,
              config_digest=excluded.config_digest,
              updated_at=now()
            RETURNING *`,
@@ -3311,6 +3730,7 @@ export class ComputeRegistry {
             JSON.stringify(input.inputSchema),
             JSON.stringify(input.outputSchema),
             JSON.stringify(boundFunctions),
+            input.moduleSpec ? JSON.stringify(input.moduleSpec) : null,
             configDigest,
             access.actorOwner,
           ],
@@ -3444,6 +3864,32 @@ export class ComputeRegistry {
       && access.canWriteScope(scopeOwner)
       && access.allows({ ontology: model.document.id, permission: 'edit_definition', resource: model.document.id });
 
+    if (endpoint.kind === 'compute_module' && endpoint.moduleSpec && !endpoint.healthUrl) {
+      const resolvedHealthUrl = resolveComputeModuleHealthUrl(endpoint.endpointUrl, endpoint.moduleSpec.healthPath);
+      const startedAt = Date.now();
+      const modHealth = await this.moduleRunner.healthCheck(endpoint, endpoint.moduleSpec);
+      return {
+        endpointId: endpoint.id,
+        endpointRid: endpoint.rid,
+        endpointName: endpoint.name,
+        endpointVersion: endpoint.version,
+        healthUrl: resolvedHealthUrl,
+        reachable: true,
+        healthy: modHealth.healthy,
+        statusCode: modHealth.healthy ? 200 : 503,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        expectedArtifactDigest: hasArtifactClearance ? (endpoint.activeModelBinding?.artifactDigest ?? null) : null,
+        reportedArtifactDigest: null,
+        headerArtifactDigest: null,
+        bodyArtifactDigest: null,
+        activeBindingId: hasArtifactClearance ? (endpoint.activeModelBinding?.bindingId ?? null) : null,
+        digestParity: 'unbound',
+        digestMatched: null,
+        responseBody: canViewRawResponse ? (modHealth.details ?? null) : null,
+        error: modHealth.healthy ? null : 'Compute module health check reported unhealthy',
+        probedAt: new Date().toISOString(),
+      };
+    }
     if (!endpoint.healthUrl) {
       throw new Conflict(`Compute endpoint "${endpoint.name}@${endpoint.version}" has no healthUrl configured`);
     }
@@ -3771,6 +4217,8 @@ export class ComputeRegistry {
     const input = invokeComputeEndpointSchema.parse(raw);
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
+    // Snapshot caller's read-taint BEFORE resolveEndpoint observes destination endpoint/artifact metadata.
+    const callerExportedClassification = access.exportedClassification();
 
     const ep = await this.resolveEndpoint(
       access,
@@ -3847,9 +4295,73 @@ export class ComputeRegistry {
       }
     }
 
-    const previewModel = ep.activeModelBinding
-      ? `${ep.activeModelBinding.modelName}@${ep.activeModelBinding.modelVersion}`
-      : `${ep.name}@${ep.version}`;
+    // Resolve optional traffic split (primary/canary weighted serving + shadow mirroring)
+    const activeTrafficSplit = ep.trafficSplit ?? null;
+    const servingRoutes = (activeTrafficSplit?.routes ?? []).filter(
+      r => r.role === 'primary' || r.role === 'canary',
+    );
+    const shadowRoutes = (activeTrafficSplit?.routes ?? []).filter(r => r.role === 'shadow');
+    const configuredKeyVal = activeTrafficSplit?.routingKeyField
+      ? readNestedKey(input.input, activeTrafficSplit.routingKeyField)
+      : undefined;
+    const routingSeed = input.routingKey
+      ?? (configuredKeyVal !== undefined && configuredKeyVal !== null && String(configuredKeyVal).length > 0
+        ? String(configuredKeyVal)
+        : undefined)
+      ?? input.idempotencyKey
+      ?? invocationId;
+    let selectedServingRoute: EndpointTrafficRoute | null = null;
+    if (servingRoutes.length > 0) {
+      const bucket = routingBucket(routingSeed);
+      let cumulative = 0;
+      for (const route of servingRoutes) {
+        cumulative += route.weight;
+        if (bucket < cumulative) {
+          selectedServingRoute = route;
+          break;
+        }
+      }
+      selectedServingRoute ??= servingRoutes[servingRoutes.length - 1]!;
+    }
+    const selectedTrafficRole: TrafficSplitRole | null = selectedServingRoute?.role ?? null;
+    const dispatchUrl = selectedServingRoute?.endpointUrl
+      ? validateHttpJsonUrlBase(selectedServingRoute.endpointUrl, this.allowLocalHttp)
+      : parsedUrl;
+    if (selectedTrafficRole) {
+      headers['x-mdn-traffic-role'] = selectedTrafficRole;
+    }
+
+    const previewModel = selectedServingRoute
+      ? `${selectedServingRoute.modelName}@${selectedServingRoute.modelVersion}`
+      : ep.activeModelBinding
+        ? `${ep.activeModelBinding.modelName}@${ep.activeModelBinding.modelVersion}`
+        : `${ep.name}@${ep.version}`;
+    const clearanceModelId = (name: string, version: string) => `${name}:${version}`;
+    const previewClearanceModel = selectedServingRoute
+      ? clearanceModelId(selectedServingRoute.modelName, selectedServingRoute.modelVersion)
+      : ep.activeModelBinding
+        ? clearanceModelId(ep.activeModelBinding.modelName, ep.activeModelBinding.modelVersion)
+        : clearanceModelId(ep.name, ep.version);
+    if (!allowsClassification(ep.classification, callerExportedClassification)) {
+      throw new ModelEgressDenied();
+    }
+    if (ep.kind === 'llm_model') {
+      const llmDecision = await new ModelEgress(
+        this.db,
+        scopeOwner,
+        previewClearanceModel,
+        ep.name,
+        this.modelEgress,
+      ).decide(combineClassification(ep.classification, callerExportedClassification), true);
+      if (!llmDecision.allowed) {
+        throw new ModelEgressDenied();
+      }
+    }
+    await access.refresh(client);
+    if (!(await access.canDisclose(access.requirements()))) {
+      throw new PermissionDenied('Result permissions changed');
+    }
+
     const estimatedInputTokens = estimateTokensFromUnknown(input.input);
     const budgetIdempotencyKey = input.idempotencyKey
       ? `foundry:compute_registry:${scopeOwner}:${model.document.id}:${ep.id}:${input.idempotencyKey}`
@@ -3876,39 +4388,83 @@ export class ComputeRegistry {
     });
 
     try {
-      // 1. Persist intent atomically with any active immutable EndpointModelBinding BEFORE any outbound HTTP call!
+      // 1. Persist intent atomically with any active immutable EndpointModelBinding (or selected traffic route) BEFORE any outbound HTTP call!
       const persistIntent = async (tx: Sql): Promise<{
         replay?: ComputeInvocationRecord;
         requestPayload?: Record<string, unknown>;
-        boundModel?: { bindingId: string; artifactDigest: string; modelName: string; modelVersion: string } | null;
+        boundModel?: { bindingId: string | null; artifactDigest: string; modelName: string; modelVersion: string } | null;
       }> => {
-        const activeBindingRow = (await this.db.query<Record<string, unknown>>(
-          `SELECT b.id, b.artifact_digest, b.model_name, b.model_version, a.classification AS artifact_classification
-           FROM ${this.db.schema}.ml_endpoint_model_bindings b
-           JOIN ${this.db.schema}.ml_model_artifacts a
-             ON a.id = b.model_artifact_id
-            AND a.owner = b.owner
-            AND a.ontology = b.ontology
-           WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
-           LIMIT 1`,
-          [scopeOwner, model.document.id, ep.id],
-          tx,
-        )).rows[0];
         let effectiveInvocationClassification = ep.classification;
-        if (activeBindingRow) {
-          const artifactClassification = (activeBindingRow.artifact_classification as Classification) ?? internalClassification;
+        let boundModel: { bindingId: string | null; artifactDigest: string; modelName: string; modelVersion: string } | null = null;
+        let hasTargetArtifactRow = false;
+
+        if (selectedServingRoute) {
+          const routeArtifactRow = (await this.db.query<Record<string, unknown>>(
+            `SELECT id, artifact_digest, model_name, model_version, classification
+             FROM ${this.db.schema}.ml_model_artifacts
+             WHERE owner=$1 AND ontology=$2 AND id=$3
+             LIMIT 1`,
+            [scopeOwner, model.document.id, selectedServingRoute.artifactId],
+            tx,
+          )).rows[0];
+          if (!routeArtifactRow) {
+            throw new Conflict(`Traffic split target artifact ${selectedServingRoute.artifactId} no longer exists`);
+          }
+          hasTargetArtifactRow = true;
+          const artifactClassification = (routeArtifactRow.classification as Classification) ?? internalClassification;
           access.requireDataClassification(artifactClassification);
           effectiveInvocationClassification = combineClassification(ep.classification, artifactClassification);
           access.requireDataClassification(effectiveInvocationClassification);
-        }
-        const boundModel = activeBindingRow
-          ? {
+          boundModel = {
+            bindingId: null,
+            artifactDigest: String(routeArtifactRow.artifact_digest).toLowerCase(),
+            modelName: String(routeArtifactRow.model_name),
+            modelVersion: String(routeArtifactRow.model_version),
+          };
+        } else {
+          const activeBindingRow = (await this.db.query<Record<string, unknown>>(
+            `SELECT b.id, b.artifact_digest, b.model_name, b.model_version, a.classification AS artifact_classification
+             FROM ${this.db.schema}.ml_endpoint_model_bindings b
+             JOIN ${this.db.schema}.ml_model_artifacts a
+               ON a.id = b.model_artifact_id
+              AND a.owner = b.owner
+              AND a.ontology = b.ontology
+             WHERE b.owner=$1 AND b.ontology=$2 AND b.endpoint_id=$3 AND b.binding_status='active'
+             LIMIT 1`,
+            [scopeOwner, model.document.id, ep.id],
+            tx,
+          )).rows[0];
+          if (activeBindingRow) {
+            hasTargetArtifactRow = true;
+            const artifactClassification = (activeBindingRow.artifact_classification as Classification) ?? internalClassification;
+            access.requireDataClassification(artifactClassification);
+            effectiveInvocationClassification = combineClassification(ep.classification, artifactClassification);
+            access.requireDataClassification(effectiveInvocationClassification);
+            boundModel = {
               bindingId: String(activeBindingRow.id),
               artifactDigest: String(activeBindingRow.artifact_digest).toLowerCase(),
               modelName: String(activeBindingRow.model_name),
               modelVersion: String(activeBindingRow.model_version),
+            };
+          }
+        }
+        if (ep.kind === 'llm_model') {
+          const effectiveClearanceModel = boundModel
+            ? clearanceModelId(boundModel.modelName, boundModel.modelVersion)
+            : clearanceModelId(ep.name, ep.version);
+          if (effectiveClearanceModel !== previewClearanceModel || hasTargetArtifactRow) {
+            const boundDecision = await new ModelEgress(
+              this.db,
+              scopeOwner,
+              effectiveClearanceModel,
+              ep.name,
+              this.modelEgress,
+            ).decide(combineClassification(effectiveInvocationClassification, callerExportedClassification), true);
+            if (!boundDecision.allowed) {
+              throw new ModelEgressDenied();
             }
-          : null;
+          }
+        }
         const requestPayload: Record<string, unknown> = {
           invocationId,
           ontology: model.document.id,
@@ -3916,6 +4472,7 @@ export class ComputeRegistry {
           endpointRid: ep.rid,
           functionName: input.functionName ?? null,
           executionMode: ep.executionMode,
+          ...(selectedTrafficRole ? { trafficRole: selectedTrafficRole } : {}),
           ...(boundModel
             ? {
                 modelArtifactDigest: boundModel.artifactDigest,
@@ -3931,9 +4488,9 @@ export class ComputeRegistry {
             `INSERT INTO ${this.db.schema}.compute_invocations
               (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
                classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
-               model_artifact_digest, model_name, model_version, model_binding_id,
+               model_artifact_digest, model_name, model_version, model_binding_id, traffic_role,
                budget_reservation_id, request_payload, duration_ms, actor)
-             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,0,$18)
+             VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,0,$19)
              ON CONFLICT (owner, ontology, endpoint_id, idempotency_key) WHERE idempotency_key IS NOT NULL
              DO NOTHING
              RETURNING *`,
@@ -3953,6 +4510,7 @@ export class ComputeRegistry {
               boundModel?.modelName ?? null,
               boundModel?.modelVersion ?? null,
               boundModel?.bindingId ?? null,
+              selectedTrafficRole,
               egressSession.reservation?.reservation_id ?? null,
               JSON.stringify(requestPayload),
               access.actorOwner,
@@ -3985,9 +4543,9 @@ export class ComputeRegistry {
           `INSERT INTO ${this.db.schema}.compute_invocations
             (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
              classification, input_digest, output_schema, endpoint_config_digest, idempotency_key,
-             model_artifact_digest, model_name, model_version, model_binding_id,
+             model_artifact_digest, model_name, model_version, model_binding_id, traffic_role,
              budget_reservation_id, request_payload, duration_ms, actor)
-           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,0,$17)`,
+           VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,$17,0,$18)`,
           [
             invocationId,
             scopeOwner,
@@ -4003,6 +4561,7 @@ export class ComputeRegistry {
             boundModel?.modelName ?? null,
             boundModel?.modelVersion ?? null,
             boundModel?.bindingId ?? null,
+            selectedTrafficRole,
             egressSession.reservation?.reservation_id ?? null,
             JSON.stringify(requestPayload),
             access.actorOwner,
@@ -4063,12 +4622,25 @@ export class ComputeRegistry {
       let transportRequestSent: boolean | undefined;
 
       try {
-        const resp = await pinnedHttpPostJson(parsedUrl, headers, requestBody, {
-          timeoutMs: ep.timeoutMs,
-          maxBytes: ep.maxResponseBytes,
-          allowLocalHttp: this.allowLocalHttp,
-          dnsLookup: this.dnsLookup,
-        });
+        const resp = ep.kind === 'compute_module' && ep.moduleSpec
+          ? await this.moduleRunner.invoke(
+              selectedServingRoute?.endpointUrl ? { ...ep, endpointUrl: selectedServingRoute.endpointUrl } : ep,
+              ep.moduleSpec,
+              {
+                invocationId,
+                input: input.input,
+                headers,
+                timeoutMs: ep.timeoutMs,
+                maxResponseBytes: ep.maxResponseBytes,
+                modelArtifactDigest: intentOutcome.boundModel?.artifactDigest ?? null,
+              },
+            )
+          : await pinnedHttpPostJson(dispatchUrl, headers, requestBody, {
+              timeoutMs: ep.timeoutMs,
+              maxBytes: ep.maxResponseBytes,
+              allowLocalHttp: this.allowLocalHttp,
+              dnsLookup: this.dnsLookup,
+            });
         transportRequestSent = resp.requestSent;
         providerStatusCode = resp.statusCode;
         providerRetryAfter = resp.headers['retry-after'];
@@ -4204,9 +4776,13 @@ export class ComputeRegistry {
       let actualInputForTrace: number | undefined;
       let actualOutputForTrace: number | undefined;
       let actualCostForTrace: number | undefined;
-      if (status === 'succeeded' || status === 'queued' || status === 'running') {
-        const usageRec = parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult)
-          ? (parsedResult as Record<string, unknown>).usage
+      const extractActualUsageFromResult = (
+        resultPayload: unknown,
+        fallbackInputTokens: number,
+        fallbackProviderReqId: string | null,
+      ) => {
+        const usageRec = resultPayload && typeof resultPayload === 'object' && !Array.isArray(resultPayload)
+          ? (resultPayload as Record<string, unknown>).usage
           : undefined;
         const usageObj = usageRec && typeof usageRec === 'object' && !Array.isArray(usageRec)
           ? (usageRec as Record<string, unknown>)
@@ -4220,27 +4796,51 @@ export class ComputeRegistry {
         const reportedCost = typeof usageObj?.actual_cost_microusd === 'number'
           ? usageObj.actual_cost_microusd
           : (typeof usageObj?.cost_microusd === 'number' ? usageObj.cost_microusd : undefined);
-        const actualInputTokens = reportedIn !== undefined ? Math.max(0, Math.trunc(reportedIn)) : estimatedInputTokens;
+        const actualInputTokens = reportedIn !== undefined ? Math.max(0, Math.trunc(reportedIn)) : fallbackInputTokens;
         const actualOutputTokens = reportedOut !== undefined
           ? Math.max(0, Math.trunc(reportedOut))
-          : estimateTokensFromUnknown(parsedResult);
+          : estimateTokensFromUnknown(resultPayload);
         const actualCostMicrousd = reportedCost !== undefined
           ? Math.max(0, Math.trunc(reportedCost))
           : estimateCostMicrousd(actualInputTokens, actualOutputTokens);
-        actualInputForTrace = actualInputTokens;
-        actualOutputForTrace = actualOutputTokens;
-        actualCostForTrace = actualCostMicrousd;
-        const actualUsage: Partial<BudgetReconcileActual> & { providerRequestId?: string | null } = {
-          input_tokens: actualInputTokens,
-          output_tokens: actualOutputTokens,
-          actual_cost_microusd: actualCostMicrousd,
-          providerRequestId: providerRequestId
-            ?? (parsedResult && typeof parsedResult === 'object' && !Array.isArray(parsedResult) && typeof (parsedResult as Record<string, unknown>).id === 'string'
-              ? String((parsedResult as Record<string, unknown>).id)
-              : null),
+        const resolvedProviderRequestId = fallbackProviderReqId
+          ?? (resultPayload && typeof resultPayload === 'object' && !Array.isArray(resultPayload)
+            && typeof (resultPayload as Record<string, unknown>).id === 'string'
+            ? String((resultPayload as Record<string, unknown>).id)
+            : null);
+        return {
+          actualInputTokens,
+          actualOutputTokens,
+          actualCostMicrousd,
+          actualUsage: {
+            input_tokens: actualInputTokens,
+            output_tokens: actualOutputTokens,
+            actual_cost_microusd: actualCostMicrousd,
+            providerRequestId: resolvedProviderRequestId,
+          } satisfies Partial<BudgetReconcileActual> & { providerRequestId?: string | null },
         };
+      };
+
+      // Check whether an early async_callback already settled this invocation while the HTTP call was in flight.
+      let earlyCallbackRow: Record<string, unknown> | undefined;
+      if (status === 'queued' || status === 'running') {
+        earlyCallbackRow = await this.db.withOwner(access.actorOwner, async () =>
+          (await this.db.query<Record<string, unknown>>(
+            `SELECT status, result, error, ledger_entry_id FROM ${this.db.schema}.compute_invocations
+             WHERE id=$1 AND owner=$2 AND ontology=$3`,
+            [invocationId, scopeOwner, model.document.id],
+            client,
+          )).rows[0],
+        );
+      }
+
+      if (status === 'succeeded') {
+        const extracted = extractActualUsageFromResult(parsedResult, estimatedInputTokens, providerRequestId);
+        actualInputForTrace = extracted.actualInputTokens;
+        actualOutputForTrace = extracted.actualOutputTokens;
+        actualCostForTrace = extracted.actualCostMicrousd;
         try {
-          const settlement = await egressSession.succeed(actualUsage);
+          const settlement = await egressSession.succeed(extracted.actualUsage);
           budgetReservationId = settlement.reservationId ?? budgetReservationId;
           ledgerEntryId = settlement.ledgerEntryId;
           egressOutcome = settlement.outcome;
@@ -4265,6 +4865,57 @@ export class ComputeRegistry {
           } else {
             throw reconcileErr;
           }
+        }
+      } else if (status === 'queued' || status === 'running') {
+        const earlyStatus = earlyCallbackRow ? String(earlyCallbackRow.status) : undefined;
+        if (earlyStatus === 'succeeded') {
+          const extracted = extractActualUsageFromResult(
+            earlyCallbackRow?.result ?? null,
+            estimatedInputTokens,
+            providerRequestId,
+          );
+          actualInputForTrace = extracted.actualInputTokens;
+          actualOutputForTrace = extracted.actualOutputTokens;
+          actualCostForTrace = extracted.actualCostMicrousd;
+          try {
+            const settlement = await egressSession.succeed(extracted.actualUsage);
+            budgetReservationId = settlement.reservationId ?? budgetReservationId;
+            ledgerEntryId = settlement.ledgerEntryId;
+            egressOutcome = settlement.outcome;
+            egressLedgerStatus = settlement.ledgerStatus;
+            egressReconcilePending = settlement.reconcilePending;
+          } catch (reconcileErr) {
+            if (reconcileErr instanceof OutcomeUnknownError) {
+              egressOutcome = 'outcome_unknown';
+              egressLedgerStatus = (reconcileErr.ledgerStatus as BudgetReservationStatus | undefined) ?? 'dispatched';
+              egressReconcilePending = true;
+            } else {
+              throw reconcileErr;
+            }
+          }
+        } else if (earlyStatus === 'failed') {
+          const settlement = await egressSession.fail(
+            new Error(String(earlyCallbackRow?.error ?? 'Async compute job failed')),
+            {
+              errorCode: 'async_callback_failed',
+              recordProviderError: false,
+              requestSent: true,
+              providerRequestId,
+            },
+          );
+          budgetReservationId = settlement.reservationId ?? budgetReservationId;
+          ledgerEntryId = settlement.ledgerEntryId;
+          egressOutcome = settlement.outcome;
+          egressLedgerStatus = settlement.ledgerStatus;
+          egressReconcilePending = settlement.reconcilePending;
+        } else {
+          // Hold budget reservation conservatively until terminal async_callback / reconcileInvocation supplies final usage!
+          const settlement = await egressSession.cancel('async_callback_pending');
+          budgetReservationId = settlement.reservationId ?? budgetReservationId;
+          ledgerEntryId = settlement.ledgerEntryId;
+          egressOutcome = settlement.outcome;
+          egressLedgerStatus = settlement.ledgerStatus;
+          egressReconcilePending = settlement.reconcilePending ?? true;
         }
       } else {
         if (providerStatusCode !== undefined) {
@@ -4400,7 +5051,7 @@ export class ComputeRegistry {
             invocationId: settledRecord.id,
             endpointRid: ep.rid,
             endpointName: ep.name,
-            endpointKind: ep.kind,
+            endpointKind: ep.kind === 'compute_module' ? 'gpu_compute' : ep.kind,
             ...(input.functionName ? { functionName: input.functionName } : {}),
             ...(settledRecord.modelArtifactDigest ? { modelArtifactDigest: settledRecord.modelArtifactDigest } : {}),
             ...(settledRecord.modelName ? { modelName: settledRecord.modelName } : {}),
@@ -4449,6 +5100,29 @@ export class ComputeRegistry {
       }
       if (outputSchemaError) {
         throw outputSchemaError;
+      }
+      // 4. Fire bounded non-blocking shadow traffic routes (strictly inheriting caller CBAC & ModelEgress clearance!)
+      if (shadowRoutes.length > 0 && settledRecord.status === 'succeeded' && !client) {
+        for (const shadowRoute of shadowRoutes) {
+          if (this.pendingShadowTasks.size >= MAX_SHADOW_INFLIGHT) break;
+          const shadowBucket = routingBucket(`${routingSeed}:shadow:${shadowRoute.artifactId}`);
+          if (shadowBucket >= shadowRoute.weight) continue;
+          const shadowTask = this.executeShadowRoute({
+            access,
+            model,
+            ep,
+            shadowRoute,
+            callerExportedClassification,
+            primaryRecord: settledRecord,
+            inputPayload: input.input,
+            functionName: input.functionName ?? null,
+            baseHeaders: headers,
+          }).catch(() => {});
+          this.pendingShadowTasks.add(shadowTask);
+          void shadowTask.finally(() => {
+            this.pendingShadowTasks.delete(shadowTask);
+          });
+        }
       }
       return enrichedRecord;
     } catch (err) {
@@ -6355,7 +7029,12 @@ export class ComputeRegistry {
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'edit_definition', model.document.id);
 
-    const runTransition = async (tx: Sql): Promise<ComputeInvocationRecord> => {
+    const runTransition = async (
+      tx: Sql,
+    ): Promise<
+      | ComputeInvocationRecord
+      | { record: ComputeInvocationRecord; priorStatus: ComputeInvocationStatus; requestPayload: unknown }
+    > => {
       const existingRow = (await this.db.query<Record<string, unknown>>(
         `SELECT * FROM ${this.db.schema}.compute_invocations
          WHERE id=$1 AND owner=$2 AND ontology=$3
@@ -6503,8 +7182,751 @@ export class ComputeRegistry {
         ],
         tx,
       );
-      return mapInvocationRow(updated!);
+      return {
+        record: mapInvocationRow(updated!),
+        priorStatus: existing.status,
+        requestPayload: existingRow.request_payload,
+      };
     };
-    return this.db.withOwner(access.actorOwner, () => (client ? runTransition(client) : this.db.transaction(runTransition)));
+
+    const outcome = await this.db.withOwner(access.actorOwner, () =>
+      client ? runTransition(client) : this.db.transaction(runTransition),
+    );
+    const updatedRecord = 'record' in outcome ? outcome.record : outcome;
+    const priorStatus = 'priorStatus' in outcome ? outcome.priorStatus : undefined;
+    const requestPayload = 'requestPayload' in outcome ? outcome.requestPayload : undefined;
+
+    // Reconcile held async_callback budget reservation with final terminal token usage / failure outcome.
+    if (
+      priorStatus
+      && priorStatus !== 'pending'
+      && (updatedRecord.status === 'succeeded' || updatedRecord.status === 'failed')
+      && updatedRecord.budgetReservationId
+      && !updatedRecord.ledgerEntryId
+    ) {
+      const usageRec = updatedRecord.result && typeof updatedRecord.result === 'object' && !Array.isArray(updatedRecord.result)
+        ? (updatedRecord.result as Record<string, unknown>).usage
+        : undefined;
+      const usageObj = usageRec && typeof usageRec === 'object' && !Array.isArray(usageRec)
+        ? (usageRec as Record<string, unknown>)
+        : undefined;
+      const reportedIn = typeof usageObj?.input_tokens === 'number'
+        ? usageObj.input_tokens
+        : (typeof usageObj?.prompt_tokens === 'number' ? usageObj.prompt_tokens : undefined);
+      const reportedOut = typeof usageObj?.output_tokens === 'number'
+        ? usageObj.output_tokens
+        : (typeof usageObj?.completion_tokens === 'number' ? usageObj.completion_tokens : undefined);
+      const reportedCost = typeof usageObj?.actual_cost_microusd === 'number'
+        ? usageObj.actual_cost_microusd
+        : (typeof usageObj?.cost_microusd === 'number' ? usageObj.cost_microusd : undefined);
+      const reqInput = requestPayload && typeof requestPayload === 'object' && !Array.isArray(requestPayload)
+        ? (requestPayload as Record<string, unknown>).input
+        : requestPayload;
+      const finalInputTokens = reportedIn !== undefined ? Math.max(0, Math.trunc(reportedIn)) : estimateTokensFromUnknown(reqInput);
+      const finalOutputTokens = reportedOut !== undefined
+        ? Math.max(0, Math.trunc(reportedOut))
+        : estimateTokensFromUnknown(updatedRecord.result);
+      const finalCostMicrousd = reportedCost !== undefined
+        ? Math.max(0, Math.trunc(reportedCost))
+        : estimateCostMicrousd(finalInputTokens, finalOutputTokens);
+      try {
+        const settlement = await this.modelEgress.reconcileReservation({
+          ontologyId: model.document.id,
+          reservationId: updatedRecord.budgetReservationId,
+          owner: scopeOwner,
+          route: 'compute_registry',
+          outcome: updatedRecord.status === 'succeeded' ? 'succeeded' : 'failed',
+          actual: updatedRecord.status === 'succeeded'
+            ? {
+                input_tokens: finalInputTokens,
+                output_tokens: finalOutputTokens,
+                actual_cost_microusd: finalCostMicrousd,
+              }
+            : { input_tokens: 0, output_tokens: 0, actual_cost_microusd: 0 },
+          errorCode: updatedRecord.status === 'failed' ? 'async_callback_failed' : null,
+          authorizedOverride: true,
+        });
+        if (settlement.ledgerEntryId) {
+          const { rows: [patched] } = await this.db.withOwner(access.actorOwner, () =>
+            this.db.query<Record<string, unknown>>(
+              `UPDATE ${this.db.schema}.compute_invocations
+               SET ledger_entry_id = COALESCE(ledger_entry_id, $4)
+               WHERE id=$1 AND owner=$2 AND ontology=$3
+               RETURNING *`,
+              [updatedRecord.id, scopeOwner, model.document.id, settlement.ledgerEntryId],
+              client,
+            ),
+          );
+          if (patched) return mapInvocationRow(patched);
+        }
+      } catch (err) {
+        const reason = (err as { details?: { reason?: string } } | null)?.details?.reason;
+        if (!(err instanceof NotFound || reason === 'ledger_unconfigured')) {
+          throw err;
+        }
+      }
+    }
+    return updatedRecord;
+  }
+
+  private async executeShadowRoute(params: {
+    access: Access;
+    model: PublishedOntology;
+    ep: ComputeEndpointRecord;
+    shadowRoute: EndpointTrafficRoute;
+    callerExportedClassification: Classification;
+    primaryRecord: ComputeInvocationRecord;
+    inputPayload: Record<string, unknown>;
+    functionName: string | null;
+    baseHeaders: Record<string, string>;
+  }): Promise<void> {
+    const {
+      access,
+      model,
+      ep,
+      shadowRoute,
+      callerExportedClassification,
+      primaryRecord,
+      inputPayload,
+      functionName,
+      baseHeaders,
+    } = params;
+    const scopeOwner = access.principal.owner;
+    const rlsOpts = {
+      memberAccess: Boolean(access.principal.memberAccess),
+      ontology: model.document.id,
+    };
+    if (!allowsClassification(ep.classification, callerExportedClassification)) return;
+
+    await this.db.withOwner(access.actorOwner, () => access.refresh(), rlsOpts);
+    if (!access.canWriteScope(scopeOwner, model.document.id)) return;
+    if (!access.allows({ ontology: model.document.id, permission: 'view_definition', resource: model.document.id })) return;
+
+    const artRow = await this.db.withOwner(access.actorOwner, async () =>
+      (await this.db.query<Record<string, unknown>>(
+        `SELECT id, artifact_digest, model_name, model_version, classification
+         FROM ${this.db.schema}.ml_model_artifacts
+         WHERE owner=$1 AND ontology=$2 AND id=$3
+         LIMIT 1`,
+        [scopeOwner, model.document.id, shadowRoute.artifactId],
+      )).rows[0],
+      rlsOpts,
+    );
+    if (!artRow) return;
+
+    const shadowArtClass = (artRow.classification as Classification) ?? internalClassification;
+    const effectiveShadowClass = combineClassification(ep.classification, shadowArtClass);
+    try {
+      access.requireDataClassification(shadowArtClass);
+      access.requireDataClassification(effectiveShadowClass);
+    } catch {
+      return;
+    }
+    if (!(await access.canDisclose(access.requirements()))) return;
+    if (ep.kind === 'llm_model') {
+      const decision = await new ModelEgress(
+        this.db,
+        scopeOwner,
+        `${String(artRow.model_name)}:${String(artRow.model_version)}`,
+        ep.name,
+        this.modelEgress,
+      ).decide(combineClassification(effectiveShadowClass, callerExportedClassification), true);
+      if (!decision.allowed) return;
+    }
+
+    const shadowInvocationId = randomUUID();
+    const shadowArtifactDigest = String(artRow.artifact_digest).toLowerCase();
+    const shadowModelName = String(artRow.model_name);
+    const shadowModelVersion = String(artRow.model_version);
+    const shadowUrl = validateHttpJsonUrlBase(shadowRoute.endpointUrl ?? ep.endpointUrl, this.allowLocalHttp);
+    const shadowHeaders: Record<string, string> = {
+      ...baseHeaders,
+      'x-mdn-compute-invocation-id': shadowInvocationId,
+      'x-mdn-traffic-role': 'shadow',
+      'x-mdn-model-artifact-digest': shadowArtifactDigest,
+      'x-mdn-model-name': shadowModelName,
+      'x-mdn-model-version': shadowModelVersion,
+    };
+    const shadowPayload: Record<string, unknown> = {
+      invocationId: shadowInvocationId,
+      parentInvocationId: primaryRecord.id,
+      ontology: model.document.id,
+      ontologyRelease: model.release,
+      endpointRid: ep.rid,
+      functionName,
+      executionMode: ep.executionMode,
+      trafficRole: 'shadow',
+      modelArtifactDigest: shadowArtifactDigest,
+      modelName: shadowModelName,
+      modelVersion: shadowModelVersion,
+      input: inputPayload,
+    };
+
+    const shadowStart = Date.now();
+    let shadowStatus: ComputeInvocationStatus = 'failed';
+    let shadowResult: unknown = null;
+    let shadowOutputDigest: string | null = null;
+    let shadowError: string | null = null;
+
+    try {
+      const resp = ep.kind === 'compute_module' && ep.moduleSpec
+        ? await this.moduleRunner.invoke(
+            shadowRoute.endpointUrl ? { ...ep, endpointUrl: shadowRoute.endpointUrl } : ep,
+            ep.moduleSpec,
+            {
+              invocationId: shadowInvocationId,
+              input: inputPayload,
+              headers: shadowHeaders,
+              timeoutMs: ep.timeoutMs,
+              maxResponseBytes: ep.maxResponseBytes,
+              modelArtifactDigest: shadowArtifactDigest,
+            },
+          )
+        : await pinnedHttpPostJson(shadowUrl, shadowHeaders, Buffer.from(JSON.stringify(shadowPayload), 'utf8'), {
+            timeoutMs: ep.timeoutMs,
+            maxBytes: ep.maxResponseBytes,
+            allowLocalHttp: this.allowLocalHttp,
+            dnsLookup: this.dnsLookup,
+          });
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        const text = resp.body.toString('utf8');
+        shadowResult = text.length > 0 ? JSON.parse(text) : {};
+        shadowOutputDigest = digest(shadowResult);
+        shadowStatus = 'succeeded';
+      } else {
+        shadowError = `Shadow route responded with HTTP ${resp.statusCode}`;
+      }
+    } catch (err) {
+      shadowError = err instanceof Error ? err.message : String(err);
+    }
+
+    const shadowDurationMs = Math.max(0, Date.now() - shadowStart);
+    const outputMatch = shadowStatus === 'succeeded' && shadowOutputDigest !== null && shadowOutputDigest === primaryRecord.outputDigest;
+    const latencyDeltaMs = shadowDurationMs - primaryRecord.durationMs;
+
+    await this.db.withOwner(access.actorOwner, () =>
+      this.db.transaction(async tx => {
+        await access.refresh(tx);
+        if (!access.canWriteScope(scopeOwner, model.document.id)) return;
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.compute_invocations
+            (id, owner, ontology, endpoint_id, endpoint_rid, function_name, status,
+             classification, input_digest, output_digest, output_schema, endpoint_config_digest,
+             idempotency_key, model_artifact_digest, model_name, model_version, model_binding_id,
+             traffic_role, request_payload, duration_ms, result, error, actor, completed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL,$13,$14,$15,NULL,'shadow',$16,$17,$18,$19,$20,now())`,
+          [
+            shadowInvocationId,
+            scopeOwner,
+            model.document.id,
+            ep.id,
+            ep.rid,
+            functionName,
+            shadowStatus,
+            JSON.stringify(effectiveShadowClass),
+            primaryRecord.inputDigest,
+            shadowOutputDigest,
+            JSON.stringify(ep.outputSchema),
+            ep.configDigest,
+            shadowArtifactDigest,
+            shadowModelName,
+            shadowModelVersion,
+            JSON.stringify(shadowPayload),
+            shadowDurationMs,
+            shadowResult !== null ? JSON.stringify(shadowResult) : null,
+            shadowError,
+            access.actorOwner,
+          ],
+          tx,
+        );
+        const outcomeId = randomUUID();
+        const outcomeLabel = shadowStatus === 'succeeded'
+          ? (outputMatch ? 'shadow_match' : 'shadow_mismatch')
+          : 'shadow_error';
+        const errorMetrics: Record<string, unknown> = {
+          latency_ms: shadowDurationMs,
+          latency_delta_ms: latencyDeltaMs,
+          output_match: outputMatch ? 1 : 0,
+          error: shadowStatus === 'succeeded' ? 0 : 1,
+        };
+        const metadata = {
+          trafficRole: 'shadow',
+          primaryInvocationId: primaryRecord.id,
+          primaryArtifactDigest: primaryRecord.modelArtifactDigest,
+          primaryDurationMs: primaryRecord.durationMs,
+          shadowDurationMs,
+          latencyDeltaMs,
+          outputMatch,
+        };
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.ml_prediction_outcomes
+            (id, owner, ontology, invocation_id, endpoint_id, endpoint_name, endpoint_version,
+             model_artifact_digest, model_name, model_version, input_digest, output_digest,
+             predicted_result, actual_value, outcome_label, error_metrics, observed_at,
+             metadata, classification, recorded_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now(),$17,$18,$19)`,
+          [
+            outcomeId,
+            scopeOwner,
+            model.document.id,
+            shadowInvocationId,
+            ep.id,
+            ep.name,
+            ep.version,
+            shadowArtifactDigest,
+            shadowModelName,
+            shadowModelVersion,
+            primaryRecord.inputDigest,
+            shadowOutputDigest,
+            shadowResult !== null ? JSON.stringify(shadowResult) : null,
+            primaryRecord.result !== null ? JSON.stringify(primaryRecord.result) : null,
+            outcomeLabel,
+            JSON.stringify(errorMetrics),
+            JSON.stringify(metadata),
+            JSON.stringify(effectiveShadowClass),
+            access.actorOwner,
+          ],
+          tx,
+        );
+      }),
+      rlsOpts,
+    );
+  }
+
+  /**
+   * Configures weighted multi-artifact traffic splitting (`primary` / `canary` / `shadow`) on a
+   * Compute Endpoint. Every target artifact must exist, satisfy caller CBAC, and pass ModelEgress
+   * clearance (for `llm_model`). Passing `routes: []` clears the traffic split.
+   */
+  async setEndpointTrafficSplit(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<ComputeEndpointRecord> {
+    const input = setEndpointTrafficSplitSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    const rlsOpts = {
+      memberAccess: Boolean(access.principal.memberAccess),
+      ontology: model.document.id,
+    };
+    access.requireWriteScope(scopeOwner, model.document.id);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+
+    const ep = await this.resolveEndpoint(access, model, { endpointId: input.endpointId }, client);
+
+    let splitConfig: EndpointTrafficSplitConfig | null = null;
+    if (input.routes.length > 0) {
+      const serving = input.routes.filter(r => r.role === 'primary' || r.role === 'canary');
+      const shadows = input.routes.filter(r => r.role === 'shadow');
+      const primaryRoutes = serving.filter(r => r.role === 'primary');
+      if (primaryRoutes.length !== 1) {
+        throw new InvalidInput('Traffic split must specify exactly one "primary" route');
+      }
+      const servingSum = serving.reduce((acc, r) => acc + r.weight, 0);
+      if (servingSum !== 100) {
+        throw new InvalidInput(`Primary + canary route weights must sum to 100 (got ${servingSum})`);
+      }
+      for (const s of shadows) {
+        if (s.weight < 1 || s.weight > 100) {
+          throw new InvalidInput('Shadow route weight must be between 1 and 100');
+        }
+      }
+      const seenRoleArtifact = new Set<string>();
+      for (const r of input.routes) {
+        const key = `${r.role}:${r.artifactId}`;
+        if (seenRoleArtifact.has(key)) {
+          throw new InvalidInput(`Duplicate traffic route for role "${r.role}" and artifact ${r.artifactId}`);
+        }
+        seenRoleArtifact.add(key);
+        if (r.endpointUrl) {
+          const parsedRouteUrl = validateHttpJsonUrlBase(r.endpointUrl, this.allowLocalHttp);
+          if (!this.allowLocalHttp) {
+            await resolveValidatedAddresses(parsedRouteUrl.hostname, this.allowLocalHttp, this.dnsLookup);
+          }
+        }
+      }
+
+      const resolvedRoutes: EndpointTrafficRoute[] = [];
+      for (const r of input.routes) {
+        const artRow = await this.db.withOwner(access.actorOwner, async () =>
+          (await this.db.query<Record<string, unknown>>(
+            `SELECT id, artifact_digest, model_name, model_version, classification
+             FROM ${this.db.schema}.ml_model_artifacts
+             WHERE owner=$1 AND ontology=$2 AND id=$3
+             LIMIT 1`,
+            [scopeOwner, model.document.id, r.artifactId],
+            client,
+          )).rows[0],
+          rlsOpts,
+        );
+        if (!artRow) {
+          throw new NotFound(`ModelArtifact ${r.artifactId} not found for traffic split`);
+        }
+        const artClass = (artRow.classification as Classification) ?? internalClassification;
+        access.requireDataClassification(artClass);
+        const combinedClass = combineClassification(ep.classification, artClass);
+        access.requireDataClassification(combinedClass);
+        if (ep.kind === 'llm_model') {
+          const llmDecision = await new ModelEgress(
+            this.db,
+            scopeOwner,
+            `${String(artRow.model_name)}:${String(artRow.model_version)}`,
+            ep.name,
+            this.modelEgress,
+          ).decide(combinedClass, true);
+          if (!llmDecision.allowed) {
+            throw new ModelEgressDenied();
+          }
+        }
+        resolvedRoutes.push({
+          artifactId: String(artRow.id),
+          artifactDigest: String(artRow.artifact_digest).toLowerCase(),
+          modelName: String(artRow.model_name),
+          modelVersion: String(artRow.model_version),
+          weight: r.weight,
+          role: r.role,
+          endpointUrl: r.endpointUrl ?? null,
+        });
+      }
+
+      splitConfig = {
+        routes: resolvedRoutes,
+        routingKeyField: input.routingKeyField ?? null,
+        updatedBy: access.actorOwner,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    const updated = await this.db.withOwner(access.actorOwner, async () => {
+      const { rows: [row] } = await this.db.query<Record<string, unknown>>(
+        `UPDATE ${this.db.schema}.compute_endpoints
+         SET traffic_split=$4, updated_at=now()
+         WHERE id=$1 AND owner=$2 AND ontology=$3
+         RETURNING *`,
+        [ep.id, scopeOwner, model.document.id, splitConfig ? JSON.stringify(splitConfig) : null],
+        client,
+      );
+      if (!row) throw new NotFound('Compute endpoint not found');
+      return mapEndpointRow(row, ep.activeModelBinding);
+    }, rlsOpts);
+    return updated;
+  }
+
+  /**
+   * Compares latency, error rate, shadow output parity, and recorded outcome error metrics
+   * between primary and canary/shadow model artifacts on a Compute Endpoint.
+   */
+  async compareCanaryOutcomes(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    client?: Sql,
+  ): Promise<CanaryComparisonReport> {
+    const input = compareCanaryOutcomesSchema.parse(raw);
+    const scopeOwner = access.principal.owner;
+    const rlsOpts = {
+      memberAccess: Boolean(access.principal.memberAccess),
+      ontology: model.document.id,
+    };
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const ep = await this.resolveEndpoint(access, model, { endpointId: input.endpointId }, client);
+    const routes = ep.trafficSplit?.routes ?? [];
+    const primaryRoute = routes.find(r => r.role === 'primary');
+    const candidateRoute = routes.find(r => r.role === 'canary') ?? routes.find(r => r.role === 'shadow');
+
+    const primaryDigest = (
+      input.primaryArtifactDigest ?? primaryRoute?.artifactDigest ?? ep.activeModelBinding?.artifactDigest ?? ''
+    ).toLowerCase();
+    const canaryDigest = (
+      input.canaryArtifactDigest ?? candidateRoute?.artifactDigest ?? ''
+    ).toLowerCase();
+    const canaryRole: TrafficSplitRole = candidateRoute?.role ?? 'canary';
+
+    if (!primaryDigest || !canaryDigest) {
+      throw new InvalidInput('compareCanaryOutcomes requires primary and canary/shadow artifact digests (configured via trafficSplit or passed explicitly)');
+    }
+
+    const collectRole = async (
+      artifactDigest: string,
+      role: TrafficSplitRole,
+      allowUnscopedFallback = false,
+    ): Promise<{
+      stats: CanaryRoleStats;
+      shadowRows: { metadata: Record<string, unknown>; error_metrics: Record<string, unknown> }[];
+    }> => {
+      const queryInvocations = async (scopeByRole: boolean) => {
+        const invParams: unknown[] = [scopeOwner, model.document.id, ep.id, artifactDigest];
+        let invSql = `SELECT status, duration_ms, classification
+                      FROM ${this.db.schema}.compute_invocations
+                      WHERE owner=$1 AND ontology=$2 AND endpoint_id=$3 AND model_artifact_digest=$4
+                        AND ${access.dataClassificationSql(invParams, 'classification')}`;
+        if (scopeByRole) {
+          if (role === 'primary') {
+            invSql += ` AND (traffic_role = 'primary' OR traffic_role IS NULL)`;
+          } else {
+            invParams.push(role);
+            invSql += ` AND traffic_role = $${invParams.length}`;
+          }
+        }
+        if (input.sinceObservedAt) {
+          invParams.push(input.sinceObservedAt);
+          invSql += ` AND created_at >= $${invParams.length}::timestamptz`;
+        }
+        if (input.untilObservedAt) {
+          invParams.push(input.untilObservedAt);
+          invSql += ` AND created_at <= $${invParams.length}::timestamptz`;
+        }
+        invParams.push(input.sampleLimit);
+        invSql += ` ORDER BY created_at DESC LIMIT $${invParams.length}`;
+
+        return this.db.withOwner(access.actorOwner, async () =>
+          (await this.db.query<{ status: ComputeInvocationStatus; duration_ms: number; classification: Classification }>(
+            invSql,
+            invParams,
+            client,
+          )).rows,
+          rlsOpts,
+        );
+      };
+
+      let rawInv = await queryInvocations(true);
+      if (rawInv.length === 0 && allowUnscopedFallback && role !== 'primary') {
+        rawInv = await queryInvocations(false);
+      }
+      const visibleInv = rawInv.filter(r => {
+        try {
+          access.requireDataClassification(r.classification ?? internalClassification);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+
+      let succeeded = 0;
+      let failed = 0;
+      const durations: number[] = [];
+      for (const r of visibleInv) {
+        if (r.status === 'succeeded') succeeded += 1;
+        else if (r.status === 'failed' || r.status === 'unknown') failed += 1;
+        const d = Number(r.duration_ms);
+        if (Number.isFinite(d) && d >= 0) durations.push(d);
+      }
+
+      const outParams: unknown[] = [scopeOwner, model.document.id, ep.id, artifactDigest];
+      let outSql = `SELECT o.error_metrics, o.metadata, o.classification
+                    FROM ${this.db.schema}.ml_prediction_outcomes o
+                    LEFT JOIN ${this.db.schema}.compute_invocations ci ON ci.id = o.invocation_id AND ci.owner = o.owner AND ci.ontology = o.ontology
+                    WHERE o.owner=$1 AND o.ontology=$2 AND o.endpoint_id=$3 AND o.model_artifact_digest=$4
+                      AND ${access.dataClassificationSql(outParams, 'o.classification')}`;
+      if (role === 'primary') {
+        outSql += ` AND (ci.traffic_role = 'primary' OR ci.traffic_role IS NULL)`;
+      } else if (!allowUnscopedFallback) {
+        outParams.push(role);
+        outSql += ` AND (ci.traffic_role = $${outParams.length} OR o.metadata->>'trafficRole' = $${outParams.length})`;
+      }
+      if (input.sinceObservedAt) {
+        outParams.push(input.sinceObservedAt);
+        outSql += ` AND o.observed_at >= $${outParams.length}::timestamptz`;
+      }
+      if (input.untilObservedAt) {
+        outParams.push(input.untilObservedAt);
+        outSql += ` AND o.observed_at <= $${outParams.length}::timestamptz`;
+      }
+      outParams.push(input.sampleLimit);
+      outSql += ` ORDER BY o.observed_at DESC LIMIT $${outParams.length}`;
+
+      const rawOut = await this.db.withOwner(access.actorOwner, async () =>
+        (await this.db.query<{
+          error_metrics: Record<string, unknown>;
+          metadata: Record<string, unknown>;
+          classification: Classification;
+        }>(outSql, outParams, client)).rows,
+        rlsOpts,
+      );
+      const visibleOut = rawOut.filter(r => {
+        try {
+          access.requireDataClassification(r.classification ?? internalClassification);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+
+      const buckets = new Map<string, number[]>();
+      const shadowRows: { metadata: Record<string, unknown>; error_metrics: Record<string, unknown> }[] = [];
+      for (const row of visibleOut) {
+        const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+        if (meta.trafficRole === 'shadow') {
+          shadowRows.push({ metadata: meta, error_metrics: row.error_metrics ?? {} });
+        }
+        const metrics = row.error_metrics && typeof row.error_metrics === 'object' ? row.error_metrics : {};
+        for (const [k, v] of Object.entries(metrics)) {
+          if (typeof v === 'number' && Number.isFinite(v)) {
+            if (!buckets.has(k)) buckets.set(k, []);
+            buckets.get(k)!.push(v);
+          }
+        }
+      }
+      const errorMetrics: Record<string, NumericMetricAggregate> = {};
+      for (const key of [...buckets.keys()].sort()) {
+        errorMetrics[key] = computeNumericStats(buckets.get(key)!);
+      }
+      const total = visibleInv.length;
+      return {
+        stats: {
+          artifactDigest,
+          role,
+          invocationCount: total,
+          succeeded,
+          failed,
+          errorRate: total > 0 ? failed / total : 0,
+          latencyMs: computeNumericStats(durations),
+          outcomeCount: visibleOut.length,
+          errorMetrics,
+        },
+        shadowRows,
+      };
+    };
+
+    const primaryRes = await collectRole(primaryDigest, 'primary', false);
+    const canaryRes = await collectRole(canaryDigest, canaryRole, Boolean(input.canaryArtifactDigest));
+    const primary = primaryRes.stats;
+    const canary = canaryRes.stats;
+
+    let shadowRows = canaryRes.shadowRows;
+    if (shadowRows.length === 0) {
+      const configuredShadow = routes.find(r => r.role === 'shadow' && r.artifactDigest.toLowerCase() !== canaryDigest);
+      if (configuredShadow) {
+        shadowRows = (await collectRole(configuredShadow.artifactDigest.toLowerCase(), 'shadow')).shadowRows;
+      }
+    }
+
+    let outputMatchCount = 0;
+    const latencyDeltas: number[] = [];
+    for (const sr of shadowRows) {
+      if (sr.metadata.outputMatch === true) outputMatchCount += 1;
+      const ld = Number(sr.metadata.latencyDeltaMs);
+      if (Number.isFinite(ld)) latencyDeltas.push(ld);
+    }
+    const pairedCount = shadowRows.length;
+    const shadowComparison = {
+      pairedCount,
+      outputMatchCount,
+      outputMatchRate: pairedCount > 0 ? outputMatchCount / pairedCount : null,
+      meanLatencyDeltaMs: latencyDeltas.length > 0
+        ? latencyDeltas.reduce((a, b) => a + b, 0) / latencyDeltas.length
+        : null,
+    };
+
+    const errorRateDelta = canary.errorRate - primary.errorRate;
+    const latencyP50DeltaMs = primary.latencyMs.p50 !== null && canary.latencyMs.p50 !== null
+      ? canary.latencyMs.p50 - primary.latencyMs.p50
+      : null;
+    const latencyP95Ratio = primary.latencyMs.p95 !== null && primary.latencyMs.p95 > 0 && canary.latencyMs.p95 !== null
+      ? canary.latencyMs.p95 / primary.latencyMs.p95
+      : null;
+
+    const metricDeltas: Record<string, { primaryMean: number; canaryMean: number; delta: number; relativeDelta: number | null }> = {};
+    const metricKeys = new Set([...Object.keys(primary.errorMetrics), ...Object.keys(canary.errorMetrics)]);
+    for (const k of [...metricKeys].sort()) {
+      const pm = primary.errorMetrics[k]?.mean;
+      const cm = canary.errorMetrics[k]?.mean;
+      if (pm !== null && pm !== undefined && cm !== null && cm !== undefined) {
+        const delta = cm - pm;
+        metricDeltas[k] = {
+          primaryMean: pm,
+          canaryMean: cm,
+          delta,
+          relativeDelta: pm !== 0 ? delta / Math.abs(pm) : null,
+        };
+      }
+    }
+
+    const reasons: string[] = [];
+    let verdict: 'healthy' | 'regression' | 'insufficient_data' = 'healthy';
+    if (primary.invocationCount === 0 || canary.invocationCount === 0) {
+      verdict = 'insufficient_data';
+      reasons.push('Insufficient invocations recorded for primary and/or canary artifact');
+    } else {
+      if (errorRateDelta > input.maxErrorRateDelta) {
+        verdict = 'regression';
+        reasons.push(`Canary error rate delta (${errorRateDelta.toFixed(4)}) exceeds threshold (${input.maxErrorRateDelta})`);
+      }
+      if (latencyP95Ratio !== null && latencyP95Ratio > input.maxLatencyP95Ratio) {
+        verdict = 'regression';
+        reasons.push(`Canary p95 latency ratio (${latencyP95Ratio.toFixed(2)}x) exceeds threshold (${input.maxLatencyP95Ratio}x)`);
+      }
+    }
+
+    return {
+      endpointId: ep.id,
+      endpointName: ep.name,
+      endpointVersion: ep.version,
+      primary,
+      canary,
+      shadowComparison,
+      deltas: {
+        errorRateDelta,
+        latencyP50DeltaMs,
+        latencyP95Ratio,
+        metricDeltas,
+      },
+      verdict,
+      reasons,
+    };
+  }
+
+  async getComputeModuleStatus(
+    access: Access,
+    model: PublishedOntology,
+    endpointIdOrRaw: string | { endpointId: string } | unknown,
+    client?: Sql,
+  ): Promise<{ endpointId: string; ociImage: string; instance: ComputeModuleInstance | null }> {
+    const input = computeModuleControlSchema.parse(
+      typeof endpointIdOrRaw === 'string' ? { endpointId: endpointIdOrRaw } : endpointIdOrRaw,
+    );
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const ep = await this.resolveEndpoint(access, model, { endpointId: input.endpointId }, client);
+    if (ep.kind !== 'compute_module' || !ep.moduleSpec) {
+      throw new Conflict(`Compute endpoint "${ep.name}@${ep.version}" is not a compute_module`);
+    }
+    return {
+      endpointId: ep.id,
+      ociImage: ep.moduleSpec.ociImage,
+      instance: this.moduleRunner.getStatus ? this.moduleRunner.getStatus(ep.id) : null,
+    };
+  }
+
+  async stopComputeModule(
+    access: Access,
+    model: PublishedOntology,
+    endpointIdOrRaw: string | { endpointId: string } | unknown,
+    client?: Sql,
+  ): Promise<{ endpointId: string; stopped: boolean; instance: ComputeModuleInstance | null }> {
+    const input = computeModuleControlSchema.parse(
+      typeof endpointIdOrRaw === 'string' ? { endpointId: endpointIdOrRaw } : endpointIdOrRaw,
+    );
+    const scopeOwner = access.principal.owner;
+    access.requireWriteScope(scopeOwner, model.document.id);
+    access.require(model.document.id, 'edit_definition', model.document.id);
+
+    const ep = await this.resolveEndpoint(access, model, { endpointId: input.endpointId }, client);
+    if (ep.kind !== 'compute_module' || !ep.moduleSpec) {
+      throw new Conflict(`Compute endpoint "${ep.name}@${ep.version}" is not a compute_module`);
+    }
+    if (this.moduleRunner.stop) {
+      await this.moduleRunner.stop(ep.id);
+    }
+    return {
+      endpointId: ep.id,
+      stopped: true,
+      instance: this.moduleRunner.getStatus ? this.moduleRunner.getStatus(ep.id) : null,
+    };
   }
 }

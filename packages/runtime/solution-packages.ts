@@ -7,9 +7,11 @@ import { Ontology } from '../ontology/model.js';
 import { ontologyName, type OntologyDocument } from '../ontology/schema.js';
 import { evaluationActor, readSolutionEvaluationGuard, requireSolutionEvidence, solutionEvaluationGuard, staleEvidence, type SolutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import { lockRuntimeSuccessors, migrationGuard, retirePrepared, verifiedApproval } from './solution-alignment-successors.js';
-import { Access } from './access.js';
+import { residentSuccessor, residentApproval, lockResidentChain, type ResidentSuccessor } from './resident-alignment.js';
+import { Access, resource } from './access.js';
 import {
   CandidateBundles,
+  computeEffectivePolicyDigest,
   mergeBundlePolicies,
   requireBundleEvaluation,
   policyRequirementInputSchema,
@@ -146,6 +148,23 @@ export const solutionOverlaySchema = z.strictObject({
   extraRequiredPolicies: z.array(policyRequirementInputSchema).max(32).default([]),
 });
 
+/**
+ * Pre-substitution overlay schema that permits `{{param}}` / `{ $param }` placeholders inside
+ * `ontologyId`, `dataConnections`, `datasourcePropertyOverrides`, and `pipelineInputOverrides`
+ * before final strict validation through `solutionOverlaySchema`.
+ */
+const rawSolutionOverlaySchema = z.strictObject({
+  format: z.literal('mdn-solution-overlay-v1'),
+  customerId: slugSchema,
+  organizationId: organizationIdSchema.optional(),
+  ontologyId: z.string().min(1).max(256).optional(),
+  parameters: z.record(paramNameSchema, scalarParamValueSchema).default({}),
+  dataConnections: z.array(z.record(z.string(), z.unknown())).max(64).default([]),
+  datasourcePropertyOverrides: z.record(ontologyName, z.record(ontologyName, z.string().min(1).max(256))).default({}),
+  pipelineInputOverrides: z.record(z.string().min(1).max(64), pipelineInputOverrideSchema).default({}),
+  extraRequiredPolicies: z.array(policyRequirementInputSchema).max(32).default([]),
+});
+
 export type SolutionOverlay = z.infer<typeof solutionOverlaySchema>;
 
 export interface ResolvedCustomerSolution {
@@ -180,7 +199,7 @@ export const alignSolutionInstallationSchema = z.strictObject({
   overlay: z.record(z.string(), z.unknown()),
 });
 
-const alignmentMigration = alignSolutionInstallationSchema.extend({
+export const alignmentMigrationSchema = alignSolutionInstallationSchema.extend({
   expectedAlignmentRelease: digestHexSchema,
   expectedAlignmentBundleDigest: digestHexSchema,
   expectedReleaseChain: z.array(digestHexSchema).min(2).max(128),
@@ -193,6 +212,7 @@ const alignmentMigration = alignSolutionInstallationSchema.extend({
   planDigest: digestHexSchema,
   reason: z.string().trim().min(1).max(1000),
 });
+const alignmentMigration = alignmentMigrationSchema;
 
 export type AlignmentMigration = z.infer<typeof alignmentMigration>;
 
@@ -258,10 +278,20 @@ export interface SolutionInstallationRecord {
       sourceRuntimeId: string;
       sourcePackageDigest: string;
       historicalRuntimeId: string;
+      restorePolicies?: boolean;
+      previousRequiredPolicies?: RequiredPolicySpec[];
     };
     requiredPolicies?: RequiredPolicySpec[];
+    previousRequiredPolicies?: RequiredPolicySpec[];
+    connectionSpecs?: z.output<typeof registerDataConnectionSchema>[];
+    previousConnectionSpecs?: z.output<typeof registerDataConnectionSchema>[];
     stagedConnectionBaselines?: Record<string, string>;
     stagedConnections?: z.output<typeof registerDataConnectionSchema>[];
+    stagedPipelines?: {
+      alias: string;
+      spec: z.output<typeof registerPipelineSchema>;
+      definitionDigest: string;
+    }[];
     pipelines: Record<string, { pipelineId: string; version: string; definitionDigest: string }>;
     views: z.output<typeof solutionViewSpecSchema>[];
   };
@@ -302,6 +332,75 @@ function existingConnectionConfigDigest(existing: DataConnectionRecord): string 
     syncMode: existing.syncMode,
     watermarkColumn: existing.watermarkColumn,
   });
+}
+
+function connectionRecordToSpec(existing: DataConnectionRecord): z.output<typeof registerDataConnectionSchema> {
+  return registerDataConnectionSchema.parse({
+    name: existing.name,
+    kind: existing.kind,
+    ...(existing.datasource ? { datasource: existing.datasource } : {}),
+    config: existing.config,
+    ...(existing.secretRef ? { secretRef: existing.secretRef } : {}),
+    classification: existing.classification,
+    syncMode: existing.syncMode,
+    ...(existing.watermarkColumn ? { watermarkColumn: existing.watermarkColumn } : {}),
+  });
+}
+
+const WHOLE_PARAM_PLACEHOLDER_RE = /^\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}$/;
+const INLINE_PARAM_PLACEHOLDER_RE = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g;
+
+function resolveParamPlaceholder(
+  name: string,
+  resolvedParameters: Record<string, string | number | boolean>,
+  declaredSpecs: ReadonlyMap<string, z.output<typeof solutionParameterSpecSchema>>,
+): string | number | boolean {
+  if (!declaredSpecs.has(name)) {
+    throw new InvalidInput(`Unknown solution parameter reference "${name}"`);
+  }
+  if (!Object.hasOwn(resolvedParameters, name)) {
+    throw new InvalidInput(`Unresolved solution parameter "${name}" referenced in template`);
+  }
+  return resolvedParameters[name]!;
+}
+
+/**
+ * Recursively substitutes validated solution parameters into strings (`{{param}}` whole-value typed
+ * or inline string interpolation) and structured parameter bindings (`{ $param: "param" }`).
+ */
+function substituteSolutionParameters<T>(
+  value: T,
+  resolvedParameters: Record<string, string | number | boolean>,
+  declaredSpecs: ReadonlyMap<string, z.output<typeof solutionParameterSpecSchema>>,
+): T {
+  if (typeof value === 'string') {
+    const whole = WHOLE_PARAM_PLACEHOLDER_RE.exec(value);
+    if (whole) {
+      return resolveParamPlaceholder(whole[1]!, resolvedParameters, declaredSpecs) as T;
+    }
+    if (value.includes('{{')) {
+      return value.replace(INLINE_PARAM_PLACEHOLDER_RE, (_, name: string) =>
+        String(resolveParamPlaceholder(name, resolvedParameters, declaredSpecs)),
+      ) as T;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => substituteSolutionParameters(item, resolvedParameters, declaredSpecs)) as T;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.length === 1 && keys[0] === '$param' && typeof record.$param === 'string') {
+      return resolveParamPlaceholder(record.$param, resolvedParameters, declaredSpecs) as T;
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+      out[key] = substituteSolutionParameters(record[key], resolvedParameters, declaredSpecs);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 function checkParamValueKind(name: string, kind: z.output<typeof solutionParameterSpecSchema>['kind'], value: unknown): void {
@@ -445,18 +544,18 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     throw new Conflict('Solution ontology package digest integrity mismatch');
   }
 
-  const overlay = solutionOverlaySchema.parse(rawOverlay);
+  const rawOverlayParsed = rawSolutionOverlaySchema.parse(rawOverlay);
 
   // 1. Validate & resolve parameters (reject undeclared keys, enforce required & types)
   const specByName = new Map(pkg.parameters.map(p => [p.name, p]));
-  for (const suppliedKey of Object.keys(overlay.parameters)) {
+  for (const suppliedKey of Object.keys(rawOverlayParsed.parameters)) {
     if (!specByName.has(suppliedKey)) {
       throw new InvalidInput(`Unknown overlay parameter "${suppliedKey}" not declared by solution ${pkg.solutionId}`);
     }
   }
   const resolvedParameters: Record<string, string | number | boolean> = {};
   for (const spec of pkg.parameters) {
-    const val = overlay.parameters[spec.name] !== undefined ? overlay.parameters[spec.name] : spec.default;
+    const val = rawOverlayParsed.parameters[spec.name] !== undefined ? rawOverlayParsed.parameters[spec.name] : spec.default;
     if (val === undefined) {
       if (spec.required) throw new InvalidInput(`Missing required solution parameter "${spec.name}"`);
       continue;
@@ -465,8 +564,33 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     resolvedParameters[spec.name] = val;
   }
 
-  // 2. Apply optional ontologyId override and datasourcePropertyOverrides to a fresh OntologyDocument clone & compile
-  const resolvedDoc: OntologyDocument = structuredClone(pkg.ontologyPackage.document);
+  // Substitute validated parameters into overlay templates before strict schema validation
+  const overlay = solutionOverlaySchema.parse({
+    ...rawOverlayParsed,
+    ...(rawOverlayParsed.ontologyId !== undefined
+      ? { ontologyId: substituteSolutionParameters(rawOverlayParsed.ontologyId, resolvedParameters, specByName) }
+      : {}),
+    dataConnections: rawOverlayParsed.dataConnections.map(conn =>
+      substituteSolutionParameters(structuredClone(conn), resolvedParameters, specByName),
+    ),
+    datasourcePropertyOverrides: substituteSolutionParameters(
+      structuredClone(rawOverlayParsed.datasourcePropertyOverrides),
+      resolvedParameters,
+      specByName,
+    ),
+    pipelineInputOverrides: substituteSolutionParameters(
+      structuredClone(rawOverlayParsed.pipelineInputOverrides),
+      resolvedParameters,
+      specByName,
+    ),
+  });
+
+  // 2. Apply validated parameter substitution, optional ontologyId override, and datasourcePropertyOverrides
+  const resolvedDoc: OntologyDocument = substituteSolutionParameters(
+    structuredClone(pkg.ontologyPackage.document),
+    resolvedParameters,
+    specByName,
+  );
   if (overlay.ontologyId) {
     resolvedDoc.id = overlay.ontologyId;
   }
@@ -481,11 +605,15 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     }
   }
   const resolvedOntology = new Ontology(resolvedDoc);
-  validateSolutionViews(resolvedOntology, pkg.views);
+  const resolvedViews = pkg.views.map(v =>
+    solutionViewSpecSchema.parse(substituteSolutionParameters(structuredClone(v), resolvedParameters, specByName)),
+  );
+  validateSolutionViews(resolvedOntology, resolvedViews);
 
-  // 3. Validate customer connection names are unique
+  // 3. Validate customer connections (already parameter-substituted above) and enforce unique names
+  const resolvedConnections = overlay.dataConnections.map(conn => structuredClone(conn));
   const connectionNames = new Set<string>();
-  for (const conn of overlay.dataConnections) {
+  for (const conn of resolvedConnections) {
     if (connectionNames.has(conn.name)) {
       throw new InvalidInput(`Duplicate customer dataConnection name "${conn.name}"`);
     }
@@ -495,7 +623,7 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     connectionNames.add(conn.name);
   }
 
-  // 4. Resolve pipeline templates with customer connection & column mapping overrides
+  // 4. Resolve pipeline templates with parameter substitution + customer connection & column mapping overrides
   const templateAliases = new Set(pkg.pipelineTemplates.map(t => t.alias));
   for (const overrideAlias of Object.keys(overlay.pipelineInputOverrides)) {
     if (!templateAliases.has(overrideAlias)) {
@@ -504,7 +632,7 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
   }
   const resolvedPipelines = pkg.pipelineTemplates.map(tpl => {
     const override = overlay.pipelineInputOverrides[tpl.alias];
-    const def = structuredClone(tpl.definition);
+    const def = substituteSolutionParameters(structuredClone(tpl.definition), resolvedParameters, specByName);
     if (override) {
       const validInputAliases = new Set(def.inputs.map(i => i.alias));
       for (const [inputAlias, connName] of Object.entries(override.connectionNames)) {
@@ -637,10 +765,10 @@ export function resolveSolutionForCustomer(rawPkg: unknown, rawOverlay: unknown)
     resolvedParameters,
     resolvedDocument: resolvedDoc,
     resolvedOntologyDigest: resolvedOntology.digest,
-    dataConnections: overlay.dataConnections,
+    dataConnections: resolvedConnections,
     pipelines: resolvedPipelines,
     requiredPolicies,
-    views: pkg.views,
+    views: resolvedViews,
   };
 }
 
@@ -656,8 +784,26 @@ export async function loadCustomerSolution(packagePath: string, overlayPath: str
     throw new InvalidInput('Use absolute paths for SolutionPackage and SolutionOverlay manifests');
   }
   const pkg = solutionPackageSchema.parse(JSON.parse(await readFile(packagePath, 'utf8')));
-  const overlay = solutionOverlaySchema.parse(JSON.parse(await readFile(overlayPath, 'utf8')));
-  const resolved = resolveSolutionForCustomer(pkg, overlay);
+  const rawOverlay = rawSolutionOverlaySchema.parse(JSON.parse(await readFile(overlayPath, 'utf8')));
+  const resolved = resolveSolutionForCustomer(pkg, rawOverlay);
+  const specByName = new Map(pkg.parameters.map(p => [p.name, p]));
+  const overlay = solutionOverlaySchema.parse({
+    ...rawOverlay,
+    ...(rawOverlay.ontologyId !== undefined
+      ? { ontologyId: substituteSolutionParameters(rawOverlay.ontologyId, resolved.resolvedParameters, specByName) }
+      : {}),
+    dataConnections: resolved.dataConnections,
+    datasourcePropertyOverrides: substituteSolutionParameters(
+      structuredClone(rawOverlay.datasourcePropertyOverrides),
+      resolved.resolvedParameters,
+      specByName,
+    ),
+    pipelineInputOverrides: substituteSolutionParameters(
+      structuredClone(rawOverlay.pipelineInputOverrides),
+      resolved.resolvedParameters,
+      specByName,
+    ),
+  });
   return { pkg, overlay, resolved };
 }
 
@@ -671,8 +817,13 @@ const solutionReceiptTableDdl = (s: string, table: string, columns: string, priv
     ${afterCreate}
     -- Existing installations may already have tenant RLS and a separate runtime database role.
     IF (SELECT relrowsecurity FROM pg_class WHERE oid = '${s}.solution_installations'::regclass) THEN
-      CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
-        USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
+      IF to_regprocedure('${s}.rls_readable_scopes()') IS NOT NULL THEN
+        CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
+          USING (owner IS NOT NULL AND owner = ANY((SELECT ${s}.rls_readable_scopes())::text[])) WITH CHECK (${s}.rls_can_write_scope(owner));
+      ELSE
+        CREATE POLICY eigos_owner_isolation ON ${s}.${table} AS RESTRICTIVE
+          USING (${s}.rls_can_read_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
+      END IF;
       CREATE POLICY eigos_owner_isolation_write ON ${s}.${table} AS RESTRICTIVE FOR UPDATE
         USING (${s}.rls_can_write_scope(owner)) WITH CHECK (${s}.rls_can_write_scope(owner));
       CREATE POLICY eigos_owner_isolation_delete ON ${s}.${table} AS RESTRICTIVE FOR DELETE
@@ -710,16 +861,37 @@ export const solutionAlignmentDdl = (s: string) => solutionReceiptTableDdl(s, 's
 `, "ARRAY['SELECT','INSERT']");
 
 // Only the trusted catalog role may append these receipts. A tenant role gets readback only.
+const successorKindCheck = `(prepared_id IS NOT NULL AND NOT (evidence ? 'residentSuccessor'))
+  OR (prepared_id IS NULL AND (evidence->>'residentSuccessor'='v1') IS TRUE
+      AND evidence ?& ARRAY['approval','releaseChain','previousBundleDigest','archiveDigest']
+      AND NOT (evidence ?| ARRAY['prepared','evaluationGuard']))`;
+
+// The original reader already follows this table by release. Keep all foreign keys, uniqueness
+// and the append-only trigger. Only the new, explicitly tagged kind can omit a prepared archive.
+export const residentAlignmentDdl = (s: string) => `
+  DO $resident$
+  BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='${s}.solution_alignment_successors'::regclass
+                   AND conname='alignment_successor_kind') THEN
+      ALTER TABLE ${s}.solution_alignment_successors
+        ADD CONSTRAINT alignment_successor_kind CHECK (${successorKindCheck}) NOT VALID,
+        ALTER COLUMN prepared_id DROP NOT NULL;
+    END IF;
+  END $resident$`;
+export const residentAlignmentValidateDdl = (s: string) =>
+  `ALTER TABLE ${s}.solution_alignment_successors VALIDATE CONSTRAINT alignment_successor_kind`;
+
 export const solutionAlignmentSuccessorDdl = (s: string) => solutionReceiptTableDdl(s, 'solution_alignment_successors', `
   installation_id uuid NOT NULL REFERENCES ${s}.solution_installation_alignments(installation_id),
   owner text NOT NULL,
   previous_release text NOT NULL UNIQUE REFERENCES ${s}.releases(digest),
   ontology_release text PRIMARY KEY REFERENCES ${s}.releases(digest),
-  prepared_id uuid NOT NULL UNIQUE REFERENCES ${s}.solution_installations(id),
+  prepared_id uuid UNIQUE REFERENCES ${s}.solution_installations(id),
   request_id uuid NOT NULL UNIQUE,
   input_digest text NOT NULL,
   receipt jsonb NOT NULL,
   evidence jsonb NOT NULL,
+  CONSTRAINT alignment_successor_kind CHECK (${successorKindCheck}),
   CHECK (ontology_release <> previous_release)
 `, "ARRAY['SELECT']", `
     -- Only propagate write access to an existing catalog writer, never to a tenant or PUBLIC.
@@ -768,6 +940,8 @@ export async function initializeSolutionPackages(db: Database): Promise<void> {
     ${solutionInstallJobsDdl(s)};
     ${solutionAlignmentDdl(s)};
     ${solutionAlignmentSuccessorDdl(s)};
+    ${residentAlignmentDdl(s)};
+    ${residentAlignmentValidateDdl(s)};
     CREATE INDEX IF NOT EXISTS solution_installations_lookup
       ON ${s}.solution_installations (owner, customer_id, solution_id, sequence DESC);
   `);
@@ -795,20 +969,28 @@ function mapInstallationRow(row: Record<string, unknown>): SolutionInstallationR
 }
 
 export interface SolutionInstallerOptions {
-  dataConnections: DataConnectionOptions;
+  dataConnections?: DataConnectionOptions;
   pipelines?: PipelinesOptions;
 }
 
 export class SolutionInstaller {
   private readonly connections: DataConnections;
-  private readonly pipelines: Pipelines;
+  private readonly pipelines?: Pipelines;
   private readonly bundles: CandidateBundles;
 
-  constructor(private readonly db: Database, options: SolutionInstallerOptions) {
-    const pipelineOpts: PipelinesOptions = options.pipelines ?? options.dataConnections;
-    this.connections = new DataConnections(db, options.dataConnections);
-    this.pipelines = new Pipelines(db, pipelineOpts);
-    this.bundles = new CandidateBundles(db, pipelineOpts);
+  constructor(private readonly db: Database, options: SolutionInstallerOptions = {}) {
+    const connOpts = options.dataConnections;
+    const pipelineOpts: PipelinesOptions | undefined = options.pipelines ?? connOpts;
+    this.connections = new DataConnections(db, connOpts ?? { allowedInputRoots: [] });
+    this.pipelines = pipelineOpts?.snapshotStorageRoot ? new Pipelines(db, pipelineOpts) : undefined;
+    this.bundles = new CandidateBundles(db, pipelineOpts?.snapshotStorageRoot ? pipelineOpts : undefined);
+  }
+
+  private requirePipelines(): Pipelines {
+    if (!this.pipelines) {
+      throw new Conflict('Pipeline runtime is not configured (set EIGOS_PIPELINE_SNAPSHOT_DIR or HostAppOptions.dataConnections)');
+    }
+    return this.pipelines;
   }
 
   private resolve(access: Access, metadata: Metadata, pkg: unknown, overlay: unknown) {
@@ -839,22 +1021,31 @@ export class SolutionInstaller {
     metadata.checkBindings(model, bindings);
     if (!installation.bundleDigest) throw new Conflict('Installation has no baseline candidate bundle');
     const bundle = await this.bundles.get(access, model, installation.bundleDigest, tx);
+    const stagedNewConnectionNames = new Set(
+      (installation.details.stagedConnections ?? [])
+        .filter(c => !installation.details.stagedConnectionBaselines?.[c.name])
+        .map(c => c.name),
+    );
     const connections: DataConnectionRecord[] = [];
-    for (const name of installation.details.connectionNames) connections.push(await this.connections.get(access, model, name, tx));
+    for (const name of installation.details.connectionNames) {
+      if (installation.state === 'upgrade_prepared' && stagedNewConnectionNames.has(name)) continue;
+      connections.push(await this.connections.get(access, model, name, tx));
+    }
     const pipelines: Record<string, PipelineDefinitionRecord> = {};
     for (const [alias, ref] of Object.entries(installation.details.pipelines)) {
-      pipelines[alias] = await this.pipelines.get(access, model, ref.pipelineId, tx);
+      pipelines[alias] = await this.requirePipelines().get(access, model, ref.pipelineId, tx);
     }
     return { installation, model, connections, pipelines, bundle, resolved };
   }
 
   private async stage(access: Access, model: PublishedOntology, resolved: ResolvedCustomerSolution,
     tx: Sql, previous?: SolutionInstallationRecord, alignment?: SolutionAlignmentReceipt, evaluationGuard?: SolutionEvaluationGuard) {
+    const isUpgrade = Boolean(previous);
     const connections: DataConnectionRecord[] = [];
     const stagedConnections: z.output<typeof registerDataConnectionSchema>[] = [];
     const stagedConnectionBaselines: Record<string, string> = {};
     for (const spec of resolved.dataConnections) {
-      const present = previous && (await this.db.query(
+      const present = isUpgrade && (await this.db.query(
         `SELECT 1 FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3`,
         [access.principal.owner, model.document.id, spec.name], tx,
       )).rowCount;
@@ -866,16 +1057,51 @@ export class SolutionInstaller {
           stagedConnectionBaselines[spec.name] = baseline;
         }
         connections.push(current);
+      } else if (isUpgrade) {
+        // Stage brand-new upgrade connections without mutating live data_connections until activateUpgrade.
+        const parsedSpec = registerDataConnectionSchema.parse(spec);
+        access.requireWriteScope(access.principal.owner);
+        access.require(model.document.id, 'edit_definition', model.document.id);
+        if (parsedSpec.datasource) {
+          access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', parsedSpec.datasource));
+        }
+        stagedConnections.push(parsedSpec);
       } else {
         connections.push(await this.connections.register(access, model, spec, tx));
       }
     }
     const pipelines: Record<string, PipelineDefinitionRecord> = {};
     const refs: SolutionInstallationRecord['details']['pipelines'] = {};
+    const stagedPipelines: NonNullable<SolutionInstallationRecord['details']['stagedPipelines']> = [];
     for (const { alias, ...spec } of resolved.pipelines) {
-      const rec = await this.pipelines.register(access, model, spec, tx);
-      pipelines[alias] = rec;
-      refs[alias] = { pipelineId: rec.id, version: rec.version, definitionDigest: rec.definitionDigest };
+      if (isUpgrade) {
+        const parsedSpec = registerPipelineSchema.parse(spec);
+        access.requireWriteScope(access.principal.owner);
+        access.require(model.document.id, 'edit_definition', model.document.id);
+        access.require(model.document.id, 'ingest_source', resource(model.document.id, 'datasource', parsedSpec.targetDatasource));
+        const defDigest = digest({ targetDatasource: parsedSpec.targetDatasource, definition: parsedSpec.definition });
+        const { rows: [existingPipe] } = await this.db.query<{ id: string; definition_digest: string }>(
+          `SELECT id, definition_digest FROM ${this.db.schema}.pipeline_definitions
+           WHERE owner=$1 AND ontology=$2 AND name=$3 AND version=$4`,
+          [access.principal.owner, model.document.id, parsedSpec.name, parsedSpec.version],
+          tx,
+        );
+        if (existingPipe) {
+          if (existingPipe.definition_digest !== defDigest) {
+            throw new Conflict(`Pipeline ${parsedSpec.name}@${parsedSpec.version} is immutable; bump version for changes`);
+          }
+          const rec = await this.requirePipelines().get(access, model, existingPipe.id, tx);
+          pipelines[alias] = rec;
+          refs[alias] = { pipelineId: rec.id, version: rec.version, definitionDigest: rec.definitionDigest };
+        } else {
+          // Stage new/updated pipeline definitions without mutating live pipeline_definitions until activateUpgrade.
+          stagedPipelines.push({ alias, spec: parsedSpec, definitionDigest: defDigest });
+        }
+      } else {
+        const rec = await this.requirePipelines().register(access, model, spec, tx);
+        pipelines[alias] = rec;
+        refs[alias] = { pipelineId: rec.id, version: rec.version, definitionDigest: rec.definitionDigest };
+      }
     }
     const bundle = await this.bundles.create(access, model, {
       name: `${resolved.solutionId}@${resolved.solutionVersion}-${resolved.customerId}`,
@@ -883,14 +1109,19 @@ export class SolutionInstaller {
       ontologyRelease: model.release, pipelines: refs, solutionConfigDigest: resolved.solutionConfigDigest,
     }, tx);
     const details: SolutionInstallationRecord['details'] = {
-      parameters: resolved.resolvedParameters, connectionNames: connections.map(c => c.name),
+      parameters: resolved.resolvedParameters,
+      connectionNames: resolved.dataConnections.map(c => c.name),
+      ...(resolved.dataConnections.length ? { connectionSpecs: resolved.dataConnections } : {}),
       ...(stagedConnections.length ? { stagedConnections, stagedConnectionBaselines } : {}),
-      ...(previous ? { baseInstallationId: previous.id, requiredPolicies: resolved.requiredPolicies } : {}),
+      ...(stagedPipelines.length ? { stagedPipelines } : {}),
+      ...(previous ? { baseInstallationId: previous.id, requiredPolicies: resolved.requiredPolicies } : {
+        ...(resolved.requiredPolicies.length ? { requiredPolicies: resolved.requiredPolicies } : {}),
+      }),
       ...(alignment ? { alignmentBundleDigest: alignment.bundleDigest } : {}),
       ...(evaluationGuard ? { evaluationGuard } : {}),
       pipelines: refs, views: resolved.views,
     };
-    const installation = await this.insertReceipt(access, model, resolved, bundle.bundleDigest, details, tx, Boolean(previous));
+    const installation = await this.insertReceipt(access, model, resolved, bundle.bundleDigest, details, tx, isUpgrade);
     return { installation, model, connections, pipelines, bundle, resolved };
   }
 
@@ -918,8 +1149,21 @@ export class SolutionInstaller {
        VALUES ($1,'[]',$2) ON CONFLICT (ontology) DO UPDATE SET ontology=existing.ontology`,
       [model.document.id, publisher.actorOwner], tx,
     );
-    const current = await this.bundles.getPolicy(publisher, model, tx);
-    await this.bundles.setPolicy(publisher, model, { requiredPolicies: serializePolicyInputs(mergeBundlePolicies(current, requested)) }, tx);
+    const currentFull = await this.bundles.getFullPolicy(publisher, model, tx);
+    const currentConfig = {
+      ...(currentFull.trustedEvaluators ? { trustedEvaluators: currentFull.trustedEvaluators } : {}),
+      ...(currentFull.requireDistinctFromCreator !== undefined
+        ? { requireDistinctFromCreator: currentFull.requireDistinctFromCreator }
+        : {}),
+      ...(currentFull.enforcedArtifactKinds ? { enforcedArtifactKinds: currentFull.enforcedArtifactKinds } : {}),
+      ...(currentFull.enforcedChangeClasses ? { enforcedChangeClasses: currentFull.enforcedChangeClasses } : {}),
+    };
+    await this.bundles.setPolicy(
+      publisher,
+      model,
+      { requiredPolicies: serializePolicyInputs(mergeBundlePolicies(currentFull.requiredPolicies, requested, currentConfig)) },
+      tx,
+    );
   }
 
   install(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, pkg: unknown, overlay: unknown) {
@@ -1123,6 +1367,82 @@ export class SolutionInstaller {
     return receipt;
   }
 
+  /** Trusted maintenance only. Never retire a prepared release, mutate the anchor or publish an Ontology. */
+  async alignResidentSuccessor(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access,
+    raw: unknown, verifyApproval: (scope: ResidentSuccessor) => Promise<unknown>) {
+    const input = residentSuccessor.parse(structuredClone(raw));
+    const resolved = this.resolve(access, metadata, input.package, input.overlay);
+    const s = this.db.schema;
+    if (resolved.pipelines.length || resolved.requiredPolicies.length || resolved.views.length
+      || input.owner !== access.principal.owner || input.actor !== access.actorOwner || input.ontology !== metadata.ontologyId
+      || publisher.actorOwner !== input.actor || publisher.principal.owner !== input.owner) {
+      throw new Conflict('Expected a scoped resident proof and matching maintenance identity');
+    }
+    return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
+      const { rows: [settings] } = await this.db.query('SHOW transaction_isolation', [], tx);
+      if (settings?.transaction_isolation !== 'read committed') throw new Conflict('Resident alignment requires READ COMMITTED');
+      const authorize = async () => {
+        await access.refresh(tx);
+        await publisher.refresh(tx);
+        requireScope(access.principal, 'ontology:write');
+        access.requireWriteScope(input.owner);
+        access.require(input.ontology, 'edit_definition', input.ontology);
+        access.require(input.ontology, 'manage_definition', input.ontology);
+        publisher.require(input.ontology, 'manage_definition', input.ontology);
+      };
+      await authorize();
+      const anchor = await this.current(access, resolved, tx);
+      if (!anchor || anchor.id !== input.installationId || anchor.ontologyRelease !== input.expectedInstallationRelease
+        || anchor.bundleDigest !== input.expectedInstallationBundleDigest || anchor.overlayDigest !== resolved.overlayDigest) {
+        throw new Conflict('Expected the exact installed anchor and original overlay');
+      }
+      const live = await asCatalog(async () => {
+        await metadata.requireSolutionEvaluationCatalog(tx);
+        return metadata.lockSolutionPublication(tx);
+      });
+      metadata.checkBindings(live, bindings, { allowCompatibleRuntime: true });
+      if (live.release !== input.expectedLiveRelease || live.runtimeId !== input.expectedLiveRuntimeId
+        || live.digest !== resolved.resolvedOntologyDigest || live.document.version !== resolved.solutionVersion) {
+        throw new Conflict('Expected the live resident definition and runtime');
+      }
+      const old = await this.alignment(anchor, tx);
+      if (!old || old.originalRelease !== anchor.ontologyRelease || old.originalBundleDigest !== anchor.bundleDigest
+        || old.installationId !== anchor.id || old.owner !== anchor.owner || old.ontology !== anchor.ontology
+        || old.customerId !== anchor.customerId || old.solutionId !== anchor.solutionId) {
+        throw new Conflict('Expected a prior alignment of the same installation');
+      }
+      const { rows: [result] } = await this.db.query(
+        `SELECT input_digest, receipt, evidence FROM ${s}.solution_alignment_successors
+         WHERE request_id=$1 AND installation_id=$2 AND owner=$3 AND prepared_id IS NULL`,
+        [input.changeRequestId,anchor.id,anchor.owner],tx);
+      if (result) {
+        if (result.input_digest !== digest(input) || old.ontologyRelease !== live.release || digest(result.receipt) !== digest(old)) {
+          throw new Conflict('Resident approval already consumed or no longer current');
+        }
+        return { idempotent: true, alignment: old, approval: result.evidence.approval };
+      }
+      if (old.ontologyRelease !== input.expectedAlignmentRelease || old.bundleDigest !== input.expectedAlignmentBundleDigest
+        || digest(old) !== input.expectedAlignmentReceiptDigest) throw new Conflict('Expected exact previous alignment receipt');
+      await asCatalog(() => lockResidentChain(this.db, tx, input, anchor.solutionId, old, live.digest));
+      const approval = await residentApproval(this.db, tx, input, verifyApproval);
+      const alignment = await this.makeAlignment(access, anchor, resolved, live, tx);
+      const confirmed = await residentApproval(this.db, tx, input, verifyApproval);
+      if (digest(confirmed) !== digest(approval)) throw new Conflict('Resident approval changed during alignment');
+      await authorize();
+      const evidence = { residentSuccessor: 'v1', approval, archiveDigest: input.archiveDigest, reason: input.reason,
+        releaseChain: input.expectedReleaseChain, previousBundleDigest: old.bundleDigest,
+        previousReceiptDigest: input.expectedAlignmentReceiptDigest, extensions: input.expectedExtensions };
+      const appended = await asCatalog(() => this.db.query(
+        `INSERT INTO ${s}.solution_alignment_successors
+         (installation_id,owner,previous_release,ontology_release,prepared_id,request_id,input_digest,receipt,evidence)
+         SELECT $1,$2,$3,$4,NULL,$5,$6,$7,$8 WHERE clock_timestamp() < $9::timestamptz`,
+        [anchor.id,anchor.owner,old.ontologyRelease,live.release,input.changeRequestId,digest(input),
+          JSON.stringify(alignment),JSON.stringify(evidence),approval.expiresAt],tx));
+      if (appended.rowCount !== 1) throw new Conflict('Resident approval expired before commit');
+      return { idempotent: false, alignment, approval };
+    }));
+  }
+
   /** Maintenance-only. Never register this on the ordinary gateway or accept approval identity in raw input. */
   async migratePreparedAlignment(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access,
     raw: unknown, verifyApproval: (checked: AlignmentMigration) => Promise<unknown>) {
@@ -1310,13 +1630,47 @@ export class SolutionInstaller {
       if (publication?.prepared_from !== targetModel.release || publication.solution_installation_id !== source.id) {
         throw new Conflict('Rollback source publication is not bound to this installation and baseline');
       }
-      // Package-owned D1/D2 configuration changes require a separate recovery contract.
-      for (const receipt of [source, target]) {
-        if (receipt.details.connectionNames.length || Object.keys(receipt.details.pipelines).length
-          || receipt.details.requiredPolicies?.length) {
-          throw new Conflict('Rollback with Solution-managed connections, pipelines or policies requires a migration');
+      // Verify immutable baseline pipelines still exist and stage connection/policy rollback cleanly.
+      const rollbackPipelines: SolutionInstallationRecord['details']['pipelines'] = {};
+      for (const [alias, ref] of Object.entries(target.details.pipelines ?? {})) {
+        const { rows: [pRow] } = await this.db.query<{ version: string; definition_digest: string }>(
+          `SELECT version, definition_digest FROM ${this.db.schema}.pipeline_definitions
+           WHERE id=$1 AND owner=$2 AND ontology=$3`,
+          [ref.pipelineId, target.owner, target.ontology],
+          tx,
+        );
+        if (!pRow || pRow.version !== ref.version || pRow.definition_digest !== ref.definitionDigest) {
+          throw new Conflict(`Rollback baseline pipeline "${alias}" (${ref.pipelineId}) is missing or modified`);
+        }
+        rollbackPipelines[alias] = ref;
+      }
+
+      const targetConnectionSpecs = target.details.connectionSpecs ?? source.details.previousConnectionSpecs ?? [];
+      const stagedRollbackConnections: z.output<typeof registerDataConnectionSchema>[] = [];
+      const stagedRollbackConnectionBaselines: Record<string, string> = {};
+      for (const spec of targetConnectionSpecs) {
+        const present = (await this.db.query(
+          `SELECT 1 FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3`,
+          [target.owner, target.ontology, spec.name], tx,
+        )).rowCount;
+        if (present) {
+          const currentConn = await this.connections.get(access, live, spec.name, tx);
+          const baselineDigest = existingConnectionConfigDigest(currentConn);
+          if (baselineDigest !== connectionConfigDigest(spec)) {
+            stagedRollbackConnections.push(spec);
+            stagedRollbackConnectionBaselines[spec.name] = baselineDigest;
+          }
+        } else {
+          stagedRollbackConnections.push(spec);
         }
       }
+      const hasManagedPolicies = Boolean(
+        source.details.previousRequiredPolicies !== undefined
+        || target.details.requiredPolicies?.length
+        || source.details.requiredPolicies?.length,
+      );
+      const targetRequiredPolicies = source.details.previousRequiredPolicies ?? target.details.requiredPolicies ?? [];
+
       if (metadata.compatibilityDigest(targetModel, bindings) !== metadata.compatibilityDigest(targetModel)) {
         throw new Conflict('Rollback host does not provide the historical binding contract');
       }
@@ -1334,16 +1688,31 @@ export class SolutionInstaller {
       };
       const bundle = await this.bundles.create(access, model, {
         name: `${source.solutionId}@${identity.solutionVersion}-rollback`,
-        baseBundleDigest: source.bundleDigest, ontologyRelease: model.release, solutionConfigDigest: identity.solutionConfigDigest,
+        baseBundleDigest: source.bundleDigest, ontologyRelease: model.release,
+        pipelines: rollbackPipelines, solutionConfigDigest: identity.solutionConfigDigest,
       }, tx);
       const installation = await this.insertReceipt(access, model, identity, bundle.bundleDigest, {
-        parameters: target.details.parameters, connectionNames: [], pipelines: {}, views: target.details.views,
+        parameters: target.details.parameters,
+        connectionNames: target.details.connectionNames,
+        ...(targetConnectionSpecs.length ? { connectionSpecs: targetConnectionSpecs } : {}),
+        ...(stagedRollbackConnections.length
+          ? {
+              stagedConnections: stagedRollbackConnections,
+              stagedConnectionBaselines: stagedRollbackConnectionBaselines,
+            }
+          : {}),
+        ...(hasManagedPolicies ? { requiredPolicies: targetRequiredPolicies } : {}),
+        pipelines: rollbackPipelines,
+        views: target.details.views,
         baseInstallationId: source.id,
         ...(guard ? { evaluationGuard: guard } : {}),
         rollback: {
           request, targetInstallationId: target.id, targetBundleDigest, targetPackageDigest,
           targetDefinitionDigest: targetModel.digest, historicalRuntimeId: targetModel.runtimeId,
           sourceDefinitionDigest: live.digest, sourceRuntimeId: live.runtimeId, sourcePackageDigest: source.packageDigest,
+          ...(hasManagedPolicies
+            ? { restorePolicies: true, previousRequiredPolicies: targetRequiredPolicies }
+            : {}),
         },
       }, tx, true);
       await asCatalog(() => this.db.query(
@@ -1354,7 +1723,11 @@ export class SolutionInstaller {
   }
 
   async activateUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, installationId: string,
-    evidenceIds: readonly string[] = [], reviewedDwell?: ReviewedDwellContinuity) {
+    evidenceIds: readonly string[] = [], reviewedDwell?: ReviewedDwellContinuity,
+    options?: {
+      additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[];
+      expectedEffectivePolicyDigest?: string;
+    }) {
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
       await access.refresh(tx);
       access.requireWriteScope(access.principal.owner);
@@ -1367,12 +1740,38 @@ export class SolutionInstaller {
       if (reviewedDwell && (!guard || pending.details.rollback || reviewedDwell.installationId !== pending.id
         || reviewedDwell.targetRelease !== pending.ontologyRelease))
         throw new Conflict('Reviewed dwell continuity requires the exact guarded Solution upgrade');
+      const extraPolicies = options?.additionalRequiredPolicies?.length
+        ? options.additionalRequiredPolicies.map(p => (typeof p === 'string' ? { policy: p } : p))
+        : [];
       if (pending.state === 'installed' && live.release === pending.ontologyRelease) {
         const activation = pending.details.evaluationActivation;
         if (guard && (!activation || activation.actor !== evaluationActor(access)
           || (evidenceIds.length && digest([...evidenceIds].sort()) !== digest(activation.evidenceIds)))) throw staleEvidence();
         metadata.checkBindings(live, bindings);
-        return { installation: pending, model: live };
+        const liveFull = await this.bundles.getFullPolicy(publisher, live, tx);
+        const livePolicyConfig = {
+          ...(liveFull.trustedEvaluators ? { trustedEvaluators: liveFull.trustedEvaluators } : {}),
+          ...(liveFull.requireDistinctFromCreator !== undefined
+            ? { requireDistinctFromCreator: liveFull.requireDistinctFromCreator }
+            : {}),
+          ...(liveFull.enforcedArtifactKinds ? { enforcedArtifactKinds: liveFull.enforcedArtifactKinds } : {}),
+          ...(liveFull.enforcedChangeClasses ? { enforcedChangeClasses: liveFull.enforcedChangeClasses } : {}),
+        };
+        const liveEffectivePolicies = extraPolicies.length
+          ? mergeBundlePolicies(liveFull.requiredPolicies, extraPolicies, livePolicyConfig)
+          : liveFull.requiredPolicies;
+        const liveEffectivePolicyDigest = computeEffectivePolicyDigest(liveEffectivePolicies, livePolicyConfig);
+        if (options?.expectedEffectivePolicyDigest && liveEffectivePolicyDigest !== options.expectedEffectivePolicyDigest) {
+          throw new Conflict(
+            `Effective policy digest mismatch on activated upgrade: expected ${options.expectedEffectivePolicyDigest}, actual ${liveEffectivePolicyDigest}`,
+          );
+        }
+        return {
+          installation: pending,
+          model: live,
+          effectivePolicyDigest: liveEffectivePolicyDigest,
+          effectivePolicies: liveEffectivePolicies,
+        };
       }
       if (guard && (pending.state !== 'upgrade_prepared' || !pending.bundleDigest)) throw staleEvidence();
       if (pending.state !== 'upgrade_prepared' || !pending.bundleDigest) throw new Conflict('Installation is not a prepared Solution upgrade');
@@ -1422,6 +1821,7 @@ export class SolutionInstaller {
         const basis = await asCatalog(() => metadata.solutionEvaluationBasis(live, model, access.readableScopes, tx));
         await requireSolutionEvidence(this.db, access, pending, live.release, model, basis, evidenceIds, tx);
       }
+      const previousConnectionSpecs: z.output<typeof registerDataConnectionSchema>[] = [];
       for (const spec of pending.details.stagedConnections ?? []) {
         const baseline = pending.details.stagedConnectionBaselines?.[spec.name];
         if (baseline) {
@@ -1431,31 +1831,114 @@ export class SolutionInstaller {
           );
           const current = await this.connections.get(access, model, spec.name, tx);
           if (existingConnectionConfigDigest(current) !== baseline) throw new Conflict(`Connection "${spec.name}" changed after preparation`);
+          previousConnectionSpecs.push(connectionRecordToSpec(current));
+        } else {
+          const existing = (await this.db.query(
+            `SELECT 1 FROM ${this.db.schema}.data_connections WHERE owner=$1 AND ontology=$2 AND name=$3 FOR UPDATE`,
+            [pending.owner, pending.ontology, spec.name], tx,
+          )).rowCount;
+          if (existing) {
+            const current = await this.connections.get(access, model, spec.name, tx);
+            if (existingConnectionConfigDigest(current) !== connectionConfigDigest(spec)) {
+              throw new Conflict(`Connection "${spec.name}" was created concurrently with a different configuration`);
+            }
+          }
         }
         await this.connections.register(access, model, spec, tx);
       }
+      const activatedPipelines: SolutionInstallationRecord['details']['pipelines'] = {
+        ...pending.details.pipelines,
+      };
+      for (const stagedPipe of pending.details.stagedPipelines ?? []) {
+        const rec = await this.requirePipelines().register(access, model, stagedPipe.spec, tx);
+        activatedPipelines[stagedPipe.alias] = {
+          pipelineId: rec.id,
+          version: rec.version,
+          definitionDigest: rec.definitionDigest,
+        };
+      }
+      let previousRequiredPolicies: RequiredPolicySpec[] | undefined;
+      let effectivePolicyDigest = '';
+      let effectivePolicies: RequiredPolicySpec[] = [];
       await asCatalog(async () => {
-        await this.applyPolicy(publisher, model, pending.details.requiredPolicies ?? [], tx);
+        if (!pending.details.rollback?.restorePolicies) {
+          previousRequiredPolicies = await this.bundles.getPolicy(publisher, model, tx);
+          await this.applyPolicy(publisher, model, pending.details.requiredPolicies ?? [], tx);
+        }
+        const activeFullPolicy = await this.bundles.getFullPolicy(publisher, model, tx);
+        const activePolicyConfig = {
+          ...(activeFullPolicy.trustedEvaluators ? { trustedEvaluators: activeFullPolicy.trustedEvaluators } : {}),
+          ...(activeFullPolicy.requireDistinctFromCreator !== undefined
+            ? { requireDistinctFromCreator: activeFullPolicy.requireDistinctFromCreator }
+            : {}),
+          ...(activeFullPolicy.enforcedArtifactKinds ? { enforcedArtifactKinds: activeFullPolicy.enforcedArtifactKinds } : {}),
+          ...(activeFullPolicy.enforcedChangeClasses ? { enforcedChangeClasses: activeFullPolicy.enforcedChangeClasses } : {}),
+        };
+        effectivePolicies = extraPolicies.length
+          ? mergeBundlePolicies(activeFullPolicy.requiredPolicies, extraPolicies, activePolicyConfig)
+          : activeFullPolicy.requiredPolicies;
+        effectivePolicyDigest = computeEffectivePolicyDigest(effectivePolicies, activePolicyConfig);
+        if (options?.expectedEffectivePolicyDigest && effectivePolicyDigest !== options.expectedEffectivePolicyDigest) {
+          throw new Conflict(
+            `Effective policy digest mismatch between gate preflight and activation: expected ${options.expectedEffectivePolicyDigest}, actual ${effectivePolicyDigest}`,
+          );
+        }
         if (live.release === pending.ontologyRelease) {
           // Pre-atomicity versions could publish the release and crash before updating the installation.
           // Recheck its exact bundle even though Metadata.activate will return early.
-          await requireBundleEvaluation(this.db, tx, model, bundle.manifest.projectionFingerprint, bundle.bundleDigest);
+          await requireBundleEvaluation(this.db, tx, model, bundle.manifest.projectionFingerprint, {
+            expectedBundleDigest: bundle.bundleDigest,
+            owner: pending.owner,
+            ...(extraPolicies.length ? { additionalRequiredPolicies: extraPolicies } : {}),
+          });
         }
         await metadata.activate(model.release, bindings, publisher, tx, {
           solutionInstallationId: pending.id,
           reviewedDwell,
           expectedBundleDigest: bundle.bundleDigest,
+          ...(extraPolicies.length ? { additionalRequiredPolicies: extraPolicies } : {}),
         });
+        if (pending.details.rollback?.restorePolicies) {
+          const restoreList = pending.details.rollback.previousRequiredPolicies ?? [];
+          const fullPolicy = await this.bundles.getFullPolicy(publisher, model, tx);
+          const preservedConfig = {
+            ...(fullPolicy.trustedEvaluators ? { trustedEvaluators: fullPolicy.trustedEvaluators } : {}),
+            ...(fullPolicy.requireDistinctFromCreator !== undefined
+              ? { requireDistinctFromCreator: fullPolicy.requireDistinctFromCreator }
+              : {}),
+            ...(fullPolicy.enforcedArtifactKinds ? { enforcedArtifactKinds: fullPolicy.enforcedArtifactKinds } : {}),
+            ...(fullPolicy.enforcedChangeClasses ? { enforcedChangeClasses: fullPolicy.enforcedChangeClasses } : {}),
+          };
+          if (restoreList.length === 0 && Object.keys(preservedConfig).length === 0) {
+            await this.db.query(
+              `DELETE FROM ${this.db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
+              [model.document.id],
+              tx,
+            );
+          } else {
+            await this.bundles.setPolicy(
+              publisher,
+              model,
+              { requiredPolicies: serializePolicyInputs(restoreList), ...preservedConfig },
+              tx,
+            );
+          }
+        }
       });
       await this.db.query(`UPDATE ${this.db.schema}.solution_installations SET state='superseded' WHERE id=$1 AND owner=$2`, [base.id, pending.owner], tx);
+      const activationDetailsPatch: Record<string, unknown> = {
+        pipelines: activatedPipelines,
+        ...(previousConnectionSpecs.length ? { previousConnectionSpecs } : {}),
+        ...(previousRequiredPolicies !== undefined ? { previousRequiredPolicies } : {}),
+        ...(guard ? { evaluationActivation: { actor: evaluationActor(access), evidenceIds: [...evidenceIds].sort() } } : {}),
+      };
       const { rows: [row] } = await this.db.query(
         `UPDATE ${this.db.schema}.solution_installations SET state='installed', details=details || $3::jsonb
          WHERE id=$1 AND owner=$2 AND state='upgrade_prepared' RETURNING *`,
-        [pending.id, pending.owner, JSON.stringify(guard
-          ? { evaluationActivation: { actor: evaluationActor(access), evidenceIds: [...evidenceIds].sort() } } : {})], tx,
+        [pending.id, pending.owner, JSON.stringify(activationDetailsPatch)], tx,
       );
       if (!row) throw new Conflict('Prepared installation changed concurrently');
-      return { installation: mapInstallationRow(row), model };
+      return { installation: mapInstallationRow(row), model, effectivePolicyDigest, effectivePolicies };
     }));
   }
 

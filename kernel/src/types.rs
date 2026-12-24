@@ -1,6 +1,7 @@
 //! Core request/response types, schemas, constants, and error helpers for the EIGOS query kernel.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -85,11 +86,38 @@ pub struct ProcessLogDef {
   pub release: String,
 }
 
+/// Resolves a kernel environment variable with canonical precedence:
+/// `FOUNDRY_KERNEL_<SUFFIX>` > `MDN_FOUNDRY_KERNEL_<SUFFIX>` > `EIGOS_KERNEL_<SUFFIX>`.
+pub fn kernel_env(suffix: &str) -> Option<String> {
+  kernel_env_from(suffix, |key| std::env::var(key).ok())
+}
+
+/// Pure resolver for `kernel_env`, testable without mutating process-wide environment variables.
+pub fn kernel_env_from(suffix: &str, mut get: impl FnMut(&str) -> Option<String>) -> Option<String> {
+  get(&format!("FOUNDRY_KERNEL_{suffix}"))
+    .filter(|v| !v.is_empty())
+    .or_else(|| get(&format!("MDN_FOUNDRY_KERNEL_{suffix}")).filter(|v| !v.is_empty()))
+    .or_else(|| get(&format!("EIGOS_KERNEL_{suffix}")).filter(|v| !v.is_empty()))
+}
+
+/// Resolves an OS-string kernel environment variable with canonical precedence:
+/// `FOUNDRY_KERNEL_<SUFFIX>` > `MDN_FOUNDRY_KERNEL_<SUFFIX>` > `EIGOS_KERNEL_<SUFFIX>`.
+pub fn kernel_env_os(suffix: &str) -> Option<OsString> {
+  std::env::var_os(format!("FOUNDRY_KERNEL_{suffix}"))
+    .filter(|v| !v.is_empty())
+    .or_else(|| std::env::var_os(format!("MDN_FOUNDRY_KERNEL_{suffix}")).filter(|v| !v.is_empty()))
+    .or_else(|| std::env::var_os(format!("EIGOS_KERNEL_{suffix}")).filter(|v| !v.is_empty()))
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct LoadRequest {
   pub database: String,
   pub schema: String,
   pub projection: String,
+  #[serde(default)]
+  pub release: Option<String>,
+  #[serde(default, rename = "definitionDigest")]
+  pub definition_digest: Option<String>,
   pub types: Vec<TypeDef>,
   pub links: Vec<String>,
   pub ranks: HashMap<String, i64>,
@@ -123,6 +151,10 @@ pub enum Predicate {
   WithinDistanceMeters { column: String, crs: String, lat: f64, lng: f64, meters: f64 },
   #[serde(rename = "withinPolygon", rename_all = "camelCase")]
   WithinPolygon { column: String, crs: String, polygon: GeoPolygon },
+  /// Pure-Rust full-text predicates (inverted BM25 index + DataFusion scalar UDFs).
+  FullText { column: String, value: String, #[serde(default)] r#match: Option<String> },
+  Phrase { column: String, value: String },
+  Prefix { column: String, value: String },
 }
 
 #[derive(Deserialize, Debug)]
@@ -368,16 +400,22 @@ pub fn strings_schema(names: &[&str]) -> SchemaRef {
 }
 
 /// Per-owner edge table schema (no `$owner` column since storage is partitioned by owner).
-pub fn edge_schema() -> SchemaRef { strings_schema(&["from_id", "to_id"]) }
+/// Preserves explicit endpoint scopes (`from_scope`, `to_scope`) so cross-scope identical IDs never collide.
+pub fn edge_schema() -> SchemaRef { strings_schema(&["from_id", "to_id", "from_scope", "to_scope"]) }
 
 /// Checkpoint edge Parquet schema: `$owner` prepended to `edge_schema`.
-pub fn checkpoint_edge_schema() -> SchemaRef { strings_schema(&["$owner", "from_id", "to_id"]) }
+pub fn checkpoint_edge_schema() -> SchemaRef { strings_schema(&["$owner", "from_id", "to_id", "from_scope", "to_scope"]) }
+
+/// Legacy checkpoint edge Parquet schema (without `from_scope` / `to_scope`), kept for backward-compatible Parquet restore.
+pub fn legacy_checkpoint_edge_schema() -> SchemaRef { strings_schema(&["$owner", "from_id", "to_id"]) }
 
 /// Scenario staged link schema for one owner.
 pub fn scenario_link_schema() -> SchemaRef {
   Arc::new(Schema::new(vec![
     Field::new("from_id", DataType::Utf8, false),
     Field::new("to_id", DataType::Utf8, false),
+    Field::new("from_scope", DataType::Utf8, false),
+    Field::new("to_scope", DataType::Utf8, false),
     Field::new("$sremoved", DataType::Boolean, false),
   ]))
 }

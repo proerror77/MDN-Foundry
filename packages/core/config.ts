@@ -99,9 +99,24 @@ export const configSchema = z.object({
   EIGOS_AGENTS_BUDGET_LEASE_TTL_SECONDS: z.coerce.number().int().min(10).max(3600).optional(),
   EIGOS_AGENTS_BUDGET_ENFORCE: z.enum(['true', 'false']).optional(),
   EIGOS_AI_BUDGET_GATE: z.string().min(1).optional(),
+  EIGOS_WORKBENCH_SESSION_IDLE_TTL_SECONDS: z.coerce.number().int().min(300).max(604_800).optional(),
+  EIGOS_WORKBENCH_SESSION_MAX_TTL_SECONDS: z.coerce.number().int().min(600).max(2_592_000).optional(),
+  EIGOS_WORKBENCH_TOKEN_FALLBACK: z.enum(['true', 'false']).optional(),
+  EIGOS_WORKBENCH_TAILSCALE_AUTH: z.enum(['off', 'headers', 'whois']).optional(),
+  EIGOS_WORKBENCH_TAILSCALE_IDENTITY_MAP: z.string().min(2).optional(),
+  EIGOS_WORKBENCH_TAILSCALE_IDENTITY_MAP_FILE: z.string().min(1).optional(),
+  EIGOS_WORKBENCH_TAILSCALE_TENANT: z.string().min(1).optional(),
+  EIGOS_WORKBENCH_TAILSCALE_TRUSTED_PROXY_IPS: z.string().min(1).optional(),
+  EIGOS_WORKBENCH_TAILSCALE_LOCALAPI_SOCKET: z.string().min(1).optional(),
+  EIGOS_WORKBENCH_TAILSCALE_AUTO_LOGIN: z.enum(['true', 'false']).optional(),
+  EIGOS_WORKBENCH_DEFAULT_ORGANIZATION: z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/).optional(),
   EIGOS_HARNESS_MODEL: z.string().default('gpt-6.1-sol'), EIGOS_HARNESS_REASONING_EFFORT: z.string().default('low'),
 });
 export type Config = z.infer<typeof configSchema>;
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '::1';
+}
 export function readConfig(env = process.env): Config {
   const normalizedEnv = normalizeFoundryEnv(env);
   const config = configSchema.parse(normalizedEnv);
@@ -110,6 +125,37 @@ export function readConfig(env = process.env): Config {
   if (config.EIGOS_AUTH_MODE === 'development') {
     if (!config.EIGOS_DEV_TOKEN || env.NODE_ENV === 'production' || !['127.0.0.1', 'localhost'].includes(config.HOST)) throw new Error('Development authentication requires an explicit loopback token');
   } else if (!config.OAUTH_ISSUER || !config.OAUTH_AUDIENCE || !config.OAUTH_JWKS_URL) throw new Error('Configure JWT issuer, audience and verification keys');
+  if (
+    config.EIGOS_WORKBENCH_SESSION_IDLE_TTL_SECONDS !== undefined &&
+    config.EIGOS_WORKBENCH_SESSION_MAX_TTL_SECONDS !== undefined &&
+    config.EIGOS_WORKBENCH_SESSION_IDLE_TTL_SECONDS > config.EIGOS_WORKBENCH_SESSION_MAX_TTL_SECONDS
+  ) {
+    throw new Error('Workbench session idle TTL cannot exceed max TTL');
+  }
+  const tailscaleAuth = config.EIGOS_WORKBENCH_TAILSCALE_AUTH ?? 'off';
+  if (tailscaleAuth !== 'off') {
+    if (!config.EIGOS_WORKBENCH_TAILSCALE_IDENTITY_MAP && !config.EIGOS_WORKBENCH_TAILSCALE_IDENTITY_MAP_FILE) {
+      throw new Error('Tailscale workbench authentication requires FOUNDRY_WORKBENCH_TAILSCALE_IDENTITY_MAP or FOUNDRY_WORKBENCH_TAILSCALE_IDENTITY_MAP_FILE');
+    }
+    const pub = new URL(config.PUBLIC_URL);
+    if (tailscaleAuth === 'headers' && pub.protocol !== 'https:' && !isLoopbackHost(pub.hostname)) {
+      throw new Error('Tailscale headers authentication requires an HTTPS PUBLIC_URL (e.g. Tailscale Serve) or loopback host');
+    }
+    if (config.EIGOS_WORKBENCH_TAILSCALE_TRUSTED_PROXY_IPS) {
+      for (const rawEntry of config.EIGOS_WORKBENCH_TAILSCALE_TRUSTED_PROXY_IPS.split(',')) {
+        const ip = rawEntry.trim();
+        if (!ip || isIP(ip) === 0 || ip === '0.0.0.0' || ip === '::') {
+          throw new Error(`Invalid FOUNDRY_WORKBENCH_TAILSCALE_TRUSTED_PROXY_IPS entry: ${rawEntry}`);
+        }
+      }
+    }
+    if (config.EIGOS_WORKBENCH_TAILSCALE_LOCALAPI_SOCKET && /^https?:\/\//i.test(config.EIGOS_WORKBENCH_TAILSCALE_LOCALAPI_SOCKET)) {
+      const apiUrl = new URL(config.EIGOS_WORKBENCH_TAILSCALE_LOCALAPI_SOCKET);
+      if (!isLoopbackHost(apiUrl.hostname)) {
+        throw new Error('Tailscale LocalAPI HTTP URL must point to a loopback address');
+      }
+    }
+  }
   if (config.OAUTH_MEMBER_CLIENT_ID || config.OAUTH_MEMBER_CLIENT_SECRET || config.OAUTH_MEMBER_MCP_CLIENT_ID || config.OAUTH_EXISTING_CLIENT_IDS) {
     if (config.EIGOS_AUTH_MODE !== 'jwt' || !config.OAUTH_MEMBER_CLIENT_ID || !config.OAUTH_MEMBER_CLIENT_SECRET ||
         !config.OAUTH_MEMBER_MCP_CLIENT_ID || !config.OAUTH_EXISTING_CLIENT_IDS ||

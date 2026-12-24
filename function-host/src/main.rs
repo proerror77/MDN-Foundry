@@ -40,6 +40,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::task::JoinSet;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store, Trap, UpdateDeadline,
@@ -875,6 +876,33 @@ struct InvokeBatch {
     limits: Limits,
     #[serde(default)]
     callback: Option<CallbackSpec>,
+    #[serde(default)]
+    callbacks: Option<Vec<Option<CallbackSpec>>>,
+}
+
+#[derive(Clone)]
+enum BatchCallbacks {
+    None,
+    Shared(Callback),
+    PerItem(Arc<Vec<Option<Callback>>>),
+}
+
+impl BatchCallbacks {
+    fn has_any(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Shared(_) => true,
+            Self::PerItem(list) => list.iter().any(Option::is_some),
+        }
+    }
+
+    fn for_index(&self, idx: usize) -> Option<Callback> {
+        match self {
+            Self::None => None,
+            Self::Shared(cb) => Some(cb.clone()),
+            Self::PerItem(list) => list.get(idx).cloned().flatten(),
+        }
+    }
 }
 
 fn validate_limits(limits: &Limits) -> Result<(), Refusal> {
@@ -1119,9 +1147,25 @@ async fn invoke_batch(State(host): State<Shared>, Json(batch): Json<InvokeBatch>
             format!("A batch may contain at most {MAX_BATCH_INPUTS} inputs"),
         ));
     }
-    let reach = match &batch.callback {
-        Some(spec) => Some(callback(spec).map_err(|message| refuse(StatusCode::BAD_REQUEST, message))?),
-        None => None,
+    if batch.callback.is_some() && batch.callbacks.is_some() {
+        return Err(refuse(StatusCode::BAD_REQUEST, "Specify either callback or callbacks, not both"));
+    }
+    let reach = if let Some(specs) = &batch.callbacks {
+        if specs.len() != batch.inputs.len() {
+            return Err(refuse(StatusCode::BAD_REQUEST, "callbacks length must match inputs length"));
+        }
+        let mut parsed = Vec::with_capacity(specs.len());
+        for spec in specs {
+            parsed.push(match spec {
+                Some(s) => Some(callback(s).map_err(|message| refuse(StatusCode::BAD_REQUEST, message))?),
+                None => None,
+            });
+        }
+        BatchCallbacks::PerItem(Arc::new(parsed))
+    } else if let Some(spec) = &batch.callback {
+        BatchCallbacks::Shared(callback(spec).map_err(|message| refuse(StatusCode::BAD_REQUEST, message))?)
+    } else {
+        BatchCallbacks::None
     };
     let mut total_bytes: usize = 0;
     for input in &batch.inputs {
@@ -1164,13 +1208,13 @@ async fn invoke_batch(State(host): State<Shared>, Json(batch): Json<InvokeBatch>
     let inputs = Arc::new(batch.inputs);
     let results: Arc<Mutex<Vec<Option<Value>>>> = Arc::new(Mutex::new(vec![None; count]));
     let cursor = Arc::new(AtomicUsize::new(0));
-    let concurrency = count.min(if reach.is_some() {
+    let concurrency = count.min(if reach.has_any() {
         host.slot_count.saturating_mul(2).max(1)
     } else {
         host.slot_count.max(1)
     });
 
-    let mut workers = Vec::with_capacity(concurrency);
+    let mut workers: JoinSet<Result<(), Refusal>> = JoinSet::new();
     for _ in 0..concurrency {
         let host = host.clone();
         let pre = pre.clone();
@@ -1179,7 +1223,7 @@ async fn invoke_batch(State(host): State<Shared>, Json(batch): Json<InvokeBatch>
         let cursor = cursor.clone();
         let limits = limits.clone();
         let reach = reach.clone();
-        workers.push(tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 let idx = cursor.fetch_add(1, Ordering::Relaxed);
                 if idx >= inputs.len() {
@@ -1192,20 +1236,28 @@ async fn invoke_batch(State(host): State<Shared>, Json(batch): Json<InvokeBatch>
                     &pre,
                     &inputs[idx],
                     &limits,
-                    reach.clone(),
+                    reach.for_index(idx),
                     item_started,
                     item_deadline,
                 )
                 .await?;
                 results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(outcome);
             }
-        }));
+        });
     }
 
-    for worker in workers {
-        worker
-            .await
-            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))??;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(refusal)) => {
+                workers.abort_all();
+                return Err(refusal);
+            }
+            Err(error) => {
+                workers.abort_all();
+                return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, error));
+            }
+        }
     }
 
     let outcomes: Vec<Value> = results
@@ -1229,6 +1281,7 @@ async fn health(State(host): State<Shared>) -> Json<Value> {
         "world": WORLD,
         "allocator": host.allocator.as_str(),
         "batch": true,
+        "batchCallbacks": true,
         "components": components,
         "capacity": capacity,
         "slots": host.slot_count,
@@ -1707,6 +1760,7 @@ mod tests {
                     output_bytes: MAX_OUTPUT,
                 },
                 callback: None,
+                callbacks: None,
             }),
         )
         .await;
@@ -1737,6 +1791,7 @@ mod tests {
                         output_bytes: MAX_OUTPUT,
                     },
                     callback: None,
+                    callbacks: None,
                 }),
             )
             .await
@@ -1750,5 +1805,181 @@ mod tests {
             assert_eq!(outcomes[3]["output"], r#"{"echo":{"row":4}}"#);
             assert_eq!(host.metrics.active_calls.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn invoke_batch_joinset_preserves_order_and_cancels_workers_on_drop() {
+        let host = build_host_with_options(None, 1, 4, DEFAULT_COMPONENTS, 1, DEFAULT_MAX_DISK_BYTES, Some("ondemand"));
+        // Minimal valid eigos:function/handler@0.2.0 component that echoes its input verbatim.
+        let wat = r#"
+            (component
+              (import "eigos:function/types@0.2.0"
+                (instance $types
+                  (type $f (record (field "code" string) (field "message" string)))
+                  (export "failure" (type (eq $f)))))
+              (alias export $types "failure" (type $failure))
+              (core module $m
+                (memory (export "memory") 1)
+                (global $bump (mut i32) (i32.const 1024))
+                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+                  (local $p i32)
+                  (local.set $p (global.get $bump))
+                  (global.set $bump (i32.add (local.get $p) (local.get 3)))
+                  (local.get $p))
+                (func (export "invoke") (param $ptr i32) (param $len i32) (result i32)
+                  (i32.store8 (i32.const 0) (i32.const 0))
+                  (i32.store (i32.const 4) (local.get $ptr))
+                  (i32.store (i32.const 8) (local.get $len))
+                  (i32.const 0))
+              )
+              (core instance $i (instantiate $m))
+              (alias core export $i "memory" (core memory $mem))
+              (alias core export $i "cabi_realloc" (core func $realloc))
+              (alias core export $i "invoke" (core func $invoke_core))
+              (type $res (result string (error $failure)))
+              (func $invoke (param "input" string) (result $res)
+                (canon lift (core func $invoke_core)
+                  (memory $mem)
+                  (realloc $realloc)
+                  string-encoding=utf8))
+              (export "invoke" (func $invoke))
+            )
+        "#;
+        let component = Component::new(&host.engine, wat).expect("compile echo wat component");
+        let (pre, _) = check(&host, &component).expect("check echo wat component");
+        let sha = "a".repeat(64);
+        host.cache.lock().unwrap().insert(sha.clone(), Arc::new(pre));
+
+        // 1. Batch execution preserves exact input ordering across all items.
+        let inputs: Vec<String> = (0..8).map(|i| format!(r#"{{"idx":{i}}}"#)).collect();
+        let Json(batch_res) = invoke_batch(
+            State(host.clone()),
+            Json(InvokeBatch {
+                sha256: sha.clone(),
+                inputs: inputs.clone(),
+                limits: Limits {
+                    fuel: 5_000_000,
+                    memory_mb: 16,
+                    deadline_ms: 2_000,
+                    input_bytes: MAX_INPUT,
+                    output_bytes: MAX_OUTPUT,
+                },
+                callback: None,
+                callbacks: None,
+            }),
+        )
+        .await
+        .expect("ordered batch execution");
+        let outcomes = batch_res["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), inputs.len());
+        for (i, expected) in inputs.iter().enumerate() {
+            assert_eq!(outcomes[i]["output"], expected.as_str(), "batch item {i} out of order");
+        }
+        assert_eq!(host.metrics.active_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Validation rejects mismatched per-item callbacks or setting both callback and callbacks.
+        let tok = "t".repeat(32);
+        let mismatch = invoke_batch(
+            State(host.clone()),
+            Json(InvokeBatch {
+                sha256: sha.clone(),
+                inputs: vec!["{}".into(), "{}".into()],
+                limits: Limits {
+                    fuel: 5_000_000,
+                    memory_mb: 16,
+                    deadline_ms: 2_000,
+                    input_bytes: MAX_INPUT,
+                    output_bytes: MAX_OUTPUT,
+                },
+                callback: None,
+                callbacks: Some(vec![Some(CallbackSpec {
+                    url: "http://127.0.0.1:4321/ontology".into(),
+                    token: tok.clone(),
+                })]),
+            }),
+        )
+        .await;
+        assert_eq!(mismatch.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let both = invoke_batch(
+            State(host.clone()),
+            Json(InvokeBatch {
+                sha256: sha.clone(),
+                inputs: vec!["{}".into()],
+                limits: Limits {
+                    fuel: 5_000_000,
+                    memory_mb: 16,
+                    deadline_ms: 2_000,
+                    input_bytes: MAX_INPUT,
+                    output_bytes: MAX_OUTPUT,
+                },
+                callback: Some(CallbackSpec {
+                    url: "http://127.0.0.1:4321/ontology".into(),
+                    token: tok.clone(),
+                }),
+                callbacks: Some(vec![Some(CallbackSpec {
+                    url: "http://127.0.0.1:4321/ontology".into(),
+                    token: tok,
+                })]),
+            }),
+        )
+        .await;
+        assert_eq!(both.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // 3. Dropping the invoke_batch future (simulating HTTP client disconnect) aborts all JoinSet workers promptly.
+        let held_compute = host.compute_slots.clone().acquire_owned().await.unwrap();
+        let mut batch_fut = Box::pin(invoke_batch(
+            State(host.clone()),
+            Json(InvokeBatch {
+                sha256: sha,
+                inputs: vec!["{}".into(), "{}".into(), "{}".into(), "{}".into()],
+                limits: Limits {
+                    fuel: 5_000_000,
+                    memory_mb: 16,
+                    deadline_ms: 5_000,
+                    input_bytes: MAX_INPUT,
+                    output_bytes: MAX_OUTPUT,
+                },
+                callback: None,
+                callbacks: None,
+            }),
+        ));
+        // Poll until at least one JoinSet worker has entered execute_loaded and blocked on compute_slots.
+        let entered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut batch_fut => panic!("batch should remain blocked while compute_slots is held"),
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if host.metrics.active_calls.load(Ordering::Relaxed) > 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(entered.is_ok(), "worker should acquire call_slots and block on compute_slots");
+
+        // Simulate client disconnect: drop invoke_batch future while compute_slots is still held.
+        // JoinSet::drop must abort all in-flight worker tasks immediately instead of waiting 5000ms.
+        let cancel_started = Instant::now();
+        drop(batch_fut);
+        let drained = tokio::time::timeout(Duration::from_millis(500), async {
+            while host.metrics.active_calls.load(Ordering::Relaxed) > 0
+                || host.call_slots.available_permits() < 4
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "JoinSet drop must cancel workers promptly (active_calls={}, available_call_slots={})",
+            host.metrics.active_calls.load(Ordering::Relaxed),
+            host.call_slots.available_permits()
+        );
+        assert!(cancel_started.elapsed() < Duration::from_millis(500));
+        drop(held_compute);
     }
 }

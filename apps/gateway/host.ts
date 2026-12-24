@@ -1,4 +1,4 @@
-import { mountOntologyWorkbench } from './ontology-workbench.js';
+import { mountOntologyWorkbench, type WorkbenchOptions } from './ontology-workbench.js';
 import { mountWorkbenchAiFdeProxy, type WorkbenchAiFdeProxyOptions } from './workbench-aifde-proxy.js';
 import { once } from 'node:events';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
@@ -7,7 +7,16 @@ import { ComputeRegistry, type ComputeRegistryOptions } from '../../packages/run
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
 import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
 import {Applications} from '../../packages/runtime/applications.js';
-import { ontologyServices, OntologyServiceCache, principalScopeFingerprint } from '../../packages/runtime/services.js';
+import {
+  ontologyServices,
+  OntologyServiceCache,
+  principalScopeFingerprint,
+  type FullTextSearchServiceLike,
+  type MediaSetsServiceLike,
+} from '../../packages/runtime/services.js';
+import { Datasets } from '../../packages/runtime/datasets.js';
+import { MediaSets } from '../../packages/runtime/media-sets.js';
+import { FullTextSearch, type FullTextSearchInput } from '../../packages/runtime/full-text-search.js';
 import { unprofiled } from '../../packages/core/database-profile.js';
 import {
   BoundedLruCache,
@@ -44,6 +53,7 @@ import { extractOntologyContracts } from '../../packages/runtime/network-federat
 import { InboundListeners } from '../../packages/runtime/inbound-listeners.js';
 import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
 import { Database, type Sql } from '../../packages/runtime/database.js';
+import { implementationDigest } from '../../packages/runtime/implementation.js';
 import { resolveRuntimeId, type OntologyRuntimeIdsInput } from '../../packages/runtime/runtime-id.js';
 import { Metadata, type PublishedOntology } from '../../packages/runtime/metadata.js';
 import { Objects, querySchema } from '../../packages/runtime/objects.js';
@@ -53,6 +63,15 @@ import { PARequests, paDispatchClaimSchema, paResponseSchema, paInboxSchema } fr
 import { Tasks, submitSchema, routeInputSchema, publicTask as projectTask, taskPlaceAmendmentSchema, placeSelectionSchema, taskInputAnswerSchema, type Task } from '../../packages/runtime/tasks.js';
 import { verifier, type VerifyToken } from './auth.js';
 import { Accounts, accountTaskScopes, agentTokenPattern, type Denial } from '../../packages/runtime/accounts.js';
+import {
+  parseCookieHeader,
+  PgWorkbenchSessions,
+  verifyWorkbenchCsrfToken,
+  WORKBENCH_CSRF_HEADER,
+  workbenchSessionCookieName,
+  type WorkbenchSessionRecord,
+  type WorkbenchSessionStore,
+} from '../../packages/runtime/workbench-sessions.js';
 import { A2A, AgentUser, agentCard, agentCardJsonWithContracts } from './a2a.js';
 import { publicError } from './public-error.js';
 import { CodeMode, codeModeInput } from './code-mode.js';
@@ -62,7 +81,9 @@ import { startMcpTiming } from './mcp-timing.js';
 import { developmentSandboxEnabled } from '../../packages/core/sandbox-mode.js';
 import { foundryEngineVersion } from '../../packages/core/version.js';
 import { createMetricsHandler, type MetricsHttpResponse } from '../../packages/core/metrics.js';
-import { createLicenseGateFromEnv, type LicenseGate } from './license-gate.js';
+import { createLicenseGateFromEnv, type LicenseGate, type LicenseQuotaUsage } from './license-gate.js';
+import { mountDatasetRoutes } from './datasets-routes.js';
+import { mountObjectSetSubscriptions } from './object-set-subscriptions.js';
 
 const queryInput = z.strictObject({ ontology:z.string().optional(), taskId: z.uuid().optional(), scenarioId: z.uuid().optional(), query: querySchema });
 const scopedQueryInput = queryInput.safeExtend({ organization: organizationIdSchema.optional() });
@@ -77,7 +98,6 @@ const executeOntologyActionInput = codeModeInput.extend({ requestId: submitSchem
 const claimTaskDispatchInput = z.strictObject({ taskId: z.uuid(), ...paDispatchClaimSchema.shape });
 const memberSubmitInput = submitSchema.pick({ requestId: true, message: true, conversationId: true });
 const genericSubmitInput = submitSchema.pick({ requestId: true, message: true, conversationId: true, classification: true });
-const memberDiscoverySchema = discoverySchema.extend({ ontology: z.literal('Eigos').optional() });
 const memberQueryInput = queryInput.pick({ query: true });
 const respondToTaskInput = z.strictObject({ taskId: z.uuid(), ...paResponseSchema.shape });
 const getTaskInput = z.strictObject({ taskId: z.uuid() });
@@ -100,15 +120,6 @@ const memberClaimTaskDispatchToolConfig = {
   inputSchema: claimTaskDispatchInput,
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 };
-const memberDescribeOntologyToolConfig = {
-  description: 'Discover the published business capabilities available to this account. ' + mcpDescription,
-  inputSchema: memberDiscoverySchema,
-};
-const memberQueryOntologyToolConfig = {
-  description: 'Read authorized Eigos objects and links for this account.',
-  inputSchema: memberQueryInput,
-  annotations: { readOnlyHint: true, openWorldHint: false },
-};
 const mcpSqlQueryInput = ontologySqlRequestSchema.safeExtend({
   ontology: ontologyName.optional(),
   organization: organizationIdSchema.optional(),
@@ -116,11 +127,6 @@ const mcpSqlQueryInput = ontologySqlRequestSchema.safeExtend({
 const queryOntologySqlToolConfig = {
   description: 'Run a read-only Ontology SQL query (DataFusion) over authorized ObjectTypes ("Type"), Interfaces ("Interface" with "$objectType"), and LinkTypes ("links"."LinkType" with "from_id", "to_id"). Supports JOIN, GROUP BY, window functions, DECLARE @param, $param bindings, Scenario overlays, and explain.',
   inputSchema: mcpSqlQueryInput,
-  annotations: { readOnlyHint: true, openWorldHint: false },
-};
-const memberQueryOntologySqlToolConfig = {
-  description: 'Run a read-only Ontology SQL query over authorized Eigos objects, interfaces, and links for this account.',
-  inputSchema: ontologySqlRequestSchema,
   annotations: { readOnlyHint: true, openWorldHint: false },
 };
 const memberApplyActionToolConfig = {
@@ -198,7 +204,7 @@ const describeOntologyToolConfig = {
 
 export interface HostAppOptions {
   /** Trusted host extension only. Solution bundles cannot supply code or asset locations. */
-  workbench?: Parameters<typeof mountOntologyWorkbench>[4];
+  workbench?: WorkbenchOptions;
   /** Staged configured Workflow admission requires the installed driver. */
   workflowLlmDriver?: import('../../packages/runtime/workflow-llm.js').WorkflowLlmDriver;
   /** Optional observability metrics handler (e.g. Prometheus text exposition). Unmounted when omitted. */
@@ -223,7 +229,7 @@ export interface HostAppOptions {
   warmKernel?: boolean;
   /** Optional per-ontology runtimeIds or implementation digests to register on `db` for co-hosted ontologies. */
   ontologyRuntimeIds?: OntologyRuntimeIdsInput;
-  /** Optional default MCP tool profile when callers do not specify one via path, query, or header (defaults to FOUNDRY_MCP_DEFAULT_PROFILE or 'admin'). */
+  /** Optional default MCP tool profile when callers do not specify one via path, query, or header (defaults to FOUNDRY_MCP_DEFAULT_PROFILE or 'agent-core'). */
   mcpDefaultProfile?: McpProfileInput;
 }
 /** What an agent is told when an account token is refused. English, for machine clients; the reason code is the stable part. */
@@ -274,6 +280,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const publicTask = (task: Task) => projectTask(task, capabilities.projectTaskResult);
   const scenarios = new Scenarios(db), pa = new PARequests(tasks);
   const principals = new WeakMap<Request, Principal>();
+  const workbenchRequestSessions = new WeakMap<Request, WorkbenchSessionRecord>();
   const memberRequests = new WeakSet<Request>();
   const agentTokenHashes = new WeakMap<Request, string>();
   const mcpTiming = new WeakMap<Request, ReturnType<typeof startMcpTiming>>();
@@ -283,6 +290,33 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const publicUrl = new URL(config.PUBLIC_URL);
   const publicHostname = publicUrl.hostname;
   const isHttps = publicUrl.protocol === 'https:';
+  const workbenchSessions: WorkbenchSessionStore =
+    options?.workbench?.sessions ??
+    new PgWorkbenchSessions(db, {
+      ...(config.EIGOS_WORKBENCH_SESSION_IDLE_TTL_SECONDS !== undefined
+        ? { idleTtlSeconds: config.EIGOS_WORKBENCH_SESSION_IDLE_TTL_SECONDS }
+        : {}),
+      ...(config.EIGOS_WORKBENCH_SESSION_MAX_TTL_SECONDS !== undefined
+        ? { maxTtlSeconds: config.EIGOS_WORKBENCH_SESSION_MAX_TTL_SECONDS }
+        : {}),
+    });
+  const sessionCookieName = workbenchSessionCookieName(isHttps);
+  const sessionCookieBase = {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: 'strict',
+    path: '/',
+  } as const;
+  const readSingleHeader = (req: Request, name: string): string | undefined => {
+    const val = req.headers[name.toLowerCase()];
+    if (Array.isArray(val)) return val[0];
+    return typeof val === 'string' ? val : undefined;
+  };
+  const isCookieEligiblePath = (path: string) =>
+    !isMcpPath(path) &&
+    path !== '/a2a' &&
+    !path.startsWith('/a2a/') &&
+    !path.startsWith('/ingest/');
   const mcpResource = config.PUBLIC_URL + '/mcp';
   const mcpMetadataPath = '/.well-known/oauth-protected-resource/mcp';
   const challenge = members
@@ -305,7 +339,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     next();
   });
   // Published domain definitions, Stream Proxy batches, and AI FDE drawer context payloads can exceed the ordinary 256kb body bound.
-  app.use(['/mcp','/ontology/services','/ingest/streams','/workbench/aifde'],express.json({limit:'2mb'}));
+  app.use(['/mcp','/ontology/services','/ingest/streams','/workbench/aifde','/api/v2/datasets'],express.json({limit:'2mb'}));
   const jsonBody = express.json({ limit: '256kb' });
   app.use((req, res, next) => {
     if (req.path.startsWith('/ingest/listeners/') || req.path === '/ontology/pipeline-uploads') return next();
@@ -320,6 +354,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const dataConnectionEnv: NodeJS.ProcessEnv = {
     FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
     FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+    FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST: foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST'),
     FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
     FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
     FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP:
@@ -348,9 +383,119 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     );
     res.status(result.status).json(result.body);
   });
+  const readHealthDeliveryMetadata = async (model: PublishedOntology): Promise<Record<string, unknown>> => {
+    const out: Record<string, unknown> = {};
+    try {
+      const reg = (await db.query<{ receipts: string | null; components: string | null }>(
+        `SELECT to_regclass($1) AS receipts, to_regclass($2) AS components`,
+        [`${db.schema}.bundle_activation_receipts`, `${db.schema}.applied_component_packages`],
+      )).rows[0];
+      if (reg?.receipts) {
+        const receipt = (await db.query<{ bundle_digest: string | null }>(
+          `SELECT bundle_digest FROM ${db.schema}.bundle_activation_receipts WHERE release = $1 LIMIT 1`,
+          [model.release],
+        )).rows[0];
+        if (receipt?.bundle_digest) {
+          out.activeCandidateDigest = receipt.bundle_digest;
+          out.active_candidate_digest = receipt.bundle_digest;
+        }
+      }
+      if (reg?.components) {
+        const rows = (await db.query<{
+          kind: string;
+          product: string;
+          version: string;
+          package_digest: string;
+          archive_digest: string | null;
+          manifest: Record<string, unknown> | null;
+        }>(
+          `SELECT kind, product, version, package_digest, archive_digest, manifest
+           FROM ${db.schema}.applied_component_packages
+           WHERE ontology = $1
+           ORDER BY applied_at DESC, kind ASC, product ASC`,
+          [model.document.id],
+        )).rows;
+        if (rows.length > 0) {
+          const extractManifestProvenance = (manifest: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+            if (!manifest) return undefined;
+            const candidate = manifest._evolveProvenance ?? manifest.evolve_provenance ?? manifest.evolveProvenance;
+            return candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+              ? (candidate as Record<string, unknown>)
+              : undefined;
+          };
+          const appliedComponents = rows.map(row => {
+            const manifest = row.manifest && typeof row.manifest === 'object' ? row.manifest : undefined;
+            const explicitOverlayDigest =
+              manifest && typeof manifest._overlayDigest === 'string' && manifest._overlayDigest.trim()
+                ? manifest._overlayDigest.trim()
+                : undefined;
+            const computedOverlayDigest =
+              explicitOverlayDigest
+              ?? (row.kind === 'overlay' && manifest && 'overlay' in manifest && manifest.overlay !== undefined
+                ? digest(manifest.overlay)
+                : undefined);
+            const overlayConfigDigest =
+              manifest && typeof manifest.overlayConfigDigest === 'string' && manifest.overlayConfigDigest.trim()
+                ? manifest.overlayConfigDigest.trim()
+                : manifest && typeof manifest._overlayConfigDigest === 'string' && manifest._overlayConfigDigest.trim()
+                  ? manifest._overlayConfigDigest.trim()
+                  : undefined;
+            const evolveProvenance = extractManifestProvenance(manifest);
+            return {
+              kind: row.kind,
+              product: row.product,
+              version: row.version,
+              packageDigest: row.package_digest,
+              archiveDigest: row.archive_digest,
+              ...(explicitOverlayDigest ? { _explicitOverlayDigest: explicitOverlayDigest } : {}),
+              ...(computedOverlayDigest ? { overlayDigest: computedOverlayDigest } : {}),
+              ...(overlayConfigDigest ? { overlayConfigDigest } : {}),
+              ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
+            };
+          });
+          out.appliedComponents = appliedComponents.map(({ _explicitOverlayDigest: _unused, ...item }) => item);
+          const latestOverlay = appliedComponents.find(c => c.kind === 'overlay');
+          if (latestOverlay) {
+            const overlayDigestVal =
+              latestOverlay._explicitOverlayDigest
+              ?? latestOverlay.archiveDigest
+              ?? latestOverlay.overlayDigest
+              ?? latestOverlay.packageDigest;
+            if (overlayDigestVal) out.overlayDigest = overlayDigestVal;
+            if (latestOverlay.overlayConfigDigest) out.overlayConfigDigest = latestOverlay.overlayConfigDigest;
+          }
+          // Extract genuine evolve_provenance identifiers only when explicitly persisted on applied manifests (never fabricated).
+          for (const row of rows) {
+            const manifest = row.manifest && typeof row.manifest === 'object' ? row.manifest : undefined;
+            const rawProv = extractManifestProvenance(manifest);
+            if (!rawProv) continue;
+            const cand = typeof rawProv.candidate_digest === 'string' ? rawProv.candidate_digest : typeof rawProv.candidateDigest === 'string' ? rawProv.candidateDigest : undefined;
+            const propId = typeof rawProv.proposal_id === 'string' ? rawProv.proposal_id : typeof rawProv.proposalId === 'string' ? rawProv.proposalId : undefined;
+            const evalId = typeof rawProv.eval_run_id === 'string' ? rawProv.eval_run_id : typeof rawProv.evalRunId === 'string' ? rawProv.evalRunId : undefined;
+            if (cand && !out.activeCandidateDigest) {
+              out.activeCandidateDigest = cand;
+              out.active_candidate_digest = cand;
+            }
+            if (propId && !out.activeProposalId) {
+              out.activeProposalId = propId;
+              out.active_proposal_id = propId;
+            }
+            if (evalId && !out.activeEvalRunId) {
+              out.activeEvalRunId = evalId;
+              out.active_eval_run_id = evalId;
+            }
+          }
+        }
+      }
+    } catch {
+      // Health probe stays non-fatal if optional delivery tables are not yet initialized.
+    }
+    return out;
+  };
   app.get('/health', async (_req, res) => {
     const model = await metadata.active(); metadata.checkBindings(model, capabilities);
     const primaryRuntimeId = resolveRuntimeId(db, model.document.id);
+    const coreDigest = implementationDigest();
     const configured = db.ontologyRuntimeIds;
     const ontologyRuntimeIds = configured.size > 0
       ? Object.fromEntries(
@@ -358,14 +503,18 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
             .sort(([a], [b]) => a.localeCompare(b, 'en')),
         )
       : undefined;
+    const deliveryMetadata = await readHealthDeliveryMetadata(model);
     res.json({
       status: 'ok',
       backend: 'postgres',
+      foundryVersion: foundryEngineVersion(),
       sourceCommit: config.EIGOS_SOURCE_COMMIT,
+      engineCoreDigest: coreDigest,
       ontologyRelease: model.release,
       definitionDigest: model.digest,
       implementationDigest: primaryRuntimeId,
       ...(ontologyRuntimeIds ? { ontologyRuntimeIds } : {}),
+      ...deliveryMetadata,
     });
   });
   if (metricsHandler && !metricsRequireAuth) app.get(metricsPath, metricsHandler);
@@ -388,8 +537,25 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     business!.mountPortal(app, members);
     app.get('/', (_req, res) => res.redirect(302, '/account'));
   }
+  const authorizeWorkbenchPrincipal = members && memberClient
+    ? async (candidate: Principal) => {
+        const result = await members.authorize(candidate, memberClient, existingClients);
+        if (result.kind !== 'existing') {
+          const reason: Denial = result.kind === 'denied' ? result.reason : 'client_not_allowed';
+          throw new PermissionDenied(refusal[reason]);
+        }
+      }
+    : undefined;
   if (business) business.mountWorkbench(app);
-  else mountOntologyWorkbench(app, config, verify, ontologyId, options?.workbench);
+  else {
+    mountOntologyWorkbench(app, config, verify, ontologyId, {
+      ...options?.workbench,
+      sessions: workbenchSessions,
+      ...(authorizeWorkbenchPrincipal && !options?.workbench?.authorizePrincipal
+        ? { authorizePrincipal: authorizeWorkbenchPrincipal }
+        : {}),
+    });
+  }
   app.use('/.well-known', (_req, res) => {
     res.status(404).json({ error: 'Not found' });
   });
@@ -410,6 +576,40 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       }
     } else if (token) {
       try { verified = await verify(token); } catch { /* Return the transport challenge below. */ }
+    } else if (isCookieEligiblePath(req.path)) {
+      const sessionCookieToken = parseCookieHeader(req.headers.cookie, sessionCookieName);
+      if (sessionCookieToken) {
+        const secFetchSite = readSingleHeader(req, 'sec-fetch-site')?.toLowerCase();
+        if (secFetchSite === 'cross-site') {
+          res.status(403).json({ error: 'Cross-site workbench session requests are forbidden', code: 'csrf_rejected' });
+          return;
+        }
+        const verifiedSession = await workbenchSessions.verify(sessionCookieToken, { touch: true });
+        if (verifiedSession) {
+          if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+            const csrfHeader = readSingleHeader(req, WORKBENCH_CSRF_HEADER);
+            if (!verifyWorkbenchCsrfToken(sessionCookieToken, csrfHeader)) {
+              res.status(403).json({ error: 'Invalid or missing workbench CSRF token', code: 'csrf_invalid' });
+              return;
+            }
+          }
+          if (verifiedSession.touched) {
+            const maxAgeMs = Math.max(1000, verifiedSession.session.idleExpiresAt.getTime() - Date.now());
+            res.cookie(sessionCookieName, sessionCookieToken, { ...sessionCookieBase, maxAge: maxAgeMs });
+          }
+          verified = {
+            owner: verifiedSession.session.owner,
+            scopes: verifiedSession.session.scopes,
+            ...(verifiedSession.session.subject ? { subject: verifiedSession.session.subject } : {}),
+            ...(verifiedSession.session.clientId ? { clientId: verifiedSession.session.clientId } : {}),
+            issuedAt: Math.floor(verifiedSession.session.createdAt.getTime() / 1000),
+            expiresAt: Math.floor(verifiedSession.session.absoluteExpiresAt.getTime() / 1000),
+          };
+          workbenchRequestSessions.set(req, verifiedSession.session);
+        } else {
+          res.clearCookie(sessionCookieName, sessionCookieBase);
+        }
+      }
     }
     if (!verified) {
       const auth = isMcpPath(req.path) && config.OAUTH_ISSUER ? challenge : 'Bearer';
@@ -453,12 +653,24 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     res.json(licenseGate.statusSnapshot());
   });
   let resolveServiceWrite: ((operation: string) => boolean | undefined) | undefined;
+  let cachedOntologyCount: { count: number; fetchedAt: number } | undefined;
+  const runtimeQuotaProvider = async (): Promise<LicenseQuotaUsage> => {
+    const now = Date.now();
+    if (cachedOntologyCount && now - cachedOntologyCount.fetchedAt < 5_000) {
+      return { ontologies: cachedOntologyCount.count };
+    }
+    const row = (await db.query<{ cnt: number }>(`SELECT count(*)::int AS cnt FROM ${db.schema}.ontology`)).rows[0];
+    const count = Math.max(1, Number(row?.cnt ?? 1));
+    cachedOntologyCount = { count, fetchedAt: now };
+    return { ontologies: count };
+  };
   if (licenseGate) {
-    app.use(licenseGate.middleware(operation => resolveServiceWrite?.(operation)));
+    app.use(licenseGate.middleware(operation => resolveServiceWrite?.(operation), runtimeQuotaProvider));
   }
   mountWorkbenchAiFdeProxy(app, principal, {
     db,
     defaultOntology: ontologyId,
+    defaultFunctionSandboxEnabled: config.EIGOS_AUTH_MODE === 'development' || db.sandboxEnabled,
     ...options?.aiFde,
   });
   const computeSecrets =
@@ -478,6 +690,32 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     modelEgress: gatewayModelEgress,
   });
   capabilities.functions.attachRuntime({ db, computeRegistry });
+  const datasets = new Datasets(db);
+  const mediaSets = new MediaSets(db);
+  const fullTextSearch = new FullTextSearch(db);
+  const mediaSetsService: MediaSetsServiceLike = {
+    createMediaSet: (access, model, raw) => mediaSets.createMediaSet(access, model, raw),
+    listMediaSets: (access, model, raw) => mediaSets.listMediaSets(access, model, raw),
+    getMediaSet: (access, model, raw) => mediaSets.getMediaSet(access, model, raw),
+    uploadMediaItem: (access, model, raw) => mediaSets.uploadMediaItem(access, model, raw),
+    commitMediaItem: (access, model, raw) => mediaSets.commitMediaItem(access, model, raw),
+    getMediaItem: async (access, model, raw) => {
+      const { content: _rawContent, ...jsonSafe } = await mediaSets.getMediaItem(access, model, raw);
+      return jsonSafe;
+    },
+    listMediaItems: (access, model, raw) => mediaSets.listMediaItems(access, model, raw),
+    deleteMediaItem: (access, model, raw) => mediaSets.deleteMediaItem(access, model, raw),
+  };
+  const reindexFullTextSchema = z.strictObject({
+    types: z.array(ontologyName).min(1).max(50).optional(),
+  });
+  const fullTextSearchService: FullTextSearchServiceLike = {
+    search: (access, model, raw) => fullTextSearch.search(access, model, raw as FullTextSearchInput),
+    reindex: (access, model, raw) => {
+      const parsed = raw === undefined ? undefined : reindexFullTextSchema.parse(raw);
+      return fullTextSearch.reindex(access, model, parsed);
+    },
+  };
   const serviceCache = new OntologyServiceCache(
     ontologyId,
     name => ontologyServices(
@@ -495,6 +733,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         computeRegistry,
         workflowLlmDriver: options?.workflowLlmDriver,
         modelEgress: gatewayModelEgress,
+        datasets,
+        mediaSets: mediaSetsService,
+        fullTextSearch: fullTextSearchService,
       },
     ),
     options?.maxCachedOntologies,
@@ -593,15 +834,13 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const query = async (p: Principal, raw: unknown, req?: Request) => {
     requireScope(p, p.memberAccess ? 'tasks:read' : 'ontology:read'); const input = scopedQueryInput.parse(raw);
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
-    const scoped = !input.taskId && !input.scenarioId;
     const requestedOntology = input.ontology ?? ontologyId;
-    let access = await Access.load(db, p, undefined, [requestedOntology]);
+    const task = input.taskId ? await tasks.get(p, input.taskId) : undefined;
+    const baseModel = task ? await metadata.get(task.release) : await metadata.active(requestedOntology);
+    let access = await Access.load(db, p, undefined, [baseModel.document.id]);
     if (input.organization !== undefined) access = access.forOrganization(input.organization);
-    const model = scoped ? await metadata.active(requestedOntology) : await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
-    if (model.document.id !== requestedOntology) {
-      access = await Access.load(db, p, undefined, [model.document.id]);
-      if (input.organization !== undefined) access = access.forOrganization(input.organization);
-    }
+    if (task) access.observeClassification(task.input.classification);
+    const model = input.scenarioId ? await scenarios.view(access, baseModel, input.scenarioId) : baseModel;
     const result = await new Objects(db, model, access).query(input.query);
     await confirmReadAccess(access);
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
@@ -635,22 +874,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const evaluate = async (p: Principal, raw: unknown, stream?: {send:(text:string)=>Promise<void>;signal:AbortSignal}) => {
     const input = scopedFunctionInput.parse(raw);
     const liveTravelReminder = business?.taskRead(input.function) &&
-      !input.taskId && !input.scenarioId && (input.ontology === undefined || input.ontology === 'Eigos');
+      !input.taskId && !input.scenarioId && (input.ontology === undefined || input.ontology === ontologyId);
     // Existing PA clients carry task scopes. These two reads still use the published Function,
     // source, object, and row permissions of the authenticated owner.
     if (!liveTravelReminder || !p.scopes.includes('tasks:read')) requireScope(p, 'ontology:read');
     const direct = !input.taskId && !input.scenarioId;
-    let access: Access;
-    let model: PublishedOntology;
-    if (direct) {
-      model = await metadata.active(input.ontology ?? ontologyId);
-      access = await Access.load(db, p, undefined, [model.document.id]);
-      if (input.organization !== undefined) access = access.forOrganization(input.organization);
-    } else {
-      access = await Access.load(db, p);
-      if (input.organization !== undefined) access = access.forOrganization(input.organization);
-      model = await modelFor(p, input.taskId, input.scenarioId, access, input.ontology);
-    }
+    const task = input.taskId ? await tasks.get(p, input.taskId) : undefined;
+    const baseModel = task ? await metadata.get(task.release) : await metadata.active(input.ontology ?? ontologyId);
+    let access = await Access.load(db, p, undefined, [baseModel.document.id]);
+    if (input.organization !== undefined) access = access.forOrganization(input.organization);
+    if (task) access.observeClassification(task.input.classification);
+    const model = input.scenarioId ? await scenarios.view(access, baseModel, input.scenarioId) : baseModel;
     const hasDeclaredFunction = model.functions.has(input.function);
     const hasAppliedComponent = !hasDeclaredFunction
       && await capabilities.functions.hasAppliedComponent(model.document.id, input.function);
@@ -821,8 +1055,60 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.post('/tasks/:id/pa-response', async (req,res)=>res.json(publicTask(await pa.respond(principal(req),String(req.params.id),req.body))));
   app.get('/pa/requests',async(req,res)=>res.json(await pa.pending(principal(req),{...(typeof req.query.cursor==='string'?{cursor:req.query.cursor}:{}),...(typeof req.query.limit==='string'?{limit:Number(req.query.limit)}:{})})));
   app.get('/identity', (req, res) => {
-    const { owner, scopes, clientId } = principal(req);
-    res.json({ owner, scopes, clientId });
+    const { owner, scopes, clientId, subject } = principal(req);
+    const wbSession = workbenchRequestSessions.get(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      owner,
+      scopes,
+      clientId,
+      ...(subject ? { subject } : {}),
+      ...(config.EIGOS_WORKBENCH_DEFAULT_ORGANIZATION
+        ? { defaultOrganization: config.EIGOS_WORKBENCH_DEFAULT_ORGANIZATION }
+        : {}),
+      ...(wbSession
+        ? {
+            authMethod: wbSession.authMethod,
+            providerId: wbSession.providerId,
+            ...(wbSession.displayName ? { displayName: wbSession.displayName } : {}),
+            ...(wbSession.email ? { email: wbSession.email } : {}),
+            sessionId: wbSession.id,
+            idleExpiresAt: wbSession.idleExpiresAt.toISOString(),
+            absoluteExpiresAt: wbSession.absoluteExpiresAt.toISOString(),
+          }
+        : {}),
+    });
+  });
+  app.get('/workbench/sessions', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const p = principal(req);
+    const current = workbenchRequestSessions.get(req);
+    const sessionsList = await workbenchSessions.listActiveForOwner(p.owner, current?.id);
+    res.json({ sessions: sessionsList });
+  });
+  app.post('/workbench/sessions/revoke-others', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const p = principal(req);
+    const current = workbenchRequestSessions.get(req);
+    const revokedCount = current
+      ? await workbenchSessions.revokeOthersForOwner(current.id, p.owner, 'user_revoked_others')
+      : await workbenchSessions.revokeAllForOwner(p.owner, 'user_revoked_all');
+    res.json({ ok: true, revokedCount });
+  });
+  app.post('/workbench/sessions/:id/revoke', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const p = principal(req);
+    const sessionId = z.uuid().parse(req.params.id);
+    const revoked = await workbenchSessions.revokeById(sessionId, p.owner, 'user_revoked');
+    if (!revoked) {
+      res.status(404).json({ error: '会话不存在或已吊销。' });
+      return;
+    }
+    const current = workbenchRequestSessions.get(req);
+    if (current && current.id === sessionId) {
+      res.clearCookie(sessionCookieName, sessionCookieBase);
+    }
+    res.json({ ok: true, revoked: true, currentRevoked: Boolean(current && current.id === sessionId) });
   });
   app.post('/tasks', async (req, res) => res.json(publicTask(await tasks.submit(principal(req), req.body))));
   app.get('/tasks/:id', async (req, res) => res.json(publicTask(await tasks.get(principal(req), String(req.params.id)))));
@@ -859,6 +1145,26 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.post('/api/v2/ontologies/:ontology/sql/query', async (req, res) => {
     const ontology = ontologyName.parse(String(req.params.ontology));
     res.json(await sqlQuery(principal(req), req.body, ontology, req));
+  });
+  const authorizeMemberRequest = async (req: Request) => {
+    if (memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
+  };
+  mountDatasetRoutes(app, {
+    db,
+    metadata,
+    defaultOntology: ontologyId,
+    principal,
+    datasets,
+    confirmReadAccess,
+    authorizeMemberRequest,
+  });
+  const subscriptionHub = mountObjectSetSubscriptions(app, {
+    db,
+    metadata,
+    scenarios,
+    principal,
+    confirmReadAccess,
+    authorizeMemberRequest,
   });
   app.post('/ontology/functions', async (req, res) => {
     if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')
@@ -967,20 +1273,51 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
               );
             });
           }
+          if (typeof toolName === 'string' && licenseGate) {
+            const toolCheck = licenseGate.checkMcpToolAllowed(toolName);
+            if (!toolCheck.allowed) {
+              return response(async () => {
+                throw new PermissionDenied(
+                  `Commercial license does not grant access to module "${toolCheck.feature}" (MCP tool "${toolName}")`,
+                  {
+                    code: 'FORBIDDEN',
+                    retryable: false,
+                    details: { feature: toolCheck.feature, tool: toolName, reason: toolCheck.reason, licenseError: 'license_entitlement_denied' },
+                  },
+                );
+              });
+            }
+          }
           return handler(request, ctx);
         };
         return originalSetRequestHandler(...args.slice(0, -1), wrapped);
       }
       return originalSetRequestHandler(...args);
     }) as typeof server.server.setRequestHandler;
+    const memberDescribeOntologyToolConfig = {
+      description: 'Discover the published business capabilities available to this account. ' + mcpDescription,
+      inputSchema: discoverySchema.extend({ ontology: z.literal(ontologyId).optional() }),
+    };
+    const memberQueryOntologyToolConfig = {
+      description: `Read authorized ${ontologyId} objects and links for this account.`,
+      inputSchema: memberQueryInput,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    };
+    const memberQueryOntologySqlToolConfig = {
+      description: `Run a read-only Ontology SQL query over authorized ${ontologyId} objects, interfaces, and links for this account.`,
+      inputSchema: ontologySqlRequestSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    };
     const describe = async ({ ontology, query, names }: z.infer<typeof discoverySchema>) => {
+      const targetOntology = ontology ?? ontologyId;
       if (!member && !readScope) {
-        const operatorCatalog = (ontology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG);
+        const operatorCatalog = targetOntology === ontologyId && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG);
         if (!operatorCatalog) requireScope(p, 'ontology:read');
       }
       if (query && names) throw new InvalidInput('Provide either query or names');
-      const access = await Access.load(db, p), model = await metadata.active(ontology);
-      if (!member && !readScope) access.require('Eigos', 'view_definition', 'Eigos');
+      const model = await metadata.active(targetOntology);
+      const access = await Access.load(db, p, undefined, [model.document.id]);
+      if (!member && !readScope) access.require(model.document.id, 'view_definition', model.document.id);
       const document = access.describe(model, member);
       const base = query || names ? discoverOntology(model, document, { query, names }) : ontologyIndex(model, document);
       const sqlHints = {
@@ -997,13 +1334,13 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         db,
         metadata,
         tasks,
-        ontologyId: member ? 'Eigos' : ontologyId,
+        ontologyId,
         principal: p,
         member,
         activeProfile,
         readScope,
         operatorCatalogAllowed: requestedOntology =>
-          Boolean((requestedOntology ?? 'Eigos') === 'Eigos' && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG)),
+          Boolean((requestedOntology ?? ontologyId) === ontologyId && matchesOperator(config.EIGOS_MCP_OPERATOR_CATALOG)),
         authorizeMember,
         readTask,
         publicTask,
@@ -1080,14 +1417,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         pa.claimDispatch(p, taskId, input, authorizeMemberSubmission(req))));
       const queueAction = async (requestId: string, ontology: string | undefined, action: ActionCall,
         read?: z.infer<typeof completeWithActionRequestSchema>['read']) => {
-        if (ontology && ontology !== 'Eigos' || action.scenarioId) throw new PermissionDenied('Account Actions use the live Eigos Ontology');
+        if ((ontology && ontology !== ontologyId) || action.scenarioId) throw new PermissionDenied(`Account Actions use the live ${ontologyId} Ontology`);
         return publicTask(await tasks.submit(p, { requestId, message: 'Execute the selected published Action' }, {
           actionInvocation: { action, read }, authorize: authorizeMemberSubmission(req),
         }));
       };
       server.registerTool('describe_ontology', memberDescribeOntologyToolConfig, input => response(() => describe(input)));
       server.registerTool('query_ontology', memberQueryOntologyToolConfig, input => response(() => query(p, input, req)));
-      server.registerTool('query_ontology_sql', memberQueryOntologySqlToolConfig, input => response(() => sqlQuery(p, input, 'Eigos', req)));
+      server.registerTool('query_ontology_sql', memberQueryOntologySqlToolConfig, input => response(() => sqlQuery(p, input, ontologyId, req)));
       server.registerTool('apply_ontology_action', memberApplyActionToolConfig, ({ requestId, ontology, ...action }) => response(() => queueAction(requestId, ontology, action)));
       server.registerTool('complete_with_action', memberCompleteWithActionToolConfig, ({ requestId, ontology, action, read }) => response(() => queueAction(requestId, ontology, action, read)));
       server.registerTool('respond_to_task', memberRespondToTaskToolConfig, ({ taskId, ...answer }) => response(async () => publicTask(await pa.respond(p, taskId, answer, undefined, authorizeMemberSubmission(req)))));
@@ -1178,5 +1515,16 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       }
     }).catch(() => {});
   }
-  return { app, tasks, metadata, capabilities, kernelWarmUp, metadataCacheStats: () => metadataResponseCache.stats() };
+  return {
+    app,
+    tasks,
+    metadata,
+    capabilities,
+    datasets,
+    workbenchSessions,
+    closeSubscriptions: () => subscriptionHub.closeAll(),
+    activeSubscriptions: () => subscriptionHub.activeCount,
+    kernelWarmUp,
+    metadataCacheStats: () => metadataResponseCache.stats(),
+  };
 }

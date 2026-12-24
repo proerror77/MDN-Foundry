@@ -128,13 +128,13 @@ async function openRlsRoleDatabase(adminDb: Database) {
   };
 }
 
-async function setupProcessFixture() {
+async function setupProcessFixture(build = buildProcessDocument) {
   const f = await fixture();
   await initializeActionUndo(f.db);
   await initializeScenarioLifecycle(f.db);
   await initializeAutomation(f.db);
   await initializeEffects(f.db);
-  const doc = buildProcessDocument(f.model.document, '1');
+  const doc = build(f.model.document, '1');
   const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
   await setGrants(f.db, principal.owner, businessGrants(model));
   const access = await Access.load(f.db, principal);
@@ -661,11 +661,15 @@ test('4. Multi-indexer concurrent CAS + real NOSUPERUSER NOBYPASSRLS (private + 
       if (!aObj && !bObj && !aProc && !bProc) break;
     }
 
-    const runs = (await adminDb.query<{ owner: string; actor_owner: string | null; process_trigger: unknown }>(
-      `SELECT owner, actor_owner, process_trigger FROM ${adminDb.schema}.workflow_runs ORDER BY owner, (process_trigger IS NOT NULL)`,
+    const runs = (await adminDb.query<{ owner: string; actor_owner: string | null; request_id: string; workflow_id: string; object_ref: unknown; process_trigger: unknown }>(
+      `SELECT owner, actor_owner, request_id, workflow_id, object_ref, process_trigger FROM ${adminDb.schema}.workflow_runs ORDER BY owner, (process_trigger IS NOT NULL)`,
     )).rows;
-    assert.equal(runs.length, 4, 'Exactly 4 runs (private obj+proc and org obj+proc) with 0 duplicates');
-    assert.equal(runs.filter(r => r.owner === alice.owner).length, 2);
+    // With multi-scope change_commits scanning in Automation, privObjRule (aliceAccess readableScopes includes org:rls-cas-org)
+    // matches BOTH priv-1 and org-1 (2 priv obj runs + 1 priv proc run + 1 org obj run + 1 org proc run = 5 unique runs, 0 duplicates).
+    assert.equal(runs.length, 5, 'Exactly 5 unique runs (privObj x2 for priv-1 & org-1, privProc x1, orgObj x1, orgProc x1) with 0 duplicates');
+    const uniqueTriggerKeys = new Set(runs.map(r => `${r.owner}:${r.workflow_id}:${JSON.stringify(r.object_ref)}:${JSON.stringify(r.process_trigger ?? null)}`));
+    assert.equal(uniqueTriggerKeys.size, 5, 'Every triggered workflow_run must be unique (0 duplicates under concurrent CAS)');
+    assert.equal(runs.filter(r => r.owner === alice.owner).length, 3);
     assert.equal(runs.filter(r => r.owner === 'org:rls-cas-org' && r.actor_owner === alice.owner).length, 2);
 
     const rules = (await adminDb.query<{ id: string; enabled: boolean; consecutive_failures: number; error: string | null }>(
@@ -1149,19 +1153,24 @@ test('9. [P1 #5] Stale multi-indexer losers fail CAS on error UPDATE and do NOT 
       }) as typeof loserDb.query;
 
       const machLoserPromise = loserMachinery.scanOne();
-      await machPhase1Entered;
+      try {
+        await machPhase1Entered;
 
-      // Reviewer A succeeds cleanly and commits checkpoint + last_scan + attemptedRelease.
-      assert.equal(await f.machinery.scanOne(), true);
-      const reviewAfterA = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
-        `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
-        [review.id],
-      )).rows[0]!;
-      assert.equal(reviewAfterA.error, null);
-      assert.equal(reviewAfterA.body.checkpoint?.release, f.model.release);
+        // Per-review advisory lock prevents a second background scanOne() from running duplicate analysis!
+        assert.equal(await f.machinery.scanOne(), false, 'Locked review must be skipped by concurrent scanOne()');
 
-      // Release stale machinery loser B; its failure UPDATE must match 0 rows and preserve A's clean state!
-      releaseMachLoser();
+        // Interactive run A succeeds cleanly and commits checkpoint + last_scan + attemptedRelease.
+        await f.machinery.read(f.access, f.model, review.id, true);
+        const reviewAfterA = (await f.db.query<{ error: string | null; body: { checkpoint?: { release: string } } }>(
+          `SELECT error, body FROM ${f.db.schema}.object_rules WHERE id=$1`,
+          [review.id],
+        )).rows[0]!;
+        assert.equal(reviewAfterA.error, null);
+        assert.equal(reviewAfterA.body.checkpoint?.release, f.model.release);
+      } finally {
+        releaseMachLoser();
+      }
+      // Stale machinery loser B's failure UPDATE must match 0 rows and preserve A's clean state!
       assert.equal(await machLoserPromise, false, 'Stale machinery loser whose error CAS updated 0 rows must return false');
       loserDb.query = origLoserQuery;
 
@@ -2045,5 +2054,180 @@ test('16. [R3-P0] Objects.storedSelection (objects.ts:1029) tracks security on n
     }
   } finally {
     await f.close();
+  }
+});
+
+test('frozen root watch counts 936 matches without dispatch or raising full and incremental scan limits', async t => {
+  const f = await setupProcessFixture(buildRelatedProcessDocument);
+  t.after(f.close);
+  const records = Array.from({ length: 936 }, (_, i) => {
+    const id = 'item-' + i;
+    return { ref: { type: 'TestRecord', id }, properties: { id, name: 'Name-' + i, status: 'active' } };
+  });
+  await f.objects.createBatch(records);
+  const input = {
+    name: 'Stored fields', workflow: f.workflow.id, enabled: false, query: { type: 'TestRecord' },
+    onModified: { watch: [{ path: [], properties: ['name', 'status'] }], includeAdded: true },
+  };
+  const rule = await f.automation.rule(f.access, f.model, input);
+  if (!('query' in rule)) assert.fail('Expected an object rule');
+  const snapshot = async () => (await f.db.query(
+    `SELECT r.*, (SELECT count(*) FROM ${f.db.schema}.workflow_runs) AS runs,
+      (SELECT count(*) FROM ${f.db.schema}.rule_matches) AS matches
+     FROM ${f.db.schema}.object_rules r WHERE r.id=$1`, [rule.id])).rows[0];
+  const initial = await snapshot();
+  const writeOnly = await Access.load(f.db, { ...principal, scopes: ['ontology:write'] });
+  await assert.rejects(f.automation.previewFrozenRule(writeOnly, f.model, rule), /Permission required: ontology:read/);
+  const preview = await f.automation.previewFrozenRule(f.access, f.model, rule);
+  assert.deepEqual(preview, {
+    id: rule.id, revision: rule.revision, release: f.model.release, commit: await latestCommit(f.db, principal.owner, f.db.pool),
+    matched: 936, plannedRuns: 936, upserts: 936, removals: 0, dispatchLimit: 100, overLimit: true, canDispatch: false,
+  });
+  await assert.rejects(f.automation.previewFrozenRule(f.access, f.model, { id: rule.id, revision: rule.revision + 1 }),
+    /Frozen rule unavailable/);
+  const query = f.db.query.bind(f.db);
+  let calls = 0, historyQueries = 0;
+  f.db.query = (async (sql: string, values?: unknown[], client?: any) => {
+    calls++;
+    if (sql.includes('WITH ORDINALITY AS w(ref,ordinal)')) historyQueries++;
+    return query(sql, values, client);
+  }) as typeof f.db.query;
+  try {
+    const started = performance.now();
+    const pages = [await f.automation.previewFrozenRuleBatch(f.access, f.model, rule)];
+    while (!pages.at(-1)!.last) pages.push(await f.automation.previewFrozenRuleBatch(f.access, f.model, rule, pages.at(-1)!));
+    const plannedAt = performance.now(), pageQueries = calls;
+    const receipt = await f.automation.verifyFrozenRuleBatches(f.access, f.model, rule, pages);
+    t.diagnostic(JSON.stringify({ candidates: receipt.total, pages: pages.length, pageQueries, verifyQueries: calls - pageQueries,
+      historyQueries, pagesMs: Math.round(plannedAt - started), verifyMs: Math.round(performance.now() - plannedAt) }));
+    assert.equal(pages.length, 10);
+    assert.equal(historyQueries, pages.length + 1);
+    assert.equal(new Set(pages.flatMap(page => page.items.map(item => item.objectDigest))).size, 936);
+    assert.ok(pages.every(page => page.items.length <= 100));
+    assert.equal(receipt.planned, 936);
+    assert.equal(receipt.canDispatch, false);
+  } finally { f.db.query = query; }
+  // Use the real production planner directly without enabling or dispatching the frozen rule.
+  await f.db.transaction(async client => {
+    await f.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
+    const graph = new Objects(f.db, f.model, f.access, client);
+    const { definition } = await f.automation['ruleDefinition'](rule, graph);
+    const plan = (size?: number) => f.automation['planEvaluateMatches'](graph, rule.id, rule.revision, rule, definition,
+      size === undefined ? undefined : records.slice(0, size).map(r => r.ref));
+    await assert.rejects(plan(), /Rule matches more than 100 objects/);
+    assert.equal((await plan(100)).runsToInsert.length, 100);
+    await assert.rejects(plan(101), /Rule matches more than 100 objects/);
+  });
+  assert.deepEqual(await snapshot(), initial);
+  const related = await f.automation.rule(f.access, f.model, {
+    ...input, name: 'Related fields', onModified: { watch: [{ path: ['relatedItems'], properties: ['label'] }] },
+  });
+  await assert.rejects(f.automation.previewFrozenRule(f.access, f.model, related), /root field watch/);
+});
+
+test('frozen initialization binds ordered read-only pages to objects, workflow, scope and canceled history', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = Array.from({ length: 101 }, (_, i) => {
+    const id = 'review-' + String(i).padStart(3, '0');
+    return { ref: { type: 'TestRecord', id }, properties: { id, name: 'Sensitive-' + i, status: 'active' } };
+  });
+  await f.objects.createBatch(records);
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'Frozen watch', workflow: f.workflow.id, enabled: false, query: { type: 'TestRecord' },
+    onModified: { watch: [{ path: [], properties: ['name'] }], includeAdded: true },
+  });
+  const run = (i: number) => f.automation.run(f.access, f.model,
+    { workflow: f.workflow.id, object: records[i]!.ref, requestId: 'prior-' + i });
+  const canceled = await run(0);
+  await f.automation.cancel(f.access, f.model, canceled.id);
+  const pending = await run(100);
+  const snapshot = async () => (await f.db.query(
+    `SELECT r.*, (SELECT jsonb_agg(w ORDER BY w.id) FROM ${f.db.schema}.workflow_runs w) AS runs,
+      (SELECT count(*) FROM ${f.db.schema}.rule_matches) AS matches
+      FROM ${f.db.schema}.object_rules r WHERE r.id=$1`, [rule.id])).rows[0];
+  await f.db.query(`UPDATE ${f.db.schema}.object_rules SET match_commit=7,process_commit=4,process_cursor=9 WHERE id=$1`, [rule.id]);
+  const initial = await snapshot();
+  const first = () => f.automation.previewFrozenRuleBatch(f.access, f.model, rule);
+  type Page = Awaited<ReturnType<typeof first>>;
+  const next = (page: Page) => f.automation.previewFrozenRuleBatch(f.access, f.model, rule, page);
+  const verify = (...pages: Page[]) => f.automation.verifyFrozenRuleBatches(f.access, f.model, rule, pages);
+  const a = await first();
+  assert.equal(a.total, 101);
+  assert.equal(a.items.length, 100);
+  assert.equal(a.canDispatch, false);
+  assert.doesNotMatch(JSON.stringify(a), /Sensitive-|review-000|prior-0/);
+  await assert.rejects(next({ ...a, page: 1 }), Conflict);
+  const b = await next(a);
+  assert.equal(b.items.length, 1);
+  assert.equal(b.last, true);
+  await assert.rejects(next(a), Conflict);
+  await assert.rejects(next(b), Conflict);
+  await assert.rejects(verify(a), Conflict);
+  await assert.rejects(verify(a, a), Conflict);
+  await assert.rejects(verify(b, a), Conflict);
+  await assert.rejects(verify({ ...a, items: a.items.slice(1) }, b), Conflict);
+  const receipt = await verify(a, b);
+  assert.equal(receipt.canDispatch, false);
+  assert.equal(receipt.canceled, 1);
+  assert.equal(receipt.prior, 1);
+  assert.equal(receipt.planned, 101);
+  await assert.rejects(verify(a, b), Conflict);
+  assert.deepEqual(await snapshot(), initial);
+
+  const concurrent = await first();
+  const results = await Promise.allSettled([next(concurrent), next(concurrent)]);
+  assert.deepEqual(results.map(r => r.status).sort(), ['fulfilled', 'rejected']);
+  const timeout = await first();
+  const clock = t.mock.method(Date, 'now', () => timeout.expiresAt);
+  try { await assert.rejects(next(timeout), Conflict); } finally { clock.mock.restore(); }
+  const c = await first(), d = await next(c);
+  const beforeCancel = await first();
+  await f.automation.cancel(f.access, f.model, pending.id);
+  await assert.rejects(verify(c, d), Conflict);
+  await assert.rejects(next(beforeCancel), Conflict);
+  const drift = await first();
+  await f.objects.edit(records[100]!.ref, 1, { name: 'Updated before continuation' });
+  await assert.rejects(next(drift), Conflict);
+  const changed = await first();
+  await f.automation.workflow(f.access, f.model, { ...f.workflow, name: 'Changed definition' });
+  await assert.rejects(next(changed), Conflict);
+  const revoked = await first();
+  await setGrants(f.db, principal.owner, []);
+  await assert.rejects(next(revoked), /Permission|permission|denied|access/);
+});
+
+test('frozen reviews reject a revocation committed after the scan snapshot opened', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  await f.objects.create({ type: 'TestRecord', id: 'scope-change' }, { id: 'scope-change', name: 'Private', status: 'active' });
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'Review disclosure', workflow: f.workflow.id, enabled: false, query: { type: 'TestRecord' },
+    onModified: { watch: [{ path: [], properties: ['name'] }], includeAdded: true },
+  });
+  const first = () => f.automation.previewFrozenRuleBatch(f.access, f.model, rule);
+  const page = await first();
+  for (const inspect of [
+    () => f.automation.previewFrozenRule(f.access, f.model, rule),
+    first,
+    () => f.automation.verifyFrozenRuleBatches(f.access, f.model, rule, [page]),
+  ]) {
+    let revoked = false;
+    const query = f.db.query.bind(f.db);
+    f.db.query = (async (sql: string, values?: unknown[], client?: any) => {
+      const result = await query(sql, values, client);
+      if (!revoked && sql.includes('.rule_matches')) {
+        revoked = true;
+        await setGrants(f.db, principal.owner, []);
+      }
+      return result;
+    }) as typeof f.db.query;
+    try {
+      await assert.rejects(inspect(), /Permission|permission|denied|access|visibility/);
+      assert.equal(revoked, true);
+    } finally {
+      f.db.query = query;
+      await setGrants(f.db, principal.owner, businessGrants(f.model));
+    }
   }
 });

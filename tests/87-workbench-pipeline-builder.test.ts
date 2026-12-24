@@ -21,6 +21,7 @@ import { Metadata } from '../packages/runtime/metadata.js';
 import { PipelineSyncScheduler } from '../packages/runtime/pipeline-sync.js';
 import { pipelineDefinitionBodySchema, Pipelines } from '../packages/runtime/pipelines.js';
 import { fixture } from './platform-fixture.js';
+import { workbenchBrowser } from './workbench-browser.js';
 
 function pipelineBuilderOntology(): OntologyDocument {
   return {
@@ -201,7 +202,7 @@ test('pipeline-builder pure helpers support all 7 transform steps, all 7 expecta
 
 test('Playwright E2E: Visual Pipeline Builder renders zero-SVG HiDPI Canvas DAG, edits transform steps, runs dry-run preview & quarantine tray with 0 errors', async (t) => {
   const f = await fixture();
-  t.after(f.close);
+  const resources = workbenchBrowser(t, f.close);
 
   const doc = pipelineBuilderOntology();
   const modelDef = new Ontology(doc);
@@ -351,8 +352,8 @@ test('Playwright E2E: Visual Pipeline Builder renders zero-SVG HiDPI Canvas DAG,
 
   const token = 'pb-e2e-token-'.repeat(4);
   const server = createServer().listen(0, '127.0.0.1');
+  resources.server = server;
   await once(server, 'listening');
-  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const config = readConfig({
@@ -388,7 +389,7 @@ test('Playwright E2E: Visual Pipeline Builder renders zero-SVG HiDPI Canvas DAG,
     }
     throw err;
   }
-  t.after(() => browser?.close());
+  resources.browser = browser;
 
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();

@@ -1612,6 +1612,12 @@ test('3. Zero-bypass ModelEgress across ALL 5 paths (ComputeRegistry, ComponentM
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
   });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'llm-scorer',
+    model: 'llm-scorer:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
+  });
   const inv = await compute.invoke(f.access, f.model, {
     endpointId: endpoint.id,
     input: { prompt: 'score claim 42' },
@@ -1894,6 +1900,12 @@ test('4. Comprehensive Fail-Closed Matrix (unconfigured, unreachable, timeout, 5
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
   });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'unconf-llm',
+    model: 'unconf-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
+  });
   await assert.rejects(
     unconfiguredCompute.invoke(f.access, f.model, { endpointId: epUnconf.id, input: { q: 'blocked' } }),
     err => err instanceof ServiceUnavailable && err.retryable === false && err.details?.failClosed === true && err.details?.reason === 'ledger_unconfigured',
@@ -2158,6 +2170,12 @@ test('5. Amended Contract: provably unsent / explicitly unbilled release 100%, p
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
   });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'flaky-llm',
+    model: 'flaky-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
+  });
 
   // 5a. Provably pre-dispatch 4xx rejection on /dispatch aborts BEFORE outbound HTTP -> 0 provider requests & reconcile(outcome="unsent", actual=0)!
   ledger.setMode({ kind: 'allow', budgetMicrousd: 100_000 });
@@ -2206,6 +2224,12 @@ test('5. Amended Contract: provably unsent / explicitly unbilled release 100%, p
     timeoutMs: 1000,
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
+  });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'dead-llm',
+    model: 'dead-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
   });
   const refusedInv = await compute.invoke(f.access, f.model, { endpointId: deadEp.id, input: { prompt: 'conn-refused' } });
   assert.equal(refusedInv.status, 'failed');
@@ -2277,6 +2301,12 @@ test('5. Amended Contract: provably unsent / explicitly unbilled release 100%, p
     timeoutMs: 5_000,
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
+  });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'race-llm',
+    model: 'race-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
   });
   // Each compute call estimates input_tokens (~10) + max_output_tokens (1024) => estimated_cost_microusd = ~3082.
   // Give budget for exactly 2 concurrent reservations (7000 microusd < 3 * 3082) and hold the 2 admitted provider
@@ -2395,6 +2425,12 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
     endpointUrl: `${provider.baseUrl}/compute/infer`,
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
+  });
+  await distModelEgress.setModelClearance(db, {
+    owner: access.principal.owner,
+    provider: 'dist-llm',
+    model: 'dist-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
   });
 
   // 6a. Happy path via compiled dist/engine: reserve -> dispatch -> provider -> reconcile(succeeded)
@@ -2660,6 +2696,12 @@ test('7. Env-driven FOUNDRY_AGENTS_BUDGET_URL & FOUNDRY_AGENTS_BUDGET_ENFORCE ze
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
   });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'env-llm',
+    model: 'env-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
+  });
   await assert.rejects(
     defaultCompute.invoke(f.access, f.model, { endpointId: ep.id, input: { q: 'env-fail-closed' } }),
     err => err instanceof ServiceUnavailable && err.details?.reason === 'ledger_unconfigured' && err.details?.failClosed === true,
@@ -2811,6 +2853,12 @@ test('8. Reconcile timeout (BUDGET_RECONCILE_PENDING), past-expiry conservative 
     timeoutMs: 3000,
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
+  });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'reconcile-timeout-llm',
+    model: 'reconcile-timeout-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
   });
 
   // 8a. Reconcile times out after provider returned 200 -> Foundry MUST throw non-retryable BUDGET_RECONCILE_PENDING,
@@ -3030,6 +3078,18 @@ test('9. Two-service compatible FOUNDRY_AGENTS_BUDGET_URL harness (supports both
     timeoutMs: 3000,
     inputSchema: { type: 'object' },
     outputSchema: { type: 'object' },
+  });
+  await distModelEgress.setModelClearance(db, {
+    owner: access.principal.owner,
+    provider: 'twosvc-dead',
+    model: 'twosvc-dead:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
+  });
+  await distModelEgress.setModelClearance(db, {
+    owner: access.principal.owner,
+    provider: 'twosvc-llm',
+    model: 'twosvc-llm:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
   });
 
   if (mockLedger) {
@@ -10291,6 +10351,12 @@ test('Scoped compute budget binds deployment identity through dispatch, durable 
   const ep = await compute.register(f.access, f.model, {
     name: 'scoped-test', version: '1.0.0', kind: 'llm_model', endpointUrl: provider.baseUrl + '/compute/infer',
     inputSchema: { type: 'object' }, outputSchema: { type: 'object' },
+  });
+  await setModelClearance(f.db, {
+    owner: f.access.principal.owner,
+    provider: 'scoped-test',
+    model: 'scoped-test:1.0.0',
+    clearance: { sensitivity: 'INTERNAL', compartments: [] },
   });
   const invocation = await compute.invoke(f.access, f.model, {
     endpointId: ep.id, input: { message: 'synthetic' }, idempotencyKey: 'scope-example',
