@@ -11,11 +11,14 @@ import {
   foundryDerivedPropertyRid,
   foundryFunctionRid,
   foundryInterfaceRid,
+  foundryLinkTypeRid,
   foundryModelArtifactRid,
+  foundryObjectSetRid,
   foundryObjectTypeRid,
   foundryPipelineRid,
   foundryProcessRid,
   foundryPropertyRid,
+  foundryQueryRid,
   isValidMdnRid,
 } from '../core/rid.js';
 import { combineClassification, internalClassification, type Classification } from '../ontology/classification.js';
@@ -146,7 +149,7 @@ export interface RequiredPolicySpec {
   enforcedChangeClasses?: BundleChangeClass[];
 }
 
-/** A pending Solution upgrade may add requirements or specify a previously untyped evaluator. */
+/** A pending Solution upgrade or release gate caller may add requirements or tighten constraints. */
 export function mergeBundlePolicies(current: readonly RequiredPolicySpec[], requested: readonly RequiredPolicySpec[]) {
   const merged = new Map(current.map(spec => [spec.policy, spec]));
   for (const spec of requested) {
@@ -157,16 +160,98 @@ export function mergeBundlePolicies(current: readonly RequiredPolicySpec[], requ
     if (!prior) {
       merged.set(spec.policy, spec);
     } else {
+      const mergedMaxAge =
+        prior.maxAgeSeconds !== undefined && spec.maxAgeSeconds !== undefined
+          ? Math.min(prior.maxAgeSeconds, spec.maxAgeSeconds)
+          : (prior.maxAgeSeconds ?? spec.maxAgeSeconds);
+      const mergedArtifactKinds =
+        prior.enforcedArtifactKinds || spec.enforcedArtifactKinds
+          ? [...new Set([...(prior.enforcedArtifactKinds ?? []), ...(spec.enforcedArtifactKinds ?? [])])].sort()
+          : undefined;
+      const mergedChangeClasses =
+        prior.enforcedChangeClasses || spec.enforcedChangeClasses
+          ? [...new Set([...(prior.enforcedChangeClasses ?? []), ...(spec.enforcedChangeClasses ?? [])])].sort()
+          : undefined;
       merged.set(spec.policy, {
         ...prior,
         ...(spec.evaluatorKind ? { evaluatorKind: spec.evaluatorKind } : {}),
         ...(spec.trustedEvaluators && !prior.trustedEvaluators ? { trustedEvaluators: spec.trustedEvaluators } : {}),
         ...(spec.requireDistinctFromCreator ? { requireDistinctFromCreator: true } : {}),
-        ...(spec.maxAgeSeconds !== undefined && prior.maxAgeSeconds === undefined ? { maxAgeSeconds: spec.maxAgeSeconds } : {}),
+        ...(mergedMaxAge !== undefined ? { maxAgeSeconds: mergedMaxAge } : {}),
+        ...(mergedArtifactKinds ? { enforcedArtifactKinds: mergedArtifactKinds } : {}),
+        ...(mergedChangeClasses ? { enforcedChangeClasses: mergedChangeClasses } : {}),
       });
     }
   }
   return [...merged.values()];
+}
+
+function canonicalTrustedEvaluatorRule(rule?: TrustedEvaluatorRule): Record<string, unknown> | undefined {
+  if (!rule) return undefined;
+  return {
+    ...(rule.principals?.length ? { principals: [...new Set(rule.principals)].sort() } : {}),
+    ...(rule.roles?.length ? { roles: [...new Set(rule.roles)].sort() } : {}),
+    ...(rule.groups?.length ? { groups: [...new Set(rule.groups)].sort() } : {}),
+    ...(rule.clientIds?.length ? { clientIds: [...new Set(rule.clientIds)].sort() } : {}),
+    ...(rule.requireDistinctFromCreator !== undefined
+      ? { requireDistinctFromCreator: rule.requireDistinctFromCreator }
+      : {}),
+  };
+}
+
+/**
+ * Computes a deterministic SHA-256 digest over the effective policy set (Platform ∪ Installation ∪ Solution ∪ Release)
+ * and policy enforcement config so gate preflight (`evaluate_bundle_gate`) and final activation
+ * (`activate_solution_upgrade`) can be cryptographically compared by Apollo.
+ */
+export function computeEffectivePolicyDigest(
+  requiredPolicies: readonly RequiredPolicySpec[],
+  policyConfig: BundleEvaluationPolicyConfig = {},
+): string {
+  const canonicalPolicies = [...requiredPolicies]
+    .map(spec => ({
+      policy: spec.policy,
+      ...(spec.evaluatorKind ? { evaluatorKind: spec.evaluatorKind } : {}),
+      ...(spec.trustedEvaluators ? { trustedEvaluators: canonicalTrustedEvaluatorRule(spec.trustedEvaluators) } : {}),
+      ...(spec.requireDistinctFromCreator ? { requireDistinctFromCreator: true } : {}),
+      ...(spec.maxAgeSeconds !== undefined ? { maxAgeSeconds: spec.maxAgeSeconds } : {}),
+      ...(spec.enforcedArtifactKinds?.length
+        ? { enforcedArtifactKinds: [...new Set(spec.enforcedArtifactKinds)].sort() }
+        : {}),
+      ...(spec.enforcedChangeClasses?.length
+        ? { enforcedChangeClasses: [...new Set(spec.enforcedChangeClasses)].sort() }
+        : {}),
+    }))
+    .sort((a, b) => a.policy.localeCompare(b.policy));
+
+  const canonicalTrustedByKind = policyConfig.trustedEvaluators
+    ? Object.fromEntries(
+      Object.entries(policyConfig.trustedEvaluators)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([kind, rule]) => [kind, canonicalTrustedEvaluatorRule(rule)]),
+    )
+    : undefined;
+
+  const canonicalConfig = {
+    ...(canonicalTrustedByKind && Object.keys(canonicalTrustedByKind).length
+      ? { trustedEvaluators: canonicalTrustedByKind }
+      : {}),
+    ...(policyConfig.requireDistinctFromCreator !== undefined
+      ? { requireDistinctFromCreator: policyConfig.requireDistinctFromCreator }
+      : {}),
+    ...(policyConfig.enforcedArtifactKinds?.length
+      ? { enforcedArtifactKinds: [...new Set(policyConfig.enforcedArtifactKinds)].sort() }
+      : {}),
+    ...(policyConfig.enforcedChangeClasses?.length
+      ? { enforcedChangeClasses: [...new Set(policyConfig.enforcedChangeClasses)].sort() }
+      : {}),
+  };
+
+  return digest({
+    version: 'effective-policy-v1',
+    requiredPolicies: canonicalPolicies,
+    policyConfig: canonicalConfig,
+  });
 }
 
 export const policyRequirementInputSchema = z.union([
@@ -278,6 +363,23 @@ export const setBundlePolicySchema = z.strictObject({
   enforcedChangeClasses: z.array(bundleChangeClassSchema).max(16).optional(),
 });
 
+export const linkTypeChangeKindSchema = z.enum([
+  'removed',
+  'endpoint_changed',
+  'cardinality_changed',
+  'direction_changed',
+  'property_changed',
+  'modified',
+]);
+
+export const changedLinkTypeInputSchema = z.union([
+  z.string().min(1).max(120),
+  z.strictObject({
+    linkType: z.string().min(1).max(120),
+    changeKind: linkTypeChangeKindSchema.optional(),
+  }),
+]);
+
 export const analyzeImpactSchema = z.strictObject({
   changedProperties: z.array(z.strictObject({
     objectType: z.string().min(1).max(120),
@@ -285,10 +387,11 @@ export const analyzeImpactSchema = z.strictObject({
   })).max(100).default([]),
   sourceFields: z.array(z.string().min(1).max(256)).max(100).default([]),
   pipelineId: z.uuid().optional(),
+  changedLinkTypes: z.array(changedLinkTypeInputSchema).max(100).default([]),
   changedInterfaces: z.array(z.string().min(1).max(120)).max(100).default([]),
   changedFunctions: z.array(z.string().min(1).max(120)).max(100).default([]),
   changedActions: z.array(z.string().min(1).max(120)).max(100).default([]),
-  changedComputeEndpoints: z.array(z.uuid()).max(50).default([]),
+  changedComputeEndpoints: z.array(z.uuid()).max(100).default([]),
 });
 
 export const compareSampleBuildsSchema = z.strictObject({
@@ -428,6 +531,9 @@ export interface ImpactReport {
   ontologyRelease: string;
   affectedProperties: { objectType: string; property: string }[];
   affectedObjectTypes: string[];
+  affectedLinkTypes: string[];
+  affectedObjectSets: { id: string; name: string; mode: string }[];
+  affectedQueries: { id: string; kind: 'ontology_sql_function' | 'saved_object_set'; name: string }[];
   affectedDataSources: string[];
   affectedPipelineIds: string[];
   affectedComputeEndpointIds: string[];
@@ -1181,21 +1287,26 @@ function mapEvalRow(row: Record<string, unknown>): BundleEvaluationRecord {
   };
 }
 
-function resolveLinkedPathTarget(
+function resolveLinkedPathDetails(
   model: PublishedOntology,
   startType: string,
   path: readonly { link: string; as?: string }[],
-): string | null {
-  let current = startType;
+): { targetType: string | null; traversedLinkTypes: string[]; traversedStepNames: string[] } {
+  let current: string | null = startType;
+  const traversedLinkTypes: string[] = [];
+  const traversedStepNames: string[] = [];
   for (const step of path) {
+    traversedStepNames.push(step.link);
+    if (!current) continue;
     try {
       const nav = model.navigation(current, step.link, step.as ?? current);
+      traversedLinkTypes.push(nav.link);
       current = nav.target;
     } catch {
-      return null;
+      current = null;
     }
   }
-  return current;
+  return { targetType: current, traversedLinkTypes, traversedStepNames };
 }
 
 function derivedExprTouches(
@@ -1204,6 +1315,8 @@ function derivedExprTouches(
   model: PublishedOntology,
   typeSet: ReadonlySet<string>,
   propSet: ReadonlySet<string>,
+  affectedLinkTypes: ReadonlySet<string>,
+  affectedLinkNames: ReadonlySet<string>,
 ): boolean {
   switch (expr.op) {
     case 'literal':
@@ -1212,7 +1325,17 @@ function derivedExprTouches(
     case 'timeseries':
       return propSet.has(`${currentType}.${expr.property}`);
     case 'linked': {
-      const targetType = resolveLinkedPathTarget(model, currentType, expr.path);
+      const { targetType, traversedLinkTypes, traversedStepNames } = resolveLinkedPathDetails(
+        model,
+        currentType,
+        expr.path,
+      );
+      if (traversedLinkTypes.some(linkApiName => affectedLinkTypes.has(linkApiName))) {
+        return true;
+      }
+      if (traversedStepNames.some(stepName => affectedLinkNames.has(stepName))) {
+        return true;
+      }
       if (!targetType) return false;
       return expr.property ? propSet.has(`${targetType}.${expr.property}`) : typeSet.has(targetType);
     }
@@ -1221,9 +1344,135 @@ function derivedExprTouches(
     case 'multiply':
     case 'divide':
       return (
-        derivedExprTouches(expr.left, currentType, model, typeSet, propSet)
-        || derivedExprTouches(expr.right, currentType, model, typeSet, propSet)
+        derivedExprTouches(expr.left, currentType, model, typeSet, propSet, affectedLinkTypes, affectedLinkNames)
+        || derivedExprTouches(expr.right, currentType, model, typeSet, propSet, affectedLinkTypes, affectedLinkNames)
       );
+  }
+}
+
+function sqlReferencesIdentifier(sql: string, identifier: string): boolean {
+  if (!identifier) return false;
+  const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'i').test(sql);
+}
+
+function objectSetExprTouches(
+  expr: unknown,
+  typeSet: ReadonlySet<string>,
+  propSet: ReadonlySet<string>,
+  ifaceSet: ReadonlySet<string>,
+  linkTypeSet: ReadonlySet<string>,
+  linkNavNames: ReadonlySet<string>,
+  processSet: ReadonlySet<string>,
+  affectedSetIds: ReadonlySet<string>,
+  depth = 0,
+): boolean {
+  if (depth > 32 || !expr || typeof expr !== 'object') return false;
+  const node = expr as Record<string, unknown>;
+  switch (node.op) {
+    case 'query': {
+      const q = (node.query ?? {}) as Record<string, unknown>;
+      const qType = typeof q.type === 'string' ? q.type : null;
+      if (qType && (typeSet.has(qType) || ifaceSet.has(qType))) return true;
+      if (qType && q.where && typeof q.where === 'object') {
+        for (const propName of Object.keys(q.where as Record<string, unknown>)) {
+          if (propSet.has(`${qType}.${propName}`)) return true;
+        }
+      }
+      return false;
+    }
+    case 'refs': {
+      const refs = Array.isArray(node.objects) ? node.objects : [];
+      return refs.some(
+        r => r && typeof r === 'object' && typeof (r as Record<string, unknown>).type === 'string'
+          && typeSet.has((r as Record<string, unknown>).type as string),
+      );
+    }
+    case 'traverse': {
+      const path = Array.isArray(node.path) ? node.path : [];
+      for (const step of path) {
+        if (!step || typeof step !== 'object') continue;
+        const s = step as Record<string, unknown>;
+        if (typeof s.link === 'string' && (linkTypeSet.has(s.link) || linkNavNames.has(s.link))) {
+          return true;
+        }
+        if (typeof s.as === 'string' && (typeSet.has(s.as) || ifaceSet.has(s.as))) {
+          return true;
+        }
+      }
+      return objectSetExprTouches(
+        node.set,
+        typeSet,
+        propSet,
+        ifaceSet,
+        linkTypeSet,
+        linkNavNames,
+        processSet,
+        affectedSetIds,
+        depth + 1,
+      );
+    }
+    case 'union':
+    case 'intersection': {
+      const sets = Array.isArray(node.sets) ? node.sets : [];
+      return sets.some(child =>
+        objectSetExprTouches(
+          child,
+          typeSet,
+          propSet,
+          ifaceSet,
+          linkTypeSet,
+          linkNavNames,
+          processSet,
+          affectedSetIds,
+          depth + 1,
+        ),
+      );
+    }
+    case 'difference':
+      return (
+        objectSetExprTouches(
+          node.left,
+          typeSet,
+          propSet,
+          ifaceSet,
+          linkTypeSet,
+          linkNavNames,
+          processSet,
+          affectedSetIds,
+          depth + 1,
+        )
+        || objectSetExprTouches(
+          node.right,
+          typeSet,
+          propSet,
+          ifaceSet,
+          linkTypeSet,
+          linkNavNames,
+          processSet,
+          affectedSetIds,
+          depth + 1,
+        )
+      );
+    case 'saved':
+      return typeof node.id === 'string' && affectedSetIds.has(node.id);
+    case 'machinery': {
+      const analysis = (node.analysis ?? {}) as Record<string, unknown>;
+      return typeof analysis.process === 'string' && processSet.has(analysis.process);
+    }
+    case 'sharedProperty': {
+      const types = Array.isArray(node.types) ? node.types : [];
+      if (types.some(t => typeof t === 'string' && typeSet.has(t))) return true;
+      const sp = typeof node.sharedProperty === 'string' ? node.sharedProperty : null;
+      if (sp) {
+        for (const key of propSet) {
+          if (key.endsWith(`.${sp}`)) return true;
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
   }
 }
 
@@ -1259,6 +1508,8 @@ async function automationRuleTouches(
   typeSet: ReadonlySet<string>,
   ifaceSet: ReadonlySet<string>,
   actionSet: ReadonlySet<string>,
+  linkTypeSet: ReadonlySet<string>,
+  objectSetIdSet: ReadonlySet<string>,
   workflowCache: Map<string, unknown>,
   client?: Sql,
 ): Promise<boolean> {
@@ -1266,8 +1517,10 @@ async function automationRuleTouches(
   const obj = body as Record<string, unknown>;
   const checkTypeName = (val: unknown) => typeof val === 'string' && (typeSet.has(val) || ifaceSet.has(val));
   const checkActionName = (val: unknown) => typeof val === 'string' && actionSet.has(val);
+  const checkLinkName = (val: unknown) => typeof val === 'string' && linkTypeSet.has(val);
+  const checkObjectSetId = (val: unknown) => typeof val === 'string' && objectSetIdSet.has(val);
 
-  if (checkTypeName(obj.objectType) || checkTypeName(obj.type)) return true;
+  if (checkTypeName(obj.objectType) || checkTypeName(obj.type) || checkLinkName(obj.linkType) || checkObjectSetId(obj.objectSetId)) return true;
 
   if (obj.query && typeof obj.query === 'object') {
     const q = obj.query as Record<string, unknown>;
@@ -1321,6 +1574,7 @@ export interface RequireBundleEvaluationOptions {
   expectedBundleDigest?: string;
   requiredComponent?: RequiredComponentBinding;
   owner?: string;
+  additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[];
 }
 
 /**
@@ -1348,13 +1602,19 @@ export async function requireBundleEvaluation(
   const explicitOwner = typeof expectedBundleDigestOrOptions === 'object' && expectedBundleDigestOrOptions !== null
     ? expectedBundleDigestOrOptions.owner
     : undefined;
+  const additionalRequiredPolicies = typeof expectedBundleDigestOrOptions === 'object' && expectedBundleDigestOrOptions !== null
+    ? expectedBundleDigestOrOptions.additionalRequiredPolicies
+    : undefined;
 
   const { rows: [policyRow] } = await db.query<{ required_policies: unknown; policy_config?: unknown }>(
     `SELECT required_policies, policy_config FROM ${db.schema}.bundle_evaluation_policy WHERE ontology=$1`,
     [model.document.id],
     client,
   );
-  const requiredPolicies = normalizeRequiredPolicies(policyRow?.required_policies);
+  const configuredPolicies = normalizeRequiredPolicies(policyRow?.required_policies);
+  const requiredPolicies = additionalRequiredPolicies?.length
+    ? mergeBundlePolicies(configuredPolicies, normalizeRequiredPolicies(additionalRequiredPolicies))
+    : configuredPolicies;
   const policyConfig = normalizePolicyConfig(policyRow?.policy_config);
   if (requiredPolicies.length === 0 && !expectedBundleDigest) {
     return undefined;
@@ -2218,13 +2478,15 @@ export class CandidateBundles {
     access: Access,
     model: PublishedOntology,
     bundleDigest: string,
-    overrideRequiredPolicies?: readonly (string | RequiredPolicySpec)[],
+    additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[],
     client?: Sql,
   ): Promise<{
     bundleDigest: string;
     candidate_digest: string;
     passed: boolean;
     allowed: boolean;
+    effectivePolicyDigest: string;
+    effectivePolicies: RequiredPolicySpec[];
     artifactKinds: BundleArtifactKind[];
     changeClasses: BundleChangeClass[];
     policies: {
@@ -2242,11 +2504,14 @@ export class CandidateBundles {
       bundleDigest,
       client,
     );
-    const required = overrideRequiredPolicies
-      ? normalizeRequiredPolicies(overrideRequiredPolicies)
+    // Effective Policies = Platform/Ontology Policies ∪ Pending Installation/Solution Policies ∪ Additional Release Requirements.
+    // Callers may add stricter requirements, never drop configured policies during formal gate evaluation.
+    const effectivePolicies = additionalRequiredPolicies?.length
+      ? mergeBundlePolicies(requiredPolicies, normalizeRequiredPolicies(additionalRequiredPolicies))
       : requiredPolicies;
+    const effectivePolicyDigest = computeEffectivePolicyDigest(effectivePolicies, policyConfig);
     const result = await this.db.withOwner(access.actorOwner, () =>
-      this.evaluateGateInternal(bundle, required, policyConfig, client),
+      this.evaluateGateInternal(bundle, effectivePolicies, policyConfig, client),
     );
     const verifiedPolicies = result.policies.filter(p => p.status === 'passed').map(p => p.policy);
     const apollo = buildApolloDeliveryProvenance(bundle, {
@@ -2260,11 +2525,73 @@ export class CandidateBundles {
       candidate_digest: apollo.candidate_digest,
       passed: result.passed,
       allowed: result.passed,
+      effectivePolicyDigest,
+      effectivePolicies,
       artifactKinds: result.artifactKinds,
       changeClasses: result.changeClasses,
       policies: result.policies,
       evolve_provenance: apollo.evolve_provenance,
       bundle_provenance: apollo.bundle_provenance,
+    };
+  }
+
+  /**
+   * Simulates gate evaluation against an explicit alternate policy set for dry-run / what-if analysis.
+   * Explicitly marked non-credential (`simulation: true`, `releaseCredentialEligible: false`) and never
+   * emits release credentials (`evolve_provenance`).
+   */
+  async simulateGate(
+    access: Access,
+    model: PublishedOntology,
+    bundleDigest: string,
+    simulatedRequiredPolicies: readonly (string | RequiredPolicySpec)[],
+    client?: Sql,
+  ): Promise<{
+    simulation: true;
+    releaseCredentialEligible: false;
+    bundleDigest: string;
+    candidate_digest: string;
+    passed: boolean;
+    allowed: boolean;
+    simulatedPolicyDigest: string;
+    effectivePolicyDigest: string;
+    simulatedPolicies: RequiredPolicySpec[];
+    effectivePolicies: RequiredPolicySpec[];
+    artifactKinds: BundleArtifactKind[];
+    changeClasses: BundleChangeClass[];
+    policies: {
+      policy: string;
+      status: PolicyGateStatus;
+      evaluation?: BundleEvaluationRecord;
+    }[];
+  }> {
+    const bundle = await this.get(access, model, bundleDigest, client);
+    const { requiredPolicies, policyConfig } = await this.candidatePoliciesWithConfig(
+      access,
+      model,
+      bundleDigest,
+      client,
+    );
+    const simulatedPolicies = normalizeRequiredPolicies(simulatedRequiredPolicies);
+    const simulatedPolicyDigest = computeEffectivePolicyDigest(simulatedPolicies, policyConfig);
+    const effectivePolicyDigest = computeEffectivePolicyDigest(requiredPolicies, policyConfig);
+    const result = await this.db.withOwner(access.actorOwner, () =>
+      this.evaluateGateInternal(bundle, simulatedPolicies, policyConfig, client),
+    );
+    return {
+      simulation: true,
+      releaseCredentialEligible: false,
+      bundleDigest: bundle.bundleDigest,
+      candidate_digest: bundle.bundleDigest,
+      passed: result.passed,
+      allowed: result.passed,
+      simulatedPolicyDigest,
+      effectivePolicyDigest,
+      simulatedPolicies,
+      effectivePolicies: requiredPolicies,
+      artifactKinds: result.artifactKinds,
+      changeClasses: result.changeClasses,
+      policies: result.policies,
     };
   }
 
@@ -2400,6 +2727,22 @@ export class CandidateBundles {
     const doc = model.resolvedDocument;
     const propSet = new Set<string>(input.changedProperties.map(p => `${p.objectType}.${p.property}`));
     const typeSet = new Set<string>(input.changedProperties.map(p => p.objectType));
+    const affectedLinkTypes = new Set<string>(
+      input.changedLinkTypes.map(entry => (typeof entry === 'string' ? entry : entry.linkType)),
+    );
+    const affectedLinkNavNames = new Set<string>(affectedLinkTypes);
+    const addLinkNavNames = (linkApiName: string) => {
+      affectedLinkTypes.add(linkApiName);
+      affectedLinkNavNames.add(linkApiName);
+      const linkDef = model.links.get(linkApiName);
+      if (linkDef) {
+        affectedLinkNavNames.add(linkDef.from.name);
+        affectedLinkNavNames.add(linkDef.to.name);
+      }
+    };
+    for (const lt of [...affectedLinkTypes]) {
+      addLinkNavNames(lt);
+    }
     const affectedPipelineIds = new Set<string>();
     if (input.pipelineId) affectedPipelineIds.add(input.pipelineId);
 
@@ -2484,7 +2827,17 @@ export class CandidateBundles {
       }
     }
 
-    // 3. Exact AST walk over resolved derived properties to fixed point (handles inherited Shared Properties & interface aliases)
+    // 2b. Propagate affected ObjectTypes to LinkTypes anchored on them (endpoint types)
+    const syncAffectedLinkTypesFromObjects = () => {
+      for (const link of doc.linkTypes) {
+        if (typeSet.has(link.from.type) || typeSet.has(link.to.type)) {
+          addLinkNavNames(link.apiName);
+        }
+      }
+    };
+    syncAffectedLinkTypesFromObjects();
+
+    // 3. Exact AST walk over resolved derived properties to fixed point (handles inherited Shared Properties, interface aliases, & LinkType traversals)
     const affectedDerivedMap = new Map<string, { objectType: string; property: string }>();
     let derivedChanged = true;
     while (derivedChanged) {
@@ -2494,24 +2847,53 @@ export class CandidateBundles {
           if (!propDef.derived) continue;
           const key = `${ot.apiName}.${propName}`;
           if (affectedDerivedMap.has(key)) continue;
-          if (derivedExprTouches(propDef.derived, ot.apiName, model, typeSet, propSet)) {
+          if (
+            derivedExprTouches(
+              propDef.derived,
+              ot.apiName,
+              model,
+              typeSet,
+              propSet,
+              affectedLinkTypes,
+              affectedLinkNavNames,
+            )
+          ) {
             affectedDerivedMap.set(key, { objectType: ot.apiName, property: propName });
             typeSet.add(ot.apiName);
             propSet.add(key);
+            syncAffectedLinkTypesFromObjects();
             derivedChanged = true;
           }
         }
       }
     }
 
-    // 4. Match Interfaces implemented by affected ObjectTypes (and transitive extends parents)
+    // 4. Match Interfaces implemented by affected ObjectTypes or mapping affected LinkTypes (and transitive extends parents)
     const affectedInterfaces = new Set<string>(input.changedInterfaces);
     for (const ot of doc.objectTypes) {
-      if (!typeSet.has(ot.apiName)) continue;
       for (const [ifaceName, mapping] of Object.entries(ot.interfaces ?? {})) {
-        const mapsAffectedProp = Object.values(mapping.properties).some(p => propSet.has(`${ot.apiName}.${p}`));
-        if (mapsAffectedProp || Object.keys(mapping.properties).length === 0) {
+        const mapsAffectedProp =
+          typeSet.has(ot.apiName)
+          && (Object.values(mapping.properties).some(p => propSet.has(`${ot.apiName}.${p}`))
+            || Object.keys(mapping.properties).length === 0);
+        const mapsAffectedLink = Object.values(mapping.links ?? {}).some(localNavName => {
+          if (affectedLinkNavNames.has(localNavName)) return true;
+          try {
+            const nav = model.navigation(ot.apiName, localNavName);
+            return affectedLinkTypes.has(nav.link);
+          } catch {
+            return false;
+          }
+        });
+        if (mapsAffectedProp || mapsAffectedLink) {
           affectedInterfaces.add(ifaceName);
+        }
+      }
+    }
+    for (const iface of doc.interfaceTypes) {
+      for (const [linkAlias, constraint] of Object.entries(iface.links ?? {})) {
+        if (affectedLinkNavNames.has(linkAlias) || typeSet.has(constraint.target) || affectedInterfaces.has(constraint.target)) {
+          affectedInterfaces.add(iface.apiName);
         }
       }
     }
@@ -2574,10 +2956,17 @@ export class CandidateBundles {
         const deps = fn.dependencies;
         const touchesObject = deps?.objectTypes?.some(t => typeSet.has(t));
         const touchesIface = deps?.interfaceTypes?.some(i => affectedInterfaces.has(i));
+        const touchesLink = deps?.linkTypes?.some(l => affectedLinkTypes.has(l));
         const touchesDs = deps?.dataSources?.some(d => affectedDataSources.has(d));
         const touchesFn = deps?.functions?.some(f => affectedFunctions.has(f));
         const touchesAct = deps?.actions?.some(a => affectedActions.has(a));
-        if (touchesObject || touchesIface || touchesDs || touchesFn || touchesAct) {
+        const touchesSql =
+          fn.implementation?.kind === 'ontology_sql'
+          && (
+            [...affectedLinkTypes].some(l => sqlReferencesIdentifier(fn.implementation!.kind === 'ontology_sql' ? fn.implementation!.sql : '', l))
+            || [...typeSet].some(t => sqlReferencesIdentifier(fn.implementation!.kind === 'ontology_sql' ? fn.implementation!.sql : '', t))
+          );
+        if (touchesObject || touchesIface || touchesLink || touchesDs || touchesFn || touchesAct || touchesSql) {
           affectedFunctions.add(fn.apiName);
           graphChanged = true;
         }
@@ -2593,7 +2982,10 @@ export class CandidateBundles {
         const touchesRules = (act.rules ?? []).some(rule => {
           if (rule.op === 'createObject') return typeSet.has(rule.object.type);
           if (rule.op === 'addLink' || rule.op === 'removeLink') {
-            return typeSet.has(rule.from.type) || typeSet.has(rule.to.type);
+            return affectedLinkTypes.has(rule.link) || typeSet.has(rule.from.type) || typeSet.has(rule.to.type);
+          }
+          if (rule.op === 'applyScenario') {
+            return rule.objectTypes.some(t => typeSet.has(t)) || rule.linkTypes.some(l => affectedLinkTypes.has(l));
           }
           return false;
         });
@@ -2649,6 +3041,7 @@ export class CandidateBundles {
             if (
               deps?.objectTypes?.some(t => typeSet.has(t))
               || deps?.interfaceTypes?.some(i => affectedInterfaces.has(i))
+              || deps?.linkTypes?.some(l => affectedLinkTypes.has(l))
               || deps?.dataSources?.some(d => affectedDataSources.has(d))
               || deps?.functions?.some(f => affectedFunctions.has(f))
               || deps?.actions?.some(a => affectedActions.has(a))
@@ -2667,7 +3060,10 @@ export class CandidateBundles {
             const touchesRules = (act.rules ?? []).some(rule => {
               if (rule.op === 'createObject') return typeSet.has(rule.object.type);
               if (rule.op === 'addLink' || rule.op === 'removeLink') {
-                return typeSet.has(rule.from.type) || typeSet.has(rule.to.type);
+                return affectedLinkTypes.has(rule.link) || typeSet.has(rule.from.type) || typeSet.has(rule.to.type);
+              }
+              if (rule.op === 'applyScenario') {
+                return rule.objectTypes.some(t => typeSet.has(t)) || rule.linkTypes.some(l => affectedLinkTypes.has(l));
               }
               return false;
             });
@@ -2680,10 +3076,11 @@ export class CandidateBundles {
       }
     }
 
-    // 6. Match AgentProfiles referencing any affected ObjectType, Interface, Function, Action, or DataSource
+    // 6. Match AgentProfiles referencing any affected ObjectType, LinkType, Interface, Function, Action, or DataSource
     const affectedAgentProfiles = new Set<string>();
     for (const prof of doc.agentProfiles ?? []) {
       const hitsObj = prof.objects?.some(o => typeSet.has(o));
+      const hitsLink = prof.links?.some(l => affectedLinkTypes.has(l) || affectedLinkNavNames.has(l));
       const hitsIface = prof.interfaces?.some(i => affectedInterfaces.has(i));
       const hitsFn = prof.functions?.some(fn => affectedFunctions.has(fn));
       const hitsAct = prof.actions?.some(a => affectedActions.has(a));
@@ -2691,7 +3088,7 @@ export class CandidateBundles {
       const hitsInst = prof.instructions?.some(
         inst => (inst.action && affectedActions.has(inst.action)) || (inst.function && affectedFunctions.has(inst.function)),
       );
-      if (hitsObj || hitsIface || hitsFn || hitsAct || hitsSrc || hitsInst) {
+      if (hitsObj || hitsLink || hitsIface || hitsFn || hitsAct || hitsSrc || hitsInst) {
         affectedAgentProfiles.add(prof.apiName);
       }
     }
@@ -2704,21 +3101,39 @@ export class CandidateBundles {
       const tracksAffectedType = Boolean(target && typeSet.has(target.objectType));
       const tracksAffectedProp = Boolean(target && propSet.has(`${target.objectType}.${target.property}`));
       const usesAffectedAction = ot.machinery.transitions.some(t => t.action && affectedActions.has(t.action));
+      const usesAffectedLink =
+        ot.machinery.transitions.some(t =>
+          t.execution?.requires?.some(r => r.link && (affectedLinkTypes.has(r.link) || affectedLinkNavNames.has(r.link))),
+        )
+        || (ot.machinery.subprocesses ?? []).some(sp => affectedLinkTypes.has(sp.link) || affectedLinkNavNames.has(sp.link));
       const aggregatesAffectedProp = [ot.machinery.metrics?.node, ot.machinery.metrics?.edge].some(m => {
         if (!m || m.aggregation.op === 'count') return false;
         return Boolean(target && propSet.has(`${target.objectType}.${m.aggregation.property}`));
       });
-      if (typeSet.has(ot.apiName) || tracksAffectedType || tracksAffectedProp || usesAffectedAction || aggregatesAffectedProp) {
+      if (
+        typeSet.has(ot.apiName)
+        || tracksAffectedType
+        || tracksAffectedProp
+        || usesAffectedAction
+        || usesAffectedLink
+        || aggregatesAffectedProp
+      ) {
         affectedProcesses.add(ot.apiName);
       }
     }
 
-    // 8. Match DecisionPolicies referencing affected types, sources, functions, or processes
+    // 8. Match DecisionPolicies referencing affected types, links, sources, functions, or processes
     const affectedDecisionPolicies = new Set<string>();
     for (const dp of doc.decisionPolicies ?? []) {
+      const touchesObsLink =
+        Boolean(dp.observationLink && (affectedLinkTypes.has(dp.observationLink) || affectedLinkNavNames.has(dp.observationLink)));
+      const touchesAdoptedLink =
+        Boolean(dp.adoptedFromLink && (affectedLinkTypes.has(dp.adoptedFromLink) || affectedLinkNavNames.has(dp.adoptedFromLink)));
       if (
         typeSet.has(dp.decisionType)
         || typeSet.has(dp.observationType)
+        || touchesObsLink
+        || touchesAdoptedLink
         || (dp.observationSource && affectedDataSources.has(dp.observationSource))
         || affectedFunctions.has(dp.matchFunction)
         || (dp.evaluateOutcomeFunction && affectedFunctions.has(dp.evaluateOutcomeFunction))
@@ -2728,7 +3143,59 @@ export class CandidateBundles {
       }
     }
 
-    // 9. Match persisted Automate object_rules (including resolving saved workflow UUIDs)
+    // 8b. Match persisted ObjectSets and Ontology SQL Queries (fixed-point over nested `saved` object sets)
+    const affectedObjectSets: { id: string; name: string; mode: string }[] = [];
+    const affectedObjectSetIds = new Set<string>();
+    await this.db.withOwner(access.actorOwner, async () => {
+      const setRows = (await this.db.query<{ id: string; name: string; mode: string; expression: unknown }>(
+        `SELECT id, name, mode, expression
+         FROM ${this.db.schema}.object_sets
+         WHERE ontology=$1 AND (owner=$2 OR owner=ANY($3::text[]) OR (readers ? $4 AND (owner NOT LIKE 'org:%' OR owner=ANY($3::text[]))))
+         ORDER BY name, id`,
+        [model.document.id, scopeOwner, access.readableScopes, access.actorOwner],
+        client,
+      )).rows;
+      let setsChanged = true;
+      while (setsChanged) {
+        setsChanged = false;
+        for (const row of setRows) {
+          const id = String(row.id);
+          if (affectedObjectSetIds.has(id)) continue;
+          if (
+            objectSetExprTouches(
+              row.expression,
+              typeSet,
+              propSet,
+              affectedInterfaces,
+              affectedLinkTypes,
+              affectedLinkNavNames,
+              affectedProcesses,
+              affectedObjectSetIds,
+            )
+          ) {
+            affectedObjectSetIds.add(id);
+            affectedObjectSets.push({ id, name: String(row.name), mode: String(row.mode) });
+            setsChanged = true;
+          }
+        }
+      }
+    });
+    affectedObjectSets.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+
+    const affectedQueries: { id: string; kind: 'ontology_sql_function' | 'saved_object_set'; name: string }[] = [];
+    for (const fn of doc.functionTypes) {
+      if (fn.implementation?.kind === 'ontology_sql' && affectedFunctions.has(fn.apiName)) {
+        affectedQueries.push({ id: fn.apiName, kind: 'ontology_sql_function', name: fn.apiName });
+      }
+    }
+    for (const setEntry of affectedObjectSets) {
+      if (setEntry.mode === 'dynamic') {
+        affectedQueries.push({ id: setEntry.id, kind: 'saved_object_set', name: setEntry.name });
+      }
+    }
+    affectedQueries.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+
+    // 9. Match persisted Automate object_rules (including resolving saved workflow UUIDs, link types, & object sets)
     const affectedAutomationRules: { id: string; name: string; enabled: boolean }[] = [];
     await this.db.withOwner(access.actorOwner, async () => {
       const ruleRows = (await this.db.query<{ id: string; name: string; body: unknown; enabled: boolean }>(
@@ -2747,6 +3214,8 @@ export class CandidateBundles {
           ruleTypes,
           affectedInterfaces,
           affectedActions,
+          affectedLinkTypes,
+          affectedObjectSetIds,
           workflowCache,
           client,
         )) {
@@ -2760,6 +3229,7 @@ export class CandidateBundles {
       return { objectType: key.slice(0, dot), property: key.slice(dot + 1) };
     });
     const sortedObjectTypes = [...typeSet].sort();
+    const sortedLinkTypes = [...affectedLinkTypes].sort();
     const sortedDataSources = [...affectedDataSources].sort();
     const sortedPipelineIds = [...affectedPipelineIds].sort();
     const sortedComputeEndpointIds = [...affectedComputeEndpointIds].sort();
@@ -2778,6 +3248,11 @@ export class CandidateBundles {
     for (const p of affectedProperties) ridSet.add(foundryPropertyRid(ontologyId, p.objectType, p.property));
     for (const dp of sortedDerivedProperties) ridSet.add(foundryDerivedPropertyRid(ontologyId, dp.objectType, dp.property));
     for (const ot of sortedObjectTypes) ridSet.add(foundryObjectTypeRid(ontologyId, ot));
+    for (const lt of sortedLinkTypes) ridSet.add(foundryLinkTypeRid(ontologyId, lt));
+    for (const os of affectedObjectSets) ridSet.add(foundryObjectSetRid(os.id));
+    for (const q of affectedQueries) {
+      if (q.kind === 'ontology_sql_function') ridSet.add(foundryQueryRid(ontologyId, q.id));
+    }
     for (const ds of sortedDataSources) ridSet.add(foundryDataSourceRid(ontologyId, ds));
     for (const pid of sortedPipelineIds) ridSet.add(foundryPipelineRid(pid));
     for (const cid of sortedComputeEndpointIds) ridSet.add(foundryComputeEndpointRid(cid));
@@ -2795,6 +3270,9 @@ export class CandidateBundles {
       ontologyRelease: model.release,
       affectedProperties,
       affectedObjectTypes: sortedObjectTypes,
+      affectedLinkTypes: sortedLinkTypes,
+      affectedObjectSets,
+      affectedQueries,
       affectedDataSources: sortedDataSources,
       affectedPipelineIds: sortedPipelineIds,
       affectedComputeEndpointIds: sortedComputeEndpointIds,

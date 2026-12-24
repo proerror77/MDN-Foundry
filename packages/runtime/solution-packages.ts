@@ -11,6 +11,7 @@ import { residentSuccessor, residentApproval, lockResidentChain, type ResidentSu
 import { Access, resource } from './access.js';
 import {
   CandidateBundles,
+  computeEffectivePolicyDigest,
   mergeBundlePolicies,
   requireBundleEvaluation,
   policyRequirementInputSchema,
@@ -1709,7 +1710,11 @@ export class SolutionInstaller {
   }
 
   async activateUpgrade(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, installationId: string,
-    evidenceIds: readonly string[] = [], reviewedDwell?: ReviewedDwellContinuity) {
+    evidenceIds: readonly string[] = [], reviewedDwell?: ReviewedDwellContinuity,
+    options?: {
+      additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[];
+      expectedEffectivePolicyDigest?: string;
+    }) {
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
       await access.refresh(tx);
       access.requireWriteScope(access.principal.owner);
@@ -1722,12 +1727,37 @@ export class SolutionInstaller {
       if (reviewedDwell && (!guard || pending.details.rollback || reviewedDwell.installationId !== pending.id
         || reviewedDwell.targetRelease !== pending.ontologyRelease))
         throw new Conflict('Reviewed dwell continuity requires the exact guarded Solution upgrade');
+      const extraPolicies = options?.additionalRequiredPolicies?.length
+        ? options.additionalRequiredPolicies.map(p => (typeof p === 'string' ? { policy: p } : p))
+        : [];
       if (pending.state === 'installed' && live.release === pending.ontologyRelease) {
         const activation = pending.details.evaluationActivation;
         if (guard && (!activation || activation.actor !== evaluationActor(access)
           || (evidenceIds.length && digest([...evidenceIds].sort()) !== digest(activation.evidenceIds)))) throw staleEvidence();
         metadata.checkBindings(live, bindings);
-        return { installation: pending, model: live };
+        const liveFull = await this.bundles.getFullPolicy(publisher, live, tx);
+        const liveEffectivePolicies = extraPolicies.length
+          ? mergeBundlePolicies(liveFull.requiredPolicies, extraPolicies)
+          : liveFull.requiredPolicies;
+        const liveEffectivePolicyDigest = computeEffectivePolicyDigest(liveEffectivePolicies, {
+          ...(liveFull.trustedEvaluators ? { trustedEvaluators: liveFull.trustedEvaluators } : {}),
+          ...(liveFull.requireDistinctFromCreator !== undefined
+            ? { requireDistinctFromCreator: liveFull.requireDistinctFromCreator }
+            : {}),
+          ...(liveFull.enforcedArtifactKinds ? { enforcedArtifactKinds: liveFull.enforcedArtifactKinds } : {}),
+          ...(liveFull.enforcedChangeClasses ? { enforcedChangeClasses: liveFull.enforcedChangeClasses } : {}),
+        });
+        if (options?.expectedEffectivePolicyDigest && liveEffectivePolicyDigest !== options.expectedEffectivePolicyDigest) {
+          throw new Conflict(
+            `Effective policy digest mismatch on activated upgrade: expected ${options.expectedEffectivePolicyDigest}, actual ${liveEffectivePolicyDigest}`,
+          );
+        }
+        return {
+          installation: pending,
+          model: live,
+          effectivePolicyDigest: liveEffectivePolicyDigest,
+          effectivePolicies: liveEffectivePolicies,
+        };
       }
       if (guard && (pending.state !== 'upgrade_prepared' || !pending.bundleDigest)) throw staleEvidence();
       if (pending.state !== 'upgrade_prepared' || !pending.bundleDigest) throw new Conflict('Installation is not a prepared Solution upgrade');
@@ -1814,10 +1844,29 @@ export class SolutionInstaller {
         };
       }
       let previousRequiredPolicies: RequiredPolicySpec[] | undefined;
+      let effectivePolicyDigest = '';
+      let effectivePolicies: RequiredPolicySpec[] = [];
       await asCatalog(async () => {
         if (!pending.details.rollback?.restorePolicies) {
           previousRequiredPolicies = await this.bundles.getPolicy(publisher, model, tx);
           await this.applyPolicy(publisher, model, pending.details.requiredPolicies ?? [], tx);
+        }
+        const activeFullPolicy = await this.bundles.getFullPolicy(publisher, model, tx);
+        effectivePolicies = extraPolicies.length
+          ? mergeBundlePolicies(activeFullPolicy.requiredPolicies, extraPolicies)
+          : activeFullPolicy.requiredPolicies;
+        effectivePolicyDigest = computeEffectivePolicyDigest(effectivePolicies, {
+          ...(activeFullPolicy.trustedEvaluators ? { trustedEvaluators: activeFullPolicy.trustedEvaluators } : {}),
+          ...(activeFullPolicy.requireDistinctFromCreator !== undefined
+            ? { requireDistinctFromCreator: activeFullPolicy.requireDistinctFromCreator }
+            : {}),
+          ...(activeFullPolicy.enforcedArtifactKinds ? { enforcedArtifactKinds: activeFullPolicy.enforcedArtifactKinds } : {}),
+          ...(activeFullPolicy.enforcedChangeClasses ? { enforcedChangeClasses: activeFullPolicy.enforcedChangeClasses } : {}),
+        });
+        if (options?.expectedEffectivePolicyDigest && effectivePolicyDigest !== options.expectedEffectivePolicyDigest) {
+          throw new Conflict(
+            `Effective policy digest mismatch between gate preflight and activation: expected ${options.expectedEffectivePolicyDigest}, actual ${effectivePolicyDigest}`,
+          );
         }
         if (live.release === pending.ontologyRelease) {
           // Pre-atomicity versions could publish the release and crash before updating the installation.
@@ -1825,12 +1874,14 @@ export class SolutionInstaller {
           await requireBundleEvaluation(this.db, tx, model, bundle.manifest.projectionFingerprint, {
             expectedBundleDigest: bundle.bundleDigest,
             owner: pending.owner,
+            ...(extraPolicies.length ? { additionalRequiredPolicies: extraPolicies } : {}),
           });
         }
         await metadata.activate(model.release, bindings, publisher, tx, {
           solutionInstallationId: pending.id,
           reviewedDwell,
           expectedBundleDigest: bundle.bundleDigest,
+          ...(extraPolicies.length ? { additionalRequiredPolicies: extraPolicies } : {}),
         });
         if (pending.details.rollback?.restorePolicies) {
           const restoreList = pending.details.rollback.previousRequiredPolicies ?? [];
@@ -1872,7 +1923,7 @@ export class SolutionInstaller {
         [pending.id, pending.owner, JSON.stringify(activationDetailsPatch)], tx,
       );
       if (!row) throw new Conflict('Prepared installation changed concurrently');
-      return { installation: mapInstallationRow(row), model };
+      return { installation: mapInstallationRow(row), model, effectivePolicyDigest, effectivePolicies };
     }));
   }
 

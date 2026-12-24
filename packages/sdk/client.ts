@@ -1101,6 +1101,18 @@ export class OntologyClient {
   ) {
     return this.service<T>('evaluate_bundle_gate', input, options);
   }
+  simulateBundleGate<T = Record<string, unknown>>(
+    input: { bundleDigest: string; requiredPolicies: ({ policy: string; evaluatorKind?: string } | string)[] },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('simulate_bundle_gate', input, options);
+  }
+  verifyInterfaceCompatibility<T = Record<string, unknown>>(
+    input: { candidateDocument: Record<string, unknown>; baselineDocument?: Record<string, unknown> },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('verify_interface_compatibility', input, options);
+  }
   diffCandidateBundles<T = Record<string, unknown>>(
     input: { baseBundleDigest: string; targetBundleDigest: string },
     options?: ServiceCallOptions,

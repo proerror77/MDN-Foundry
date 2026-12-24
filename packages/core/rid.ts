@@ -13,9 +13,12 @@ export const DEFAULT_RID_INSTANCE = 'main';
 export const FOUNDRY_RID_TYPES = [
   'ontology',
   'object-type',
+  'link-type',
   'property',
   'derived-property',
   'interface',
+  'object-set',
+  'query',
   'data-source',
   'data-connection',
   'pipeline',
@@ -150,6 +153,30 @@ export const foundryObjectTypeRid = (ontology: string, objectType: string, insta
     instance,
     type: 'object-type',
     locator: `${validateLocatorSegment(ontology, 'ontology')}.${validateLocatorSegment(objectType, 'objectType')}`,
+  });
+
+export const foundryLinkTypeRid = (ontology: string, linkType: string, instance = DEFAULT_RID_INSTANCE): string =>
+  buildMdnRid({
+    service: 'foundry',
+    instance,
+    type: 'link-type',
+    locator: `${validateLocatorSegment(ontology, 'ontology')}.${validateLocatorSegment(linkType, 'linkType')}`,
+  });
+
+export const foundryObjectSetRid = (objectSetId: string, instance = DEFAULT_RID_INSTANCE): string =>
+  buildMdnRid({
+    service: 'foundry',
+    instance,
+    type: 'object-set',
+    locator: validateLocatorSegment(objectSetId, 'objectSetId'),
+  });
+
+export const foundryQueryRid = (ontology: string, queryName: string, instance = DEFAULT_RID_INSTANCE): string =>
+  buildMdnRid({
+    service: 'foundry',
+    instance,
+    type: 'query',
+    locator: `${validateLocatorSegment(ontology, 'ontology')}.${validateLocatorSegment(queryName, 'query')}`,
   });
 
 export const foundryPropertyRid = (
