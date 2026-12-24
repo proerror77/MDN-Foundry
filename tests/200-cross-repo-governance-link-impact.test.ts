@@ -6,7 +6,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { verifyCrossSolutionInterfaceCompatibility } from '../packages/ontology/interface-compatibility.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
-import { CandidateBundles, analyzeImpactSchema } from '../packages/runtime/candidate-bundles.js';
+import { CandidateBundles, analyzeImpactSchema, mergeBundlePolicies } from '../packages/runtime/candidate-bundles.js';
 import { Metadata, type Bindings } from '../packages/runtime/metadata.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { ResourceCatalog } from '../packages/runtime/resource-catalog.js';
@@ -343,5 +343,273 @@ test('P2-01: MDN-Foundry conforms to shared mdn-governance-contracts-v1 fixtures
   }
   for (const invalidCase of contract.fixtures.solutionEvaluationGuard.invalid) {
     assert.throws(() => solutionEvaluationGuard.parse(invalidCase.payload), invalidCase.name);
+  }
+});
+
+test('Review regressions: policy scope preservation, polymorphic/action interface checks, chained derived RIDs, qualified nav impact', async () => {
+  // 1. P1: Merging an unconditional policy with a scoped request preserves universal applicability
+  const mergedUnconditional = mergeBundlePolicies(
+    [{ policy: 'eval_gate' }],
+    [{ policy: 'eval_gate', enforcedArtifactKinds: ['pipeline'] }],
+  );
+  assert.equal(mergedUnconditional[0]?.enforcedArtifactKinds, undefined);
+  assert.equal(mergedUnconditional[0]?.enforcedChangeClasses, undefined);
+
+  // Inherited policyConfig scope is unioned rather than replaced
+  const mergedInherited = mergeBundlePolicies(
+    [{ policy: 'eval_gate' }],
+    [{ policy: 'eval_gate', enforcedArtifactKinds: ['pipeline'] }],
+    { enforcedArtifactKinds: ['ontology_release'] },
+  );
+  assert.deepEqual(mergedInherited[0]?.enforcedArtifactKinds, ['ontology_release', 'pipeline']);
+
+  // 2. P2: Polymorphic link target (concrete ObjectType implementing target Interface) is accepted
+  const polyDoc: OntologyDocument = {
+    id: 'PolyIfaceTest',
+    version: '1.0.0',
+    objectTypes: [
+      {
+        apiName: 'Item',
+        displayName: 'Item',
+        description: 'Concrete deliverable item',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+        },
+        interfaces: {
+          WorkUnit: { properties: { id: 'id', title: 'title' }, links: {}, actions: {} },
+        },
+      },
+      {
+        apiName: 'Plan',
+        displayName: 'Plan',
+        description: 'Plan owning concrete Items',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+        },
+        interfaces: {
+          WorkContainer: {
+            properties: { id: 'id' },
+            links: { units: 'items' },
+            actions: { close: { action: 'closePlan', parameters: { container: 'plan', reason: 'reason' } } },
+          },
+        },
+      },
+    ],
+    interfaceTypes: [
+      {
+        apiName: 'WorkUnit',
+        description: 'Work unit interface',
+        properties: {
+          id: { description: 'ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+        },
+        optionalProperties: [],
+        links: {},
+        actions: {},
+      },
+      {
+        apiName: 'WorkContainer',
+        description: 'Container referencing WorkUnit interface',
+        properties: { id: { description: 'ID', schema: { type: 'string' }, required: true } },
+        optionalProperties: [],
+        links: { units: { target: 'WorkUnit', cardinality: 'many', required: true } },
+        actions: {
+          close: {
+            required: true,
+            parameters: {
+              type: 'object',
+              required: ['container', 'reason'],
+              properties: {
+                container: { type: 'string' },
+                reason: { type: 'string' },
+              },
+            },
+            objectParameters: { container: 'WorkContainer' },
+          },
+        },
+      },
+    ],
+    linkTypes: [
+      {
+        apiName: 'PlanHasItem',
+        description: 'Links Plan to concrete Item implementing WorkUnit',
+        from: { type: 'Plan', name: 'items', cardinality: 'many' },
+        to: { type: 'Item', name: 'plan', cardinality: 'one' },
+      },
+    ],
+    actionTypes: [
+      {
+        apiName: 'closePlan',
+        description: 'Close a plan',
+        parameters: {
+          type: 'object',
+          required: ['plan', 'reason'],
+          properties: {
+            plan: { type: 'string' },
+            reason: { type: 'string' },
+          },
+        },
+        objectParameters: { plan: 'Plan' },
+        submissionCriteria: [],
+        rules: [{ op: 'editObject', object: { parameter: 'plan' }, expectedRevision: { literal: 1 }, properties: { title: { parameter: 'reason' } } }],
+        result: { type: 'Plan', id: { parameter: 'plan' } },
+      },
+    ],
+    functionTypes: [],
+    dataSources: [],
+    agentProfiles: [],
+  };
+  const polyOk = verifyCrossSolutionInterfaceCompatibility(polyDoc, structuredClone(polyDoc));
+  assert.equal(polyOk.compatible, true, `expected polymorphic link + valid action to be compatible, got ${JSON.stringify(polyOk.violations)}`);
+
+  // 3. P2: Changing implementing Action parameter schema breaks compatibility even when Action name is retained
+  const brokenActionDoc = structuredClone(polyDoc);
+  brokenActionDoc.actionTypes[0]!.parameters = {
+    type: 'object',
+    required: ['plan', 'reason', 'extraRequired'],
+    properties: {
+      plan: { type: 'string' },
+      reason: { type: 'integer' },
+      extraRequired: { type: 'string' },
+    },
+  };
+  const brokenActionReport = verifyCrossSolutionInterfaceCompatibility(polyDoc, brokenActionDoc);
+  assert.equal(brokenActionReport.compatible, false);
+  assert.ok(
+    brokenActionReport.violations.some(v => v.code === 'implementation_action_incompatible' && v.member === 'close'),
+    `expected implementation_action_incompatible violation, got ${JSON.stringify(brokenActionReport.violations)}`,
+  );
+
+  // 4 & 5. P2: Chained derived property RIDs in ResourceCatalog + qualified nav names in analyzeImpact
+  const f = await fixture();
+  try {
+    const scopeDoc: OntologyDocument = {
+      id: 'NavScopeAndChainTest',
+      version: '1.0.0',
+      objectTypes: [
+        {
+          apiName: 'Invoice',
+          displayName: 'Invoice',
+          description: 'Invoice',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          properties: {
+            id: { description: 'ID', schema: { type: 'string' }, required: true },
+            itemCount: {
+              description: 'Count of invoice items',
+              schema: { type: 'number' },
+              required: false,
+              derived: { op: 'linked', path: [{ link: 'items' }], aggregate: 'count' },
+            },
+            doubledItemCount: {
+              description: 'Chained derived property referencing itemCount',
+              schema: { type: 'number' },
+              required: false,
+              derived: { op: 'add', left: { op: 'property', property: 'itemCount' }, right: { op: 'literal', value: 1 } },
+            },
+          },
+          interfaces: {},
+        },
+        {
+          apiName: 'InvoiceLine',
+          displayName: 'InvoiceLine',
+          description: 'Invoice line',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          properties: { id: { description: 'ID', schema: { type: 'string' }, required: true } },
+          interfaces: {},
+        },
+        {
+          apiName: 'Order',
+          displayName: 'Order',
+          description: 'Unrelated Order also using nav name "items"',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          properties: {
+            id: { description: 'ID', schema: { type: 'string' }, required: true },
+            orderItemCount: {
+              description: 'Count of order items',
+              schema: { type: 'number' },
+              required: false,
+              derived: { op: 'linked', path: [{ link: 'items' }], aggregate: 'count' },
+            },
+          },
+          interfaces: {},
+        },
+        {
+          apiName: 'OrderLine',
+          displayName: 'OrderLine',
+          description: 'Order line',
+          primaryKey: 'id',
+          titleProperty: 'id',
+          properties: { id: { description: 'ID', schema: { type: 'string' }, required: true } },
+          interfaces: {},
+        },
+      ],
+      interfaceTypes: [],
+      linkTypes: [
+        {
+          apiName: 'InvoiceHasLine',
+          description: 'Invoice items',
+          from: { type: 'Invoice', name: 'items', cardinality: 'many' },
+          to: { type: 'InvoiceLine', name: 'invoice', cardinality: 'one' },
+        },
+        {
+          apiName: 'OrderHasLine',
+          description: 'Order items',
+          from: { type: 'Order', name: 'items', cardinality: 'many' },
+          to: { type: 'OrderLine', name: 'order', cardinality: 'one' },
+        },
+      ],
+      actionTypes: [],
+      functionTypes: [],
+      dataSources: [],
+      agentProfiles: [],
+    };
+    const ont = new Ontology(scopeDoc);
+    await setGrants(f.db, 'publisher', [
+      { resource: 'PlatformFixture', permission: 'manage_definition' },
+      { resource: scopeDoc.id, permission: 'manage_definition' },
+    ]);
+    await f.publisher.refresh();
+    const bindings: Bindings = { describe: () => ({ functions: {}, sources: {} }) };
+    const metadata = new Metadata(f.db, scopeDoc.id);
+    const model = await metadata.publish(scopeDoc, bindings, f.publisher);
+    const operator = 'nav-chain-operator';
+    await setGrants(f.db, operator, [
+      ...businessGrants(ont),
+      { resource: scopeDoc.id, permission: 'view_definition' },
+      { resource: scopeDoc.id, permission: 'edit_definition' },
+    ]);
+    const access = await Access.load(f.db, { owner: operator, scopes: ['ontology:read', 'ontology:write'] });
+    const bundles = new CandidateBundles(f.db);
+
+    const impact = await bundles.analyzeImpact(access, model, {
+      changedLinkTypes: [{ linkType: 'InvoiceHasLine', changeKind: 'cardinality_changed' }],
+    });
+    assert.ok(impact.affectedDerivedProperties.some(d => d.objectType === 'Invoice' && d.property === 'itemCount'));
+    assert.ok(impact.affectedDerivedProperties.some(d => d.objectType === 'Invoice' && d.property === 'doubledItemCount'));
+    assert.ok(
+      !impact.affectedDerivedProperties.some(d => d.objectType === 'Order' && d.property === 'orderItemCount'),
+      'Changing InvoiceHasLine must NOT falsely mark Order.orderItemCount as affected despite shared nav name "items"',
+    );
+
+    const catalog = new ResourceCatalog(f.db);
+    const linkRid = foundryLinkTypeRid(scopeDoc.id, 'InvoiceHasLine');
+    const lineage = await catalog.getResourceLineage(access, model, { rid: linkRid, direction: 'downstream', maxDepth: 4 });
+    const downstreamRids = new Set(lineage.nodes.map(n => n.rid));
+    assert.ok(downstreamRids.has(foundryDerivedPropertyRid(scopeDoc.id, 'Invoice', 'itemCount')));
+    assert.ok(
+      downstreamRids.has(foundryDerivedPropertyRid(scopeDoc.id, 'Invoice', 'doubledItemCount')),
+      'Chained derived property must resolve via derived-property RID in ResourceCatalog lineage',
+    );
+  } finally {
+    await f.close();
   }
 });

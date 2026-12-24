@@ -598,6 +598,13 @@ export class ResourceCatalog {
         },
       });
 
+      const propertyRidFor = (objectTypeName: string, targetPropName: string): string => {
+        const targetPropDef = model.objects.get(objectTypeName)?.properties[targetPropName];
+        return targetPropDef?.derived
+          ? foundryDerivedPropertyRid(ontologyId, objectTypeName, targetPropName)
+          : foundryPropertyRid(ontologyId, objectTypeName, targetPropName);
+      };
+
       for (const [propName, propDef] of Object.entries(ot.properties)) {
         const isDerived = Boolean(propDef.derived);
         const propRid = isDerived
@@ -609,7 +616,7 @@ export class ResourceCatalog {
             if (!expr) return;
             if (expr.op === 'property' || expr.op === 'timeseries') {
               if (Object.hasOwn(ot.properties, expr.property)) {
-                propDeps.push(foundryPropertyRid(ontologyId, ot.apiName, expr.property));
+                propDeps.push(propertyRidFor(ot.apiName, expr.property));
               }
             } else if (expr.op === 'linked') {
               let curType: string | null = ot.apiName;
@@ -624,7 +631,7 @@ export class ResourceCatalog {
                 }
               }
               if (curType && expr.property) {
-                propDeps.push(foundryPropertyRid(ontologyId, curType, expr.property));
+                propDeps.push(propertyRidFor(curType, expr.property));
               } else if (curType && knownObjectTypes.has(curType)) {
                 propDeps.push(foundryObjectTypeRid(ontologyId, curType));
               }

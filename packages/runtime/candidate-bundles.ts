@@ -150,37 +150,79 @@ export interface RequiredPolicySpec {
 }
 
 /** A pending Solution upgrade or release gate caller may add requirements or tighten constraints. */
-export function mergeBundlePolicies(current: readonly RequiredPolicySpec[], requested: readonly RequiredPolicySpec[]) {
+export function mergeBundlePolicies(
+  current: readonly RequiredPolicySpec[],
+  requested: readonly RequiredPolicySpec[],
+  policyConfig: BundleEvaluationPolicyConfig = {},
+) {
   const merged = new Map(current.map(spec => [spec.policy, spec]));
+  const configKinds = policyConfig.enforcedArtifactKinds?.length ? policyConfig.enforcedArtifactKinds : undefined;
+  const configClasses = policyConfig.enforcedChangeClasses?.length ? policyConfig.enforcedChangeClasses : undefined;
+  const configHasScope = Boolean(configKinds || configClasses);
+
   for (const spec of requested) {
     const prior = merged.get(spec.policy);
     if (prior?.evaluatorKind && spec.evaluatorKind && prior.evaluatorKind !== spec.evaluatorKind) {
       throw new Conflict(`Solution requires a conflicting evaluator kind for policy "${spec.policy}"`);
     }
     if (!prior) {
-      merged.set(spec.policy, spec);
+      const specHasScope = Boolean(spec.enforcedArtifactKinds?.length || spec.enforcedChangeClasses?.length);
+      if (!specHasScope && configHasScope) {
+        // Explicit unconditional added requirement must not be silently narrowed by inherited policyConfig scope.
+        merged.set(spec.policy, {
+          ...spec,
+          enforcedArtifactKinds: [...bundleArtifactKindSchema.options],
+          enforcedChangeClasses: [...bundleChangeClassSchema.options],
+        });
+      } else {
+        merged.set(spec.policy, spec);
+      }
     } else {
       const mergedMaxAge =
         prior.maxAgeSeconds !== undefined && spec.maxAgeSeconds !== undefined
           ? Math.min(prior.maxAgeSeconds, spec.maxAgeSeconds)
           : (prior.maxAgeSeconds ?? spec.maxAgeSeconds);
-      const mergedArtifactKinds =
-        prior.enforcedArtifactKinds || spec.enforcedArtifactKinds
-          ? [...new Set([...(prior.enforcedArtifactKinds ?? []), ...(spec.enforcedArtifactKinds ?? [])])].sort()
-          : undefined;
-      const mergedChangeClasses =
-        prior.enforcedChangeClasses || spec.enforcedChangeClasses
-          ? [...new Set([...(prior.enforcedChangeClasses ?? []), ...(spec.enforcedChangeClasses ?? [])])].sort()
-          : undefined;
-      merged.set(spec.policy, {
+      const priorEffectiveKinds = prior.enforcedArtifactKinds?.length ? prior.enforcedArtifactKinds : configKinds;
+      const priorEffectiveClasses = prior.enforcedChangeClasses?.length ? prior.enforcedChangeClasses : configClasses;
+      const priorUnconditional = !priorEffectiveKinds?.length && !priorEffectiveClasses?.length;
+      const specUnconditional = !spec.enforcedArtifactKinds?.length && !spec.enforcedChangeClasses?.length;
+
+      let mergedArtifactKinds: BundleArtifactKind[] | undefined;
+      let mergedChangeClasses: BundleChangeClass[] | undefined;
+      if (priorUnconditional || specUnconditional) {
+        if (configHasScope) {
+          // Preserve universal applicability even when policyConfig defines narrower defaults.
+          mergedArtifactKinds = [...bundleArtifactKindSchema.options];
+          mergedChangeClasses = [...bundleChangeClassSchema.options];
+        } else {
+          mergedArtifactKinds = undefined;
+          mergedChangeClasses = undefined;
+        }
+      } else {
+        const unionKinds = [...new Set([...(priorEffectiveKinds ?? []), ...(spec.enforcedArtifactKinds ?? [])])].sort();
+        const unionClasses = [...new Set([...(priorEffectiveClasses ?? []), ...(spec.enforcedChangeClasses ?? [])])].sort();
+        mergedArtifactKinds = unionKinds.length > 0 ? unionKinds : undefined;
+        mergedChangeClasses = unionClasses.length > 0 ? unionClasses : undefined;
+      }
+
+      const next: RequiredPolicySpec = {
         ...prior,
         ...(spec.evaluatorKind ? { evaluatorKind: spec.evaluatorKind } : {}),
         ...(spec.trustedEvaluators && !prior.trustedEvaluators ? { trustedEvaluators: spec.trustedEvaluators } : {}),
         ...(spec.requireDistinctFromCreator ? { requireDistinctFromCreator: true } : {}),
         ...(mergedMaxAge !== undefined ? { maxAgeSeconds: mergedMaxAge } : {}),
-        ...(mergedArtifactKinds ? { enforcedArtifactKinds: mergedArtifactKinds } : {}),
-        ...(mergedChangeClasses ? { enforcedChangeClasses: mergedChangeClasses } : {}),
-      });
+      };
+      if (mergedArtifactKinds) {
+        next.enforcedArtifactKinds = mergedArtifactKinds;
+      } else {
+        delete next.enforcedArtifactKinds;
+      }
+      if (mergedChangeClasses) {
+        next.enforcedChangeClasses = mergedChangeClasses;
+      } else {
+        delete next.enforcedChangeClasses;
+      }
+      merged.set(spec.policy, next);
     }
   }
   return [...merged.values()];
@@ -1291,22 +1333,29 @@ function resolveLinkedPathDetails(
   model: PublishedOntology,
   startType: string,
   path: readonly { link: string; as?: string }[],
-): { targetType: string | null; traversedLinkTypes: string[]; traversedStepNames: string[] } {
+): {
+  targetType: string | null;
+  traversedLinkTypes: string[];
+  unresolvedSteps: { sourceType: string | null; stepName: string }[];
+} {
   let current: string | null = startType;
   const traversedLinkTypes: string[] = [];
-  const traversedStepNames: string[] = [];
+  const unresolvedSteps: { sourceType: string | null; stepName: string }[] = [];
   for (const step of path) {
-    traversedStepNames.push(step.link);
-    if (!current) continue;
+    if (!current) {
+      unresolvedSteps.push({ sourceType: null, stepName: step.link });
+      continue;
+    }
     try {
       const nav = model.navigation(current, step.link, step.as ?? current);
       traversedLinkTypes.push(nav.link);
       current = nav.target;
     } catch {
+      unresolvedSteps.push({ sourceType: current, stepName: step.link });
       current = null;
     }
   }
-  return { targetType: current, traversedLinkTypes, traversedStepNames };
+  return { targetType: current, traversedLinkTypes, unresolvedSteps };
 }
 
 function derivedExprTouches(
@@ -1316,7 +1365,7 @@ function derivedExprTouches(
   typeSet: ReadonlySet<string>,
   propSet: ReadonlySet<string>,
   affectedLinkTypes: ReadonlySet<string>,
-  affectedLinkNames: ReadonlySet<string>,
+  affectedQualifiedLinkNavNames: ReadonlySet<string>,
 ): boolean {
   switch (expr.op) {
     case 'literal':
@@ -1325,7 +1374,7 @@ function derivedExprTouches(
     case 'timeseries':
       return propSet.has(`${currentType}.${expr.property}`);
     case 'linked': {
-      const { targetType, traversedLinkTypes, traversedStepNames } = resolveLinkedPathDetails(
+      const { targetType, traversedLinkTypes, unresolvedSteps } = resolveLinkedPathDetails(
         model,
         currentType,
         expr.path,
@@ -1333,7 +1382,13 @@ function derivedExprTouches(
       if (traversedLinkTypes.some(linkApiName => affectedLinkTypes.has(linkApiName))) {
         return true;
       }
-      if (traversedStepNames.some(stepName => affectedLinkNames.has(stepName))) {
+      if (
+        unresolvedSteps.some(
+          ({ sourceType, stepName }) =>
+            affectedLinkTypes.has(stepName)
+            || (sourceType !== null && affectedQualifiedLinkNavNames.has(`${sourceType}.${stepName}`)),
+        )
+      ) {
         return true;
       }
       if (!targetType) return false;
@@ -1344,8 +1399,8 @@ function derivedExprTouches(
     case 'multiply':
     case 'divide':
       return (
-        derivedExprTouches(expr.left, currentType, model, typeSet, propSet, affectedLinkTypes, affectedLinkNames)
-        || derivedExprTouches(expr.right, currentType, model, typeSet, propSet, affectedLinkTypes, affectedLinkNames)
+        derivedExprTouches(expr.left, currentType, model, typeSet, propSet, affectedLinkTypes, affectedQualifiedLinkNavNames)
+        || derivedExprTouches(expr.right, currentType, model, typeSet, propSet, affectedLinkTypes, affectedQualifiedLinkNavNames)
       );
   }
 }
@@ -1612,10 +1667,10 @@ export async function requireBundleEvaluation(
     client,
   );
   const configuredPolicies = normalizeRequiredPolicies(policyRow?.required_policies);
-  const requiredPolicies = additionalRequiredPolicies?.length
-    ? mergeBundlePolicies(configuredPolicies, normalizeRequiredPolicies(additionalRequiredPolicies))
-    : configuredPolicies;
   const policyConfig = normalizePolicyConfig(policyRow?.policy_config);
+  const requiredPolicies = additionalRequiredPolicies?.length
+    ? mergeBundlePolicies(configuredPolicies, normalizeRequiredPolicies(additionalRequiredPolicies), policyConfig)
+    : configuredPolicies;
   if (requiredPolicies.length === 0 && !expectedBundleDigest) {
     return undefined;
   }
@@ -1984,7 +2039,7 @@ export async function requireModelBundleEvaluation(
       tx,
     );
     if (pending?.policies) {
-      requiredPolicies = mergeBundlePolicies(requiredPolicies, normalizeRequiredPolicies(pending.policies));
+      requiredPolicies = mergeBundlePolicies(requiredPolicies, normalizeRequiredPolicies(pending.policies), policyConfig);
     }
   }
 
@@ -2133,16 +2188,17 @@ export class CandidateBundles {
        WHERE owner=$1 AND ontology=$2 AND bundle_digest=$3 AND state='upgrade_prepared' ORDER BY sequence DESC LIMIT 1`,
       [access.principal.owner, model.document.id, bundleDigest], client,
     ));
+    const policyConfig: BundleEvaluationPolicyConfig = {
+      ...(full.trustedEvaluators ? { trustedEvaluators: full.trustedEvaluators } : {}),
+      ...(full.requireDistinctFromCreator !== undefined
+        ? { requireDistinctFromCreator: full.requireDistinctFromCreator }
+        : {}),
+      ...(full.enforcedArtifactKinds ? { enforcedArtifactKinds: full.enforcedArtifactKinds } : {}),
+      ...(full.enforcedChangeClasses ? { enforcedChangeClasses: full.enforcedChangeClasses } : {}),
+    };
     return {
-      requiredPolicies: mergeBundlePolicies(full.requiredPolicies, normalizeRequiredPolicies(pending?.policies)),
-      policyConfig: {
-        ...(full.trustedEvaluators ? { trustedEvaluators: full.trustedEvaluators } : {}),
-        ...(full.requireDistinctFromCreator !== undefined
-          ? { requireDistinctFromCreator: full.requireDistinctFromCreator }
-          : {}),
-        ...(full.enforcedArtifactKinds ? { enforcedArtifactKinds: full.enforcedArtifactKinds } : {}),
-        ...(full.enforcedChangeClasses ? { enforcedChangeClasses: full.enforcedChangeClasses } : {}),
-      },
+      requiredPolicies: mergeBundlePolicies(full.requiredPolicies, normalizeRequiredPolicies(pending?.policies), policyConfig),
+      policyConfig,
     };
   }
 
@@ -2507,7 +2563,7 @@ export class CandidateBundles {
     // Effective Policies = Platform/Ontology Policies ∪ Pending Installation/Solution Policies ∪ Additional Release Requirements.
     // Callers may add stricter requirements, never drop configured policies during formal gate evaluation.
     const effectivePolicies = additionalRequiredPolicies?.length
-      ? mergeBundlePolicies(requiredPolicies, normalizeRequiredPolicies(additionalRequiredPolicies))
+      ? mergeBundlePolicies(requiredPolicies, normalizeRequiredPolicies(additionalRequiredPolicies), policyConfig)
       : requiredPolicies;
     const effectivePolicyDigest = computeEffectivePolicyDigest(effectivePolicies, policyConfig);
     const result = await this.db.withOwner(access.actorOwner, () =>
@@ -2731,6 +2787,7 @@ export class CandidateBundles {
       input.changedLinkTypes.map(entry => (typeof entry === 'string' ? entry : entry.linkType)),
     );
     const affectedLinkNavNames = new Set<string>(affectedLinkTypes);
+    const affectedQualifiedLinkNavNames = new Set<string>();
     const addLinkNavNames = (linkApiName: string) => {
       affectedLinkTypes.add(linkApiName);
       affectedLinkNavNames.add(linkApiName);
@@ -2738,6 +2795,8 @@ export class CandidateBundles {
       if (linkDef) {
         affectedLinkNavNames.add(linkDef.from.name);
         affectedLinkNavNames.add(linkDef.to.name);
+        affectedQualifiedLinkNavNames.add(`${linkDef.from.type}.${linkDef.from.name}`);
+        affectedQualifiedLinkNavNames.add(`${linkDef.to.type}.${linkDef.to.name}`);
       }
     };
     for (const lt of [...affectedLinkTypes]) {
@@ -2855,7 +2914,7 @@ export class CandidateBundles {
               typeSet,
               propSet,
               affectedLinkTypes,
-              affectedLinkNavNames,
+              affectedQualifiedLinkNavNames,
             )
           ) {
             affectedDerivedMap.set(key, { objectType: ot.apiName, property: propName });

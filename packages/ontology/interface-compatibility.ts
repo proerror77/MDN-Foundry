@@ -1,4 +1,5 @@
 import { digest } from '../core/identity.js';
+import { actionParametersCompatible } from './action-compatibility.js';
 import { Ontology } from './model.js';
 import { schemaSubset } from './schema-compatibility.js';
 import type { OntologyDocument } from './schema.js';
@@ -215,6 +216,14 @@ export function verifyCrossSolutionInterfaceCompatibility(
     }
   }
 
+  const implementsType = (typeName: string, targetName: string): boolean => {
+    if (typeName === targetName) return true;
+    const obj = candidateObjects.get(typeName);
+    return Boolean(obj && Object.hasOwn(obj.interfaces ?? {}, targetName));
+  };
+  const concreteTypes = (targetName: string): string[] =>
+    [...candidateObjects.keys()].filter(typeName => implementsType(typeName, targetName));
+
   // 2. Consumer ObjectType implementation check against candidate (or baseline fallback) Interface contracts
   for (const ot of candidateObjects.values()) {
     for (const [ifaceName, mapping] of Object.entries(ot.interfaces ?? {})) {
@@ -247,7 +256,7 @@ export function verifyCrossSolutionInterfaceCompatibility(
         const localNavName = mapping.links[alias];
         if (!localNavName && !reqLink.required) continue;
         const nav = localNavName ? findLinkNavigation(ot.apiName, localNavName) : null;
-        if (!nav || nav.cardinality !== reqLink.cardinality || nav.target !== reqLink.target) {
+        if (!nav || nav.cardinality !== reqLink.cardinality || !implementsType(nav.target, reqLink.target)) {
           violations.push({
             code: 'implementation_link_incompatible',
             interfaceName: ifaceName,
@@ -261,13 +270,80 @@ export function verifyCrossSolutionInterfaceCompatibility(
         const localActMap = mapping.actions[alias];
         if (!localActMap && !reqAct.required) continue;
         const localAct = localActMap ? candidateActions.get(localActMap.action) : undefined;
-        if (!localAct) {
+        if (!localAct || !localActMap) {
           violations.push({
             code: 'implementation_action_incompatible',
             interfaceName: ifaceName,
             objectType: ot.apiName,
             member: alias,
             detail: `ObjectType "${ot.apiName}" action mapping for "${ifaceName}.${alias}" references missing action`,
+          });
+          continue;
+        }
+        const expected = (reqAct.parameters.properties as Record<string, Record<string, unknown>> | undefined) ?? {};
+        const actual = (localAct.parameters.properties as Record<string, Record<string, unknown>> | undefined) ?? {};
+        const expectedRequired = new Set((reqAct.parameters.required as string[] | undefined) ?? []);
+        const actualRequired = new Set((localAct.parameters.required as string[] | undefined) ?? []);
+        const paramMap = localActMap.parameters ?? {};
+        const targets = Object.values(paramMap);
+        const own = Object.keys(reqAct.objectParameters ?? {}).filter(name =>
+          implementsType(ot.apiName, reqAct.objectParameters[name]!),
+        );
+        const reasons: string[] = [];
+        if (new Set(targets).size !== targets.length) {
+          reasons.push('duplicate action target parameter mapping');
+        }
+        for (const parameter of expectedRequired) {
+          if (!paramMap[parameter]) {
+            reasons.push(`missing mapping for required interface parameter "${parameter}"`);
+          }
+        }
+        for (const [parameter, target] of Object.entries(paramMap)) {
+          if (!expected[parameter] || !actual[target] || !schemaSubset(expected[parameter], actual[target])) {
+            reasons.push(`incompatible parameter schema for "${parameter}" -> "${target}"`);
+            continue;
+          }
+          if (
+            actualRequired.has(target)
+            && !expectedRequired.has(parameter)
+            && !Object.hasOwn(actual[target], 'default')
+            && !Object.hasOwn(expected[parameter], 'default')
+          ) {
+            reasons.push(`optional interface parameter "${parameter}" cannot satisfy required action parameter "${target}"`);
+          }
+          const objectType = reqAct.objectParameters?.[parameter];
+          const targetType = localAct.objectParameters?.[target];
+          const candidates =
+            own.length === 1 && own[0] === parameter
+              ? [ot.apiName]
+              : objectType
+                ? concreteTypes(objectType)
+                : [];
+          if (objectType && (!targetType || !candidates.every(candidate => implementsType(candidate, targetType)))) {
+            reasons.push(`incompatible object parameter type for "${parameter}" -> "${target}"`);
+          }
+          if (targetType && !objectType) {
+            reasons.push(`action parameter "${target}" requires object type "${targetType}" not declared on interface`);
+          }
+        }
+        for (const parameter of actualRequired) {
+          if (!targets.includes(parameter) && !Object.hasOwn(actual[parameter] ?? {}, 'default')) {
+            reasons.push(`action requires unmapped parameter "${parameter}"`);
+          }
+        }
+        if (Object.keys(localAct.objectParameters ?? {}).some(parameter => !targets.includes(parameter))) {
+          reasons.push('action requires unmapped object parameter');
+        }
+        if (!actionParametersCompatible(reqAct.parameters, localAct.parameters, paramMap)) {
+          reasons.push('action parameter constraints are not compatible with interface contract');
+        }
+        if (reasons.length > 0) {
+          violations.push({
+            code: 'implementation_action_incompatible',
+            interfaceName: ifaceName,
+            objectType: ot.apiName,
+            member: alias,
+            detail: `ObjectType "${ot.apiName}" action "${localAct.apiName}" for "${ifaceName}.${alias}" is incompatible: ${reasons.join('; ')}`,
           });
         }
       }

@@ -1149,8 +1149,21 @@ export class SolutionInstaller {
        VALUES ($1,'[]',$2) ON CONFLICT (ontology) DO UPDATE SET ontology=existing.ontology`,
       [model.document.id, publisher.actorOwner], tx,
     );
-    const current = await this.bundles.getPolicy(publisher, model, tx);
-    await this.bundles.setPolicy(publisher, model, { requiredPolicies: serializePolicyInputs(mergeBundlePolicies(current, requested)) }, tx);
+    const currentFull = await this.bundles.getFullPolicy(publisher, model, tx);
+    const currentConfig = {
+      ...(currentFull.trustedEvaluators ? { trustedEvaluators: currentFull.trustedEvaluators } : {}),
+      ...(currentFull.requireDistinctFromCreator !== undefined
+        ? { requireDistinctFromCreator: currentFull.requireDistinctFromCreator }
+        : {}),
+      ...(currentFull.enforcedArtifactKinds ? { enforcedArtifactKinds: currentFull.enforcedArtifactKinds } : {}),
+      ...(currentFull.enforcedChangeClasses ? { enforcedChangeClasses: currentFull.enforcedChangeClasses } : {}),
+    };
+    await this.bundles.setPolicy(
+      publisher,
+      model,
+      { requiredPolicies: serializePolicyInputs(mergeBundlePolicies(currentFull.requiredPolicies, requested, currentConfig)) },
+      tx,
+    );
   }
 
   install(access: Access, metadata: Metadata, bindings: Bindings, publisher: Access, pkg: unknown, overlay: unknown) {
@@ -1736,17 +1749,18 @@ export class SolutionInstaller {
           || (evidenceIds.length && digest([...evidenceIds].sort()) !== digest(activation.evidenceIds)))) throw staleEvidence();
         metadata.checkBindings(live, bindings);
         const liveFull = await this.bundles.getFullPolicy(publisher, live, tx);
-        const liveEffectivePolicies = extraPolicies.length
-          ? mergeBundlePolicies(liveFull.requiredPolicies, extraPolicies)
-          : liveFull.requiredPolicies;
-        const liveEffectivePolicyDigest = computeEffectivePolicyDigest(liveEffectivePolicies, {
+        const livePolicyConfig = {
           ...(liveFull.trustedEvaluators ? { trustedEvaluators: liveFull.trustedEvaluators } : {}),
           ...(liveFull.requireDistinctFromCreator !== undefined
             ? { requireDistinctFromCreator: liveFull.requireDistinctFromCreator }
             : {}),
           ...(liveFull.enforcedArtifactKinds ? { enforcedArtifactKinds: liveFull.enforcedArtifactKinds } : {}),
           ...(liveFull.enforcedChangeClasses ? { enforcedChangeClasses: liveFull.enforcedChangeClasses } : {}),
-        });
+        };
+        const liveEffectivePolicies = extraPolicies.length
+          ? mergeBundlePolicies(liveFull.requiredPolicies, extraPolicies, livePolicyConfig)
+          : liveFull.requiredPolicies;
+        const liveEffectivePolicyDigest = computeEffectivePolicyDigest(liveEffectivePolicies, livePolicyConfig);
         if (options?.expectedEffectivePolicyDigest && liveEffectivePolicyDigest !== options.expectedEffectivePolicyDigest) {
           throw new Conflict(
             `Effective policy digest mismatch on activated upgrade: expected ${options.expectedEffectivePolicyDigest}, actual ${liveEffectivePolicyDigest}`,
@@ -1852,17 +1866,18 @@ export class SolutionInstaller {
           await this.applyPolicy(publisher, model, pending.details.requiredPolicies ?? [], tx);
         }
         const activeFullPolicy = await this.bundles.getFullPolicy(publisher, model, tx);
-        effectivePolicies = extraPolicies.length
-          ? mergeBundlePolicies(activeFullPolicy.requiredPolicies, extraPolicies)
-          : activeFullPolicy.requiredPolicies;
-        effectivePolicyDigest = computeEffectivePolicyDigest(effectivePolicies, {
+        const activePolicyConfig = {
           ...(activeFullPolicy.trustedEvaluators ? { trustedEvaluators: activeFullPolicy.trustedEvaluators } : {}),
           ...(activeFullPolicy.requireDistinctFromCreator !== undefined
             ? { requireDistinctFromCreator: activeFullPolicy.requireDistinctFromCreator }
             : {}),
           ...(activeFullPolicy.enforcedArtifactKinds ? { enforcedArtifactKinds: activeFullPolicy.enforcedArtifactKinds } : {}),
           ...(activeFullPolicy.enforcedChangeClasses ? { enforcedChangeClasses: activeFullPolicy.enforcedChangeClasses } : {}),
-        });
+        };
+        effectivePolicies = extraPolicies.length
+          ? mergeBundlePolicies(activeFullPolicy.requiredPolicies, extraPolicies, activePolicyConfig)
+          : activeFullPolicy.requiredPolicies;
+        effectivePolicyDigest = computeEffectivePolicyDigest(effectivePolicies, activePolicyConfig);
         if (options?.expectedEffectivePolicyDigest && effectivePolicyDigest !== options.expectedEffectivePolicyDigest) {
           throw new Conflict(
             `Effective policy digest mismatch between gate preflight and activation: expected ${options.expectedEffectivePolicyDigest}, actual ${effectivePolicyDigest}`,
