@@ -2131,3 +2131,117 @@ test('17. [P2 Codex Round 2] Transactional lease fencing aborts stale worker app
     await f.close();
   }
 });
+
+test('18. [P1 Codex Round 3] Provably-acyclic stream-head precedence drains interleaved out-of-order offsets (A2, B1, A1) with zero deadlock and preserves FIFO (A1, B1, A2)', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    // Part A: Exact Codex Round 3 cycle reproduction — [A offset 2 (seq=1), B offset 1 (seq=2), A offset 1 (seq=3)]
+    const a2 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'stream-A',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:02:00.000Z',
+      rows: [{ id: 'cycle-1', name: 'A-offset-2', email: 'cycle1@review.io', tier: 'pro', seq: 2 }],
+    });
+    const b1 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'stream-B',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:03:00.000Z',
+      rows: [{ id: 'cycle-1', name: 'B-offset-1', email: 'cycle1@review.io', tier: 'enterprise', seq: 3 }],
+    });
+    const a1 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'stream-A',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:01:00.000Z',
+      rows: [{ id: 'cycle-1', name: 'A-offset-1', email: 'cycle1@review.io', tier: 'free', seq: 1 }],
+    });
+
+    // Stream A's effective min enqueue_seq is 1 (< Stream B's 2):
+    // Drain 1 -> A1, Drain 2 -> A2, Drain 3 -> B1! Zero deadlock!
+    assert.equal(await indexing.runOne(), true, 'Drain 1 must apply A1 without deadlocking');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1.id)).state, 'applied');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2.id)).state, 'pending');
+    assert.equal((await indexing.inspect(f.accessA, f.model, b1.id)).state, 'pending');
+
+    assert.equal(await indexing.runOne(), true, 'Drain 2 must apply A2');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2.id)).state, 'applied');
+    assert.equal((await indexing.inspect(f.accessA, f.model, b1.id)).state, 'pending');
+
+    assert.equal(await indexing.runOne(), true, 'Drain 3 must apply B1');
+    assert.equal((await indexing.inspect(f.accessA, f.model, b1.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), false);
+
+    const cycleFinal = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'cycle-1' }),
+    );
+    assert.equal(cycleFinal.properties.name, 'B-offset-1');
+    assert.equal(cycleFinal.properties.tier, 'enterprise');
+    assert.equal(cycleFinal.properties.seq, 3);
+    assert.equal(cycleFinal.revision, 3);
+
+    const cycleHistory = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new EditHistory(f.rlsDb).read(new Objects(f.rlsDb, f.model, f.accessA), { type: 'Customer', id: 'cycle-1' }),
+    );
+    assert.deepEqual(
+      cycleHistory.items.map(item => item.after?.name),
+      ['A-offset-1', 'A-offset-2', 'B-offset-1'],
+      'Out-of-order interleaved streams must drain in deterministic order A1 -> A2 -> B1',
+    );
+
+    // Part B: Verify standard interleaved FIFO [C1(seq=4), D1(seq=5), C2(seq=6)] preserves exact FIFO order C1 -> D1 -> C2!
+    const c1 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'stream-C',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T17:01:00.000Z',
+      rows: [{ id: 'fifo-1', name: 'C-1', email: 'fifo1@review.io', tier: 'free', seq: 1 }],
+    });
+    const d1 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'stream-D',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T17:02:00.000Z',
+      rows: [{ id: 'fifo-1', name: 'D-1', email: 'fifo1@review.io', tier: 'pro', seq: 2 }],
+    });
+    const c2 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'stream-C',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T17:03:00.000Z',
+      rows: [{ id: 'fifo-1', name: 'C-2', email: 'fifo1@review.io', tier: 'enterprise', seq: 3 }],
+    });
+
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, c1.id)).state, 'applied');
+    assert.equal((await indexing.inspect(f.accessA, f.model, d1.id)).state, 'pending');
+    assert.equal((await indexing.inspect(f.accessA, f.model, c2.id)).state, 'pending');
+
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, d1.id)).state, 'applied');
+    assert.equal((await indexing.inspect(f.accessA, f.model, c2.id)).state, 'pending');
+
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, c2.id)).state, 'applied');
+
+    const fifoHistory = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new EditHistory(f.rlsDb).read(new Objects(f.rlsDb, f.model, f.accessA), { type: 'Customer', id: 'fifo-1' }),
+    );
+    assert.deepEqual(
+      fifoHistory.items.map(item => item.after?.name),
+      ['C-1', 'D-1', 'C-2'],
+      'Standard interleaved streams must preserve exact FIFO order C1 -> D1 -> C2',
+    );
+  } finally {
+    await f.close();
+  }
+});

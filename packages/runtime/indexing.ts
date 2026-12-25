@@ -1210,6 +1210,16 @@ export class Indexing {
 
         const row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
           JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
+          JOIN LATERAL (
+            SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
+            FROM ${this.db.schema}.index_transactions mine
+            WHERE mine.owner = t.owner
+              AND mine.ontology = t.ontology
+              AND mine.source = t.source
+              AND mine.stream = t.stream
+              AND mine.state IN ('pending', 'canceled')
+              AND mine.applied_at IS NULL
+          ) stream_prec ON true
           WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
             AND (t.retry_at IS NULL OR t.retry_at <= now())
             AND ($1::uuid IS NULL OR t.id=$1)
@@ -1222,14 +1232,14 @@ export class Indexing {
                 AND prev.state IN ('pending', 'canceled')
                 AND prev.applied_at IS NULL
                 AND prev.id <> t.id
-                AND (
-                  prev.enqueue_seq < t.enqueue_seq
-                  OR (prev.enqueue_seq IS NOT DISTINCT FROM t.enqueue_seq AND prev.submitted_at < t.submitted_at)
-                )
                 AND cardinality(t.entity_keys) > 0
                 AND prev.entity_keys && t.entity_keys
+                AND (
+                  prev.enqueue_seq < stream_prec.min_seq
+                  OR (prev.enqueue_seq IS NOT DISTINCT FROM stream_prec.min_seq AND prev.submitted_at < stream_prec.min_at)
+                )
             )
-          ORDER BY t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+          ORDER BY stream_prec.min_seq ASC, t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
         // The existing exclusive fallback reruns this callback. It must not switch to another stream.
         if (!row) { selected = undefined; return false; }
         selected=String(row.id); source=String(row.source);
@@ -1279,6 +1289,20 @@ export class Indexing {
           SELECT set_config('lock_timeout','2s',true)
           WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1ms' AND interval '2s'`,[],client);
         try {
+          const rowEntityKeys = Array.isArray(row.entity_keys) ? (row.entity_keys as string[]).filter(Boolean) : [];
+          if (rowEntityKeys.length > 0) {
+            const sortedLockKeys = [...new Set(rowEntityKeys)]
+              .sort()
+              .map(ek => this.db.lockKey('index-entity', String(row.owner), String(row.ontology), ek));
+            await this.db.query(
+              `WITH ordered AS MATERIALIZED (
+                 SELECT k FROM unnest($1::text[]) WITH ORDINALITY AS u(k, ord) ORDER BY ord ASC
+               )
+               SELECT count(*) FROM (SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM ordered) locked`,
+              [sortedLockKeys],
+              client,
+            );
+          }
           await graph.lockWrites();
           const latest = (await this.db.query<{ replacement_at: Date; replacement_digest: string }>(
             `SELECT replacement_at,replacement_digest FROM ${this.db.schema}.index_streams
