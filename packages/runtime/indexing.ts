@@ -471,6 +471,7 @@ export class Indexing {
        FROM ${this.db.schema}.index_transactions
        WHERE owner = $1 AND ontology = $2 AND source = $3
          AND state IN ('pending', 'canceled')
+         AND applied_at IS NULL
          AND entity_keys && $4::text[]
        ORDER BY enqueue_seq DESC, submitted_at DESC`,
       [owner, model.document.id, sourceName, idTokens],
@@ -1217,7 +1218,9 @@ export class Indexing {
               SELECT 1 FROM ${this.db.schema}.index_transactions prev
               WHERE prev.owner = t.owner
                 AND prev.ontology = t.ontology
+                AND (prev.source <> t.source OR prev.stream <> t.stream)
                 AND prev.state IN ('pending', 'canceled')
+                AND prev.applied_at IS NULL
                 AND prev.id <> t.id
                 AND (
                   prev.enqueue_seq < t.enqueue_seq
