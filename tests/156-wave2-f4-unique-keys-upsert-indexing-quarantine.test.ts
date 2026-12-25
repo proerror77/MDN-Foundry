@@ -2360,3 +2360,85 @@ test('19. [P1 Codex Round 4] Entity-scoped stream-min preserves acyclic FIFO wit
     await f.close();
   }
 });
+
+test('20. [P1 Codex Round 5] Tier-2 cycle fallback refuses to fire on an external offset gap (A2(Y), B2(X), A1(X) before B1(Z)) and preserves [B2, A1] once B1 arrives', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    // Exact Codex Round 5 offset-gap reproduction:
+    // Submit A2(Y, 16:03), B2(X, 16:01), A1(X, 16:02) BEFORE B1(Z, 16:00) has arrived!
+    // Wait-for graph is A2(Y) -> A1(X) -> B2(X) -> ∅ (NO cycle — B2 simply waits on missing B1!).
+    const a2Y = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'gap-A',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:03:00.000Z',
+      rows: [{ id: 'gap-Y', name: 'A2-Y', email: 'gapy@review.io', tier: 'pro', seq: 1 }],
+    });
+    const b2X = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'gap-B',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:01:00.000Z',
+      rows: [{ id: 'gap-X', name: 'B2-X', email: 'gapx@review.io', tier: 'free', seq: 1 }],
+    });
+    const a1X = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'gap-A',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:02:00.000Z',
+      rows: [{ id: 'gap-X', name: 'A1-X', email: 'gapx@review.io', tier: 'enterprise', seq: 2 }],
+    });
+
+    // While B1 is missing, runOne() MUST return false (Tier-2 MUST NOT treat an offset gap as a cycle!)
+    assert.equal(await indexing.runOne(), false, 'Offset gap without a proven cycle must NOT fire Tier-2 fallback');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1X.id)).state, 'pending');
+    assert.equal((await indexing.inspect(f.accessA, f.model, b2X.id)).state, 'pending');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2Y.id)).state, 'pending');
+
+    // Now B1(Z, 16:00) arrives, closing the gap in stream gap-B!
+    const b1Z = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'gap-B',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:00:00.000Z',
+      rows: [{ id: 'gap-Z', name: 'B1-Z', email: 'gapz@review.io', tier: 'free', seq: 1 }],
+    });
+
+    // Drain cleanly in strict causal order: B1(Z) -> B2(X) -> A1(X) -> A2(Y)!
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, b1Z.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, b2X.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1X.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2Y.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), false);
+
+    // Entity X history MUST be strictly [B2-X, A1-X]!
+    const xHistory = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new EditHistory(f.rlsDb).read(new Objects(f.rlsDb, f.model, f.accessA), { type: 'Customer', id: 'gap-X' }),
+    );
+    assert.deepEqual(
+      xHistory.items.map(item => item.after?.name),
+      ['B2-X', 'A1-X'],
+      'Entity X must preserve exact causal order [B2-X, A1-X] after offset gap resolves',
+    );
+    const yObj = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'gap-Y' }),
+    );
+    const zObj = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'gap-Z' }),
+    );
+    assert.equal(yObj.properties.name, 'A2-Y');
+    assert.equal(zObj.properties.name, 'B1-Z');
+  } finally {
+    await f.close();
+  }
+});

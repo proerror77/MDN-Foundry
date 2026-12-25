@@ -1248,53 +1248,102 @@ export class Indexing {
             AND ${entityScopedPrecedenceClause('t')}
           ORDER BY t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
 
-        // Multi-entity cycle fallback: ONLY when NO ready stream-head anywhere in (owner, ontology) passes
-        // the entity-scoped precedence check (e.g. A2(Y,1), B2(X,2), B1(Y,3), A1(X,4)), deterministically
-        // break the cycle via the stream holding the global minimum enqueue_seq across unapplied rows.
+        // Tier-2 cycle breaker: restricted STRICTLY to mathematically proven directed wait-for cycles
+        // over currently unapplied rows (never fires on external offset gaps or backed-off streams!).
         if (!row) {
-          row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
+          row = (await this.db.query(`WITH RECURSIVE unapplied AS (
+              SELECT t.id, t.owner, t.ontology, t.source, t.stream, t.offset_value,
+                     t.enqueue_seq, t.submitted_at, t.entity_keys,
+                     (t.offset_value = s.applied_offset + 1 AND (t.retry_at IS NULL OR t.retry_at <= now())) AS is_ready_head
+              FROM ${this.db.schema}.index_transactions t
+              JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
+              WHERE t.state IN ('pending', 'canceled')
+                AND t.applied_at IS NULL
+                AND t.offset_value > s.applied_offset
+            ),
+            edges AS (
+              -- Edge Type 1: non-head unapplied row waits on its own stream's ready head (no edge if stream is gapped/backed-off)
+              SELECT u.id AS from_id, v.id AS to_id
+              FROM unapplied u
+              JOIN unapplied v
+                ON v.owner = u.owner
+               AND v.ontology = u.ontology
+               AND v.source = u.source
+               AND v.stream = u.stream
+               AND v.is_ready_head
+               AND v.offset_value < u.offset_value
+              UNION
+              -- Edge Type 2: ready stream-head waits on an earlier unapplied row in another stream sharing entity_keys
+              SELECT u.id AS from_id, v.id AS to_id
+              FROM unapplied u
+              JOIN unapplied v
+                ON v.owner = u.owner
+               AND v.ontology = u.ontology
+               AND (v.source <> u.source OR v.stream <> u.stream)
+               AND v.id <> u.id
+               AND u.is_ready_head
+               AND cardinality(u.entity_keys) > 0
+               AND v.entity_keys && u.entity_keys
+              CROSS JOIN LATERAL (
+                SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
+                FROM unapplied mine
+                WHERE mine.owner = u.owner
+                  AND mine.ontology = u.ontology
+                  AND mine.source = u.source
+                  AND mine.stream = u.stream
+                  AND mine.entity_keys && u.entity_keys
+                  AND mine.entity_keys && v.entity_keys
+              ) shared_min
+              WHERE v.enqueue_seq < shared_min.min_seq
+                 OR (v.enqueue_seq IS NOT DISTINCT FROM shared_min.min_seq AND v.submitted_at < shared_min.min_at)
+            ),
+            walk AS (
+              SELECT u.id AS start_id, u.owner, u.ontology, u.id AS curr_id,
+                     ARRAY[u.id] AS path, false AS closed
+              FROM unapplied u
+              WHERE u.is_ready_head
+              UNION ALL
+              SELECT w.start_id, w.owner, w.ontology, e.to_id AS curr_id,
+                     CASE WHEN e.to_id = w.start_id THEN w.path ELSE w.path || e.to_id END AS path,
+                     (e.to_id = w.start_id) AS closed
+              FROM walk w
+              JOIN edges e ON e.from_id = w.curr_id
+              WHERE NOT w.closed
+                AND cardinality(w.path) <= 32
+                AND (e.to_id = w.start_id OR NOT (e.to_id = ANY(w.path)))
+            ),
+            proven_cycle_heads AS (
+              SELECT w.start_id AS id, w.owner, w.ontology,
+                     MIN(m.enqueue_seq) AS cycle_min_seq,
+                     MIN(m.submitted_at) AS cycle_min_at
+              FROM walk w
+              JOIN unapplied start_u ON start_u.id = w.start_id
+              JOIN unapplied m
+                ON m.id = ANY(w.path)
+               AND m.source = start_u.source
+               AND m.stream = start_u.stream
+              WHERE w.closed
+              GROUP BY w.start_id, w.owner, w.ontology
+            )
+            SELECT t.*
+            FROM ${this.db.schema}.index_transactions t
             JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
-            JOIN LATERAL (
-              SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
-              FROM ${this.db.schema}.index_transactions mine
-              WHERE mine.owner = t.owner
-                AND mine.ontology = t.ontology
-                AND mine.source = t.source
-                AND mine.stream = t.stream
-                AND mine.state IN ('pending', 'canceled')
-                AND mine.applied_at IS NULL
-            ) stream_prec ON true
-            WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
-              AND (t.retry_at IS NULL OR t.retry_at <= now())
-              AND ($1::uuid IS NULL OR t.id=$1)
+            JOIN proven_cycle_heads ch ON ch.id = t.id
+            WHERE ($1::uuid IS NULL OR t.id = $1)
               ${partitionPredicate}
               AND NOT EXISTS (
-                SELECT 1 FROM ${this.db.schema}.index_transactions cand
-                JOIN ${this.db.schema}.index_streams cs USING(owner,ontology,source,stream)
-                WHERE cand.owner = t.owner
-                  AND cand.ontology = t.ontology
-                  AND cand.state IN ('pending', 'canceled')
-                  AND cand.applied_at IS NULL
-                  AND cand.offset_value = cs.applied_offset + 1
-                  AND (cand.retry_at IS NULL OR cand.retry_at <= now())
-                  AND ${entityScopedPrecedenceClause('cand')}
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM ${this.db.schema}.index_transactions prev
-                WHERE prev.owner = t.owner
-                  AND prev.ontology = t.ontology
-                  AND (prev.source <> t.source OR prev.stream <> t.stream)
-                  AND prev.state IN ('pending', 'canceled')
-                  AND prev.applied_at IS NULL
-                  AND prev.id <> t.id
-                  AND cardinality(t.entity_keys) > 0
-                  AND prev.entity_keys && t.entity_keys
+                SELECT 1 FROM proven_cycle_heads other
+                WHERE other.owner = ch.owner
+                  AND other.ontology = ch.ontology
+                  AND other.id <> ch.id
                   AND (
-                    prev.enqueue_seq < stream_prec.min_seq
-                    OR (prev.enqueue_seq IS NOT DISTINCT FROM stream_prec.min_seq AND prev.submitted_at < stream_prec.min_at)
+                    other.cycle_min_seq < ch.cycle_min_seq
+                    OR (other.cycle_min_seq IS NOT DISTINCT FROM ch.cycle_min_seq AND other.cycle_min_at < ch.cycle_min_at)
+                    OR (other.cycle_min_seq IS NOT DISTINCT FROM ch.cycle_min_seq AND other.cycle_min_at IS NOT DISTINCT FROM ch.cycle_min_at AND other.id < ch.id)
                   )
               )
-            ORDER BY stream_prec.min_seq ASC, t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+            ORDER BY ch.cycle_min_seq ASC, ch.cycle_min_at ASC, t.id ASC
+            FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
         }
         // The existing exclusive fallback reruns this callback. It must not switch to another stream.
         if (!row) { selected = undefined; return false; }
