@@ -2542,3 +2542,92 @@ test('26. [Round 4 P1] Side-effect commit guard holds shared per-rule lock throu
   assert.equal(Number(secondRunAfterB.step), 0);
   assert.equal(Number(secondRunAfterB.attempts), 0);
 });
+
+test('27. [Round 5 P1] Uppercase rule.id.toUpperCase() in pauseRule canonicalizes to identical advisory lock key after INSERT INTO actions', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const rlsDb2 = f.openFreshRlsDb();
+  t.after(() => rlsDb2.close());
+  const metadata2 = new Metadata(rlsDb2, testOntology.id);
+  const runtime2 = assembleRuntime(rlsDb2, [], new Map(), new Map());
+  const accessA2 = await Access.load(rlsDb2, ownerA);
+  const automation2 = new Automation(rlsDb2, metadata2, runtime2.actions);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Upper UUID Lock WF',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  const rule = await automation.rule(f.accessA, f.model, {
+    name: 'Upper UUID Lock Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    cooldownSeconds: 0,
+  });
+  const upperRuleId = rule.id.toUpperCase();
+  assert.notEqual(upperRuleId, rule.id, 'Rule UUID must contain hex letters to exercise uppercase canonicalization');
+
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'upper-1' }, { id: 'upper-1', title: 'Upper Lock 1', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  let actionInserted = false;
+  let pausePromise: Promise<unknown> | undefined;
+  let pauseCompleted = false;
+  let pauseSettledBeforeCommit = false;
+  let actionsVisibleAfterPause = -1;
+
+  const origQuery = f.rlsDb.query.bind(f.rlsDb);
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    const res = await origQuery(sql, params as never, client as never);
+    if (sql.includes('INSERT INTO') && sql.includes('.actions(')) {
+      actionInserted = true;
+    }
+    // Intercept the FINAL `AS paused` SELECT AFTER `INSERT INTO actions` inside the commit tx!
+    if (actionInserted && !pausePromise && sql.includes('AS paused') && sql.includes('.object_rules')) {
+      pausePromise = automation2.pauseRule(accessA2, f.model, { id: upperRuleId, reason: 'UPPERCASE_UUID_PAUSE' }).then(async r => {
+        pauseCompleted = true;
+        const cnt = (
+          await rlsDb2.withOwner(ownerA.owner, () =>
+            rlsDb2.query<{ n: string }>(`SELECT count(*)::text AS n FROM ${f.schema}.actions WHERE action = 'AckTicket'`),
+          )
+        ).rows[0]!;
+        actionsVisibleAfterPause = Number(cnt.n);
+        return r;
+      });
+      await new Promise(resolveWait => setTimeout(resolveWait, 150));
+      pauseSettledBeforeCommit = pauseCompleted;
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    const ran = await automation.runOne();
+    assert.equal(actionInserted, true, 'Must observe INSERT INTO actions before final AS paused check');
+    assert.ok(pausePromise, 'Must intercept final AS paused SELECT after INSERT INTO actions');
+    await pausePromise;
+    assert.equal(
+      pauseSettledBeforeCommit,
+      false,
+      'pauseRule(rule.id.toUpperCase()) MUST hash to the exact same canonical advisory lock key and block until COMMIT',
+    );
+    assert.equal(actionsVisibleAfterPause, 1);
+    assert.equal(ran, true);
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+
+  const runRow = (
+    await f.adminDb.query<{ state: string; step: number; attempts: number }>(
+      `SELECT state, step, attempts FROM ${f.schema}.workflow_runs WHERE rule_id = $1`,
+      [rule.id],
+    )
+  ).rows[0]!;
+  assert.equal(runRow.state, 'completed');
+  assert.equal(Number(runRow.step), 1);
+  assert.equal(Number(runRow.attempts), 1);
+});

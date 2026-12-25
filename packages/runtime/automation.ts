@@ -1083,10 +1083,14 @@ export class Automation {
     access.requireWriteScope(access.principal.owner);
     return this.db.transaction(async client => {
       await this.active(model, client);
-      // Acquire the same per-rule admission advisory lock used by runOne() so pauseRule and
-      // workflow claim transitions are mutually exclusive and cannot race past a pause.
-      const lockKey = `wf_rule_admit:${this.db.schema}:${input.id}`;
-      await this.db.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [lockKey], client);
+      // Acquire the same per-rule admission advisory lock used by runOne() and executeRun(),
+      // canonicalizing the UUID via PostgreSQL `($2::uuid)::text` so uppercase/mixed-case
+      // inputs always hash to the exact same advisory lock key.
+      await this.db.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || ($2::uuid)::text, 0))`,
+        [`wf_rule_admit:${this.db.schema}`, input.id.trim().toLowerCase()],
+        client,
+      );
       const reason = input.reason ?? 'MANUAL_PAUSE';
       // Keep STORM_BREAKER_TRIPPED sticky: manual pauseRule must NEVER overwrite or downgrade a
       // storm-breaker pause reason/timestamp so save_rule/runOne protections can never be bypassed.
@@ -3633,8 +3637,11 @@ export class Automation {
 
         if (candidate.rule_id) {
           const ruleId = String(candidate.rule_id);
-          const lockKey = `wf_rule_admit:${this.db.schema}:${ruleId}`;
-          await this.db.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [lockKey], client);
+          await this.db.query(
+            `SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || ($2::uuid)::text, 0))`,
+            [`wf_rule_admit:${this.db.schema}`, ruleId.trim().toLowerCase()],
+            client,
+          );
           // Re-check storm-breaker pause and live working count under the serialized per-rule lock.
           const { rows: [capCheck] } = await this.db.query<{ allowed: boolean }>(
             `SELECT (
@@ -3736,12 +3743,15 @@ export class Automation {
       )
         throw new Conflict('Workflow execution lease ended');
       if (row.rule_id && !options?.allowPaused) {
-        // Hold a shared transaction-scoped advisory lock on the exact per-rule key that
-        // pauseRule() locks exclusively, held through transaction COMMIT so pauseRule()
+        // Hold a shared transaction-scoped advisory lock on the exact canonical per-rule key
+        // that pauseRule() locks exclusively, held through transaction COMMIT so pauseRule()
         // can NEVER return before an in-flight side-effect commit finishes (nor race past it),
         // while concurrent runs with maxInFlightRuns > 1 still execute in parallel.
-        const lockKey = `wf_rule_admit:${this.db.schema}:${String(row.rule_id)}`;
-        await this.db.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [lockKey], client);
+        await this.db.query(
+          `SELECT pg_advisory_xact_lock_shared(hashtextextended($1 || ':' || ($2::uuid)::text, 0))`,
+          [`wf_rule_admit:${this.db.schema}`, String(row.rule_id).trim().toLowerCase()],
+          client,
+        );
         const paused = (
           await this.db.query<{ paused: boolean }>(
             `SELECT (status = 'paused' OR paused_at IS NOT NULL OR pause_reason = '${STORM_BREAKER_PAUSE_REASON}') AS paused
