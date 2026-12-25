@@ -6,6 +6,20 @@ import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
 import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
+import { AUTOMATE_GUARDRAILS_INDEXES, AUTOMATE_GUARDRAILS_TABLES, automateGuardrailsTableStatements } from './automate-guardrails.js';
+import {
+  PROCESS_NOTIFICATION_DELIVERY_STATE_CHECK,
+  PROCESS_NOTIFICATION_INDEXES,
+  PROCESS_NOTIFICATION_RLS_TABLES,
+  processNotificationAuxiliaryTableStatements,
+  processNotificationExpandColumns,
+} from './process-notifications.js';
+import {
+  NOTIFICATION_EGRESS_CONTROL_TABLES,
+  NOTIFICATION_EGRESS_INDEXES,
+  NOTIFICATION_EGRESS_RLS_TABLES,
+  notificationEgressTableStatements,
+} from './notification-egress.js';
 import {
   FULL_TEXT_SEARCH_INDEXES,
   FULL_TEXT_SEARCH_TABLES,
@@ -1650,6 +1664,148 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         },
         opts,
       );
+    },
+  },
+  {
+    id: '0.20.2-wave1-f3-automate-storm-egress',
+    phase: 'expand',
+    description: 'Expand Automate guardrails/storm breaker, process_notifications atomic collapsing & RLS, and native external notification egress',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const hasTable = async (name: string) => Boolean((await db.query<{ r: string | null }>('SELECT to_regclass($1) AS r', [`${s}.${name}`])).rows[0]?.r);
+
+      // 1. Automate rule pause/storm breaker metadata & workflow_runs.rule_id
+      if (await hasTable('object_rules')) {
+        await ensureColumnOnline(db, { table: 'object_rules', column: 'status', definition: `text NOT NULL DEFAULT 'active'` }, opts);
+        await ensureColumnOnline(db, { table: 'object_rules', column: 'pause_reason', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'object_rules', column: 'paused_at', definition: 'timestamptz' }, opts);
+        await ensureColumnOnline(db, { table: 'object_rules', column: 'storm_metrics', definition: 'jsonb' }, opts);
+      }
+      if (await hasTable('workflow_runs')) {
+        await ensureColumnOnline(db, { table: 'workflow_runs', column: 'rule_id', definition: 'uuid' }, opts);
+        await createIndexConcurrently(db, {
+          name: 'workflow_runs_rule_inflight_idx',
+          table: 'workflow_runs',
+          definition: `(rule_id) WHERE state = 'working' AND rule_id IS NOT NULL`,
+        }, opts);
+      }
+      for (const ddl of automateGuardrailsTableStatements(s)) {
+        await runLockSafeDdl(db, ddl, opts);
+      }
+      await ensureColumnOnline(db, {
+        table: 'automation_rule_trigger_events',
+        column: 'admitted',
+        definition: 'boolean NOT NULL DEFAULT true',
+      }, opts);
+      for (const idx of AUTOMATE_GUARDRAILS_INDEXES) {
+        await createIndexConcurrently(db, idx, opts);
+      }
+      for (const table of AUTOMATE_GUARDRAILS_TABLES) {
+        await propagateTableGrantsOnline(db, table, ['object_rules', 'workflow_runs', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+
+      // 2. process_notifications additive collapsing & external delivery columns + auxiliary tables
+      const hasNotifications = await hasTable('process_notifications');
+      if (hasNotifications) {
+        for (const col of processNotificationExpandColumns()) {
+          await ensureColumnOnline(db, { table: 'process_notifications', column: col.column, definition: col.definition }, opts);
+        }
+        await ensureCheckConstraintOnline(
+          db,
+          {
+            table: 'process_notifications',
+            constraint: 'process_notifications_delivery_state_check',
+            checkExpression: PROCESS_NOTIFICATION_DELIVERY_STATE_CHECK,
+            matchSubstring: 'delivery_unknown',
+          },
+          opts,
+        );
+      }
+      for (const ddl of processNotificationAuxiliaryTableStatements(s)) {
+        await runLockSafeDdl(db, ddl, opts);
+      }
+      for (const idx of PROCESS_NOTIFICATION_INDEXES) {
+        await createIndexConcurrently(db, idx, opts);
+      }
+
+      // Backfill process_notification_dispatch (and actor_owner) for ALL pre-existing pending
+      // notifications BEFORE enabling/propagating owner RLS so owner-isolated upgrades never
+      // strand pre-upgrade backlog.
+      if (hasNotifications) {
+        const hasRules = await hasTable('object_rules');
+        if (hasRules) {
+          await runLockSafeDdl(
+            db,
+            `UPDATE ${s}.process_notifications pn
+                SET actor_owner = COALESCE(r.actor_owner, pn.owner)
+               FROM ${s}.object_rules r
+              WHERE pn.actor_owner IS NULL AND r.id = pn.rule_id`,
+            opts,
+          );
+          await runLockSafeDdl(
+            db,
+            `INSERT INTO ${s}.process_notification_dispatch (
+               notification_id, owner, actor_owner, tenant_id, ontology, available_at, inbox_state, delivery_state, updated_at
+             )
+             SELECT
+               pn.id,
+               pn.owner,
+               COALESCE(pn.actor_owner, r.actor_owner, pn.owner),
+               COALESCE(NULLIF(pn.tenant_id, ''), pn.ontology),
+               pn.ontology,
+               pn.available_at,
+               pn.state,
+               COALESCE(pn.delivery_state, 'local_only'),
+               now()
+             FROM ${s}.process_notifications pn
+             LEFT JOIN ${s}.object_rules r ON r.id = pn.rule_id
+             WHERE pn.state = 'pending'
+                OR COALESCE(pn.delivery_state, 'local_only') IN ('pending', 'delivery_unknown')
+             ON CONFLICT (notification_id) DO NOTHING`,
+            opts,
+          );
+        } else {
+          await runLockSafeDdl(
+            db,
+            `INSERT INTO ${s}.process_notification_dispatch (
+               notification_id, owner, actor_owner, tenant_id, ontology, available_at, inbox_state, delivery_state, updated_at
+             )
+             SELECT
+               pn.id,
+               pn.owner,
+               COALESCE(pn.actor_owner, pn.owner),
+               COALESCE(NULLIF(pn.tenant_id, ''), pn.ontology),
+               pn.ontology,
+               pn.available_at,
+               pn.state,
+               COALESCE(pn.delivery_state, 'local_only'),
+               now()
+             FROM ${s}.process_notifications pn
+             WHERE pn.state = 'pending'
+                OR COALESCE(pn.delivery_state, 'local_only') IN ('pending', 'delivery_unknown')
+             ON CONFLICT (notification_id) DO NOTHING`,
+            opts,
+          );
+        }
+      }
+
+      // 3. Native notification egress targets & daily counters
+      for (const ddl of notificationEgressTableStatements(s)) {
+        await runLockSafeDdl(db, ddl, opts);
+      }
+      for (const idx of NOTIFICATION_EGRESS_INDEXES) {
+        await createIndexConcurrently(db, idx, opts);
+      }
+
+      // 4. Propagate owner RLS + non-owner runtime grants
+      for (const table of [...PROCESS_NOTIFICATION_RLS_TABLES, ...NOTIFICATION_EGRESS_RLS_TABLES]) {
+        await propagateOwnerRlsOnline(db, table, ['objects', 'data_health_alerts'], opts);
+        await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+      for (const table of ['process_notification_dispatch', ...NOTIFICATION_EGRESS_CONTROL_TABLES]) {
+        await propagateTableGrantsOnline(db, table, ['object_rules', 'workflow_runs', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
     },
   },
 ];

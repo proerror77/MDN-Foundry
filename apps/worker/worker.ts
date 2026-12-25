@@ -12,9 +12,10 @@ import { DeferredExecution } from '../../packages/runtime/scheduled-actions.js';
 import { ProviderBudgetExceeded } from '../../packages/runtime/provider-budgets.js';
 import { PermanentDeliveryError, RetryableDeliveryError } from '../../packages/runtime/agents-session-bridge.js';
 import { DATA_HEALTH_NOTIFY_CHANNEL } from '../../packages/runtime/data-health.js';
+import { PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL } from '../../packages/runtime/process-notifications.js';
 
 type TaskLane = 'scheduled' | 'interactive';
-type WorkerLane = TaskLane | 'pipeline-sync' | 'workflow-monitor' | 'data-health' | 'data-health-alerts';
+type WorkerLane = TaskLane | 'pipeline-sync' | 'workflow-monitor' | 'data-health' | 'data-health-alerts' | 'notification-egress';
 
 function workerBackoffMs(consecutiveErrors: number): number {
   return Math.min(30_000, 250 * (2 ** Math.min(Math.max(0, consecutiveErrors - 1), 7)));
@@ -24,8 +25,10 @@ export class Worker {
   private readonly controller = new AbortController();
   private readonly waiters = new Set<() => void>();
   private readonly dataHealthAlertWaiters = new Set<() => void>();
+  private readonly notificationEgressWaiters = new Set<() => void>();
   private notifications = 0;
   private dataHealthAlertNotifications = 0;
+  private notificationEgressNotifications = 0;
   private readonly deadLetterReapIntervalMs: number;
   constructor(
     private readonly tasks: Tasks,
@@ -41,6 +44,10 @@ export class Worker {
       checkIntervalMs?: number;
       alertSweepIntervalMs?: number;
     },
+    private readonly notificationEgress?: {
+      sweepDeliveries: (signal: AbortSignal) => Promise<{ swept: number; delivered?: number; deliveryUnknown?: number; rejected?: number } | unknown>;
+      sweepIntervalMs?: number;
+    },
   ) {
     this.deadLetterReapIntervalMs = deadLetterReapIntervalMs;
   }
@@ -54,6 +61,9 @@ export class Worker {
     }
     if (lane === 'data-health-alerts') {
       return this.runDataHealthAlertsOne();
+    }
+    if (lane === 'notification-egress') {
+      return this.runNotificationEgressOne();
     }
     if (await this.runTaskOne(lane)) return true;
     if (lane !== 'interactive' && this.pipelineSync) {
@@ -72,6 +82,14 @@ export class Worker {
   private async runDataHealthAlertsOne(): Promise<boolean> {
     if (!this.dataHealth?.sweepAlerts) return false;
     const result = await this.dataHealth.sweepAlerts(this.controller.signal);
+    if (result && typeof result === 'object' && 'swept' in result) {
+      return Number((result as { swept?: unknown }).swept) > 0;
+    }
+    return Boolean(result);
+  }
+  private async runNotificationEgressOne(): Promise<boolean> {
+    if (!this.notificationEgress) return false;
+    const result = await this.notificationEgress.sweepDeliveries(this.controller.signal);
     if (result && typeof result === 'object' && 'swept' in result) {
       return Number((result as { swept?: unknown }).swept) > 0;
     }
@@ -153,6 +171,7 @@ export class Worker {
   }
   async run() {
     const listenDataHealth = Boolean(this.dataHealth?.sweepAlerts);
+    const listenNotificationEgress = Boolean(this.notificationEgress);
     let listener: pg.PoolClient | undefined;
     let listenerBroken = true;
     let reconnecting: Promise<void> | undefined;
@@ -191,6 +210,8 @@ export class Worker {
       client.on('notification', (msg) => {
         if (listenDataHealth && msg.channel === DATA_HEALTH_NOTIFY_CHANNEL) {
           this.wakeDataHealthAlerts();
+        } else if (listenNotificationEgress && msg.channel === PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL) {
+          this.wakeNotificationEgress();
         } else {
           this.wake();
         }
@@ -202,17 +223,22 @@ export class Worker {
         }
         this.wake();
         if (listenDataHealth) this.wakeDataHealthAlerts();
+        if (listenNotificationEgress) this.wakeNotificationEgress();
       });
       try {
         await client.query('LISTEN eigos_tasks');
         if (listenDataHealth) {
           await client.query(`LISTEN ${DATA_HEALTH_NOTIFY_CHANNEL}`);
         }
+        if (listenNotificationEgress) {
+          await client.query(`LISTEN ${PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL}`);
+        }
         if (this.controller.signal.aborted) {
           if (listener === client) listener = undefined;
           if (!listenerBroken) {
             await client.query('UNLISTEN eigos_tasks').catch(() => {});
             if (listenDataHealth) await client.query(`UNLISTEN ${DATA_HEALTH_NOTIFY_CHANNEL}`).catch(() => {});
+            if (listenNotificationEgress) await client.query(`UNLISTEN ${PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL}`).catch(() => {});
           }
           try { client.release(listenerBroken); } catch { /* Already released. */ }
           return;
@@ -230,6 +256,7 @@ export class Worker {
       clearListenerRetryTimer();
       this.wake();
       if (listenDataHealth) this.wakeDataHealthAlerts();
+      if (listenNotificationEgress) this.wakeNotificationEgress();
     };
     const ensureListener = () => {
       if (!listenerBroken || this.controller.signal.aborted || reconnecting) return;
@@ -298,6 +325,9 @@ export class Worker {
       if (this.dataHealth?.sweepAlerts) {
         consumers.push(this.consumeDataHealthAlerts(ensureListener));
       }
+      if (this.notificationEgress) {
+        consumers.push(this.consumeNotificationEgress(ensureListener));
+      }
       consumers.push(this.reapDeadLettersLoop(ensureListener));
       await Promise.all(consumers);
     } finally {
@@ -313,6 +343,7 @@ export class Worker {
         if (!listenerBroken) {
           await active.query('UNLISTEN eigos_tasks').catch(() => {});
           if (listenDataHealth) await active.query(`UNLISTEN ${DATA_HEALTH_NOTIFY_CHANNEL}`).catch(() => {});
+          if (listenNotificationEgress) await active.query(`UNLISTEN ${PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL}`).catch(() => {});
         }
         try { active.release(listenerBroken); } catch { /* Already released. */ }
       }
@@ -360,6 +391,15 @@ export class Worker {
       const timer = setTimeout(wake, delayMs);
       timer.unref();
       this.dataHealthAlertWaiters.add(wake);
+    });
+  }
+  private waitOrWakeNotificationEgress(delayMs: number): Promise<void> {
+    if (this.controller.signal.aborted) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      const wake = () => { clearTimeout(timer); this.notificationEgressWaiters.delete(wake); resolve(); };
+      const timer = setTimeout(wake, delayMs);
+      timer.unref();
+      this.notificationEgressWaiters.add(wake);
     });
   }
   private async consume(lane?: TaskLane, ensureListener?: () => void) {
@@ -496,6 +536,45 @@ export class Worker {
       }
     }
   }
+  private async consumeNotificationEgress(ensureListener?: () => void) {
+    const fallbackMs = Math.max(100, this.notificationEgress?.sweepIntervalMs ?? 15_000);
+    let consecutiveErrors = 0;
+    while (!this.controller.signal.aborted) {
+      ensureListener?.();
+      const seen = this.notificationEgressNotifications;
+      try {
+        const result = await this.notificationEgress!.sweepDeliveries(this.controller.signal);
+        const stats = result && typeof result === 'object'
+          ? (result as { swept?: unknown; delivered?: unknown; deliveryUnknown?: unknown; rejected?: unknown })
+          : undefined;
+        const swept = stats && 'swept' in stats ? Number(stats.swept) || 0 : (result ? 1 : 0);
+        const unresolved = stats ? Number(stats.deliveryUnknown) || 0 : 0;
+        const progressed = stats ? (Number(stats.delivered) || 0) + (Number(stats.rejected) || 0) : swept;
+        if (unresolved > 0) {
+          consecutiveErrors++;
+          const backoffMs = Math.min(fallbackMs, workerBackoffMs(consecutiveErrors));
+          if (seen !== this.notificationEgressNotifications || this.controller.signal.aborted) continue;
+          await this.waitOrWakeNotificationEgress(backoffMs);
+          continue;
+        }
+        consecutiveErrors = 0;
+        if (swept > 0 && progressed > 0) continue;
+        if (seen !== this.notificationEgressNotifications || this.controller.signal.aborted) continue;
+        await this.waitOrWakeNotificationEgress(fallbackMs);
+      } catch (error) {
+        if (this.controller.signal.aborted) break;
+        consecutiveErrors++;
+        const backoffMs = workerBackoffMs(consecutiveErrors);
+        console.error(JSON.stringify({
+          event: 'worker_notification_egress_sweep_error',
+          consecutiveErrors,
+          backoffMs,
+          message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown notification egress sweep error',
+        }));
+        await this.waitUntilAbort(backoffMs);
+      }
+    }
+  }
   private wake() {
     this.notifications++;
     for (const waiter of this.waiters) waiter();
@@ -504,5 +583,9 @@ export class Worker {
     this.dataHealthAlertNotifications++;
     for (const waiter of this.dataHealthAlertWaiters) waiter();
   }
-  stop() { this.controller.abort(); this.wake(); this.wakeDataHealthAlerts(); }
+  private wakeNotificationEgress() {
+    this.notificationEgressNotifications++;
+    for (const waiter of this.notificationEgressWaiters) waiter();
+  }
+  stop() { this.controller.abort(); this.wake(); this.wakeDataHealthAlerts(); this.wakeNotificationEgress(); }
 }
