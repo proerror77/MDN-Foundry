@@ -343,6 +343,19 @@ function truncateError(msg: string, maxLen = 400): string {
   return msg.length <= maxLen ? msg : msg.slice(0, maxLen);
 }
 
+function parseTimestampMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') return Date.parse(value);
+  return Number.NaN;
+}
+
+type DailyDeliveryCapReservation = {
+  utcDay: string;
+  targetScopeId: string;
+  ruleId: string | null;
+};
+
 function mapTargetRow(row: Record<string, unknown>): NotificationEgressTargetRecord {
   const idempotentReceiver = Boolean(row.idempotent_receiver);
   const rawHeaders = row.headers && typeof row.headers === 'object' && !Array.isArray(row.headers)
@@ -1059,7 +1072,7 @@ export class NotificationEgressDispatcher {
       targetDailyLimit: number;
       now: Date;
     },
-  ): Promise<{ allowed: boolean; reason?: string }> {
+  ): Promise<{ allowed: boolean; reason?: string; reservation?: DailyDeliveryCapReservation }> {
     const s = this.db.schema;
     const utcDay = params.now.toISOString().slice(0, 10);
     const nowIso = params.now.toISOString();
@@ -1127,7 +1140,39 @@ export class NotificationEgressDispatcher {
       [targetScopeId, utcDay, nowIso],
       tx,
     );
-    return { allowed: true };
+    return {
+      allowed: true,
+      reservation: {
+        utcDay,
+        targetScopeId,
+        ruleId: ruleDailyLimit !== null ? params.ruleId : null,
+      },
+    };
+  }
+
+  private async refundDailyDeliveryCapTx(
+    tx: Sql,
+    reservation: DailyDeliveryCapReservation,
+    now: Date,
+  ): Promise<void> {
+    const s = this.db.schema;
+    const nowIso = now.toISOString();
+    await this.db.query(
+      `UPDATE ${s}.notification_egress_daily_counters
+          SET delivery_count = GREATEST(0, delivery_count - 1), updated_at = $3::timestamptz
+        WHERE scope_kind = 'target' AND scope_id = $1 AND utc_day = $2::date`,
+      [reservation.targetScopeId, reservation.utcDay, nowIso],
+      tx,
+    );
+    if (reservation.ruleId) {
+      await this.db.query(
+        `UPDATE ${s}.notification_egress_daily_counters
+            SET delivery_count = GREATEST(0, delivery_count - 1), updated_at = $3::timestamptz
+          WHERE scope_kind = 'rule' AND scope_id = $1 AND utc_day = $2::date`,
+        [reservation.ruleId, reservation.utcDay, nowIso],
+        tx,
+      );
+    }
   }
 
   /**
@@ -1230,7 +1275,8 @@ export class NotificationEgressDispatcher {
   ): Promise<NotificationDeliveryResult> {
     const s = this.db.schema;
     const ontology = model.document.id;
-    const claimStartNow = options.now ?? this.clock();
+    const freshNow = (): Date => options.now ?? this.clock();
+    const claimStartNow = freshNow();
     const claimToken = randomUUID();
 
     // Phase 1a: Lock row under RLS, enforce inbox validation (`state === 'delivered'`), reject
@@ -1268,8 +1314,8 @@ export class NotificationEgressDispatcher {
         const existingClaim = row.delivery_claim_token == null ? null : String(row.delivery_claim_token);
         const existingClaimExpiresMs = row.delivery_claim_expires_at == null
           ? 0
-          : Date.parse(String(row.delivery_claim_expires_at));
-        if (existingClaim && existingClaimExpiresMs > claimStartNow.getTime()) {
+          : parseTimestampMs(row.delivery_claim_expires_at);
+        if (existingClaim && Number.isFinite(existingClaimExpiresMs) && existingClaimExpiresMs > claimStartNow.getTime()) {
           throw new Conflict('Notification delivery is already in flight');
         }
 
@@ -1409,7 +1455,8 @@ export class NotificationEgressDispatcher {
         }
 
         const claimLeaseMs = this.configuredClaimLeaseMs ?? Math.max(target.timeoutMs + 15_000, 30_000);
-        const claimExpiresIso = new Date(claimStartNow.getTime() + claimLeaseMs).toISOString();
+        const claimWriteNow = freshNow();
+        const claimExpiresIso = new Date(claimWriteNow.getTime() + claimLeaseMs).toISOString();
         await this.db.query(
           `UPDATE ${s}.process_notifications
               SET delivery_id = COALESCE(delivery_id, $2),
@@ -1458,14 +1505,10 @@ export class NotificationEgressDispatcher {
       throw err;
     }
 
-    // Phase 1c: Immediately before network I/O, verify our exclusive claim lease is STILL live
-    // (abort with 0 POSTs if a slow pre-send delay let the lease expire or another caller took over),
-    // re-validate live process-rule object-read grants & current dwell state, reserve daily cap,
-    // renew the claim lease atomically via CAS, and allocate monotonic `attempt_count`.
-    const preSendNow = options.now ?? this.clock();
-    const preSendNowIso = preSendNow.toISOString();
-    const renewedClaimExpiresIso = new Date(preSendNow.getTime() + claimLeaseMs).toISOString();
-
+    // Phase 1c: Verify our exclusive claim lease is STILL live using fresh millisecond-accurate
+    // timestamps, re-validate live process-rule object-read grants & current dwell state, reserve
+    // daily cap, re-check the live clock AFTER daily-counter queries so an expired lease can NEVER
+    // be renewed with a stale timestamp, renew via CAS, and allocate monotonic `attempt_count`.
     const reserved = await this.db.withOwner(actorOwner, () =>
       this.db.transaction(async tx => {
         const row = (
@@ -1479,19 +1522,21 @@ export class NotificationEgressDispatcher {
         ).rows[0];
         if (!row) throw new NotFound('Notification is unavailable');
         const current = mapProcessNotificationRow(row as Parameters<typeof mapProcessNotificationRow>[0]);
+        const preSendCheckNow = freshNow();
         const liveClaimToken = String(row.delivery_claim_token ?? '');
         const liveClaimExpiresMs = row.delivery_claim_expires_at == null
           ? 0
-          : Date.parse(String(row.delivery_claim_expires_at));
+          : parseTimestampMs(row.delivery_claim_expires_at);
         if (
           current.deliveryState === 'delivered'
           || liveClaimToken !== claimToken
-          || liveClaimExpiresMs <= preSendNow.getTime()
+          || !Number.isFinite(liveClaimExpiresMs)
+          || liveClaimExpiresMs <= preSendCheckNow.getTime()
         ) {
           throw new Conflict('Notification delivery claim expired or was superseded before outbound send');
         }
 
-        // Re-validate object-read authorization & current dwell state right before HTTP send.
+        // Re-validate object-read authorization & current dwell state before touching daily cap.
         const validation = await this.validateProcessNotificationForEgressTx(
           tx,
           model,
@@ -1525,7 +1570,7 @@ export class NotificationEgressDispatcher {
             receiptId: null,
             error: validation.reason,
             claimToken,
-            now: preSendNow,
+            now: freshNow(),
           });
           return {
             shortCircuit: {
@@ -1553,13 +1598,14 @@ export class NotificationEgressDispatcher {
         }
 
         const nextAttempt = current.attemptCount + 1;
+        const capNow = freshNow();
         const cap = await this.checkAndReserveDailyDeliveryCapTx(tx, {
           owner,
           ontology,
           ruleId: current.rule,
           targetName: target.name,
           targetDailyLimit: target.dailyDeliveryLimit,
-          now: preSendNow,
+          now: capNow,
         });
         if (!cap.allowed) {
           const attemptRow = await this.recordAttemptTx(tx, {
@@ -1576,7 +1622,7 @@ export class NotificationEgressDispatcher {
             receiptId: null,
             error: cap.reason ?? 'DAILY_DELIVERY_LIMIT_EXCEEDED',
             claimToken,
-            now: preSendNow,
+            now: freshNow(),
           });
           return {
             shortCircuit: {
@@ -1603,6 +1649,14 @@ export class NotificationEgressDispatcher {
           };
         }
 
+        // Read a FRESH timestamp right at lease renewal so any clock advance or lock wait during
+        // validation/daily-counter queries can NEVER extend an already-expired lease.
+        const renewNow = freshNow();
+        const renewNowIso = renewNow.toISOString();
+        if (liveClaimExpiresMs <= renewNow.getTime()) {
+          throw new Conflict('Notification delivery claim expired or was superseded before outbound send');
+        }
+        const renewedClaimExpiresIso = new Date(renewNow.getTime() + claimLeaseMs).toISOString();
         const casRenew = await this.db.query(
           `UPDATE ${s}.process_notifications
               SET attempt_count = $2,
@@ -1611,13 +1665,13 @@ export class NotificationEgressDispatcher {
               AND delivery_claim_token = $3
               AND delivery_claim_expires_at > $5::timestamptz
               AND delivery_state <> 'delivered'`,
-          [current.id, nextAttempt, claimToken, renewedClaimExpiresIso, preSendNowIso],
+          [current.id, nextAttempt, claimToken, renewedClaimExpiresIso, renewNowIso],
           tx,
         );
         if (!casRenew.rowCount) {
           throw new Conflict('Notification delivery claim expired or was superseded before outbound send');
         }
-        return { attemptNumber: nextAttempt };
+        return { attemptNumber: nextAttempt, capReservation: cap.reservation! };
       }),
     );
 
@@ -1626,6 +1680,139 @@ export class NotificationEgressDispatcher {
     }
 
     const attemptNumber = reserved.attemptNumber;
+    const capReservation = reserved.capReservation;
+
+    // Phase 1d: Post-commit final live authorization, dwell-state, and fresh-clock lease gate
+    // immediately before initiating HTTP I/O. Closes the TOCTOU window where `view_objects` is
+    // revoked, dwell state exits, or the claim lease expires concurrently during daily-counter
+    // reservation or commit; refunds the unused daily-cap slot and aborts with 0 POSTs.
+    const finalGate = await this.db.withOwner(actorOwner, () =>
+      this.db.transaction(async tx => {
+        const row = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${s}.process_notifications
+              WHERE id = $1 AND owner = $2 AND ontology = $3
+              FOR UPDATE`,
+            [notification.id, owner, ontology],
+            tx,
+          )
+        ).rows[0];
+        if (!row) {
+          await this.refundDailyDeliveryCapTx(tx, capReservation, freshNow());
+          return { notFound: true as const };
+        }
+        const current = mapProcessNotificationRow(row as Parameters<typeof mapProcessNotificationRow>[0]);
+        const finalNow = freshNow();
+        const liveClaimToken = String(row.delivery_claim_token ?? '');
+        const liveClaimExpiresMs = row.delivery_claim_expires_at == null
+          ? 0
+          : parseTimestampMs(row.delivery_claim_expires_at);
+        if (
+          current.deliveryState === 'delivered'
+          || liveClaimToken !== claimToken
+          || !Number.isFinite(liveClaimExpiresMs)
+          || liveClaimExpiresMs <= finalNow.getTime()
+        ) {
+          await this.refundDailyDeliveryCapTx(tx, capReservation, finalNow);
+          return { claimLost: true as const };
+        }
+
+        const finalValidation = await this.validateProcessNotificationForEgressTx(
+          tx,
+          model,
+          owner,
+          actorOwner,
+          row,
+          current,
+        );
+        if (!finalValidation.ok) {
+          const dropNow = freshNow();
+          await this.refundDailyDeliveryCapTx(tx, capReservation, dropNow);
+          await this.db.query(
+            `UPDATE ${s}.process_notifications
+                SET state = 'dropped',
+                    reason = $2
+              WHERE id = $1 AND delivery_claim_token = $3`,
+            [current.id, finalValidation.reason, claimToken],
+            tx,
+          );
+          const droppedNotif: ProcessNotificationRecord = { ...current, state: 'dropped' };
+          const attemptRow = await this.recordAttemptTx(tx, {
+            notification: droppedNotif,
+            actorOwner,
+            deliveryId,
+            attemptNumber,
+            egressTarget: target.name,
+            egressType,
+            outcome: 'transport_rejected',
+            resultingState: 'rejected',
+            httpStatus: null,
+            businessCode: null,
+            receiptId: null,
+            error: finalValidation.reason,
+            claimToken,
+            now: dropNow,
+          });
+          return {
+            shortCircuit: {
+              notificationId: current.id,
+              owner: current.owner,
+              tenantId: current.tenantId,
+              ontology: current.ontology,
+              deliveryId,
+              egressTarget: target.name,
+              egressType,
+              outcome: 'transport_rejected' as const,
+              deliveryState: 'rejected' as const,
+              attemptCount: attemptNumber,
+              httpStatus: null,
+              businessCode: null,
+              receiptId: null,
+              error: attemptRow.error,
+              deliverySemantics: NOTIFICATION_DELIVERY_SEMANTICS,
+              duplicateRiskOnRetry: !target.idempotentReceiver,
+              deliveredAt: null,
+              reconciledAt: null,
+              attempt: attemptRow,
+            },
+          };
+        }
+
+        const renewNow = freshNow();
+        const renewNowIso = renewNow.toISOString();
+        if (liveClaimExpiresMs <= renewNow.getTime()) {
+          await this.refundDailyDeliveryCapTx(tx, capReservation, renewNow);
+          return { claimLost: true as const };
+        }
+        const finalLeaseExpiresIso = new Date(renewNow.getTime() + claimLeaseMs).toISOString();
+        const finalRenew = await this.db.query(
+          `UPDATE ${s}.process_notifications
+              SET delivery_claim_expires_at = $3::timestamptz
+            WHERE id = $1
+              AND delivery_claim_token = $2
+              AND delivery_claim_expires_at > $4::timestamptz
+              AND delivery_state <> 'delivered'`,
+          [current.id, claimToken, finalLeaseExpiresIso, renewNowIso],
+          tx,
+        );
+        if (!finalRenew.rowCount) {
+          await this.refundDailyDeliveryCapTx(tx, capReservation, renewNow);
+          return { claimLost: true as const };
+        }
+        return { ok: true as const };
+      }),
+    );
+
+    if ('notFound' in finalGate && finalGate.notFound) {
+      throw new NotFound('Notification is unavailable');
+    }
+    if ('claimLost' in finalGate && finalGate.claimLost) {
+      throw new Conflict('Notification delivery claim expired or was superseded before outbound send');
+    }
+    if ('shortCircuit' in finalGate && finalGate.shortCircuit) {
+      return finalGate.shortCircuit;
+    }
+
     const attemptId = `pn_att_${randomUUID().replaceAll('-', '')}`;
 
     const bodyBytes = buildEgressPayload(notification, target, attemptNumber, signingSecret);
@@ -1654,7 +1841,8 @@ export class NotificationEgressDispatcher {
     let renewingLease: Promise<void> | undefined;
     const leaseHeartbeat = setInterval(() => {
       if (renewingLease) return;
-      const renewNow = options.now ?? this.clock();
+      const renewNow = freshNow();
+      const renewNowIso = renewNow.toISOString();
       const nextExpiresIso = new Date(renewNow.getTime() + claimLeaseMs).toISOString();
       renewingLease = this.db
         .withOwner(actorOwner, () =>
@@ -1663,8 +1851,9 @@ export class NotificationEgressDispatcher {
                 SET delivery_claim_expires_at = $3::timestamptz
               WHERE id = $1
                 AND delivery_claim_token = $2
+                AND delivery_claim_expires_at > $4::timestamptz
                 AND delivery_state <> 'delivered'`,
-            [notification.id, claimToken, nextExpiresIso],
+            [notification.id, claimToken, nextExpiresIso, renewNowIso],
           ),
         )
         .then(() => {})
@@ -1929,8 +2118,8 @@ export class NotificationEgressDispatcher {
         const existingClaim = row.delivery_claim_token == null ? null : String(row.delivery_claim_token);
         const existingClaimExpiresMs = row.delivery_claim_expires_at == null
           ? 0
-          : Date.parse(String(row.delivery_claim_expires_at));
-        if (existingClaim && existingClaimExpiresMs > now.getTime()) {
+          : parseTimestampMs(row.delivery_claim_expires_at);
+        if (existingClaim && Number.isFinite(existingClaimExpiresMs) && existingClaimExpiresMs > now.getTime()) {
           throw new Conflict('Notification delivery is currently in flight');
         }
         const deliveryId = notification.deliveryId

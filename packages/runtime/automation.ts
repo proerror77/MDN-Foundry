@@ -738,6 +738,7 @@ const failureMessage =
   'Workflow execution failed; check current permissions, publication and Action input before retrying';
 class MissingFrozenSecurityContext extends Conflict {}
 class ProcessTriggerInactive extends Conflict {}
+class RulePausedError extends Conflict {}
 const missingSecurityContextMessage =
   'Frozen input security context is unavailable; submit a new workflow run';
 const revisionMatches = (id: string | undefined, revision: number) => {
@@ -1082,6 +1083,10 @@ export class Automation {
     access.requireWriteScope(access.principal.owner);
     return this.db.transaction(async client => {
       await this.active(model, client);
+      // Acquire the same per-rule admission advisory lock used by runOne() so pauseRule and
+      // workflow claim transitions are mutually exclusive and cannot race past a pause.
+      const lockKey = `wf_rule_admit:${this.db.schema}:${input.id}`;
+      await this.db.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [lockKey], client);
       const reason = input.reason ?? 'MANUAL_PAUSE';
       // Keep STORM_BREAKER_TRIPPED sticky: manual pauseRule must NEVER overwrite or downgrade a
       // storm-breaker pause reason/timestamp so save_rule/runOne protections can never be bypassed.
@@ -3597,7 +3602,7 @@ export class Automation {
                   NOT EXISTS (
                     SELECT 1 FROM ${this.db.schema}.object_rules orule
                     WHERE orule.id = r.rule_id
-                      AND (orule.status = 'paused' OR orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}')
+                      AND (orule.status = 'paused' OR orule.paused_at IS NOT NULL OR orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}')
                   )
                   AND (
                     SELECT count(*)
@@ -3636,7 +3641,7 @@ export class Automation {
               NOT EXISTS (
                 SELECT 1 FROM ${this.db.schema}.object_rules orule
                 WHERE orule.id = $1
-                  AND (orule.status = 'paused' OR orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}')
+                  AND (orule.status = 'paused' OR orule.paused_at IS NOT NULL OR orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}')
               )
               AND (
                 SELECT count(*)
@@ -3661,16 +3666,33 @@ export class Automation {
           }
         }
 
-        await this.db.query('RELEASE SAVEPOINT wf_claim_probe', [], client);
+        // Atomic SQL guard on the parent rule directly inside the working transition UPDATE so
+        // any concurrent pause (via pauseRule, storm breaker, or direct status update) aborts
+        // with 0 rows updated and 0 side effects.
         const claimed = (await this.db.query<{ updated_at: Date; attempts: number; max_attempts: number }>(
-          `UPDATE ${this.db.schema}.workflow_runs
+          `UPDATE ${this.db.schema}.workflow_runs r
             SET state='working',token=$2,lease_until=now()+interval '150 seconds',
-                attempts=CASE WHEN state IN ('pending','working') THEN attempts+1 ELSE attempts END,
+                attempts=CASE WHEN r.state IN ('pending','working') THEN r.attempts+1 ELSE r.attempts END,
                 updated_at=clock_timestamp()
-            WHERE id=$1 RETURNING updated_at,attempts,max_attempts`,
+            WHERE r.id=$1
+              AND (
+                r.rule_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM ${this.db.schema}.object_rules orule
+                  WHERE orule.id = r.rule_id
+                    AND (orule.status = 'paused' OR orule.paused_at IS NOT NULL OR orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}')
+                )
+              )
+            RETURNING updated_at,attempts,max_attempts`,
           [candidate.id, token],
           client,
-        )).rows[0]!;
+        )).rows[0];
+        if (!claimed) {
+          await this.db.query('ROLLBACK TO SAVEPOINT wf_claim_probe', [], client);
+          if (candidate.rule_id) excludedRuleIds.push(String(candidate.rule_id));
+          continue;
+        }
+        await this.db.query('RELEASE SAVEPOINT wf_claim_probe', [], client);
         return { row: { ...candidate, attempts: claimed.attempts, max_attempts: claimed.max_attempts } as QueryResultRow, claimedAt: claimed.updated_at };
       }
       return undefined;
@@ -3686,9 +3708,10 @@ export class Automation {
     }));
     const started = performance.now();
     let profile: DatabaseProfile | undefined;
+    let executed = true;
     try {
       const actorOwner = String(row.actor_owner ?? row.owner);
-      await this.db.withOwner(actorOwner, () => withOperationTiming(correlation,
+      executed = await this.db.withOwner(actorOwner, () => withOperationTiming(correlation,
         () => profileDatabase(measured => { profile = measured; return this.executeRun(row, token, signal); })));
     } finally {
       console.info(JSON.stringify({
@@ -3696,9 +3719,9 @@ export class Automation {
         durationMs: Math.round(performance.now() - started), db: profile && profileSummary(profile),
       }));
     }
-    return true;
+    return executed;
   }
-  private async executeRun(row: QueryResultRow, token: string, signal: AbortSignal) {
+  private async executeRun(row: QueryResultRow, token: string, signal: AbortSignal): Promise<boolean> {
     const executionSignal = AbortSignal.any([signal, AbortSignal.timeout(120000)]);
     const guard = async (client: Sql) => {
       executionSignal.throwIfAborted();
@@ -3712,6 +3735,18 @@ export class Automation {
         ).rowCount
       )
         throw new Conflict('Workflow execution lease ended');
+      if (row.rule_id) {
+        const paused = (
+          await this.db.query<{ paused: boolean }>(
+            `SELECT (status = 'paused' OR paused_at IS NOT NULL OR pause_reason = '${STORM_BREAKER_PAUSE_REASON}') AS paused
+               FROM ${this.db.schema}.object_rules
+              WHERE id = $1`,
+            [row.rule_id],
+            client,
+          )
+        ).rows[0]?.paused;
+        if (paused) throw new RulePausedError('Automation rule is paused');
+      }
     };
     try {
       if (Number(row.trigger_depth ?? 0) > MAX_TRIGGER_DEPTH) {
@@ -3991,7 +4026,7 @@ export class Automation {
       }
       if (proposal) {
         await this.runProposal(row, token, model, access, configured?.step ?? proposal, triggeringObject, trigger, firstAction, guard);
-        return;
+        return true;
       }
       await this.db.transaction(async (client) => {
         await guard(client);
@@ -4002,7 +4037,22 @@ export class Automation {
           client,
         );
       });
+      return true;
     } catch (error) {
+      if (error instanceof RulePausedError) {
+        await this.db.transaction(async client => {
+          await this.db.query(
+            `UPDATE ${this.db.schema}.workflow_runs
+                SET state='pending',token=NULL,lease_until=NULL,
+                    attempts=GREATEST(0, attempts - 1),
+                    updated_at=now()
+              WHERE id=$1 AND token=$2 AND state='working'`,
+            [row.id, token],
+            client,
+          );
+        });
+        return false;
+      }
       const diag = errorDiagnostic(error);
       const attempts = Number(row.attempts ?? 1);
       const maxAttempts = Number(row.max_attempts ?? 3);
@@ -4048,6 +4098,7 @@ export class Automation {
           }
         }
       });
+      return true;
     }
   }
   private async runProposal(row: QueryResultRow, token: string, model: PublishedOntology, access: Access,

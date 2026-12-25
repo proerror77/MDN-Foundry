@@ -2038,3 +2038,358 @@ test('21. [Round 2 P1 #5] Sticky storm-breaker pause cannot be downgraded by pau
   await automation.resumeRule(f.accessA, f.model, { id: rule.id });
   assert.equal(await automation.runOne(), true);
 });
+
+test('22. [Round 3 P1 #1] Concurrent view_objects revocation or dwell exit during daily-counter query aborts with 0 POSTs and refunds daily cap', async t => {
+  const procOntology = buildProcessAlertOntology();
+  const f = await createRlsFixture(procOntology);
+  t.after(f.close);
+
+  let webhookPosts = 0;
+  const server = await startMockServer((_req, _body, res) => {
+    webhookPosts++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  t.after(server.close);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'toctou-hook',
+    egressType: 'webhook',
+    url: server.url,
+    dailyDeliveryLimit: 10,
+  });
+
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  await automation.rule(f.accessA, f.model, {
+    name: 'TOCTOU Dwell Rule',
+    enabled: true,
+    cooldownSeconds: 0,
+    process: { type: 'AlertTicketStatusLog', to: 'acked', dwellSeconds: 1 },
+    notify: { message: 'TOCTOU secret alert', egressTarget: 'toctou-hook', egressType: 'webhook' },
+  });
+
+  // Case A: Revoke view_objects concurrently DURING the daily-counter reservation query!
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'toctou-revoked' }, { id: 'toctou-revoked', title: 'Revoked', status: 'open' });
+    await objectsA.edit({ type: 'AlertTicket', id: 'toctou-revoked' }, 1, { status: 'acked' });
+  });
+  assert.equal(await automation.scanProcessRules(true), true);
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notifications SET available_at = now() - interval '5 seconds'`);
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notification_dispatch SET available_at = now() - interval '5 seconds'`);
+  assert.equal(await notifications.deliverOne(), true);
+
+  const nRevoked = (
+    await f.adminDb.query<{ id: string }>(
+      `SELECT id FROM ${f.schema}.process_notifications WHERE object_ref->>'id' = 'toctou-revoked'`,
+    )
+  ).rows[0]!;
+
+  let revokedDuringCap = false;
+  const origQuery = f.rlsDb.query.bind(f.rlsDb);
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    const res = await origQuery(sql, params as never, client as never);
+    if (!revokedDuringCap && sql.includes('notification_egress_daily_counters') && sql.includes('delivery_count + 1')) {
+      revokedDuringCap = true;
+      // Commit view_objects revocation on admin connection while Phase 1c daily-counter runs!
+      await setGrants(f.adminDb, ownerA.owner, [{ resource: procOntology.id, permission: 'view_definition' }]);
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    const resRevoked = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: nRevoked.id });
+    assert.equal(revokedDuringCap, true);
+    assert.equal(webhookPosts, 0, 'Concurrent view_objects revocation during daily-counter query MUST produce 0 POSTs');
+    assert.equal(resRevoked.deliveryState, 'rejected');
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+
+  const revokedRow = (
+    await f.adminDb.query<{ state: string; delivery_state: string; delivery_claim_token: string | null }>(
+      `SELECT state, delivery_state, delivery_claim_token FROM ${f.schema}.process_notifications WHERE id = $1`,
+      [nRevoked.id],
+    )
+  ).rows[0]!;
+  assert.equal(revokedRow.state, 'dropped');
+  assert.equal(revokedRow.delivery_state, 'rejected');
+  assert.equal(revokedRow.delivery_claim_token, null);
+
+  const counterAfterRevoke = (
+    await f.adminDb.query<{ delivery_count: number }>(
+      `SELECT delivery_count FROM ${f.schema}.notification_egress_daily_counters WHERE scope_kind = 'target'`,
+    )
+  ).rows[0]!;
+  assert.equal(Number(counterAfterRevoke.delivery_count), 0, 'Unused daily cap slot must be refunded on pre-HTTP abort');
+
+  // Restore grants and verify Case B: concurrent dwell-state exit during daily-counter query -> 0 POSTs!
+  await setGrants(f.adminDb, ownerA.owner, businessGrants(f.model));
+  await f.accessA.refresh();
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'toctou-exited' }, { id: 'toctou-exited', title: 'Exited', status: 'open' });
+    await objectsA.edit({ type: 'AlertTicket', id: 'toctou-exited' }, 1, { status: 'acked' });
+  });
+  assert.equal(await automation.scanProcessRules(true), true);
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notifications SET available_at = now() - interval '5 seconds'`);
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notification_dispatch SET available_at = now() - interval '5 seconds'`);
+  assert.equal(await notifications.deliverOne(), true);
+
+  const nExited = (
+    await f.adminDb.query<{ id: string }>(
+      `SELECT id FROM ${f.schema}.process_notifications WHERE object_ref->>'id' = 'toctou-exited'`,
+    )
+  ).rows[0]!;
+
+  let exitedDuringCap = false;
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    const res = await origQuery(sql, params as never, client as never);
+    if (!exitedDuringCap && sql.includes('notification_egress_daily_counters') && sql.includes('delivery_count + 1')) {
+      exitedDuringCap = true;
+      const adminAccess = await Access.load(f.adminDb, ownerA);
+      const adminObjects = new Objects(f.adminDb, f.model, adminAccess);
+      await f.adminDb.withOwner(ownerA.owner, async () => {
+        const cur = await adminObjects.read({ type: 'AlertTicket', id: 'toctou-exited' });
+        await adminObjects.edit({ type: 'AlertTicket', id: 'toctou-exited' }, cur.revision, { status: 'closed' });
+      });
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    const resExited = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: nExited.id });
+    assert.equal(exitedDuringCap, true);
+    assert.equal(webhookPosts, 0, 'Concurrent dwell exit during daily-counter query MUST produce 0 POSTs');
+    assert.equal(resExited.deliveryState, 'rejected');
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+});
+
+test('23. [Round 3 P1 #2] Advancing clock 35s during daily-counter query never renews an already-expired lease (max 1 POST)', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let fakeNowMs = Date.parse('2026-12-25T12:00:00.000Z');
+  let posts = 0;
+  const server = await startMockServer((_req, _body, res) => {
+    posts++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: `rcpt-clock-${posts}` }));
+  });
+  t.after(server.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true,
+    now: () => new Date(fakeNowMs),
+    claimLeaseMs: 30_000,
+  });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'clock-advance-hook',
+    egressType: 'webhook',
+    url: server.url,
+  });
+
+  const emitted = await notifications.emit(f.accessA, f.model, {
+    message: 'Clock advance during daily counter test',
+    egressTarget: 'clock-advance-hook',
+    egressType: 'webhook',
+  });
+
+  let clockAdvanced = false;
+  const origQuery = f.rlsDb.query.bind(f.rlsDb);
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    const res = await origQuery(sql, params as never, client as never);
+    if (!clockAdvanced && sql.includes('notification_egress_daily_counters') && sql.includes('delivery_count + 1')) {
+      clockAdvanced = true;
+      // Advance clock by 35s (> 30s claim lease) right during daily-counter reservation!
+      fakeNowMs += 35_000;
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    await assert.rejects(
+      () => dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id }),
+      (err: unknown) => err instanceof Conflict && /expired|superseded/i.test(err.message),
+    );
+    assert.equal(clockAdvanced, true);
+    assert.equal(posts, 0, 'Expired lease MUST NOT be renewed with stale timestamp or emit HTTP POST');
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+
+  // Daily counter must have rolled back to 0 when Phase 1c aborted!
+  const counterAfterRollback = (
+    await f.adminDb.query<{ delivery_count: number }>(
+      `SELECT delivery_count FROM ${f.schema}.notification_egress_daily_counters WHERE scope_kind = 'target'`,
+    )
+  ).rows[0];
+  assert.equal(Number(counterAfterRollback?.delivery_count ?? 0), 0);
+
+  // Fresh retry at t=+35s succeeds cleanly with exactly 1 POST total!
+  const retryRes = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id });
+  assert.equal(retryRes.deliveryState, 'delivered');
+  assert.equal(posts, 1);
+});
+
+test('24. [Round 3 P1 #3] pauseRule is atomically fenced against runOne working transition and executeRun (0 side effects)', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Pause Fence Ack WF',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  const rule = await automation.rule(f.accessA, f.model, {
+    name: 'Pause Fence Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    cooldownSeconds: 0,
+  });
+
+  // Part A: Concurrent pauseRule started while runOne holds per-rule advisory lock blocks until
+  // claim tx releases, commits pause, and executeRun guard aborts with 0 AckTicket executions!
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'fence-a' }, { id: 'fence-a', title: 'Fence A', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  let pausePromise: Promise<unknown> | undefined;
+  let pauseSettledEarly = false;
+  let pauseCompleted = false;
+  const origQuery = f.rlsDb.query.bind(f.rlsDb);
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    // Once runOne's claim tx commits and releases wf_rule_admit, ensure pauseRule finishes
+    // committing before executeRun's guard checks object_rules so the test is 100% deterministic.
+    if (pausePromise && !pauseCompleted && sql.includes("state='working' AND lease_until>now() FOR UPDATE")) {
+      await pausePromise;
+    }
+    const res = await origQuery(sql, params as never, client as never);
+    if (!pausePromise && sql.includes('AS allowed')) {
+      // Launch concurrent pauseRule on adminDb while runOne holds wf_rule_admit advisory lock.
+      const adminAuto = new Automation(f.adminDb, f.metadata, f.runtime.actions);
+      const adminAccess = await Access.load(f.adminDb, ownerA);
+      pausePromise = adminAuto.pauseRule(adminAccess, f.model, { id: rule.id, reason: 'CONCURRENT_PAUSE' }).then(r => {
+        pauseCompleted = true;
+        return r;
+      });
+      await new Promise(resolveWait => setTimeout(resolveWait, 120));
+      pauseSettledEarly = pauseCompleted;
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    const ranA = await automation.runOne();
+    assert.ok(pausePromise);
+    await pausePromise;
+    assert.equal(pauseSettledEarly, false, 'pauseRule must serialize on the shared per-rule advisory lock while runOne claim tx is open');
+    assert.equal(ranA, false, 'runOne must abort without side effects when rule is paused');
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+
+  const ticketA = await f.rlsDb.withOwner(ownerA.owner, () => objectsA.read({ type: 'AlertTicket', id: 'fence-a' }));
+  assert.equal(ticketA.properties.status, 'open', 'AckTicket must NOT execute after concurrent pauseRule');
+
+  // Part B: Even if a pause is committed directly on object_rules between capCheck and UPDATE workflow_runs,
+  // the atomic SQL guard on UPDATE workflow_runs rejects with 0 rows updated and 0 side effects!
+  await automation.resumeRule(f.accessA, f.model, { id: rule.id });
+
+  let directPaused = false;
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    const res = await origQuery(sql, params as never, client as never);
+    if (!directPaused && sql.includes('AS allowed')) {
+      directPaused = true;
+      await f.adminDb.query(
+        `UPDATE ${f.schema}.object_rules
+            SET enabled = false, status = 'paused', pause_reason = $2, paused_at = now()
+          WHERE id = $1`,
+        [rule.id, STORM_BREAKER_PAUSE_REASON],
+      );
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    const ranB = await automation.runOne();
+    assert.equal(directPaused, true);
+    assert.equal(ranB, false, 'Atomic SQL guard on UPDATE workflow_runs must abort with 0 rows updated when rule pauses between capCheck and UPDATE');
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+
+  const ticketAfterB = await f.rlsDb.withOwner(ownerA.owner, () => objectsA.read({ type: 'AlertTicket', id: 'fence-a' }));
+  assert.equal(ticketAfterB.properties.status, 'open', 'Ticket must remain open (0 side effects)');
+  const runRowAfterB = (
+    await f.adminDb.query<{ state: string }>(`SELECT state FROM ${f.schema}.workflow_runs WHERE rule_id = $1`, [rule.id])
+  ).rows[0]!;
+  assert.equal(runRowAfterB.state, 'pending', 'Pending run must remain pending rather than transitioning to working');
+});
+
+test('25. [Round 3 P2 #4] Sub-second Date millisecond precision preserved on 500ms lease at frozen clock 12:00:00.100Z (1 POST)', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let posts = 0;
+  const server = await startMockServer((_req, _body, res) => {
+    posts++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: `rcpt-ms-${posts}` }));
+  });
+  t.after(server.close);
+
+  const frozenNow = new Date('2026-12-25T12:00:00.100Z');
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true,
+    now: () => frozenNow,
+    claimLeaseMs: 500, // expires at 12:00:00.600Z — Date.parse(String(date)) would truncate to .000Z and fail!
+  });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'subsecond-lease-hook',
+    egressType: 'webhook',
+    url: server.url,
+  });
+
+  const emitted = await notifications.emit(f.accessA, f.model, {
+    message: 'Sub-second lease millisecond precision check',
+    egressTarget: 'subsecond-lease-hook',
+    egressType: 'webhook',
+  });
+
+  const delivered = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id });
+  assert.equal(delivered.deliveryState, 'delivered');
+  assert.equal(posts, 1, '500ms lease at 12:00:00.100Z (expiring 12:00:00.600Z) must succeed cleanly with 1 POST');
+
+  // Also verify Phase 1a sub-second in-flight claim detection (12:00:00.550Z < 12:00:00.600Z -> still in flight!)
+  const emitted2 = await notifications.emit(f.accessA, f.model, {
+    message: 'Sub-second in-flight conflict check',
+    egressTarget: 'subsecond-lease-hook',
+    egressType: 'webhook',
+  });
+  await f.adminDb.query(
+    `UPDATE ${f.schema}.process_notifications
+        SET delivery_claim_token = $2,
+            delivery_claim_expires_at = '2026-12-25T12:00:00.600Z'::timestamptz
+      WHERE id = $1`,
+    [emitted2.notification.id, randomUUID()],
+  );
+  await assert.rejects(
+    () =>
+      dispatcher.deliverNotification(
+        f.accessA,
+        f.model,
+        { notificationId: emitted2.notification.id },
+        { now: new Date('2026-12-25T12:00:00.550Z') },
+      ),
+    (err: unknown) => err instanceof Conflict && /in flight/i.test(err.message),
+  );
+});
