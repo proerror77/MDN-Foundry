@@ -1,0 +1,104 @@
+name: F01 routing evidence
+on:
+  pull_request:
+    paths:
+      - 'tests/bench-kernel-*.mjs'
+      - 'tests/f01-*'
+      - 'tests/test_f01*'
+      - '.github/workflows/f01-routing.yml'
+permissions:
+  contents: read
+concurrency:
+  group: f01-routing-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  routing:
+    if: github.head_ref == 'codex/rust-f01-routing' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [available, unavailable]
+        load: [fixed, closed]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+        ports: [5432:5432]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      ROUTE: ${{ matrix.route }}
+      LOAD: ${{ matrix.load }}
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: synthetic-only
+      FOUNDRY_KERNEL_ROUTE_METRICS: 'true'
+    steps:
+      - name: Reserve time for preserving incomplete evidence
+        run: echo "F01_DEADLINE=$(( $(date +%s) + 335 * 60 ))" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: head
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.3
+      - name: Pin the runtime comparison and fixture
+        shell: bash
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          mkdir evidence
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C head rev-parse HEAD)" = "$HEAD_SHA"
+          for input in kernel tests/fixtures/installed-ontology package-lock.json; do
+            test "$(git -C base rev-parse "HEAD:$input")" = "$(git -C head rev-parse "HEAD:$input")"
+          done
+          {
+            echo "$BASE_SHA $HEAD_SHA $ROUTE $LOAD $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ImageVersion"
+            git -C head ls-tree HEAD kernel tests/fixtures/installed-ontology package-lock.json
+            sha256sum head/tests/bench-kernel-*.mjs head/tests/f01-*
+            node -v
+            rustc -Vv
+            lscpu
+            lscpu --extended
+            free -b
+            docker inspect --format '{{.Image}}' "$PG_CONTAINER"
+            psql -X -c 'select version()' -c 'show all'
+          } > evidence/environment.txt
+          for revision in base head; do
+            (cd "$revision" && npm ci --no-audit --no-fund)
+          done
+          (cd head && node --import tsx --test tests/kernel-route-metrics.test.ts)
+          node --test head/tests/bench-kernel-load.test.mjs
+          python3 -B head/tests/test_f01_gate.py
+          python3 -B head/tests/test_f01_sampler.py
+      - name: Build one shared release binary for the available path
+        if: matrix.route == 'available'
+        timeout-minutes: 75
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path base/kernel/Cargo.toml --bin eigos-kernel
+          sha256sum base/kernel/target/release/eigos-kernel >> evidence/environment.txt
+      - name: Calibrate on the same baseline before measuring the candidate
+        shell: bash
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash head/tests/f01-measure.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: f01-routing-${{ matrix.route }}-${{ matrix.load }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
