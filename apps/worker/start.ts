@@ -74,6 +74,13 @@ export function createWorker(
         functions: capabilities.functions,
       })
     : undefined;
+  const dataHealthEnabled = options?.dataHealth ?? true;
+  const dataHealthDeliverer = dataHealthEnabled
+    ? (options?.dataHealthAlertDeliverer ?? configuredDataHealthAlertDeliverer(env, { allowLocalHttp: resolvedAllowLocalHttp }))
+    : undefined;
+  const dataHealthEngine = dataHealthEnabled
+    ? new DataHealthEngine(db, { externalEgressOwner: dataHealthDeliverer ? 'legacy' : 'f3' })
+    : undefined;
   const notificationEgressEnabled = options?.notificationEgress ?? true;
   const notificationEgressDispatcher = notificationEgressEnabled
     ? (options?.notificationEgressDispatcher ?? new NotificationEgressDispatcher(db, {
@@ -81,13 +88,9 @@ export function createWorker(
         secrets: computeSecrets,
         allowedSecretRefs: configuredNotificationEgressSecretAllowlist(env),
         dnsLookup: connOpts?.dnsLookup,
+        excludeDataHealthAlerts: Boolean(dataHealthDeliverer),
         env,
       }))
-    : undefined;
-  const dataHealthEnabled = options?.dataHealth ?? true;
-  const dataHealthEngine = dataHealthEnabled ? new DataHealthEngine(db) : undefined;
-  const dataHealthDeliverer = dataHealthEnabled
-    ? (options?.dataHealthAlertDeliverer ?? configuredDataHealthAlertDeliverer(env, { allowLocalHttp: resolvedAllowLocalHttp }))
     : undefined;
   const dataHealthIntervalSeconds = options?.dataHealthIntervalSeconds;
   const dataHealthScheduler = dataHealthEnabled
@@ -136,7 +139,10 @@ export function createWorker(
     notificationEgressDispatcher
       ? {
           sweepDeliveries: (signal: AbortSignal) =>
-            notificationEgressDispatcher.sweepPendingDeliveriesForWorker(metadata, { signal }),
+            notificationEgressDispatcher.sweepPendingDeliveriesForWorker(metadata, {
+              signal,
+              excludeDataHealthAlerts: Boolean(dataHealthDeliverer),
+            }),
         }
       : undefined,
   );

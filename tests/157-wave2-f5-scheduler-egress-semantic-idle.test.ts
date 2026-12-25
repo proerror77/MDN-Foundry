@@ -32,6 +32,7 @@ import { Objects } from '../packages/runtime/objects.js';
 import { ObservationInterests } from '../packages/runtime/observation-interests.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { Pipelines } from '../packages/runtime/pipelines.js';
+import { ProviderBudgetExceeded } from '../packages/runtime/provider-budgets.js';
 import { QuarantineService } from '../packages/runtime/quarantine.js';
 import { SemanticIndexer } from '../packages/runtime/semantic-indexer.js';
 import {
@@ -1014,6 +1015,472 @@ test('5. Compiled dist/engine online upgrade from pre-F5-closeout schema with FO
     const cap = await compiledIndexer.vectorIndexDiagnostics();
     assert.equal(cap.vectorIndexBackend, 'fallback');
   } finally {
+    await f.close();
+  }
+});
+
+test('6. [PR #157 P1 Fix] Exclusive adapter ownership & shared delivery_claim_token prevent legacy vs F3 double-delivery and spurious F3 rejection', async () => {
+  const compiledWorkerMod = await import(pathToFileURL(resolve('dist/engine/apps/worker/start.js')).href) as {
+    createWorker: typeof createWorker;
+  };
+  const compiledDhMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/data-health.js')).href) as {
+    DataHealthEngine: typeof DataHealthEngine;
+    UnresolvedDataHealthDeliveriesError: typeof UnresolvedDataHealthDeliveriesError;
+  };
+  const compiledEgressMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/notification-egress.js')).href) as {
+    NotificationEgressDispatcher: typeof NotificationEgressDispatcher;
+  };
+
+  const f = await createRlsFixture();
+  const llmSpy = createFailOnCallLlmSpy();
+
+  let f3HttpPosts = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', async () => {
+      f3HttpPosts++;
+      await delay(80);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, receiptId: `f3-race-rcpt-${f3HttpPosts}` }));
+    });
+  });
+  await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    // Part A: createWorker configured with legacy dataHealthAlertDeliverer AND F3 dispatcher running together
+    // where 'webhook:legacy-only' is NOT registered in F3!
+    const legacyDelivered: string[] = [];
+    const worker = compiledWorkerMod.createWorker(
+      f.rlsDb,
+      f.metadata,
+      { ...f.capabilities, projectTaskResult: (v: unknown) => v },
+      llmSpy.driver,
+      {},
+      {
+        dataHealthIntervalSeconds: 60,
+        dataHealthAlertDeliverer: {
+          async deliver(alert) {
+            legacyDelivered.push(alert.id);
+            return {
+              attemptId: `legacy-att-${alert.id}`,
+              outcome: 'delivered',
+              httpStatus: 200,
+              receiptId: `legacy-rcpt-${alert.id}`,
+            };
+          },
+        },
+        notificationEgressDispatcher: new compiledEgressMod.NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true }),
+      },
+    );
+
+    // Emit via external Gateway DataHealthEngine (which enqueues into BOTH data_health_alert_dispatch and process_notification_dispatch)
+    const gatewayEngine = new compiledDhMod.DataHealthEngine(f.rlsDb);
+    const legacyCheck = await gatewayEngine.registerCheck(f.accessA, f.model, {
+      name: 'legacy-only-egress-check',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      egressTarget: 'webhook:legacy-only',
+    });
+    const evalRes = await gatewayEngine.evaluateCheck(f.accessA, f.model, { checkId: legacyCheck.id });
+    assert.equal(evalRes.alert.action, 'emitted');
+
+    // Run F3 notification-egress lane FIRST -> MUST skip Data Health alert (return false, 0 rejections, 0 HTTP posts)!
+    assert.equal(
+      await worker.runOne('notification-egress'),
+      false,
+      'F3 notification-egress lane must NOT touch or reject Data Health alerts when legacy deliverer is configured',
+    );
+    const stillPending = await gatewayEngine.listAlerts(f.accessA, f.model, { checkId: legacyCheck.id });
+    assert.equal(stillPending[0]!.deliveryState, 'pending', 'Alert must stay pending for legacy deliverer (never rejected by F3)');
+
+    // Now legacy data-health-alerts lane delivers it cleanly ONCE!
+    assert.equal(await worker.runOne('data-health-alerts'), true);
+    assert.equal(legacyDelivered.length, 1);
+    const afterLegacy = await gatewayEngine.listAlerts(f.accessA, f.model, { checkId: legacyCheck.id });
+    assert.equal(afterLegacy[0]!.deliveryState, 'delivered');
+    assert.equal(afterLegacy[0]!.deliveryReceiptId, `legacy-rcpt-${stillPending[0]!.id}`);
+    assert.equal(await worker.runOne('notification-egress'), false);
+
+    // Part B: Concurrent race between independent legacy deliverer and independent F3 dispatcher
+    // BOTH resolving the exact same target 'webhook:shared-race' -> shared delivery_claim_token guarantees EXACTLY 1 send!
+    const f3Dispatcher = new compiledEgressMod.NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+    await f3Dispatcher.registerTarget(f.accessA, f.model, {
+      name: 'webhook:shared-race',
+      egressType: 'webhook',
+      url: `http://127.0.0.1:${port}/shared-race`,
+    });
+    const raceCheck = await gatewayEngine.registerCheck(f.accessA, f.model, {
+      name: 'shared-claim-race-check',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      egressTarget: 'webhook:shared-race',
+    });
+    await gatewayEngine.evaluateCheck(f.accessA, f.model, { checkId: raceCheck.id });
+
+    let legacyRaceSends = 0;
+    const legacyRaceDeliverer = {
+      async deliver(alert: { id: string }) {
+        legacyRaceSends++;
+        await delay(80);
+        return {
+          attemptId: `legacy-race-att-${alert.id}`,
+          outcome: 'delivered' as const,
+          httpStatus: 200,
+          receiptId: `legacy-race-rcpt-${alert.id}`,
+        };
+      },
+    };
+
+    await Promise.all([
+      gatewayEngine.sweepPendingAlertsForWorker(f.metadata, legacyRaceDeliverer),
+      f3Dispatcher.sweepPendingDeliveriesForWorker(f.metadata),
+    ]);
+
+    assert.equal(
+      legacyRaceSends + f3HttpPosts,
+      1,
+      `Shared delivery_claim_token must guarantee exactly 1 send across concurrent legacy (${legacyRaceSends}) + F3 (${f3HttpPosts}) sweeps`,
+    );
+    const raceAlerts = await gatewayEngine.listAlerts(f.accessA, f.model, { checkId: raceCheck.id });
+    assert.equal(raceAlerts[0]!.deliveryState, 'delivered');
+    assert.equal(llmSpy.calls, 0);
+  } finally {
+    await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+    await f.close();
+  }
+});
+
+test('7. [PR #157 P1 Fix] SemanticIndexer treats ProviderBudgetExceeded & rate-limit errors as transient, never advancing backfill or incremental cursor past rejected items', async () => {
+  const compiledIndexerMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/semantic-indexer.js')).href) as {
+    SemanticIndexer: typeof SemanticIndexer;
+  };
+  const compiledSemanticMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/semantic.js')).href) as {
+    SemanticSearch: typeof SemanticSearch;
+  };
+
+  let rejectSubset = true;
+  const rejectedBackfillIds = new Set(['bnote-25', 'bnote-26', 'bnote-27', 'bnote-28', 'bnote-29', 'bnote-30', 'bnote-31']);
+  const rejectedIncIds = new Set(['bnote-02', 'bnote-07', 'bnote-11']);
+  let embedCalls = 0;
+
+  const throttledEmbed: VersionedFunction = {
+    definition: {
+      apiName: 'ThrottledEmbed',
+      description: 'Embedder simulating ProviderBudgetExceeded bulkhead rejections',
+      version: 'v1',
+      parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+      returns: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 },
+    },
+    implementationId: 'throttled-embed-v1',
+    handler: async input => {
+      const text = String(input.text);
+      embedCalls++;
+      await delay(10);
+      if (rejectSubset) {
+        for (const id of rejectedBackfillIds) {
+          if (text.includes(`initial:${id}`)) {
+            throw new ProviderBudgetExceeded('EmbedProvider', new Date(Date.now() + 2000).toISOString(), 'concurrency');
+          }
+        }
+        for (const id of rejectedIncIds) {
+          if (text.includes(`updated:${id}`)) {
+            throw new ProviderBudgetExceeded('EmbedProvider', new Date(Date.now() + 2000).toISOString(), 'rate');
+          }
+        }
+      }
+      return text.includes('updated:') ? [0, 0, 1, 0] : [1, 0, 0, 0];
+    },
+  };
+
+  const f = await createRlsFixture({ functions: [throttledEmbed] });
+  try {
+    // Seed 32 notes BEFORE enabling backfill
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.rlsDb.transaction(async client => {
+        const graph = new Objects(f.rlsDb, f.model, f.accessA, client);
+        for (let i = 0; i < 32; i++) {
+          const id = `bnote-${String(i).padStart(2, '0')}`;
+          await graph.create(
+            { type: 'OperationalNote', id },
+            { id, title: `Bulkhead ${id}`, body: `initial:${id}`, status: 'open' },
+          );
+        }
+      }),
+    );
+
+    const semantic = new compiledSemanticMod.SemanticSearch(f.rlsDb, f.capabilities.functions);
+    await semantic.configure(f.accessA, f.model, {
+      name: 'BulkheadNotes',
+      type: 'OperationalNote',
+      property: 'body',
+      embeddingFunction: 'ThrottledEmbed',
+      dimensions: 4,
+    });
+    await semantic.enableAutoIndex(f.accessA, f.model, { name: 'BulkheadNotes', backfill: true });
+
+    const indexer = new compiledIndexerMod.SemanticIndexer(f.rlsDb, f.metadata, f.capabilities.functions, {
+      batchSize: 32,
+      embeddingConcurrency: 32,
+    });
+
+    // Pass 1 (backfill): 25 succeed, 7 hit ProviderBudgetExceeded('concurrency') -> MUST NOT advance backfill_pending!
+    assert.equal(await indexer.scanOne(true), false, 'Backfill with ProviderBudgetExceeded must back off without advancing');
+    let cursor = (
+      await f.adminDb.query<{ state: string; backfill_pending: boolean; error: string | null; backed_off: boolean; position: string }>(
+        `SELECT state, backfill_pending, error, (last_scan > now()) AS backed_off, position::text
+         FROM ${f.adminDb.schema}.semantic_index_cursors
+         WHERE ontology = $1 AND name = 'BulkheadNotes' AND owner = $2`,
+        [f.model.document.id, ownerA.owner],
+      )
+    ).rows[0]!;
+    assert.equal(cursor.state, 'active', 'Cursor must remain active after ProviderBudgetExceeded');
+    assert.equal(cursor.backfill_pending, true, 'Backfill cursor MUST remain pending when subset hits ProviderBudgetExceeded');
+    assert.equal(cursor.backed_off, true, 'Cursor must set future backoff timestamp on last_scan');
+    assert.match(cursor.error ?? '', /ProviderBudgetExceeded|concurrency/i);
+    assert.equal((await semantic.status(f.accessA, f.model, 'BulkheadNotes')).currentAuthorizedObjects, 25);
+
+    // Pass 2 (backfill retry after provider recovers): ONLY the 7 missing items are embedded, all 32 indexed!
+    rejectSubset = false;
+    const callsBeforeRetry = embedCalls;
+    assert.equal(await indexer.scanOne(true), true);
+    assert.equal(embedCalls - callsBeforeRetry, 7, 'Already-persisted 25 siblings must be skipped as unchanged on retry');
+    assert.equal((await semantic.status(f.accessA, f.model, 'BulkheadNotes')).currentAuthorizedObjects, 32);
+    cursor = (
+      await f.adminDb.query<{ state: string; backfill_pending: boolean; error: string | null; backed_off: boolean; position: string }>(
+        `SELECT state, backfill_pending, error, (last_scan > now()) AS backed_off, position::text
+         FROM ${f.adminDb.schema}.semantic_index_cursors
+         WHERE ontology = $1 AND name = 'BulkheadNotes' AND owner = $2`,
+        [f.model.document.id, ownerA.owner],
+      )
+    ).rows[0]!;
+    assert.equal(cursor.backfill_pending, false);
+    assert.equal(cursor.error, null);
+    const positionBeforeEdit = cursor.position;
+
+    // Pass 3 (incremental): edit 12 notes, reject 3 with ProviderBudgetExceeded('rate') -> position MUST NOT advance!
+    rejectSubset = true;
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.rlsDb.transaction(async client => {
+        const graph = new Objects(f.rlsDb, f.model, f.accessA, client);
+        for (let i = 0; i < 12; i++) {
+          const id = `bnote-${String(i).padStart(2, '0')}`;
+          await graph.edit({ type: 'OperationalNote', id }, 1, { body: `updated:${id}` });
+        }
+      }),
+    );
+
+    assert.equal(await indexer.scanOne(true), false, 'Incremental scan with ProviderBudgetExceeded must NOT advance cursor');
+    cursor = (
+      await f.adminDb.query<{ state: string; backfill_pending: boolean; error: string | null; backed_off: boolean; position: string }>(
+        `SELECT state, backfill_pending, error, (last_scan > now()) AS backed_off, position::text
+         FROM ${f.adminDb.schema}.semantic_index_cursors
+         WHERE ontology = $1 AND name = 'BulkheadNotes' AND owner = $2`,
+        [f.model.document.id, ownerA.owner],
+      )
+    ).rows[0]!;
+    assert.equal(cursor.state, 'active');
+    assert.equal(cursor.position, positionBeforeEdit, 'Incremental commit position MUST NOT advance past ProviderBudgetExceeded items');
+    assert.equal(cursor.backed_off, true);
+
+    // Pass 4 (incremental retry after provider recovers): ONLY the 3 rejected items embed, cursor advances!
+    rejectSubset = false;
+    const callsBeforeIncRetry = embedCalls;
+    assert.equal(await indexer.scanOne(true), true);
+    assert.equal(embedCalls - callsBeforeIncRetry, 3, 'Only the 3 previously rate-limited items must be embedded on retry');
+    cursor = (
+      await f.adminDb.query<{ state: string; backfill_pending: boolean; error: string | null; backed_off: boolean; position: string }>(
+        `SELECT state, backfill_pending, error, (last_scan > now()) AS backed_off, position::text
+         FROM ${f.adminDb.schema}.semantic_index_cursors
+         WHERE ontology = $1 AND name = 'BulkheadNotes' AND owner = $2`,
+        [f.model.document.id, ownerA.owner],
+      )
+    ).rows[0]!;
+    assert.ok(BigInt(cursor.position) > BigInt(positionBeforeEdit), 'Position must advance once all items succeed');
+    assert.equal(cursor.error, null);
+    assert.equal((await semantic.status(f.accessA, f.model, 'BulkheadNotes')).currentAuthorizedObjects, 32);
+  } finally {
+    await f.close();
+  }
+});
+
+test('8. [PR #157 P2 Fix] SemanticSearch.configure auto-provisions HNSW with concurrent: true (CREATE INDEX CONCURRENTLY outside any open transaction)', async () => {
+  const compiledSemanticMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/semantic.js')).href) as {
+    SemanticSearch: typeof SemanticSearch;
+  };
+  const embedFn: VersionedFunction = {
+    definition: {
+      apiName: 'HnswConcEmbed',
+      description: 'Embedder for HNSW concurrent DDL verification',
+      version: 'v1',
+      parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+      returns: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 },
+    },
+    implementationId: 'hnsw-conc-embed-v1',
+    handler: async () => [1, 0, 0, 0],
+  };
+
+  const f = await createRlsFixture({ functions: [embedFn] });
+  try {
+    // Intercept adminDb.query to simulate a pgvector+hnsw-capable PG catalog and capture the exact CREATE INDEX DDL
+    // and whether a transaction is open when it executes!
+    const capturedDdl: Array<{ sql: string; inTx: boolean }> = [];
+    let txDepth = 0;
+    const origQuery = f.adminDb.query.bind(f.adminDb);
+    f.adminDb.query = (async (text: string, values?: unknown[], client?: Parameters<typeof origQuery>[2]) => {
+      if (text === 'BEGIN') txDepth++;
+      if (text === 'COMMIT' || text === 'ROLLBACK') txDepth = Math.max(0, txDepth - 1);
+      if (text.includes('pg_extension') && text.includes("extname='vector'")) {
+        return { rows: [{ namespace: 'public' }], rowCount: 1 } as unknown as Awaited<ReturnType<typeof origQuery>>;
+      }
+      if (text.includes("pg_am WHERE amname='hnsw'")) {
+        return { rows: [{ ok: true }], rowCount: 1 } as unknown as Awaited<ReturnType<typeof origQuery>>;
+      }
+      if (/CREATE\s+INDEX\b/i.test(text) && /USING\s+hnsw\b/i.test(text)) {
+        capturedDdl.push({ sql: text, inTx: txDepth > 0 || client !== undefined });
+        return { rows: [], rowCount: 0 } as unknown as Awaited<ReturnType<typeof origQuery>>;
+      }
+      return origQuery(text, values, client);
+    }) as typeof f.adminDb.query;
+
+    try {
+      const adminCap = assembleRuntime(
+        f.adminDb,
+        f.model.document.functionTypes,
+        new Map([['ReadOpsNotes', async () => ({})]]),
+        new Map([['OpsNotesFeed', { async assertCurrent() {}, async apply(): Promise<never> { throw new Error('unused'); } }]]),
+        { functions: [embedFn] },
+      );
+      const adminAccess = await Access.load(f.adminDb, ownerA);
+      const semantic = new compiledSemanticMod.SemanticSearch(f.adminDb, adminCap.functions);
+      await semantic.configure(adminAccess, f.model, {
+        name: 'ConcurrentHnswIndex',
+        type: 'OperationalNote',
+        property: 'body',
+        embeddingFunction: 'HnswConcEmbed',
+        dimensions: 4,
+      });
+    } finally {
+      f.adminDb.query = origQuery;
+    }
+
+    assert.equal(capturedDdl.length, 1, 'SemanticSearch.configure must issue exactly 1 HNSW index DDL when pgvector+hnsw are available');
+    assert.match(
+      capturedDdl[0]!.sql,
+      /CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS/i,
+      `Auto-provisioned HNSW index MUST use CREATE INDEX CONCURRENTLY; got: ${capturedDdl[0]!.sql}`,
+    );
+    assert.equal(
+      capturedDdl[0]!.inTx,
+      false,
+      'CREATE INDEX CONCURRENTLY must execute outside any open transaction so shared semantic_vectors writes are never blocked',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('9. [PR #157 P1 Fix] Rejected ordinary F3 retry of delivery_unknown Data Health alert preserves monotonic delivery_unknown and keeps deleteCheck fenced with 409', async () => {
+  const compiledDhMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/data-health.js')).href) as {
+    DataHealthEngine: typeof DataHealthEngine;
+    UnresolvedDataHealthDeliveriesError: typeof UnresolvedDataHealthDeliveriesError;
+  };
+  const compiledEgressMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/notification-egress.js')).href) as {
+    NotificationEgressDispatcher: typeof NotificationEgressDispatcher;
+  };
+
+  const f = await createRlsFixture();
+  let mode: 'drop' | 'feishu_reject' = 'drop';
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      if (mode === 'drop') {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 19024, msg: 'Key Words Not Match' }));
+    });
+  });
+  await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    const dispatcher = new compiledEgressMod.NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+    await dispatcher.registerTarget(f.accessA, f.model, {
+      name: 'feishu:monotonic-unknown',
+      egressType: 'feishu_webhook',
+      url: `http://127.0.0.1:${port}/feishu`,
+    });
+
+    const engine = new compiledDhMod.DataHealthEngine(f.rlsDb);
+    const check = await engine.registerCheck(f.accessA, f.model, {
+      name: 'monotonic-unknown-check',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      egressTarget: 'feishu:monotonic-unknown',
+    });
+    const ev = await engine.evaluateCheck(f.accessA, f.model, { checkId: check.id });
+    assert.equal(ev.alert.action, 'emitted');
+    const notificationId = ev.alert.notificationId!;
+
+    // Attempt #1: post-receive socket drop -> delivery_unknown
+    const att1 = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId });
+    assert.equal(att1.outcome, 'delivery_unknown');
+    assert.equal(att1.deliveryState, 'delivery_unknown');
+
+    // Attempt #2: ordinary retry returns Feishu HTTP 200 { code: 19024 } (rejected) -> MUST preserve delivery_unknown!
+    mode = 'feishu_reject';
+    const att2 = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId });
+    assert.equal(att2.outcome, 'business_rejected');
+    assert.equal(
+      att2.deliveryState,
+      'delivery_unknown',
+      'Rejected ordinary retry of delivery_unknown MUST retain delivery_unknown (never downgrade to rejected)',
+    );
+    assert.equal(att2.reconciledAt, null, 'Rejected ordinary retry MUST NOT set reconciledAt');
+
+    // Verify persisted data_health_alerts remains delivery_unknown with 2 recorded audit attempts
+    const alertsAfterRetry = await engine.listAlerts(f.accessA, f.model, { checkId: check.id });
+    assert.equal(alertsAfterRetry.length, 1);
+    assert.equal(alertsAfterRetry[0]!.deliveryState, 'delivery_unknown');
+    assert.equal(alertsAfterRetry[0]!.deliveryAttemptCount, 2);
+
+    const dhAttempts = await engine.listAlertDeliveryAttempts(f.accessA, f.model, { alertId: alertsAfterRetry[0]!.id });
+    assert.equal(dhAttempts.length, 2);
+    assert.equal(dhAttempts[0]!.outcome, 'disconnect_after_send');
+    assert.equal(dhAttempts[1]!.outcome, 'business_rejected');
+    assert.equal(dhAttempts[1]!.resultingDeliveryState, 'rejected');
+
+    // deleteCheck MUST STILL fail closed with 409 UnresolvedDataHealthDeliveriesError!
+    await assert.rejects(
+      engine.deleteCheck(f.accessA, f.model, { checkId: check.id }),
+      compiledDhMod.UnresolvedDataHealthDeliveriesError,
+      'deleteCheck MUST remain fenced with 409 after rejected ordinary retry of delivery_unknown',
+    );
+
+    // Explicit out-of-band operator reconciliation cleanly resolves delivery_unknown -> rejected and unblocks deleteCheck!
+    const reconciled = await dispatcher.reconcileDelivery(f.accessA, f.model, {
+      notificationId,
+      outcome: 'rejected',
+      businessCode: 19024,
+      error: 'Operator confirmed first attempt was not received',
+    });
+    assert.equal(reconciled.deliveryState, 'rejected');
+    assert.ok(reconciled.reconciledAt);
+
+    const alertsAfterReconcile = await engine.listAlerts(f.accessA, f.model, { checkId: check.id });
+    assert.equal(alertsAfterReconcile[0]!.deliveryState, 'rejected');
+
+    const deleted = await engine.deleteCheck(f.accessA, f.model, { checkId: check.id });
+    assert.equal(deleted.deleted, true);
+  } finally {
+    await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     await f.close();
   }
 });

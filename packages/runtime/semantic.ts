@@ -325,7 +325,8 @@ export class SemanticSearch {
       await access.refresh(client);
       return { ...input, release: model.release, binding, modelVersion };
     }).then(async configured => {
-      // Opportunistically provision partial HNSW index when pgvector + HNSW are available and role permits DDL.
+      // Opportunistically provision partial HNSW index CONCURRENTLY outside any transaction
+      // when pgvector + HNSW are available and role permits DDL (never taking a table-wide write lock).
       if (input.dimensions >= 1 && input.dimensions <= 2000) {
         try {
           await enablePgvectorHnswIndex(this.db, {
@@ -334,6 +335,7 @@ export class SemanticSearch {
             dimensions: input.dimensions,
             m: 16,
             efConstruction: 64,
+            concurrent: true,
           });
         } catch {
           // Non-fatal under RLS runtime roles or standard PG without pgvector.

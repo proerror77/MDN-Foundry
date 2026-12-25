@@ -848,6 +848,14 @@ export interface DataHealthBatchEvaluationSummary {
 export interface DataHealthEngineOptions {
   /** Authoritative server clock (injectable for deterministic testing). */
   now?: () => Date;
+  /**
+   * Selects the single exclusive external egress owner for newly emitted alerts:
+   * - `'f3'` (default): routes alerts with `egressTarget` through F3 `NotificationEgressDispatcher`
+   *   (`process_notifications` + `process_notification_dispatch`).
+   * - `'legacy'`: routes alerts exclusively through `DataHealthAlertDeliverer` (`data_health_alert_dispatch`)
+   *   without also enqueueing them into F3 `process_notification_dispatch`.
+   */
+  externalEgressOwner?: 'f3' | 'legacy';
 }
 
 export interface EvaluateDataHealthOptions {
@@ -2084,10 +2092,12 @@ function computeMetricWindows(
 export class DataHealthEngine {
   private readonly clock: () => Date;
   private readonly hasCustomClock: boolean;
+  private readonly externalEgressOwner: 'f3' | 'legacy';
 
   constructor(private readonly db: Database, options?: DataHealthEngineOptions) {
     this.hasCustomClock = Boolean(options?.now);
     this.clock = options?.now ?? (() => new Date());
+    this.externalEgressOwner = options?.externalEgressOwner ?? 'f3';
   }
 
   private assertLive(model: PublishedOntology): void {
@@ -3824,7 +3834,80 @@ export class DataHealthEngine {
         }
 
         const alert = mapAlertRow(alertRow);
-        const attempt = await deliverer.deliver(alert, options?.signal);
+
+        // Acquire the EXACT SAME shared exclusive delivery claim on the linked
+        // `process_notifications` row before invoking `deliverer.deliver` so legacy
+        // `DataHealthAlertDeliverer` and F3 `NotificationEgressDispatcher` can NEVER
+        // race to send the same alert twice even across independent worker replicas.
+        let sharedClaimToken: string | null = null;
+        if (alert.notificationId) {
+          const pnClaimToken = randomUUID();
+          const pnClaimStatus = await this.db.withOwner(access.actorOwner, () =>
+            this.db.transaction(async tx => {
+              const pnRow = (
+                await this.db.query<{
+                  id: string;
+                  delivery_state: string;
+                  delivery_claim_token: string | null;
+                  claim_alive: boolean;
+                }>(
+                  `SELECT id,
+                          delivery_state,
+                          delivery_claim_token,
+                          (delivery_claim_token IS NOT NULL AND delivery_claim_expires_at > clock_timestamp()) AS claim_alive
+                     FROM ${s}.process_notifications
+                    WHERE id = $1 AND owner = $2 AND ontology = $3
+                    FOR UPDATE`,
+                  [alert.notificationId, item.owner, item.ontology],
+                  tx,
+                )
+              ).rows[0];
+              if (!pnRow) return 'none' as const;
+              if (pnRow.delivery_state === 'delivered') return 'already_delivered' as const;
+              if (pnRow.claim_alive) return 'in_flight' as const;
+              await this.db.query(
+                `UPDATE ${s}.process_notifications
+                    SET delivery_claim_token = $4,
+                        delivery_claim_expires_at = clock_timestamp() + interval '30 seconds'
+                  WHERE id = $1 AND owner = $2 AND ontology = $3`,
+                [alert.notificationId, item.owner, item.ontology, pnClaimToken],
+                tx,
+              );
+              return 'claimed' as const;
+            }),
+          );
+          if (pnClaimStatus === 'already_delivered') {
+            await releaseClaim(item, true);
+            continue;
+          }
+          if (pnClaimStatus === 'in_flight') {
+            await releaseClaim(item, false);
+            continue;
+          }
+          if (pnClaimStatus === 'claimed') {
+            sharedClaimToken = pnClaimToken;
+          }
+        }
+
+        let attempt: DataHealthAlertDeliveryAttemptResult;
+        try {
+          attempt = await deliverer.deliver(alert, options?.signal);
+        } catch (deliverErr) {
+          if (sharedClaimToken && alert.notificationId) {
+            await this.db
+              .withOwner(access.actorOwner, () =>
+                this.db.query(
+                  `UPDATE ${s}.process_notifications
+                      SET delivery_claim_token = NULL,
+                          delivery_claim_expires_at = NULL
+                    WHERE id = $1 AND delivery_claim_token = $2`,
+                  [alert.notificationId, sharedClaimToken],
+                ),
+              )
+              .catch(() => {});
+          }
+          throw deliverErr;
+        }
         const recorded = await this.recordAlertDeliveryOutcome(
           access,
           model,
@@ -4112,8 +4195,9 @@ export class DataHealthEngine {
       // on `data_health_alerts.delivery_state` so `NotificationEgressDispatcher` delivers
       // Data Health alerts with ZERO LLM calls and full F3 receipt/SSRF/cap guarantees.
       const notifActorOwner = String(checkRow.created_by ?? access.actorOwner);
-      const pnDeliveryState: NotificationDeliveryState = egressTarget !== null ? 'pending' : 'local_only';
-      const inferredEgressType = egressTarget !== null
+      const enqueueToF3 = egressTarget !== null && this.externalEgressOwner === 'f3';
+      const pnDeliveryState: NotificationDeliveryState = enqueueToF3 ? 'pending' : 'local_only';
+      const inferredEgressType = enqueueToF3
         ? (egressTarget.toLowerCase().startsWith('feishu') ? 'feishu_webhook' : 'webhook')
         : null;
       const pnCollapseSeconds = cooldownSeconds > 0 ? cooldownSeconds : null;
@@ -4157,14 +4241,14 @@ export class DataHealthEngine {
           pnCollapseUntilIso,
           deliveryId,
           pnDeliveryState,
-          egressTarget,
+          enqueueToF3 ? egressTarget : null,
           inferredEgressType,
           DATA_HEALTH_DELIVERY_SEMANTICS,
         ],
         client,
       );
 
-      if (egressTarget !== null) {
+      if (enqueueToF3) {
         await syncProcessNotificationDispatchTx(this.db, client, {
           notificationId,
           owner: scopeOwner,
@@ -4250,7 +4334,7 @@ export class DataHealthEngine {
         [DATA_HEALTH_NOTIFY_CHANNEL, DATA_HEALTH_WAKE_PAYLOAD],
         client,
       );
-      if (egressTarget !== null) {
+      if (enqueueToF3) {
         await this.db.query(
           `SELECT pg_notify($1, $2)`,
           [PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD],

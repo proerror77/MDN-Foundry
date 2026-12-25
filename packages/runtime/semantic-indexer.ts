@@ -4,9 +4,11 @@ import {
   Conflict,
   NotFound,
   PermissionDenied,
+  RateLimitedError,
   ResourceExhausted,
   ServiceUnavailable,
   SourceReadFailure,
+  TimeoutError,
 } from '../core/identity.js';
 import type { ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
@@ -17,6 +19,7 @@ import type { Functions } from './functions.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
 import { isPrivateOwner, isSharedScopeOwner } from './organizations.js';
+import { ProviderBudgetExceeded } from './provider-budgets.js';
 import {
   ensurePgvectorHnswIndexesOnline,
   probePgvectorHnswCapability,
@@ -101,15 +104,34 @@ function clampInt(raw: number | string | undefined, fallback: number, min: numbe
   return Math.min(max, rounded);
 }
 
-function isTransientEmbeddingError(error: unknown): boolean {
+export function isTransientEmbeddingError(error: unknown): boolean {
+  if (error instanceof ProviderBudgetExceeded) return true;
+  if (error instanceof RateLimitedError) return true;
+  if (error instanceof TimeoutError) return true;
   if (error instanceof ServiceUnavailable) return true;
   if (error instanceof ResourceExhausted && error.limit === 'deadline') return true;
   if (error instanceof SourceReadFailure && error.unavailable) return true;
   if (isTransientError(error)) return true;
   if (error && typeof error === 'object') {
-    const err = error as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+    const err = error as {
+      name?: unknown;
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      retryable?: unknown;
+      provider?: unknown;
+      until?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (err.name === 'ProviderBudgetExceeded') return true;
+    if (typeof err.provider === 'string' && typeof err.until === 'string') return true;
+    if (err.code === 'RATE_LIMITED' || err.code === 'SERVICE_UNAVAILABLE' || err.code === 'TIMEOUT') return true;
+    if (err.status === 429 || err.status === 503 || err.status === 504) return true;
+    if (err.statusCode === 429 || err.statusCode === 503 || err.statusCode === 504) return true;
+    if (err.retryable === true) return true;
     if (err.name === 'TimeoutError') return true;
-    if (err.cause && typeof err.cause === 'object' && (err.cause as { name?: unknown }).name === 'TimeoutError') {
+    if (err.cause && typeof err.cause === 'object' && isTransientEmbeddingError(err.cause)) {
       return true;
     }
     if (err.code === 'ABORT_ERR' && typeof err.message === 'string' && /\b(?:timeout|timed out)\b/i.test(err.message)) {
