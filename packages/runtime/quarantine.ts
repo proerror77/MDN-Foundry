@@ -25,6 +25,7 @@ export const QUARANTINED_ROWS_EXPAND_COLUMNS = [
   { column: 'source_id', definition: 'text' },
   { column: 'object_type', definition: 'text' },
   { column: 'row_key', definition: 'text' },
+  { column: 'observed_at', definition: 'timestamptz' },
   { column: 'attempt_count', definition: 'integer NOT NULL DEFAULT 1' },
   { column: 'first_seen_at', definition: 'timestamptz NOT NULL DEFAULT now()' },
   { column: 'last_seen_at', definition: 'timestamptz NOT NULL DEFAULT now()' },
@@ -160,6 +161,7 @@ export async function initializeQuarantineExtensions(db: Database): Promise<void
     ALTER TABLE ${s}.quarantined_rows ADD COLUMN IF NOT EXISTS source_id text;
     ALTER TABLE ${s}.quarantined_rows ADD COLUMN IF NOT EXISTS object_type text;
     ALTER TABLE ${s}.quarantined_rows ADD COLUMN IF NOT EXISTS row_key text;
+    ALTER TABLE ${s}.quarantined_rows ADD COLUMN IF NOT EXISTS observed_at timestamptz;
     ALTER TABLE ${s}.quarantined_rows ADD COLUMN IF NOT EXISTS attempt_count integer NOT NULL DEFAULT 1;
     ALTER TABLE ${s}.quarantined_rows ADD COLUMN IF NOT EXISTS first_seen_at timestamptz NOT NULL DEFAULT now();
     ALTER TABLE ${s}.quarantined_rows ADD COLUMN IF NOT EXISTS last_seen_at timestamptz NOT NULL DEFAULT now();
@@ -199,6 +201,7 @@ export interface UnifiedQuarantinedRowRecord {
   classification: Classification;
   status: 'quarantined' | 'replayed' | 'dismissed';
   state: 'open' | 'replayed' | 'dismissed';
+  observedAt: string | null;
   attemptCount: number;
   firstSeenAt: string;
   lastSeenAt: string;
@@ -246,6 +249,7 @@ export function mapUnifiedQuarantinedRow(row: Record<string, unknown>): UnifiedQ
     classification: parsedClassification.success ? parsedClassification.data : combineClassification(),
     status,
     state,
+    observedAt: row.observed_at ? new Date(String(row.observed_at)).toISOString() : null,
     attemptCount: row.attempt_count != null ? Number(row.attempt_count) : 1,
     firstSeenAt: firstSeenIso,
     lastSeenAt: lastSeenIso,
@@ -287,6 +291,7 @@ export const replayQuarantinedRowSchema = z.strictObject({
   uniqueKeyName: z.string().min(1).max(80).optional(),
   uniqueKeyFields: z.array(z.string().min(1).max(80)).min(1).max(16).optional(),
   onUnchanged: z.enum(['noop', 'touch']).optional(),
+  observedAt: z.iso.datetime({ offset: true }).optional(),
   resolutionNote: z.string().max(500).optional(),
 });
 export type ReplayQuarantinedRowInput = z.input<typeof replayQuarantinedRowSchema>;
@@ -303,6 +308,7 @@ export interface RecordQuarantinedRowInput {
   rawPayload: unknown;
   errorCode: string;
   errorMessage: string;
+  observedAt?: string | null;
   classification?: Classification;
   buildId?: string | null;
   inputSnapshotId?: string | null;
@@ -388,6 +394,7 @@ export class QuarantineService {
     const datasource = entry.datasource ?? '';
     const objectType = entry.objectType ?? null;
     const sourceId = entry.sourceId ?? entry.buildId ?? null;
+    const observedAt = entry.observedAt ?? null;
     const classification = combineClassification(
       model.document.classification,
       objectType && model.objects.has(objectType) ? model.objects.get(objectType)!.classification : undefined,
@@ -402,6 +409,7 @@ export class QuarantineService {
              SET raw_row = $7,
                  reason_code = $8,
                  reason_detail = $9,
+                 observed_at = COALESCE($10::timestamptz, observed_at),
                  attempt_count = attempt_count + 1,
                  last_seen_at = now()
              WHERE owner = $1 AND ontology = $2 AND source_kind = $3
@@ -420,6 +428,7 @@ export class QuarantineService {
               JSON.stringify(payload),
               errorCode,
               errorMessage,
+              observedAt,
             ],
             sql,
           )
@@ -434,11 +443,11 @@ export class QuarantineService {
         await this.db.query(
           `INSERT INTO ${this.db.schema}.quarantined_rows (
              id, build_id, owner, tenant_id, ontology, source_kind, source_id, datasource,
-             object_type, row_key, input_snapshot_id, row_locator, raw_row,
+             object_type, row_key, observed_at, input_snapshot_id, row_locator, raw_row,
              reason_code, reason_detail, classification, state,
              attempt_count, first_seen_at, last_seen_at
            )
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'open',1,now(),now())
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'open',1,now(),now())
            RETURNING *`,
           [
             id,
@@ -451,6 +460,7 @@ export class QuarantineService {
             datasource,
             objectType,
             rowKey,
+            observedAt,
             entry.inputSnapshotId ?? null,
             rowLocator,
             JSON.stringify(payload),
@@ -702,10 +712,11 @@ export class QuarantineService {
           }
 
           const graph = deps.createObjects(client);
+          const replayObservedAt = input.observedAt ?? rec.observedAt ?? rec.firstSeenAt;
           await this.db.query('SAVEPOINT quarantine_replay', [], client);
           try {
             const declaredKeys = model.objectUniqueKeys(targetObjectType);
-            let objectResult: ObjectData;
+            let objectResult: ObjectData | undefined;
             let action: 'created' | 'updated' | 'noop' = 'created';
             let changed = true;
 
@@ -731,6 +742,7 @@ export class QuarantineService {
                     scope: scopeOwner,
                   },
                   rec.datasource,
+                  replayObservedAt,
                 );
                 objectResult = ingested.object;
                 action = ingested.action;
@@ -741,8 +753,25 @@ export class QuarantineService {
                 }
                 const ref = { type: targetObjectType, id: pkId };
                 const parsed = model.parseObject(ref, mergedPayload);
-                await graph.ingestBatch([{ ref, properties: parsed }], rec.datasource);
-                objectResult = await graph.read(ref);
+                const beforeRevision = await graph.read(ref).then(o => o.revision).catch(err => {
+                  if (err instanceof NotFound) return null;
+                  throw err;
+                });
+                await graph.ingestBatch([{ ref, properties: parsed }], rec.datasource, replayObservedAt);
+                objectResult = await graph.read(ref).catch(err => {
+                  if (err instanceof NotFound) return undefined;
+                  throw err;
+                });
+                if (!objectResult) {
+                  action = 'noop';
+                  changed = false;
+                } else if (beforeRevision !== null && objectResult.revision === beforeRevision) {
+                  action = 'noop';
+                  changed = false;
+                } else if (beforeRevision !== null) {
+                  action = 'updated';
+                  changed = true;
+                }
               }
             } else if (declaredKeys.length > 0 && (rec.sourceKind === 'upsert' || hasPopulatedUniqueKey)) {
               const upserted = await graph.upsertObject({
@@ -766,11 +795,26 @@ export class QuarantineService {
               const ref = { type: targetObjectType, id: pkId };
               const parsed = model.parseObject(ref, mergedPayload);
               if (rec.datasource && model.sources.has(rec.datasource)) {
-                await graph.ingestBatch([{ ref, properties: parsed }], rec.datasource);
+                const beforeRevision = await graph.read(ref).then(o => o.revision).catch(err => {
+                  if (err instanceof NotFound) return null;
+                  throw err;
+                });
+                await graph.ingestBatch([{ ref, properties: parsed }], rec.datasource, replayObservedAt);
+                objectResult = await graph.read(ref).catch(err => {
+                  if (err instanceof NotFound) return undefined;
+                  throw err;
+                });
+                if (!objectResult || (beforeRevision !== null && objectResult.revision === beforeRevision)) {
+                  action = 'noop';
+                  changed = false;
+                } else if (beforeRevision !== null) {
+                  action = 'updated';
+                  changed = true;
+                }
               } else {
                 await graph.create(ref, parsed, { scope: scopeOwner });
+                objectResult = await graph.read(ref);
               }
-              objectResult = await graph.read(ref);
             }
 
             await this.db.query('RELEASE SAVEPOINT quarantine_replay', [], client);
@@ -795,7 +839,7 @@ export class QuarantineService {
               row: mapUnifiedQuarantinedRow(updatedRow),
               action,
               changed,
-              object: objectResult,
+              ...(objectResult ? { object: objectResult } : {}),
             };
           } catch (error) {
             await this.db.query('ROLLBACK TO SAVEPOINT quarantine_replay', [], client);

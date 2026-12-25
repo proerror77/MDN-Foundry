@@ -1689,3 +1689,445 @@ test('13. [P1 PRRT_kwDOV-qiR87I6mor] Concurrent cross-key upsert changing natura
     await f.close();
   }
 });
+
+test('14. [P1 Codex Round 2] upsertByUniqueKey routes ID-ful create, ID-less update, and ID-only delete to identical partition with zero duplicates', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    // Explicitly pick an id + email pair whose raw PK hash and natural-key hash land in DIFFERENT partitions at partitionCount=2
+    // (reproducing the exact alias2 / alias@review.io split!).
+    const email = 'alias@review.io';
+    const subProbeUk = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'alias-probe',
+        mode: 'stream',
+        observedAt: '2026-12-25T12:59:00.000Z',
+        upsertByUniqueKey: true,
+        uniqueKeyName: 'byEmail',
+        rows: [{ name: 'Probe', email, tier: 'free' }],
+      },
+      { partitionCount: 2 },
+    );
+    const ukPid = subProbeUk.transactions[0]!.partitionId;
+    // Cancel/delete the probe transaction so the stream starts completely clean
+    await f.adminDb.query(`DELETE FROM ${f.adminDb.schema}.index_transactions WHERE id = $1`, [subProbeUk.transactions[0]!.id]);
+    let aliasId = 'alias2';
+    for (let i = 2; i < 50; i++) {
+      const candidate = `alias${i}`;
+      if (computeIndexPartition(ownerA.owner, 'Customer', candidate, 2) !== ukPid) {
+        aliasId = candidate;
+        break;
+      }
+    }
+    assert.notEqual(
+      computeIndexPartition(ownerA.owner, 'Customer', aliasId, 2),
+      ukPid,
+      'Test precondition: raw PK hash and natural-key hash must differ at partitionCount=2',
+    );
+    const sub1 = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'alias-stream',
+        mode: 'stream',
+        observedAt: '2026-12-25T13:00:00.000Z',
+        upsertByUniqueKey: true,
+        uniqueKeyName: 'byEmail',
+        rows: [{ id: aliasId, name: 'Alias Initial', email, tier: 'free' }],
+      },
+      { partitionCount: 2 },
+    );
+    const sub2 = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'alias-stream',
+        mode: 'stream',
+        observedAt: '2026-12-25T13:01:00.000Z',
+        upsertByUniqueKey: true,
+        uniqueKeyName: 'byEmail',
+        // ID-less update matching by natural key ONLY!
+        rows: [{ name: 'Alias Updated', email, tier: 'pro' }],
+      },
+      { partitionCount: 2 },
+    );
+    // Queued ID-only deletion while both earlier transactions are still pending!
+    const sub3 = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'alias-stream',
+        mode: 'stream',
+        observedAt: '2026-12-25T13:02:00.000Z',
+        upsertByUniqueKey: true,
+        uniqueKeyName: 'byEmail',
+        rows: [],
+        deleted: [aliasId],
+      },
+      { partitionCount: 2 },
+    );
+
+    const pid1 = sub1.transactions[0]!.partitionId;
+    const pid2 = sub2.transactions[0]!.partitionId;
+    const pid3 = sub3.transactions[0]!.partitionId;
+    assert.equal(pid2, pid1, 'ID-less natural-key update MUST route to the exact same partition as ID-ful create');
+    assert.equal(pid3, pid1, 'Queued ID-only deletion MUST inherit the natural-key partition');
+
+    const otherPid = pid1 === 0 ? 1 : 0;
+    // Draining the OTHER partition first must do nothing (cannot jump ahead or create a duplicate UUID object)
+    assert.equal(await indexing.runOne({ partitionCount: 2, partitionId: otherPid, holderId: `alias-w-p${otherPid}` }), false);
+
+    // Apply offset 1 (create alias2) and offset 2 (update alias2 in-place via natural key)
+    assert.equal(await indexing.runOne({ partitionCount: 2, partitionId: pid1, holderId: `alias-w-p${pid1}` }), true);
+    assert.equal(await indexing.runOne({ partitionCount: 2, partitionId: pid1, holderId: `alias-w-p${pid1}` }), true);
+
+    const midCount = (
+      await f.rlsDb.withOwner(ownerA.owner, () =>
+        f.rlsDb.query<{ id: string; properties: Record<string, unknown> }>(
+          `SELECT id, properties FROM ${f.rlsDb.schema}.objects WHERE owner=$1 AND type='Customer'`,
+          [ownerA.owner],
+        ),
+      )
+    ).rows;
+    assert.equal(midCount.length, 1, 'Exactly 1 Customer must exist (zero duplicate UUID objects)');
+    assert.equal(midCount[0]!.id, aliasId);
+    assert.equal(midCount[0]!.properties.name, 'Alias Updated');
+    assert.equal(midCount[0]!.properties.tier, 'pro');
+
+    // Apply offset 3 (delete alias2) -> cleanly removes the single object!
+    assert.equal(await indexing.runOne({ partitionCount: 2, partitionId: pid1, holderId: `alias-w-p${pid1}` }), true);
+
+    const afterDelete = (
+      await f.rlsDb.withOwner(ownerA.owner, () =>
+        f.rlsDb.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM ${f.rlsDb.schema}.objects WHERE owner=$1 AND type='Customer'`,
+          [ownerA.owner],
+        ),
+      )
+    ).rows[0]!;
+    assert.equal(Number(afterDelete.cnt), 0, 'Deletion of alias2 must leave 0 surviving Customer rows');
+
+    // Also verify post-apply ID-only deletion resolves natural key from live object_unique_keys!
+    const liveSub = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'alias-live',
+        mode: 'stream',
+        observedAt: '2026-12-25T13:10:00.000Z',
+        upsertByUniqueKey: true,
+        uniqueKeyName: 'byEmail',
+        rows: [{ id: 'alias-live-1', name: 'Live Alias', email: 'alias-live@review.io', tier: 'free' }],
+      },
+      { partitionCount: 2 },
+    );
+    const livePid = liveSub.transactions[0]!.partitionId;
+    assert.equal(await indexing.runOne({ partitionCount: 2, partitionId: livePid, holderId: `alias-w-p${livePid}` }), true);
+
+    const liveDelSub = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'alias-live',
+        mode: 'stream',
+        observedAt: '2026-12-25T13:11:00.000Z',
+        upsertByUniqueKey: true,
+        uniqueKeyName: 'byEmail',
+        rows: [],
+        deleted: ['alias-live-1'],
+      },
+      { partitionCount: 2 },
+    );
+    assert.equal(liveDelSub.transactions[0]!.partitionId, livePid, 'Live object deletion must resolve natural-key partition from object_unique_keys');
+    assert.equal(await indexing.runOne({ partitionCount: 2, partitionId: livePid, holderId: `alias-w-p${livePid}` }), true);
+    await assert.rejects(
+      () => f.rlsDb.withOwner(ownerA.owner, () => new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'alias-live-1' })),
+      (err: unknown) => err instanceof NotFound,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('15. [P1 Codex Round 2] Cross-partition causal ordering holds across partitionCount rebalance (2 -> 4)', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    // Find two IDs that BOTH map to partition 1 at partitionCount=2,
+    // where idA maps to partition 1 at partitionCount=4 and idB maps to partition 3 at partitionCount=4.
+    let idA = '';
+    let idB = '';
+    for (let i = 0; i < 200 && (!idA || !idB); i++) {
+      const candidate = `rb-${i}`;
+      const h = computePartitionHash(ownerA.owner, 'Customer', candidate);
+      if (h % 2 === 1 && h % 4 === 1 && !idA) idA = candidate;
+      if (h % 2 === 1 && h % 4 === 3 && !idB) idB = candidate;
+    }
+    assert.ok(idA && idB, 'Must find IDs with hash%4 === 1 and hash%4 === 3');
+
+    // Batch 1 at partitionCount=2: [idA, idB] land together in probe#p1 (representativeHash = hash(idA) -> %4 === 1)
+    const b1 = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'probe',
+        mode: 'stream',
+        observedAt: '2026-12-25T14:00:00.000Z',
+        rows: [
+          { id: idA, name: 'A-v1', email: `${idA}@rebalance.io`, tier: 'free', seq: 1 },
+          { id: idB, name: 'B-v1', email: `${idB}@rebalance.io`, tier: 'free', seq: 1 },
+        ],
+      },
+      { partitionCount: 2 },
+    );
+    assert.equal(b1.transactions.length, 1);
+    assert.equal(b1.transactions[0]!.stream, 'probe#p1');
+
+    // Rebalance partitionCount 2 -> 4: Batch 2 for idB lands in probe#p3 (hash(idB) % 4 === 3)
+    const b2 = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'probe',
+        mode: 'stream',
+        observedAt: '2026-12-25T14:01:00.000Z',
+        rows: [{ id: idB, name: 'B-v2', email: `${idB}@rebalance.io`, tier: 'pro', seq: 2 }],
+      },
+      { partitionCount: 4 },
+    );
+    assert.equal(b2.transactions.length, 1);
+    assert.equal(b2.transactions[0]!.stream, 'probe#p3');
+
+    // Worker 3 (partition 3 at count=4) MUST REFUSE to apply newer idB while older idB in probe#p1 is still pending!
+    assert.equal(
+      await indexing.runOne({ partitionCount: 4, partitionId: 3, holderId: 'rebalance-w3' }),
+      false,
+      'Worker 3 must block newer idB until older pending idB in probe#p1 finishes',
+    );
+    await assert.rejects(
+      () => f.rlsDb.withOwner(ownerA.owner, () => new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: idB })),
+      (err: unknown) => err instanceof NotFound,
+    );
+
+    // Worker 1 (partition 1 at count=4) drains probe#p1 first -> applies B-v1 and A-v1!
+    assert.equal(await indexing.runOne({ partitionCount: 4, partitionId: 1, holderId: 'rebalance-w1' }), true);
+    const midB = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: idB }),
+    );
+    assert.equal(midB.properties.name, 'B-v1');
+    assert.equal(midB.properties.seq, 1);
+
+    // Now Worker 3 unblocks and applies probe#p3 -> transitions B-v1 -> B-v2 in strict causal order!
+    assert.equal(await indexing.runOne({ partitionCount: 4, partitionId: 3, holderId: 'rebalance-w3' }), true);
+    const finalB = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: idB }),
+    );
+    assert.equal(finalB.properties.name, 'B-v2');
+    assert.equal(finalB.properties.tier, 'pro');
+    assert.equal(finalB.properties.seq, 2);
+    assert.equal(finalB.revision, 2);
+
+    // Verify edit_history shows strict causal transition seq 1 -> seq 2
+    const history = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new EditHistory(f.rlsDb).read(new Objects(f.rlsDb, f.model, f.accessA), { type: 'Customer', id: idB }),
+    );
+    assert.equal(history.items.length, 2);
+    assert.equal(history.items[0]!.after?.name, 'B-v1');
+    assert.equal(history.items[1]!.after?.name, 'B-v2');
+  } finally {
+    await f.close();
+  }
+});
+
+test('16. [P1 Codex Round 2] Quarantine replay preserves original observedAt so stale replayed rows cannot overwrite newer observations', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+    const quarantine = new QuarantineService(f.rlsDb);
+
+    // 1. Older batch (10:00Z) has a malformed tier -> quarantined with observedAt = 10:00Z
+    await indexing.submitNext(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'obs-replay-stream',
+      mode: 'stream',
+      observedAt: '2026-12-25T10:00:00.000Z',
+      onRowError: 'quarantine',
+      rows: [{ id: 'obs-cust-1', name: 'Review late', email: 'obs1@review.io', tier: 'invalid-tier' }],
+    });
+    assert.equal(await indexing.runOne(), true);
+
+    const qRows = await quarantine.list(f.accessA, f.model, { sourceKind: 'indexer', status: 'quarantined' });
+    assert.equal(qRows.length, 1);
+    const qRow = qRows[0]!;
+    assert.equal(qRow.observedAt, '2026-12-25T10:00:00.000Z', 'Quarantined row must persist original batch observedAt');
+
+    // 2. Newer batch (12:00Z) commits valid fresh/pro state cleanly!
+    await indexing.submitNext(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'obs-replay-stream',
+      mode: 'stream',
+      observedAt: '2026-12-25T12:00:00.000Z',
+      rows: [{ id: 'obs-cust-1', name: 'fresh', email: 'obs1@review.io', tier: 'pro' }],
+    });
+    assert.equal(await indexing.runOne(), true);
+
+    const beforeReplay = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'obs-cust-1' }),
+    );
+    assert.equal(beforeReplay.properties.name, 'fresh');
+    assert.equal(beforeReplay.properties.tier, 'pro');
+    assert.equal(beforeReplay.revision, 1);
+
+    // 3. Replay older quarantined row patching ONLY tier (no explicit observedAt) -> MUST NOT overwrite fresh/pro!
+    const replayed = await quarantine.replay(
+      f.accessA,
+      f.model,
+      { id: qRow.id, patch: { tier: 'free' }, resolutionNote: 'repaired stale row' },
+      { createObjects: client => new Objects(f.rlsDb, f.model, f.accessA, client) },
+    );
+    assert.equal(replayed.status, 'replayed');
+    assert.equal(replayed.action, 'noop');
+    assert.equal(replayed.changed, false);
+    assert.equal(replayed.object?.properties.name, 'fresh');
+    assert.equal(replayed.object?.properties.tier, 'pro');
+
+    const afterReplay = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'obs-cust-1' }),
+    );
+    assert.equal(afterReplay.properties.name, 'fresh', 'Stale quarantine replay must NEVER overwrite newer name');
+    assert.equal(afterReplay.properties.tier, 'pro', 'Stale quarantine replay must NEVER overwrite newer tier');
+    assert.equal(afterReplay.revision, 1, 'Stale quarantine replay must NOT bump revision');
+
+    // 4. Verify explicit operator observedAt override still works when intentionally newer!
+    await indexing.submitNext(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'obs-replay-stream',
+      mode: 'stream',
+      observedAt: '2026-12-25T11:00:00.000Z',
+      onRowError: 'quarantine',
+      rows: [{ id: 'obs-cust-1', name: 'Operator Override', email: 'obs1@review.io', tier: 'invalid-tier' }],
+    });
+    assert.equal(await indexing.runOne(), true);
+    const qRow2 = (await quarantine.list(f.accessA, f.model, { sourceKind: 'indexer', status: 'quarantined' }))[0]!;
+    const explicitReplay = await quarantine.replay(
+      f.accessA,
+      f.model,
+      { id: qRow2.id, patch: { tier: 'enterprise' }, observedAt: '2026-12-25T13:00:00.000Z' },
+      { createObjects: client => new Objects(f.rlsDb, f.model, f.accessA, client) },
+    );
+    assert.equal(explicitReplay.action, 'updated');
+    assert.equal(explicitReplay.object?.properties.name, 'Operator Override');
+    assert.equal(explicitReplay.object?.properties.tier, 'enterprise');
+  } finally {
+    await f.close();
+  }
+});
+
+test('17. [P2 Codex Round 2] Transactional lease fencing aborts stale worker apply when lease expires and token advances mid-transaction', async () => {
+  const f = await createRlsFixture();
+  const originalLockWrites = Objects.prototype.lockWrites;
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    const sub = await indexing.submitPartitioned(
+      f.accessA,
+      f.model,
+      {
+        source: 'CustomerFeed',
+        stream: 'lease-fence-stream',
+        mode: 'stream',
+        observedAt: '2026-12-25T15:00:00.000Z',
+        rows: [{ id: 'lease-fence-1', name: 'Fenced Customer', email: 'fence@review.io', tier: 'pro' }],
+      },
+      { partitionCount: 2 },
+    );
+    const pid = sub.transactions[0]!.partitionId;
+    const txId = sub.transactions[0]!.id;
+
+    let pausedOnce = false;
+    let signalPaused!: () => void;
+    const paused = new Promise<void>(r => { signalPaused = r; });
+
+    // Inject a 750ms stall inside Worker 1's lockWrites() on a 500ms lease!
+    Objects.prototype.lockWrites = async function patchedLockWrites(this: Objects) {
+      await originalLockWrites.call(this);
+      if (!pausedOnce) {
+        pausedOnce = true;
+        signalPaused();
+        await new Promise(r => setTimeout(r, 750));
+      }
+    };
+
+    const w1Promise = indexing.runOne({
+      partitionCount: 2,
+      partitionId: pid,
+      holderId: 'stale-worker-1',
+      leaseMs: 500,
+    });
+
+    // Wait until Worker 1 is stalled inside its transaction, then wait 550ms for its 500ms lease to expire.
+    await paused;
+    await new Promise(r => setTimeout(r, 550));
+
+    // Worker 2 acquires the expired lease and advances fence_token from 1 -> 2!
+    const w2Lease = await indexing.acquirePartitionLease(2, pid, 'fresh-worker-2', 10_000);
+    assert.equal(w2Lease.acquired, true);
+    if (w2Lease.acquired) {
+      assert.equal(w2Lease.fenceToken, 2, 'Second worker must advance partition fence_token to 2');
+    }
+
+    // Worker 1 resumes at ~750ms, fails the transactional FOR UPDATE clock_timestamp() fence check,
+    // rolls back cleanly, and returns false without committing applied OR marking failed!
+    const w1Applied = await w1Promise;
+    assert.equal(w1Applied, false, 'Stale Worker 1 with superseded lease token MUST NOT commit applied');
+
+    const txAfterW1 = (
+      await f.adminDb.query<{ state: string; error: string | null }>(
+        `SELECT state, error FROM ${f.adminDb.schema}.index_transactions WHERE id = $1`,
+        [txId],
+      )
+    ).rows[0]!;
+    assert.equal(txAfterW1.state, 'pending', 'Transaction must remain pending after stale worker rollback');
+    assert.equal(txAfterW1.error, null);
+
+    await assert.rejects(
+      () => f.rlsDb.withOwner(ownerA.owner, () => new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'lease-fence-1' })),
+      (err: unknown) => err instanceof NotFound,
+      'Stale worker rollback must commit 0 object changes',
+    );
+
+    // Fresh Worker 2 (holding valid token 2) now drains the partition cleanly!
+    Objects.prototype.lockWrites = originalLockWrites;
+    assert.equal(
+      await indexing.runOne({ partitionCount: 2, partitionId: pid, holderId: 'fresh-worker-2', leaseMs: 10_000 }),
+      true,
+    );
+    const txAfterW2 = (
+      await f.adminDb.query<{ state: string }>(
+        `SELECT state FROM ${f.adminDb.schema}.index_transactions WHERE id = $1`,
+        [txId],
+      )
+    ).rows[0]!;
+    assert.equal(txAfterW2.state, 'applied');
+
+    const created = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'lease-fence-1' }),
+    );
+    assert.equal(created.properties.name, 'Fenced Customer');
+  } finally {
+    Objects.prototype.lockWrites = originalLockWrites;
+    await f.close();
+  }
+});
