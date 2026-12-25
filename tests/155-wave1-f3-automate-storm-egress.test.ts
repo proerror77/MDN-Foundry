@@ -1,0 +1,1065 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { resolve } from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import pg from 'pg';
+import { MCP_AGENT_CORE_TOOLS } from '../apps/gateway/mcp-profiles.js';
+import { createWorker } from '../apps/worker/start.js';
+import { Conflict, InvalidInput, type Principal } from '../packages/core/identity.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import {
+  AUTOMATE_PLATFORM_DEFAULTS,
+  AUTOMATE_PLATFORM_LIMITS,
+  STORM_BREAKER_PAUSE_REASON,
+  resolveRuleGuardrails,
+} from '../packages/runtime/automate-guardrails.js';
+import { Automation } from '../packages/runtime/automation.js';
+import { Database } from '../packages/runtime/database.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { ModelEgress } from '../packages/runtime/model-egress.js';
+import { NotificationEgressDispatcher } from '../packages/runtime/notification-egress.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import {
+  NOTIFICATION_DELIVERY_SEMANTICS,
+  PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL,
+  PROCESS_NOTIFICATIONS_WAKE_PAYLOAD,
+  ProcessNotifications,
+} from '../packages/runtime/process-notifications.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import type { WorkflowLlmDriver } from '../packages/runtime/workflow-llm.js';
+
+const testOntology: OntologyDocument = {
+  id: 'Wave1F3AutomateEgress',
+  version: '1',
+  objectTypes: [
+    {
+      apiName: 'AlertTicket',
+      displayName: 'Alert Ticket',
+      description: 'Operational alert ticket for Wave 1 F3 testing',
+      primaryKey: 'id',
+      titleProperty: 'title',
+      properties: {
+        id: { description: 'Ticket ID', schema: { type: 'string' }, required: true },
+        title: { description: 'Title', schema: { type: 'string' }, required: true },
+        status: { description: 'Status', schema: { type: 'string', enum: ['open', 'acked', 'closed'] }, required: true },
+      },
+      interfaces: {},
+    },
+  ],
+  interfaceTypes: [],
+  linkTypes: [],
+  actionTypes: [
+    {
+      apiName: 'AckTicket',
+      description: 'Acknowledge a ticket',
+      objectParameters: { ticket: 'AlertTicket' },
+      submissionCriteria: [],
+      parameters: {
+        type: 'object',
+        properties: {
+          ticket: { type: 'object' },
+          expectedRevision: { type: 'integer' },
+        },
+        required: ['ticket', 'expectedRevision'],
+        additionalProperties: false,
+      },
+      rules: [
+        {
+          op: 'editObject',
+          object: { parameter: 'ticket' },
+          expectedRevision: { parameter: 'expectedRevision' },
+          properties: { status: { literal: 'acked' } },
+        },
+      ],
+      result: { type: 'AlertTicket', id: { parameter: 'ticket', path: ['id'] } },
+    },
+  ],
+  functionTypes: [],
+  dataSources: [],
+};
+
+const ownerA: Principal = {
+  owner: 'f3-owner-alpha',
+  scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+};
+
+const ownerB: Principal = {
+  owner: 'f3-owner-beta',
+  scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+};
+
+function createFailOnCallLlmSpy() {
+  let calls = 0;
+  const driver: WorkflowLlmDriver = {
+    model: 'f3-zero-llm-spy',
+    supportedModels: [{ provider: 'spy', name: 'f3-zero-llm-spy' }],
+    async run() {
+      calls++;
+      throw new Error('ZERO-LLM VIOLATION: WorkflowLlmDriver.run() must never be called by storm breaker');
+    },
+    async runConfigured() {
+      calls++;
+      throw new Error('ZERO-LLM VIOLATION: WorkflowLlmDriver.runConfigured() must never be called by storm breaker');
+    },
+  };
+  return {
+    driver,
+    get calls() {
+      return calls;
+    },
+  };
+}
+
+function spyModelEgressDecide() {
+  let calls = 0;
+  const original = ModelEgress.prototype.decide;
+  ModelEgress.prototype.decide = async function (..._args: Parameters<typeof original>) {
+    calls++;
+    throw new Error('ZERO-LLM VIOLATION: ModelEgress.decide() must never be called by storm breaker');
+  };
+  return {
+    get calls() {
+      return calls;
+    },
+    restore() {
+      ModelEgress.prototype.decide = original;
+    },
+  };
+}
+
+async function createRlsFixture() {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.ok(url, 'EIGOS_TEST_DATABASE_URL must be set');
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+
+  const schema = 'eigos_f3_' + randomUUID().replaceAll('-', '').slice(0, 20);
+  const roleName = 'f3_rls_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const adminDb = new Database(url, schema);
+  let rlsDb: Database | undefined;
+
+  const close = async () => {
+    try {
+      await rlsDb?.close();
+    } finally {
+      try {
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE USAGE ON SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`).catch(() => {});
+        await adminDb.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
+      } finally {
+        await adminDb.close();
+      }
+    }
+  };
+
+  try {
+    await adminDb.initialize();
+    const { tables } = await installOwnerIsolation(adminDb);
+    for (const table of tables) {
+      await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);
+    }
+    await adminDb.query(`CREATE ROLE "${roleName}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
+    await adminDb.query(`GRANT USAGE ON SCHEMA ${adminDb.schema} TO "${roleName}"`);
+    await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+    await adminDb.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+
+    const roleUrl = new URL(url);
+    roleUrl.username = roleName;
+    roleUrl.password = 'synthetic-only';
+    const roleConnectionString = roleUrl.toString();
+
+    rlsDb = new Database(roleConnectionString, schema, undefined, undefined, true);
+    await assertOwnerIsolation(rlsDb);
+
+    const adminMetadata = new Metadata(adminDb, testOntology.id);
+    const adminRuntime = assembleRuntime(adminDb, [], new Map(), new Map());
+    const publisherPrincipal: Principal = { owner: 'f3-publisher', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(adminDb, publisherPrincipal.owner, [
+      { resource: testOntology.id, permission: 'view_definition' },
+      { resource: testOntology.id, permission: 'manage_definition' },
+    ]);
+    const publisherAccess = await Access.load(adminDb, publisherPrincipal);
+    const model = await adminMetadata.publish(testOntology, adminRuntime, publisherAccess);
+    await setGrants(adminDb, ownerA.owner, businessGrants(model));
+    await setGrants(adminDb, ownerB.owner, businessGrants(model));
+
+    const metadata = new Metadata(rlsDb, testOntology.id);
+    const runtime = assembleRuntime(rlsDb, [], new Map(), new Map());
+    const accessA = await Access.load(rlsDb, ownerA);
+    const accessB = await Access.load(rlsDb, ownerB);
+
+    const openFreshRlsDb = () => new Database(roleConnectionString, schema, undefined, undefined, true);
+
+    return {
+      schema,
+      roleName,
+      roleConnectionString,
+      adminDb,
+      rlsDb,
+      metadata,
+      model,
+      runtime,
+      accessA,
+      accessB,
+      openFreshRlsDb,
+      close,
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}
+
+async function startMockServer(handler: (req: IncomingMessage, body: string, res: ServerResponse) => void) {
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      handler(req, Buffer.concat(chunks).toString('utf8'), res);
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}/hook`,
+    close: () =>
+      new Promise<void>(resolveClose => {
+        server.close(() => resolveClose());
+        server.closeAllConnections?.();
+      }),
+  };
+}
+
+test('1. Compiled dist/engine parity, Automate platform safe defaults, extreme clamping, and MCP agent-core tool budget', async t => {
+  const distGuardrailsPath = resolve('dist/engine/packages/runtime/automate-guardrails.js');
+  const distEgressPath = resolve('dist/engine/packages/runtime/notification-egress.js');
+  const distNotificationsPath = resolve('dist/engine/packages/runtime/process-notifications.js');
+  assert.equal(existsSync(distGuardrailsPath), true, 'dist/engine automate-guardrails.js must be compiled');
+  assert.equal(existsSync(distEgressPath), true, 'dist/engine notification-egress.js must be compiled');
+  assert.equal(existsSync(distNotificationsPath), true, 'dist/engine process-notifications.js must be compiled');
+
+  const compiledGuardrails = (await import(pathToFileURL(distGuardrailsPath).href)) as {
+    resolveRuleGuardrails: typeof resolveRuleGuardrails;
+    AUTOMATE_PLATFORM_DEFAULTS: typeof AUTOMATE_PLATFORM_DEFAULTS;
+    AUTOMATE_PLATFORM_LIMITS: typeof AUTOMATE_PLATFORM_LIMITS;
+  };
+
+  // Omitted fields resolve to platform safe defaults (stormBreaker enabled by default).
+  const defaults = compiledGuardrails.resolveRuleGuardrails({});
+  assert.deepEqual(defaults.rateLimit, AUTOMATE_PLATFORM_DEFAULTS.rateLimit);
+  assert.equal(defaults.cooldownSeconds, AUTOMATE_PLATFORM_DEFAULTS.cooldownSeconds);
+  assert.equal(defaults.maxInFlightRuns, AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns);
+  assert.equal(defaults.dailyRunLimit, AUTOMATE_PLATFORM_DEFAULTS.dailyRunLimit);
+  assert.equal(defaults.stormBreaker.enabled, true);
+  assert.equal(defaults.stormBreaker.windowSeconds, AUTOMATE_PLATFORM_DEFAULTS.stormBreaker.windowSeconds);
+  assert.equal(defaults.stormBreaker.maxTriggersInWindow, AUTOMATE_PLATFORM_DEFAULTS.stormBreaker.maxTriggersInWindow);
+  assert.deepEqual(defaults.clampedFields, []);
+
+  // Unsafe extremes are clamped into platform bounds.
+  const clamped = compiledGuardrails.resolveRuleGuardrails({
+    rateLimit: { maxTriggers: 999_999, windowSeconds: 999_999 },
+    cooldownSeconds: 999_999,
+    maxInFlightRuns: 5_000,
+    dailyRunLimit: 500_000,
+    stormBreaker: { enabled: true, windowSeconds: 99_999, maxTriggersInWindow: 99_999 },
+  });
+  assert.equal(clamped.rateLimit.maxTriggers, AUTOMATE_PLATFORM_LIMITS.rateLimit.maxTriggers);
+  assert.equal(clamped.rateLimit.windowSeconds, AUTOMATE_PLATFORM_LIMITS.rateLimit.maxWindowSeconds);
+  assert.equal(clamped.cooldownSeconds, AUTOMATE_PLATFORM_LIMITS.cooldownSeconds.max);
+  assert.equal(clamped.maxInFlightRuns, AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max);
+  assert.equal(clamped.dailyRunLimit, AUTOMATE_PLATFORM_LIMITS.dailyRunLimit.max);
+  assert.equal(clamped.stormBreaker.windowSeconds, AUTOMATE_PLATFORM_LIMITS.stormBreaker.maxWindowSeconds);
+  assert.equal(clamped.stormBreaker.maxTriggersInWindow, AUTOMATE_PLATFORM_LIMITS.stormBreaker.maxTriggers);
+  assert.ok(clamped.clampedFields.length >= 6);
+
+  // Save a rule with extreme overrides via live PG17 RLS and confirm stored values are clamped.
+  const f = await createRlsFixture();
+  t.after(f.close);
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Ack WF',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  const saved = await automation.rule(f.accessA, f.model, {
+    name: 'Clamped Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: false,
+    rateLimit: { maxTriggers: 999_999, windowSeconds: 60 },
+    dailyRunLimit: 999_999,
+    maxInFlightRuns: 999,
+  });
+  assert.equal(saved.rateLimit?.maxTriggers, AUTOMATE_PLATFORM_LIMITS.rateLimit.maxTriggers);
+  assert.equal(saved.dailyRunLimit, AUTOMATE_PLATFORM_LIMITS.dailyRunLimit.max);
+  assert.equal(saved.maxInFlightRuns, AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max);
+
+  // Verify MCP agent-core tool budget is strictly preserved (17 tools, no admin/egress tool bleed).
+  assert.equal(MCP_AGENT_CORE_TOOLS.size, 17);
+  assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_resume_rule'), false);
+  assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_sweep_process_notifications'), false);
+});
+
+test('2. Storm Breaker: sliding-window surge auto-pauses rule in PG, persists across restart, emits 0-LLM alert, and refuses execution until explicit resume', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const llmSpy = createFailOnCallLlmSpy();
+  const modelEgressSpy = spyModelEgressDecide();
+  t.after(() => modelEgressSpy.restore());
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions, llmSpy.driver);
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Storm Ack Workflow',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  const rule = await automation.rule(f.accessA, f.model, {
+    name: 'Storm Protected Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    cooldownSeconds: 0,
+    stormBreaker: { enabled: true, windowSeconds: 60, maxTriggersInWindow: 3 },
+  });
+
+  // Create 5 open tickets -> exceeds sliding-window threshold (5 > 3) in a single burst!
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    for (let i = 1; i <= 5; i++) {
+      await objectsA.create({ type: 'AlertTicket', id: `storm-t-${i}` }, { id: `storm-t-${i}`, title: `Burst ${i}`, status: 'open' });
+    }
+  });
+
+  const scanned = await automation.scanObjectRules(true);
+  assert.equal(scanned, true);
+
+  // ZERO LLM calls during storm detection, pause, and alert emission!
+  assert.equal(llmSpy.calls, 0);
+  assert.equal(modelEgressSpy.calls, 0);
+
+  // Zero surging workflow runs enqueued.
+  const runsBeforeResume = (await f.rlsDb.query(`SELECT id FROM ${f.schema}.workflow_runs WHERE rule_id = $1`, [rule.id])).rows;
+  assert.equal(runsBeforeResume.length, 0);
+
+  // Deterministic storm alert emitted into process_notifications.
+  const inbox = await notifications.list(f.accessA, {});
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.items[0]!.dedupKey, `automate:storm_breaker:${testOntology.id}:${rule.id}`);
+  assert.equal(inbox.items[0]!.occurrenceCount, 1);
+  assert.match(inbox.items[0]!.message ?? '', /STORM_BREAKER_TRIPPED/);
+
+  // Simulate process restart with fresh Database + Automation instance.
+  const restartedDb = f.openFreshRlsDb();
+  t.after(() => restartedDb.close());
+  const restartedMeta = new Metadata(restartedDb, testOntology.id);
+  const restartedRuntime = assembleRuntime(restartedDb, [], new Map(), new Map());
+  const restartedAutomation = new Automation(restartedDb, restartedMeta, restartedRuntime.actions, llmSpy.driver);
+  const restartedAccessA = await Access.load(restartedDb, ownerA);
+
+  // Verify rule persisted as paused across restart.
+  const listed = await restartedAutomation.list(restartedAccessA, f.model, 'object_rules');
+  const pausedRule = listed.items.find((item: Record<string, unknown>) => item.id === rule.id) as Record<string, unknown>;
+  assert.ok(pausedRule);
+  assert.equal(pausedRule.enabled, false);
+  assert.equal(pausedRule.status, 'paused');
+  assert.equal(pausedRule.pauseReason, STORM_BREAKER_PAUSE_REASON);
+  assert.ok(pausedRule.pausedAt);
+  assert.equal((pausedRule.stormMetrics as { observedTriggers: number }).observedTriggers, 5);
+
+  // Refuses execution while paused (even with force scan).
+  assert.equal(await restartedAutomation.scanObjectRules(true), false);
+
+  // Silent re-enable via save_rule is rejected until explicit resumeRule.
+  await assert.rejects(
+    () => restartedAutomation.rule(restartedAccessA, f.model, { ...rule, enabled: true }),
+    (err: unknown) => err instanceof Conflict && /storm breaker/i.test(err.message),
+  );
+
+  // Explicitly resume rule -> status returns to active and can execute normal non-surging volume.
+  const resumed = await restartedAutomation.resumeRule(restartedAccessA, f.model, { id: rule.id });
+  assert.equal(resumed.enabled, true);
+  assert.equal(resumed.status, 'active');
+  assert.equal(resumed.previousPauseReason, STORM_BREAKER_PAUSE_REASON);
+
+  // Raise threshold or reduce open tickets to 2 so resumed scan runs cleanly without re-tripping.
+  await restartedDb.withOwner(ownerA.owner, async () => {
+    for (let i = 3; i <= 5; i++) {
+      await new Objects(restartedDb, f.model, restartedAccessA).edit({ type: 'AlertTicket', id: `storm-t-${i}` }, 1, { status: 'closed' });
+    }
+  });
+  assert.equal(await restartedAutomation.scanObjectRules(true), true);
+  const runsAfterResume = (await restartedDb.query(`SELECT id FROM ${f.schema}.workflow_runs WHERE rule_id = $1`, [rule.id])).rows;
+  assert.equal(runsAfterResume.length, 2);
+  assert.equal(llmSpy.calls, 0);
+  assert.equal(modelEgressSpy.calls, 0);
+});
+
+test('3. Per-rule dailyRunLimit persists across restarts + cooldownSeconds & maxInFlightRuns enforcement', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Cap Ack Workflow',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+
+  // Rule with dailyRunLimit = 2, maxInFlightRuns = 1, cooldownSeconds = 0
+  const capRule = await automation.rule(f.accessA, f.model, {
+    name: 'Daily Cap Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    dailyRunLimit: 2,
+    maxInFlightRuns: 1,
+    cooldownSeconds: 0,
+    stormBreaker: { enabled: true, windowSeconds: 60, maxTriggersInWindow: 50 },
+  });
+
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'cap-1' }, { id: 'cap-1', title: 'C1', status: 'open' });
+    await objectsA.create({ type: 'AlertTicket', id: 'cap-2' }, { id: 'cap-2', title: 'C2', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  const runsAfterFirstBatch = (await f.rlsDb.query(`SELECT id, state FROM ${f.schema}.workflow_runs WHERE rule_id = $1`, [capRule.id])).rows;
+  assert.equal(runsAfterFirstBatch.length, 2);
+
+  // Verify maxInFlightRuns = 1: hold an active working lease on run #1 -> runOne() must NOT claim run #2!
+  await f.rlsDb.query(
+    `UPDATE ${f.schema}.workflow_runs SET state = 'working', lease_until = now() + interval '120 seconds', token = $2 WHERE id = $1`,
+    [runsAfterFirstBatch[0]!.id, randomUUID()],
+  );
+  assert.equal(await automation.runOne(), false, 'maxInFlightRuns=1 must block claiming a 2nd concurrent run for the same rule');
+
+  // Complete run #1 -> now run #2 can be claimed and executed.
+  await f.rlsDb.query(`UPDATE ${f.schema}.workflow_runs SET state = 'completed', lease_until = NULL WHERE id = $1`, [runsAfterFirstBatch[0]!.id]);
+  assert.equal(await automation.runOne(), true);
+
+  // Simulate process restart with fresh Database + Automation instance -> dailyRunLimit = 2 must STILL hold!
+  const restartedDb = f.openFreshRlsDb();
+  t.after(() => restartedDb.close());
+  const restartedMeta = new Metadata(restartedDb, testOntology.id);
+  const restartedRuntime = assembleRuntime(restartedDb, [], new Map(), new Map());
+  const restartedAutomation = new Automation(restartedDb, restartedMeta, restartedRuntime.actions);
+  const restartedAccessA = await Access.load(restartedDb, ownerA);
+  const restartedObjectsA = new Objects(restartedDb, f.model, restartedAccessA);
+
+  await restartedDb.withOwner(ownerA.owner, async () => {
+    await restartedObjectsA.create({ type: 'AlertTicket', id: 'cap-3' }, { id: 'cap-3', title: 'C3', status: 'open' });
+    await restartedObjectsA.create({ type: 'AlertTicket', id: 'cap-4' }, { id: 'cap-4', title: 'C4', status: 'open' });
+  });
+  await restartedAutomation.scanObjectRules(true);
+
+  const runsAfterRestart = (await restartedDb.query(`SELECT id FROM ${f.schema}.workflow_runs WHERE rule_id = $1`, [capRule.id])).rows;
+  assert.equal(runsAfterRestart.length, 2, 'dailyRunLimit=2 must persist across restarts and block cap-3/cap-4');
+
+  // Verify per-target cooldownSeconds blocks rapid re-triggers on the same target.
+  const cdRule = await restartedAutomation.rule(restartedAccessA, f.model, {
+    name: 'Cooldown Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { id: 'cd-target' } },
+    onModified: { watch: [{ path: [], properties: ['title'] }], includeAdded: true },
+    enabled: true,
+    cooldownSeconds: 60,
+  });
+  await restartedDb.withOwner(ownerA.owner, async () => {
+    await restartedObjectsA.create({ type: 'AlertTicket', id: 'cd-target' }, { id: 'cd-target', title: 'V1', status: 'open' });
+  });
+  assert.equal(await restartedAutomation.scanObjectRules(true), true);
+  await restartedDb.withOwner(ownerA.owner, async () => {
+    await restartedObjectsA.edit({ type: 'AlertTicket', id: 'cd-target' }, 1, { title: 'V2' });
+  });
+  await restartedAutomation.scanObjectRules(true);
+  const cdRuns = (await restartedDb.query(`SELECT id FROM ${f.schema}.workflow_runs WHERE rule_id = $1`, [cdRule.id])).rows;
+  assert.equal(cdRuns.length, 1, '2nd rapid edit on same target within cooldownSeconds=60 must be suppressed');
+});
+
+test('4. Concurrent Notification Collapsing: 16 concurrent identical alerts collapse atomically to 1 row (occurrence_count=16) and 1 external delivery, then new row after window expiry', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let webhookHits = 0;
+  const receivedDeliveryIds: string[] = [];
+  const server = await startMockServer((req, _body, res) => {
+    webhookHits++;
+    receivedDeliveryIds.push(String(req.headers['x-mdn-delivery-id'] ?? ''));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: `rcpt-${webhookHits}` }));
+  });
+  t.after(server.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'ops-webhook',
+    egressType: 'webhook',
+    url: server.url,
+    dailyDeliveryLimit: 100,
+    idempotentReceiver: true,
+  });
+
+  const t0 = new Date('2026-12-25T10:00:00.000Z');
+  const dedupKey = 'ops:cpu_high:node-42';
+  const N = 16;
+
+  // Fire N concurrent identical alerts simultaneously under NOSUPERUSER NOBYPASSRLS + FORCE RLS!
+  const emitResults = await Promise.all(
+    Array.from({ length: N }, (_, idx) =>
+      notifications.emit(
+        f.accessA,
+        f.model,
+        {
+          dedupKey,
+          collapseWindowSeconds: 60,
+          message: `CPU spike on node-42 (#${idx + 1})`,
+          egressTarget: 'ops-webhook',
+          egressType: 'webhook',
+        },
+        { now: new Date(t0.getTime() + idx * 5) },
+      ),
+    ),
+  );
+
+  const createdCount = emitResults.filter(r => !r.collapsed).length;
+  const collapsedCount = emitResults.filter(r => r.collapsed).length;
+  assert.equal(createdCount, 1, 'Exactly 1 notification row must be created under concurrency');
+  assert.equal(collapsedCount, N - 1, 'Remaining N-1 concurrent alerts must collapse atomically');
+
+  const uniqueIds = new Set(emitResults.map(r => r.notification.id));
+  assert.equal(uniqueIds.size, 1);
+  const firstDeliveryId = emitResults[0]!.notification.deliveryId!;
+  assert.ok(firstDeliveryId.startsWith('pn_del_'));
+
+  const listed = await notifications.list(f.accessA, { dedupKey });
+  assert.equal(listed.items.length, 1);
+  assert.equal(listed.items[0]!.occurrenceCount, N);
+  assert.equal(listed.items[0]!.deliveryId, firstDeliveryId);
+  assert.ok(Date.parse(listed.items[0]!.lastSeenAt) >= Date.parse(listed.items[0]!.firstSeenAt));
+
+  // Sweep delivers ONCE (zero duplicate external deliveries).
+  const sweep1 = await dispatcher.sweepPendingDeliveries(f.accessA, f.model, {}, { now: new Date(t0.getTime() + 500) });
+  assert.equal(sweep1.swept, 1);
+  assert.equal(sweep1.delivered, 1);
+  assert.equal(webhookHits, 1);
+  assert.deepEqual(receivedDeliveryIds, [firstDeliveryId]);
+
+  // After collapseWindowSeconds (60s) expires, a new alert creates a brand-new row with a new deterministic delivery_id.
+  const tAfterWindow = new Date(t0.getTime() + 61_000);
+  const nextEmit = await notifications.emit(
+    f.accessA,
+    f.model,
+    {
+      dedupKey,
+      collapseWindowSeconds: 60,
+      message: 'CPU spike after window expiry',
+      egressTarget: 'ops-webhook',
+      egressType: 'webhook',
+    },
+    { now: tAfterWindow },
+  );
+  assert.equal(nextEmit.collapsed, false);
+  assert.equal(nextEmit.notification.occurrenceCount, 1);
+  assert.notEqual(nextEmit.notification.id, listed.items[0]!.id);
+  assert.notEqual(nextEmit.notification.deliveryId, firstDeliveryId);
+});
+
+test('5. Isolated Mock Receiver — Post-Receive Disconnect records delivery_unknown (NEVER delivered) and preserves reconcilable state', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let serverReceivedCount = 0;
+  let capturedDeliveryId = '';
+  const server = await startMockServer((req, _body, _res) => {
+    serverReceivedCount++;
+    capturedDeliveryId = String(req.headers['x-mdn-delivery-id'] ?? '');
+    // Accept full body, increment counter, then abruptly destroy socket before sending HTTP status!
+    req.socket.destroy();
+  });
+  t.after(server.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'flaky-webhook',
+    egressType: 'webhook',
+    url: server.url,
+    idempotentReceiver: false,
+  });
+
+  const emitted = await notifications.emit(f.accessA, f.model, {
+    message: 'Post-receive disconnect test',
+    egressTarget: 'flaky-webhook',
+    egressType: 'webhook',
+  });
+
+  const result = await dispatcher.deliverNotification(f.accessA, f.model, {
+    notificationId: emitted.notification.id,
+  });
+
+  assert.equal(serverReceivedCount, 1, 'Mock receiver must have received the payload before disconnect');
+  assert.equal(capturedDeliveryId, emitted.notification.deliveryId);
+  assert.equal(result.outcome, 'delivery_unknown');
+  assert.equal(result.deliveryState, 'delivery_unknown', 'Post-receive disconnect must NEVER mark delivered');
+  assert.equal(result.attemptCount, 1);
+  assert.equal(result.deliverySemantics, NOTIFICATION_DELIVERY_SEMANTICS);
+  assert.equal(result.duplicateRiskOnRetry, true);
+  assert.ok(result.error);
+
+  // Verify persisted PG state is delivery_unknown, unread, and audit trail is intact.
+  const listed = await notifications.list(f.accessA, { deliveryState: 'delivery_unknown' });
+  assert.equal(listed.items.length, 1);
+  assert.equal(listed.items[0]!.id, emitted.notification.id);
+  assert.equal(listed.items[0]!.deliveryId, emitted.notification.deliveryId);
+  assert.equal(listed.items[0]!.readAt, null);
+
+  const attempts = await notifications.listDeliveryAttempts(f.accessA, { notificationId: emitted.notification.id });
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0]!.outcome, 'delivery_unknown');
+  assert.equal(attempts[0]!.resultingDeliveryState, 'delivery_unknown');
+
+  // Reconciling as delivered without receiptId proof fails closed.
+  await assert.rejects(
+    () => dispatcher.reconcileDelivery(f.accessA, f.model, { notificationId: emitted.notification.id, outcome: 'delivered' }),
+    (err: unknown) => err instanceof InvalidInput && /receiptId/i.test(err.message),
+  );
+
+  // Explicit reconciliation with receiptId proof succeeds and records reconciledAt.
+  const reconciled = await dispatcher.reconcileDelivery(f.accessA, f.model, {
+    notificationId: emitted.notification.id,
+    outcome: 'delivered',
+    receiptId: 'verified-oob-receipt-1',
+    httpStatus: 200,
+  });
+  assert.equal(reconciled.deliveryState, 'delivered');
+  assert.equal(reconciled.deliveryReceiptId, 'verified-oob-receipt-1');
+  assert.ok(reconciled.reconciledAt);
+});
+
+test('6. Isolated Mock Receiver — Feishu HTTP 200 business rejection (code: 19024), generic webhook business rejection, and SSRF default deny', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  // 6a. Default allowLocalHttp = false MUST block loopback URLs (zero SSRF bypass!).
+  const ssrfBlockedDispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: false });
+  await assert.rejects(
+    () =>
+      ssrfBlockedDispatcher.registerTarget(f.accessA, f.model, {
+        name: 'blocked-loopback',
+        egressType: 'feishu_webhook',
+        url: 'http://127.0.0.1:9999/hook',
+      }),
+    (err: unknown) => err instanceof InvalidInput,
+  );
+
+  // 6b. Feishu mock returns HTTP 200 with business rejection { code: 19024, msg: "sign match fail" },
+  //     then StatusCode: 19024, then non-JSON "OK", then explicit { code: 0, msg: "success" }.
+  let feishuMode: 'code_19024' | 'status_code_19024' | 'non_json' | 'ok_zero' = 'code_19024';
+  const feishuServer = await startMockServer((_req, _body, res) => {
+    if (feishuMode === 'code_19024') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 19024, msg: 'sign match fail' }));
+    } else if (feishuMode === 'status_code_19024') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ StatusCode: 19024, StatusMessage: 'invalid sign' }));
+    } else if (feishuMode === 'non_json') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('OK');
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, msg: 'success', data: { message_id: 'om_feishu_ok_1' } }));
+    }
+  });
+  t.after(feishuServer.close);
+
+  const webhookRejectServer = await startMockServer((_req, _body, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'downstream quota exceeded' }));
+  });
+  t.after(webhookRejectServer.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'feishu-ops',
+    egressType: 'feishu_webhook',
+    url: feishuServer.url,
+    dailyDeliveryLimit: 10,
+  });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'webhook-reject',
+    egressType: 'webhook',
+    url: webhookRejectServer.url,
+    dailyDeliveryLimit: 10,
+  });
+
+  // Case 1: Feishu HTTP 200 { code: 19024, msg: "sign match fail" } -> rejected (NEVER delivered!)
+  const n1 = await notifications.emit(f.accessA, f.model, {
+    message: 'Feishu sign fail check',
+    egressTarget: 'feishu-ops',
+    egressType: 'feishu_webhook',
+  });
+  const r1 = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: n1.notification.id });
+  assert.equal(r1.outcome, 'business_rejected');
+  assert.equal(r1.deliveryState, 'rejected');
+  assert.equal(r1.httpStatus, 200);
+  assert.equal(r1.businessCode, '19024');
+  assert.match(r1.error ?? '', /sign match fail/);
+
+  // Case 2: Feishu HTTP 200 { StatusCode: 19024 } -> rejected
+  feishuMode = 'status_code_19024';
+  const r2 = await dispatcher.deliverNotification(f.accessA, f.model, {
+    notificationId: n1.notification.id,
+    allowRetryRejected: true,
+  });
+  assert.equal(r2.deliveryState, 'rejected');
+  assert.equal(r2.businessCode, '19024');
+
+  // Case 3: Feishu HTTP 200 plain text "OK" -> rejected
+  feishuMode = 'non_json';
+  const r3 = await dispatcher.deliverNotification(f.accessA, f.model, {
+    notificationId: n1.notification.id,
+    allowRetryRejected: true,
+  });
+  assert.equal(r3.deliveryState, 'rejected');
+  assert.equal(r3.businessCode, 'NON_JSON_BODY');
+
+  // Case 4: Feishu HTTP 200 { code: 0, msg: "success" } -> delivered!
+  feishuMode = 'ok_zero';
+  const r4 = await dispatcher.deliverNotification(f.accessA, f.model, {
+    notificationId: n1.notification.id,
+    allowRetryRejected: true,
+  });
+  assert.equal(r4.deliveryState, 'delivered');
+  assert.equal(r4.businessCode, '0');
+  assert.equal(r4.receiptId, 'om_feishu_ok_1');
+  assert.equal(r4.attemptCount, 4);
+
+  const attempts = await notifications.listDeliveryAttempts(f.accessA, { notificationId: n1.notification.id });
+  assert.equal(attempts.length, 4);
+  assert.deepEqual(
+    attempts.map(a => a.resultingDeliveryState),
+    ['rejected', 'rejected', 'rejected', 'delivered'],
+  );
+
+  // Case 5: Generic webhook HTTP 200 { ok: false } -> rejected (NEVER delivered!)
+  const n2 = await notifications.emit(f.accessA, f.model, {
+    message: 'Webhook explicit ok=false check',
+    egressTarget: 'webhook-reject',
+    egressType: 'webhook',
+  });
+  const r5 = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: n2.notification.id });
+  assert.equal(r5.outcome, 'business_rejected');
+  assert.equal(r5.deliveryState, 'rejected');
+  assert.equal(r5.httpStatus, 200);
+});
+
+test('7. Stable delivery_id & honest at_least_once contract (idempotent receiver dedup vs non-idempotent duplicateRiskOnRetry + target daily cap across restart)', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let totalHttpAttempts = 0;
+  const dedupStore = new Set<string>();
+  const seenDeliveryIds: string[] = [];
+
+  const server = await startMockServer((req, body, res) => {
+    totalHttpAttempts++;
+    const headerId = String(req.headers['x-mdn-delivery-id'] ?? '');
+    const parsed = JSON.parse(body) as { deliveryId?: string; deliverySemantics?: string };
+    assert.equal(headerId, parsed.deliveryId);
+    assert.equal(parsed.deliverySemantics, 'at_least_once');
+    seenDeliveryIds.push(headerId);
+    dedupStore.add(headerId);
+
+    if (totalHttpAttempts === 1) {
+      // Simulate lost receipt after receiver already persisted delivery_id!
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, deduplicated: true, receiptId: `idem-${headerId}` }));
+  });
+  t.after(server.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+
+  const idempotentTarget = await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'idempotent-sink',
+    egressType: 'webhook',
+    url: server.url,
+    dailyDeliveryLimit: 2,
+    idempotentReceiver: true,
+  });
+  assert.equal(idempotentTarget.deliverySemantics, 'at_least_once');
+  assert.equal(idempotentTarget.duplicateRiskOnRetry, false);
+
+  const nonIdempotentTarget = await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'non-idempotent-feishu',
+    egressType: 'feishu_webhook',
+    url: server.url,
+    dailyDeliveryLimit: 2,
+    idempotentReceiver: false,
+  });
+  assert.equal(nonIdempotentTarget.deliverySemantics, 'at_least_once');
+  assert.equal(nonIdempotentTarget.duplicateRiskOnRetry, true);
+
+  const emitted = await notifications.emit(f.accessA, f.model, {
+    message: 'Retry stability check',
+    egressTarget: 'idempotent-sink',
+    egressType: 'webhook',
+  });
+
+  // Attempt #1: receiver accepted & stored delivery_id, then dropped socket -> delivery_unknown
+  const att1 = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id });
+  assert.equal(att1.deliveryState, 'delivery_unknown');
+  assert.equal(att1.attemptCount, 1);
+
+  // Attempt #2: retry reuses IDENTICAL delivery_id -> receiver deduplicates to effective count = 1 while attemptCount = 2
+  const att2 = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id });
+  assert.equal(att2.deliveryState, 'delivered');
+  assert.equal(att2.attemptCount, 2);
+  assert.equal(att2.deliveryId, att1.deliveryId);
+  assert.ok(att2.reconciledAt);
+  assert.equal(totalHttpAttempts, 2);
+  assert.equal(dedupStore.size, 1, 'Idempotent receiver must deduplicate both attempts to effective delivery count 1');
+  assert.deepEqual(seenDeliveryIds, [emitted.notification.deliveryId!, emitted.notification.deliveryId!]);
+
+  // Verify per-target dailyDeliveryLimit (2) persists across fresh dispatcher/DB restart!
+  const restartedDb = f.openFreshRlsDb();
+  t.after(() => restartedDb.close());
+  const restartedDispatcher = new NotificationEgressDispatcher(restartedDb, { allowLocalHttp: true });
+  const restartedNotifications = new ProcessNotifications(restartedDb, new Metadata(restartedDb, testOntology.id));
+  const restartedAccessA = await Access.load(restartedDb, ownerA);
+
+  const nOverCap = await restartedNotifications.emit(restartedAccessA, f.model, {
+    message: 'Third delivery attempt exceeding daily cap 2',
+    egressTarget: 'idempotent-sink',
+    egressType: 'webhook',
+  });
+  const capRes = await restartedDispatcher.deliverNotification(restartedAccessA, f.model, {
+    notificationId: nOverCap.notification.id,
+  });
+  assert.equal(capRes.outcome, 'cap_exceeded');
+  assert.equal(capRes.deliveryState, 'rejected');
+  assert.match(capRes.error ?? '', /DAILY_TARGET_DELIVERY_LIMIT_EXCEEDED/);
+  assert.equal(totalHttpAttempts, 2, 'Daily cap must block BEFORE making outbound HTTP request');
+});
+
+test('8. Offline Missed-NOTIFY Restart RLS-Scoped Backlog Sweep + Sensitive-Free PG NOTIFY + Zero Cross-Tenant Leakage', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  // 8a. Verify PG NOTIFY payload is strictly opaque & sensitive-free (zero tenant/owner/dedupKey/message metadata).
+  const listenerClient = new pg.Client({ connectionString: f.roleConnectionString });
+  await listenerClient.connect();
+  t.after(() => listenerClient.end());
+  const wakePayloads: string[] = [];
+  listenerClient.on('notification', msg => {
+    if (msg.channel === PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL && msg.payload) {
+      wakePayloads.push(msg.payload);
+    }
+  });
+  await listenerClient.query(`LISTEN ${PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL}`);
+
+  const deliveredOwners: string[] = [];
+  const deliveredMessages: string[] = [];
+  const server = await startMockServer((_req, body, res) => {
+    const parsed = JSON.parse(body) as { owner?: string; message?: string };
+    deliveredOwners.push(String(parsed.owner ?? ''));
+    deliveredMessages.push(String(parsed.message ?? ''));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  t.after(server.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const setupDispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+  await setupDispatcher.registerTarget(f.accessA, f.model, {
+    name: 'tenant-a-hook',
+    egressType: 'webhook',
+    url: server.url,
+  });
+  await setupDispatcher.registerTarget(f.accessB, f.model, {
+    name: 'tenant-b-hook',
+    egressType: 'webhook',
+    url: server.url,
+  });
+
+  // Insert notifications for Tenant A (2 rows) and Tenant B (2 rows) while delivery consumer is OFFLINE.
+  const sensitiveSecretMsg = 'TOP_SECRET_TENANT_A_PAYLOAD_99123';
+  const a1 = await notifications.emit(f.accessA, f.model, {
+    dedupKey: 'secret-dedup-a-1',
+    message: sensitiveSecretMsg,
+    egressTarget: 'tenant-a-hook',
+    egressType: 'webhook',
+  });
+  await notifications.emit(f.accessA, f.model, {
+    dedupKey: 'secret-dedup-a-2',
+    message: 'Tenant A second alert',
+    egressTarget: 'tenant-a-hook',
+    egressType: 'webhook',
+  });
+  await notifications.emit(f.accessB, f.model, {
+    dedupKey: 'secret-dedup-b-1',
+    message: 'Tenant B confidential alert 1',
+    egressTarget: 'tenant-b-hook',
+    egressType: 'webhook',
+  });
+  await notifications.emit(f.accessB, f.model, {
+    dedupKey: 'secret-dedup-b-2',
+    message: 'Tenant B confidential alert 2',
+    egressTarget: 'tenant-b-hook',
+    egressType: 'webhook',
+  });
+
+  // Wait briefly for LISTEN delivery and assert ZERO sensitive leakage in NOTIFY payload.
+  await new Promise(resolveWait => setTimeout(resolveWait, 100));
+  assert.ok(wakePayloads.length >= 1, 'Expected at least 1 wake NOTIFY');
+  for (const payload of wakePayloads) {
+    assert.equal(payload, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD);
+    for (const forbidden of [ownerA.owner, ownerB.owner, sensitiveSecretMsg, 'secret-dedup-a-1', a1.notification.deliveryId!, testOntology.id]) {
+      assert.equal(payload.includes(forbidden), false, `PG NOTIFY payload must not leak "${forbidden}"`);
+    }
+  }
+
+  // 8b. Start a brand-new consumer (fresh DB pool + fresh NotificationEgressDispatcher) with ZERO new NOTIFY broadcasts!
+  const restartedDb = f.openFreshRlsDb();
+  t.after(() => restartedDb.close());
+  const restartedAccessA = await Access.load(restartedDb, ownerA);
+  const restartedAccessB = await Access.load(restartedDb, ownerB);
+  const restartedDispatcher = new NotificationEgressDispatcher(restartedDb, { allowLocalHttp: true });
+  const restartedNotifications = new ProcessNotifications(restartedDb, new Metadata(restartedDb, testOntology.id));
+
+  // Tenant A sweeps its own backlog under NOSUPERUSER NOBYPASSRLS -> delivers ONLY Tenant A's 2 rows!
+  const sweepA = await restartedDispatcher.sweepPendingDeliveries(restartedAccessA, f.model, {});
+  assert.equal(sweepA.swept, 2);
+  assert.equal(sweepA.delivered, 2);
+  assert.deepEqual(deliveredOwners, [ownerA.owner, ownerA.owner]);
+  assert.equal(deliveredMessages.some(m => m.includes('Tenant B')), false, 'Zero cross-tenant leakage during RLS sweep');
+
+  // Verify Tenant B's 2 notifications remain strictly pending until Tenant B or Worker sweeps them.
+  const pendingB = await restartedNotifications.list(restartedAccessB, { deliveryState: 'pending' });
+  assert.equal(pendingB.items.length, 2);
+
+  // Also verify Tenant A cannot read Tenant B's notifications even with raw SQL under NOSUPERUSER NOBYPASSRLS!
+  const crossTenantRows = await restartedDb.withOwner(ownerA.owner, async () =>
+    (await restartedDb.query(`SELECT id FROM ${f.schema}.process_notifications WHERE owner = $1`, [ownerB.owner])).rows,
+  );
+  assert.equal(crossTenantRows.length, 0, 'FORCE RLS must prevent Tenant A from seeing Tenant B notifications');
+
+  // 8c. Verify Worker's background `notification-egress` lane sweeps remaining Tenant B missed-NOTIFY backlog cleanly!
+  const workerCapabilities = {
+    ...assembleRuntime(restartedDb, [], new Map(), new Map()),
+    projectTaskResult: (value: unknown) => value,
+  };
+  const worker = createWorker(
+    restartedDb,
+    new Metadata(restartedDb, testOntology.id),
+    workerCapabilities,
+    { model: 'f3-noop-worker', async run() { return {}; } },
+    process.env,
+    {
+      dataHealth: false,
+      notificationEgress: true,
+      notificationEgressDispatcher: restartedDispatcher,
+    },
+  );
+  t.after(() => worker.stop());
+
+  const workerSwept = await worker.runOne('notification-egress');
+  assert.equal(workerSwept, true);
+  assert.equal(deliveredOwners.filter(o => o === ownerB.owner).length, 2);
+});
+
+test('9. Online Upgrade Parity: upgrading pre-F3 RLS schema via upgradePublicationStorage(online) preserves assertOwnerIsolation and enables F3', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+  const s = f.adminDb.schema;
+
+  // Simulate a pre-F3 production schema (prior to Wave 1 F3 columns, tables, and process_notifications RLS).
+  await f.adminDb.query(`
+    ALTER TABLE ${s}.object_rules
+      DROP COLUMN IF EXISTS status,
+      DROP COLUMN IF EXISTS pause_reason,
+      DROP COLUMN IF EXISTS paused_at,
+      DROP COLUMN IF EXISTS storm_metrics;
+    ALTER TABLE ${s}.workflow_runs DROP COLUMN IF EXISTS rule_id;
+    DROP TABLE IF EXISTS ${s}.automation_rule_trigger_events CASCADE;
+    DROP TABLE IF EXISTS ${s}.automation_rule_daily_counters CASCADE;
+    DROP TABLE IF EXISTS ${s}.automation_rule_cooldowns CASCADE;
+    DROP TABLE IF EXISTS ${s}.process_notification_delivery_attempts CASCADE;
+    DROP TABLE IF EXISTS ${s}.process_notification_dispatch CASCADE;
+    DROP TABLE IF EXISTS ${s}.notification_egress_targets CASCADE;
+    DROP TABLE IF EXISTS ${s}.notification_egress_daily_counters CASCADE;
+    ALTER TABLE ${s}.process_notifications DISABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS eigos_owner_isolation ON ${s}.process_notifications;
+    DROP POLICY IF EXISTS eigos_owner_isolation_write ON ${s}.process_notifications;
+    DROP POLICY IF EXISTS eigos_owner_isolation_delete ON ${s}.process_notifications;
+    DROP POLICY IF EXISTS eigos_owner_isolation_access ON ${s}.process_notifications;
+    ALTER TABLE ${s}.process_notifications
+      DROP CONSTRAINT IF EXISTS process_notifications_delivery_state_check,
+      DROP COLUMN IF EXISTS tenant_id,
+      DROP COLUMN IF EXISTS dedup_key,
+      DROP COLUMN IF EXISTS collapse_window_seconds,
+      DROP COLUMN IF EXISTS collapse_window_until,
+      DROP COLUMN IF EXISTS occurrence_count,
+      DROP COLUMN IF EXISTS first_seen_at,
+      DROP COLUMN IF EXISTS last_seen_at,
+      DROP COLUMN IF EXISTS delivery_id,
+      DROP COLUMN IF EXISTS delivery_state,
+      DROP COLUMN IF EXISTS attempt_count,
+      DROP COLUMN IF EXISTS egress_target,
+      DROP COLUMN IF EXISTS egress_type,
+      DROP COLUMN IF EXISTS last_http_status,
+      DROP COLUMN IF EXISTS last_business_code,
+      DROP COLUMN IF EXISTS last_error,
+      DROP COLUMN IF EXISTS delivery_semantics,
+      DROP COLUMN IF EXISTS delivery_receipt_id,
+      DROP COLUMN IF EXISTS external_delivered_at,
+      DROP COLUMN IF EXISTS reconciled_at,
+      DROP COLUMN IF EXISTS actor_owner;
+    DELETE FROM ${s}.schema_migrations WHERE id = '0.20.2-wave1-f3-automate-storm-egress';
+  `);
+
+  // Pre-upgrade: assertOwnerIsolation fails because process_notifications / new F3 tables lack RLS!
+  await assert.rejects(() => assertOwnerIsolation(f.rlsDb), /Owner isolation requires installed policies/);
+
+  // Apply online upgrade without maintenance downtime.
+  const upgraded = await upgradePublicationStorage(f.adminDb, { mode: 'online' });
+  assert.equal(upgraded.mode, 'online');
+  assert.ok(upgraded.applied.includes('0.20.2-wave1-f3-automate-storm-egress'));
+
+  // Immediately passes assertOwnerIsolation on the NOSUPERUSER NOBYPASSRLS runtime role!
+  await assertOwnerIsolation(f.rlsDb);
+
+  // Runtime role can immediately use F3 collapsing notifications & egress targets without permission errors.
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const res1 = await notifications.emit(f.accessA, f.model, {
+    dedupKey: 'upgrade-parity-key',
+    collapseWindowSeconds: 120,
+    message: 'Post-online-upgrade collapsed alert #1',
+  });
+  const res2 = await notifications.emit(f.accessA, f.model, {
+    dedupKey: 'upgrade-parity-key',
+    collapseWindowSeconds: 120,
+    message: 'Post-online-upgrade collapsed alert #2',
+  });
+  assert.equal(res1.collapsed, false);
+  assert.equal(res2.collapsed, true);
+  assert.equal(res2.notification.occurrenceCount, 2);
+});

@@ -17,6 +17,7 @@ import {
   DataHealthEngine,
   type DataHealthAlertDeliverer,
 } from '../../packages/runtime/data-health.js';
+import { NotificationEgressDispatcher } from '../../packages/runtime/notification-egress.js';
 import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
 import type { Database } from '../../packages/runtime/database.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
@@ -35,6 +36,8 @@ export function createWorker(
     dataHealth?: boolean;
     dataHealthAlertDeliverer?: DataHealthAlertDeliverer;
     dataHealthIntervalSeconds?: number;
+    notificationEgress?: boolean;
+    notificationEgressDispatcher?: NotificationEgressDispatcher;
   },
 ): Worker {
   const tasks = new Tasks(db, metadata);
@@ -69,6 +72,15 @@ export function createWorker(
     ? (options?.dataHealthAlertDeliverer ?? configuredDataHealthAlertDeliverer(env, { allowLocalHttp: resolvedAllowLocalHttp }))
     : undefined;
   const dataHealthIntervalSeconds = options?.dataHealthIntervalSeconds;
+  const notificationEgressEnabled = options?.notificationEgress ?? true;
+  const notificationEgressDispatcher = notificationEgressEnabled
+    ? (options?.notificationEgressDispatcher ?? new NotificationEgressDispatcher(db, {
+        allowLocalHttp: resolvedAllowLocalHttp,
+        secrets: computeSecrets,
+        dnsLookup: connOpts?.dnsLookup,
+        env,
+      }))
+    : undefined;
   const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, {
     sandbox: db.sandboxEnabled,
     configuredWorkflows: options?.configuredWorkflows,
@@ -100,6 +112,12 @@ export function createWorker(
           ...(dataHealthIntervalSeconds !== undefined
             ? { checkIntervalMs: Math.min(5000, Math.max(100, Math.round(dataHealthIntervalSeconds * 1000))) }
             : {}),
+        }
+      : undefined,
+    notificationEgressDispatcher
+      ? {
+          sweepDeliveries: (signal: AbortSignal) =>
+            notificationEgressDispatcher.sweepPendingDeliveriesForWorker(metadata, { signal }),
         }
       : undefined,
   );

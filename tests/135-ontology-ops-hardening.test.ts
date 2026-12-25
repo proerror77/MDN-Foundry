@@ -1424,6 +1424,7 @@ test('AUTO1: Automation enforces MAX_TRIGGER_DEPTH across ScheduledAction hops a
       query: { type: 'ParentNode' },
       onModified: { watch: [{ path: ['child'], properties: ['tick'] }], includeAdded: false },
       enabled: true,
+      cooldownSeconds: 0, // Exercise MAX_TRIGGER_DEPTH=8 rapid linked-object watch cycle without per-target cooldown.
     });
     // Baseline scan records initial watch state (tick=0), then trigger first change.
     await automation.scanOne();
@@ -1454,6 +1455,7 @@ test('AUTO1: Automation enforces MAX_TRIGGER_DEPTH across ScheduledAction hops a
       query: { type: 'ParentNode' },
       onModified: { watch: [{ path: ['child'], properties: ['tick'] }], includeAdded: false },
       enabled: true,
+      cooldownSeconds: 0, // Exercise MAX_TRIGGER_DEPTH=8 rapid scheduled-hop watch cycle without per-target cooldown.
     });
     await automation.scanOne();
     await drainWorkflows();

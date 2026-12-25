@@ -38,6 +38,7 @@ const protectedTables = [
   'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
   'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
+  'process_notifications', 'process_notification_delivery_attempts', 'notification_egress_targets',
   'object_search_index', 'media_sets', 'media_blobs', 'media_items',
   'datasets', 'dataset_branches', 'dataset_transactions', 'dataset_files', 'dataset_rows',
 ] as const;
@@ -58,6 +59,7 @@ const ontologyScopedTables = new Set<string>([
   'solution_installations', 'solution_install_jobs', 'compute_endpoints', 'compute_invocations', 'compute_callback_receipts',
   'ml_training_runs', 'ml_model_artifacts', 'ml_endpoint_model_bindings', 'ml_prediction_outcomes',
   'data_health_checks', 'data_health_evaluations', 'data_health_alerts', 'data_health_delivery_attempts',
+  'process_notifications', 'process_notification_delivery_attempts', 'notification_egress_targets',
   'media_sets', 'media_items',
   'datasets', 'dataset_branches', 'dataset_transactions', 'dataset_files', 'dataset_rows',
 ]);

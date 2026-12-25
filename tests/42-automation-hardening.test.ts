@@ -301,12 +301,14 @@ test('A3: trigger_depth recursion guard halts self-triggering rule/workflow cycl
       workflow: wfPing.id,
       query: { type: 'TestRecord', where: { name: 'ping' } },
       enabled: true,
+      cooldownSeconds: 0, // Exercise MAX_TRIGGER_DEPTH=8 rapid ping-pong without per-target cooldown.
     });
     const rulePong = await f.automation.rule(f.access, f.model, {
       name: 'On pong',
       workflow: wfPong.id,
       query: { type: 'TestRecord', where: { name: 'pong' } },
       enabled: true,
+      cooldownSeconds: 0, // Exercise MAX_TRIGGER_DEPTH=8 rapid ping-pong without per-target cooldown.
     });
     const loopObj = { type: 'TestRecord', id: 'loop-record' };
     await f.objects.create(loopObj, { id: loopObj.id, name: 'ping' });
@@ -600,6 +602,7 @@ test('A1: object-set rule with onRemoved triggers once when a matched object lea
       query: { type: 'TestRecord', where: { name: 'active' } },
       onRemoved: true,
       enabled: true,
+      cooldownSeconds: 0, // Exercise sub-second re-entry/removal transitions without per-target cooldown.
     });
     const resetScan = () => f.db.query(`UPDATE ${f.db.schema}.object_rules SET last_scan=NULL WHERE id=$1`, [rule.id]);
     const runCount = async () => Number((await f.db.query(`SELECT count(*)::int AS c FROM ${f.db.schema}.workflow_runs`)).rows[0]!.c);

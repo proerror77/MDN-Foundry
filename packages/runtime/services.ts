@@ -14,7 +14,22 @@ import { analyzeProposal } from './machinery-proposal.js';
 import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
 import { ObservationInterests,startInterestSchema,listInterestsSchema,cancelInterestSchema } from './observation-interests.js';
-import { ProcessNotifications, notificationsSchema, readNotificationSchema } from './process-notifications.js';
+import {
+  ProcessNotifications,
+  emitProcessNotificationSchema,
+  listNotificationDeliveryAttemptsSchema,
+  notificationsSchema,
+  readNotificationSchema,
+} from './process-notifications.js';
+import {
+  NotificationEgressDispatcher,
+  deleteNotificationEgressTargetSchema,
+  deliverNotificationSchema,
+  reconcileNotificationSchema,
+  registerNotificationEgressTargetSchema,
+  sweepNotificationsSchema,
+} from './notification-egress.js';
+import { pauseRuleSchema, resumeRuleSchema } from './automate-guardrails.js';
 import {digest} from '../core/identity.js';
 import { randomUUID } from 'node:crypto';
 import { isScenarioReviewAction, scenarioReviewActions } from '../ontology/scenario-definition.js';
@@ -648,6 +663,11 @@ export function ontologyServices(
     ...(connOpts ?? {}),
     allowedInputRoots: connOpts?.allowedInputRoots ?? [],
     ...(resolvedAllowLocalHttp !== undefined ? { allowLocalHttp: resolvedAllowLocalHttp } : {}),
+  });
+  const notificationEgress = new NotificationEgressDispatcher(db, {
+    allowLocalHttp: resolvedAllowLocalHttp,
+    secrets: serviceOptions?.listenerSecrets ?? connOpts?.secrets,
+    dnsLookup: connOpts?.dnsLookup,
   });
   const inputSnapshots = connOpts ? new InputSnapshots(db, connOpts) : undefined;
   const pipelines = connOpts ? new Pipelines(db, { ...connOpts, functions }) : undefined;
@@ -1639,6 +1659,20 @@ export function ontologyServices(
     automation.list(a, await define(a), 'object_rules'),
   );
   register(
+    'pause_rule',
+    'Pause an Automate rule in PostgreSQL so it does not trigger until explicitly resumed.',
+    pauseRuleSchema,
+    true,
+    async (a, input) => automation.pauseRule(a, await define(a), input),
+  );
+  register(
+    'resume_rule',
+    'Explicitly resume a paused or storm-breaker-tripped Automate rule without resetting persisted daily run caps.',
+    resumeRuleSchema,
+    true,
+    async (a, input) => automation.resumeRule(a, await define(a), input),
+  );
+  register(
     'process_status',
     'Read the current process state, its most recent visible transition and how long the state has been recorded.',
     processStatusSchema,
@@ -1658,6 +1692,62 @@ export function ontologyServices(
     notificationsSchema,false,async(a,input)=>notifications.list(a,input));
   register('read_process_notification','Mark one of your process rule notifications as read.',
     readNotificationSchema,true,async(a,input)=>notifications.read(a,input));
+  register(
+    'emit_process_notification',
+    'Emit or atomically collapse a notification under (owner, tenant_id, dedup_key) within collapseWindowSeconds, optionally targeting native external egress.',
+    emitProcessNotificationSchema,
+    true,
+    async (a, input) => notifications.emit(a, await active(), input),
+  );
+  register(
+    'list_notification_delivery_attempts',
+    'Inspect the append-only external delivery attempt audit trail for a notification in the caller scope.',
+    listNotificationDeliveryAttemptsSchema,
+    false,
+    async (a, input) => ({ items: await notifications.listDeliveryAttempts(a, input) }),
+  );
+  register(
+    'register_notification_egress_target',
+    'Register or update an SSRF-validated native external delivery target (webhook or feishu_webhook) with daily delivery cap and strict receipt contract.',
+    registerNotificationEgressTargetSchema,
+    true,
+    async (a, input) => notificationEgress.registerTarget(a, await active(), input),
+  );
+  register(
+    'list_notification_egress_targets',
+    'List registered native notification external delivery targets in the caller scope.',
+    emptyObjectSchema,
+    false,
+    async (a) => ({ items: await notificationEgress.listTargets(a, await active()) }),
+  );
+  register(
+    'delete_notification_egress_target',
+    'Delete a registered native notification external delivery target by name.',
+    deleteNotificationEgressTargetSchema,
+    true,
+    async (a, input) => notificationEgress.deleteTarget(a, await active(), input),
+  );
+  register(
+    'deliver_process_notification',
+    'Deliver or retry a pending/delivery_unknown notification via its configured native external egress target using its immutable delivery_id under at_least_once semantics.',
+    deliverNotificationSchema,
+    true,
+    async (a, input) => notificationEgress.deliverNotification(a, await active(), input),
+  );
+  register(
+    'sweep_process_notifications',
+    'RLS-scoped backlog sweep for persisted pending external notifications (offline missed-NOTIFY recovery without requiring a second NOTIFY broadcast).',
+    sweepNotificationsSchema,
+    true,
+    async (a, input) => notificationEgress.sweepPendingDeliveries(a, await active(), input),
+  );
+  register(
+    'reconcile_process_notification',
+    'Reconcile a delivery_unknown notification after out-of-band receipt verification.',
+    reconcileNotificationSchema,
+    true,
+    async (a, input) => notificationEgress.reconcileDelivery(a, await active(), input),
+  );
   register('machinery_processes', 'Discover authorized Ontology processes and their published reference models.',
     emptyObjectSchema, false, async a => listMachineryProcesses(a, await active()), { mcpOperatorRead: true });
   register('machinery_next_actions','Read the published Action transitions available to this process object.',

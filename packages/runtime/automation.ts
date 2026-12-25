@@ -37,7 +37,20 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
 import { processStart, readCommittedTransitions, readProcessTransitions, type ProcessPosition } from './process-logs.js';
-import { notifySchema, queueNotifications, type QueuedNotification } from './process-notifications.js';
+import { emitCollapsedNotificationTx, notifySchema, queueNotifications, type QueuedNotification } from './process-notifications.js';
+import {
+  AUTOMATE_GUARDRAILS_INDEXES,
+  AUTOMATE_PLATFORM_DEFAULTS,
+  AUTOMATE_PLATFORM_LIMITS,
+  STORM_BREAKER_PAUSE_REASON,
+  automateGuardrailsTableStatements,
+  evaluateRuleGuardrailsTx,
+  normalizeRuleGuardrailsOnSave,
+  pauseRuleSchema,
+  resolveRuleGuardrails,
+  resumeRuleSchema,
+  ruleGuardrailsInputFields,
+} from './automate-guardrails.js';
 import { latestCommit, queryFootprint, type ChangeFootprint } from './change-feed.js';
 import { authorizeCognitive, cognitiveContextSchema, cognitiveManifest, cognitiveResultSchema, cognitiveStepSchema, workflowMerge, type CognitiveStep } from './cognitive-workflow.js';
 import { admitWorkflowLlm, ConfiguredWorkflowRejected, pinWorkflowLlm, resolveQueuedWorkflowLlm } from './configured-workflow.js';
@@ -205,6 +218,7 @@ const baseRule = z.strictObject({
   workflow: z.uuid(),
   enabled: z.boolean().default(false),
   maxFanOut: maxFanOutSchema.optional(),
+  ...ruleGuardrailsInputFields,
 });
 const ruleQuerySchema = querySchema.omit({ cursor: true, limit: true, select: true });
 /** Object-set and time rules wake every 30s. Only clocks need a fresh query on an unchanged journal. */
@@ -668,12 +682,17 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS match_reconciled_at timestamptz;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS consecutive_failures integer NOT NULL DEFAULT 0;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS actor_owner text;
+    ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
+    ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS pause_reason text;
+    ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS paused_at timestamptz;
+    ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS storm_metrics jsonb;
     UPDATE ${db.schema}.object_rules SET enabled=false,error='Re-save the rule to record its original authorization scopes' WHERE scopes IS NULL AND enabled;
     CREATE TABLE IF NOT EXISTS ${db.schema}.rule_matches(rule_id uuid NOT NULL REFERENCES ${db.schema}.object_rules(id),type text NOT NULL,id text NOT NULL,matched boolean NOT NULL,revision bigint NOT NULL,PRIMARY KEY(rule_id,type,id));
     ALTER TABLE ${db.schema}.rule_matches ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 0;
     ALTER TABLE ${db.schema}.rule_matches ADD COLUMN IF NOT EXISTS observed_digest text;
     CREATE TABLE IF NOT EXISTS ${db.schema}.workflow_runs(id uuid PRIMARY KEY,owner text NOT NULL,ontology text NOT NULL,release text NOT NULL REFERENCES ${db.schema}.releases(digest),request_id text NOT NULL,digest text NOT NULL,workflow_id uuid NOT NULL REFERENCES ${db.schema}.workflows(id),body jsonb NOT NULL,object_ref jsonb NOT NULL,scopes jsonb NOT NULL,step integer NOT NULL DEFAULT 0,state text NOT NULL DEFAULT 'pending',error text,token uuid,lease_until timestamptz,results jsonb NOT NULL DEFAULT '[]',created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),UNIQUE(owner,request_id));
     ALTER TABLE ${db.schema}.workflow_runs ALTER COLUMN workflow_id DROP NOT NULL;
+    ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS rule_id uuid;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS available_at timestamptz NOT NULL DEFAULT now();
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS process_trigger jsonb;
     ALTER TABLE ${db.schema}.workflow_runs ADD COLUMN IF NOT EXISTS proposal_task uuid;
@@ -703,8 +722,15 @@ export async function initializeAutomation(db: Database) {
       (owner,ontology,(process_trigger->>'ruleId'),(process_trigger->>'revision'),created_at DESC,id DESC)
       WHERE process_trigger IS NOT NULL;
     CREATE INDEX IF NOT EXISTS workflow_runs_due ON ${db.schema}.workflow_runs(available_at) WHERE state='pending';
+    CREATE INDEX IF NOT EXISTS workflow_runs_rule_inflight_idx ON ${db.schema}.workflow_runs(rule_id) WHERE state='working' AND rule_id IS NOT NULL;
     ALTER TABLE IF EXISTS ${db.schema}.scheduled_actions ADD COLUMN IF NOT EXISTS trigger_depth integer;
     ALTER TABLE IF EXISTS ${db.schema}.scheduled_actions ADD COLUMN IF NOT EXISTS parent_workflow_run_id uuid;`);
+  for (const stmt of automateGuardrailsTableStatements(db.schema)) {
+    await db.query(stmt);
+  }
+  for (const idx of AUTOMATE_GUARDRAILS_INDEXES) {
+    await db.query(`CREATE INDEX IF NOT EXISTS ${idx.name} ON ${db.schema}.${idx.table} ${idx.definition}`);
+  }
   await initializeWorkflowRevisions(db);
 }
 const failureMessage =
@@ -927,16 +953,24 @@ export class Automation {
   }
   async rule(access: Access, model: PublishedOntology, raw: unknown, transaction?: Sql) {
     requireScope(access.principal, 'ontology:write');
-    const input = ruleSchema.parse(raw);
+    const parsedInput = ruleSchema.parse(raw);
+    const input = normalizeRuleGuardrailsOnSave(parsedInput);
     revisionMatches(input.id, input.revision);
     await access.refresh(transaction);
     access.require(model.document.id, 'view_definition', model.document.id);
     const id = input.id ?? randomUUID();
     const save = async (client: Sql) => {
-      if (input.id && !(await this.db.query(
-        `SELECT 1 FROM ${this.db.schema}.object_rules WHERE id=$1 AND owner=$2 AND revision=$3 AND ontology=$4 FOR UPDATE`,
-        [id, access.principal.owner, input.revision, model.document.id], client)).rowCount)
-        throw new OptimisticLockConflict('Rule changed or is unavailable');
+      let existingRow: { status?: string | null; pause_reason?: string | null } | undefined;
+      if (input.id) {
+        const lockRes = await this.db.query<{ status: string | null; pause_reason: string | null }>(
+          `SELECT status, pause_reason FROM ${this.db.schema}.object_rules WHERE id=$1 AND owner=$2 AND revision=$3 AND ontology=$4 FOR UPDATE`,
+          [id, access.principal.owner, input.revision, model.document.id], client);
+        if (!lockRes.rowCount) throw new OptimisticLockConflict('Rule changed or is unavailable');
+        existingRow = lockRes.rows[0];
+        if (existingRow?.status === 'paused' && existingRow?.pause_reason === STORM_BREAKER_PAUSE_REASON && input.enabled) {
+          throw new Conflict('Rule is paused by storm breaker; call resume_rule explicitly before enabling it');
+        }
+      }
       await this.active(model, client);
       const graph = new Objects(this.db, model, access, client);
       try {
@@ -968,9 +1002,16 @@ export class Automation {
           validateFieldWatch(graph, type, input.onModified?.watch);
         }
       }
+      const nextStatus = input.enabled
+        ? 'active'
+        : (existingRow?.status === 'paused' && existingRow?.pause_reason === STORM_BREAKER_PAUSE_REASON ? 'paused' : 'disabled');
+      const keepStormPause = nextStatus === 'paused';
       const result = input.id
         ? await this.db.query(
-            `UPDATE ${this.db.schema}.object_rules SET name=$3,body=$4,enabled=$5,revision=revision+1,error=NULL,consecutive_failures=0,scopes=$8,actor_owner=$9,last_scan=NULL,process_cursor=NULL,process_commit=0,
+            `UPDATE ${this.db.schema}.object_rules SET name=$3,body=$4,enabled=$5,status=$10,
+              pause_reason=CASE WHEN $11::boolean THEN pause_reason ELSE NULL END,
+              paused_at=CASE WHEN $11::boolean THEN paused_at ELSE NULL END,
+              revision=revision+1,error=NULL,consecutive_failures=0,scopes=$8,actor_owner=$9,last_scan=NULL,process_cursor=NULL,process_commit=0,
               match_commit=NULL,match_release=NULL,match_visibility=NULL,match_reconciled_at=NULL WHERE id=$1 AND owner=$2 AND revision=$6 AND ontology=$7 AND NOT (body ? 'machineryReview') RETURNING revision`,
             [
               id,
@@ -982,11 +1023,13 @@ export class Automation {
               model.document.id,
               encodePrincipalScopes(access.principal),
               access.actorOwner,
+              nextStatus,
+              keepStormPause,
             ],
             client,
           )
         : await this.db.query(
-            `INSERT INTO ${this.db.schema}.object_rules(id,owner,actor_owner,ontology,name,body,revision,enabled,scopes) VALUES($1,$2,$3,$4,$5,$6,1,$7,$8) RETURNING revision`,
+            `INSERT INTO ${this.db.schema}.object_rules(id,owner,actor_owner,ontology,name,body,revision,enabled,status,scopes) VALUES($1,$2,$3,$4,$5,$6,1,$7,$8,$9) RETURNING revision`,
             [
               id,
               access.principal.owner,
@@ -995,6 +1038,7 @@ export class Automation {
               input.name,
               input,
               input.enabled,
+              nextStatus,
               encodePrincipalScopes(access.principal),
             ],
             client,
@@ -1019,9 +1063,96 @@ export class Automation {
   async disableObjectRule(graph: Objects, id: string) {
     requireScope(graph.access.principal, 'ontology:write');
     await this.active(graph.model, graph.client);
-    await this.db.query(`UPDATE ${this.db.schema}.object_rules SET enabled=false,revision=revision+1
+    await this.db.query(`UPDATE ${this.db.schema}.object_rules SET enabled=false,status='disabled',revision=revision+1
       WHERE id=$1 AND owner=$2 AND ontology=$3 AND enabled AND body ? 'query'`,
     [id, graph.owner, graph.model.document.id], graph.client);
+  }
+  async pauseRule(access: Access, model: PublishedOntology, raw: unknown) {
+    requireScope(access.principal, 'ontology:write');
+    const input = pauseRuleSchema.parse(raw);
+    await access.refresh();
+    access.require(model.document.id, 'view_definition', model.document.id);
+    access.requireWriteScope(access.principal.owner);
+    return this.db.transaction(async client => {
+      await this.active(model, client);
+      const reason = input.reason ?? 'MANUAL_PAUSE';
+      const { rows: [row] } = await this.db.query<{ id: string; revision: number; status: string; pause_reason: string; paused_at: Date }>(
+        `UPDATE ${this.db.schema}.object_rules
+            SET enabled = false,
+                status = 'paused',
+                pause_reason = $4,
+                paused_at = now(),
+                revision = revision + 1
+          WHERE id = $1 AND owner = $2 AND ontology = $3 AND NOT (body ? 'machineryReview')
+          RETURNING id, revision, status, pause_reason, paused_at`,
+        [input.id, access.principal.owner, model.document.id, reason],
+        client,
+      );
+      if (!row) throw new NotFound('Rule is unavailable');
+      this.objectRuleIdleChecks.delete(input.id);
+      this.processRuleIdleChecks.delete(input.id);
+      return {
+        id: String(row.id),
+        revision: Number(row.revision),
+        enabled: false,
+        status: String(row.status),
+        pauseReason: String(row.pause_reason),
+        pausedAt: row.paused_at instanceof Date ? row.paused_at.toISOString() : String(row.paused_at),
+      };
+    });
+  }
+  async resumeRule(access: Access, model: PublishedOntology, raw: unknown) {
+    requireScope(access.principal, 'ontology:write');
+    const input = resumeRuleSchema.parse(raw);
+    await access.refresh();
+    access.require(model.document.id, 'view_definition', model.document.id);
+    access.requireWriteScope(access.principal.owner);
+    return this.db.transaction(async client => {
+      await this.active(model, client);
+      const { rows: [locked] } = await this.db.query<{ id: string; body: unknown; status: string | null; pause_reason: string | null }>(
+        `SELECT id, body, status, pause_reason
+           FROM ${this.db.schema}.object_rules
+          WHERE id = $1 AND owner = $2 AND ontology = $3 AND NOT (body ? 'machineryReview')
+          FOR UPDATE`,
+        [input.id, access.principal.owner, model.document.id],
+        client,
+      );
+      if (!locked) throw new NotFound('Rule is unavailable');
+      if (input.clearWindow) {
+        // Clear sliding-window trigger events so resuming does not immediately re-trip on stale pre-pause events.
+        // NEVER clear automation_rule_daily_counters so dailyRunLimit cannot be bypassed by pause/resume cycles.
+        await this.db.query(
+          `DELETE FROM ${this.db.schema}.automation_rule_trigger_events WHERE rule_id = $1`,
+          [input.id],
+          client,
+        );
+      }
+      const { rows: [updated] } = await this.db.query<{ id: string; revision: number }>(
+        `UPDATE ${this.db.schema}.object_rules
+            SET enabled = true,
+                status = 'active',
+                pause_reason = NULL,
+                paused_at = NULL,
+                error = NULL,
+                consecutive_failures = 0,
+                last_scan = NULL,
+                revision = revision + 1
+          WHERE id = $1
+          RETURNING id, revision`,
+        [input.id],
+        client,
+      );
+      this.objectRuleIdleChecks.delete(input.id);
+      this.processRuleIdleChecks.delete(input.id);
+      return {
+        id: String(updated!.id),
+        revision: Number(updated!.revision),
+        enabled: true,
+        status: 'active' as const,
+        previousPauseReason: locked.pause_reason ?? null,
+        guardrails: resolveRuleGuardrails(locked.body),
+      };
+    });
   }
   async processBindings(access: Access, model: PublishedOntology, raw: unknown) {
     const {type,cursor} = processBindingsSchema.parse(raw);
@@ -1164,7 +1295,17 @@ export class Automation {
           enabled: row.enabled,
           lastScan: row.last_scan,
           error: row.error,
-          ...(kind === 'object_rules' && row.error === missingRulePublication ? { status: 'blocked' } : {}),
+          ...(kind === 'object_rules' ? {
+            ...(row.error === missingRulePublication
+              ? { status: 'blocked' }
+              : row.status === 'paused'
+                ? { status: 'paused' }
+                : {}),
+            pauseReason: row.pause_reason ?? null,
+            pausedAt: row.paused_at ?? null,
+            stormMetrics: row.storm_metrics ?? null,
+            guardrails: resolveRuleGuardrails(row.body),
+          } : {}),
         });
     }
     await access.refresh();
@@ -2297,7 +2438,7 @@ export class Automation {
             (rule.last_scan IS NULL OR rule.last_scan<=now()-(CASE WHEN rule.body ? 'onModified' THEN 5 ELSE $4 END)*interval '1 second') AS retry_due
           FROM ${this.db.schema}.object_rules rule
           LEFT JOIN ${this.db.schema}.ontology o ON o.id=rule.ontology
-          WHERE rule.enabled AND NOT (rule.body ? 'machineryReview') AND (rule.process_cursor IS NOT NULL)=$1
+          WHERE rule.enabled AND COALESCE(rule.status, 'active') <> 'paused' AND NOT (rule.body ? 'machineryReview') AND (rule.process_cursor IS NOT NULL)=$1
           ORDER BY rule.last_scan NULLS FIRST, rule.id`,
         [process, reconcileSeconds, heartbeatSeconds, process ? 1 : objectRuleSeconds],
       )
@@ -2496,11 +2637,11 @@ export class Automation {
         commitResult = await this.db.transaction(async (tx) => {
           const locked = (
             await this.db.query(
-              `SELECT id,revision,enabled,last_scan,process_commit,process_cursor,match_commit,match_release,consecutive_failures,error,
+              `SELECT id,revision,enabled,status,pause_reason,body,name,last_scan,process_commit,process_cursor,match_commit,match_release,consecutive_failures,error,
                   to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_scan_us,
                   to_char(match_reconciled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS match_reconciled_at_us
                 FROM ${this.db.schema}.object_rules
-                WHERE id=$1 AND enabled AND revision=$2
+                WHERE id=$1 AND enabled AND COALESCE(status, 'active') <> 'paused' AND revision=$2
                 FOR UPDATE SKIP LOCKED`,
               [ruleId, revision],
               tx,
@@ -2567,6 +2708,92 @@ export class Automation {
             }
           }
 
+          // Wave 1 F3: Evaluate platform safe defaults, sliding-window storm breaker, cooldown,
+          // rate limit, and persisted daily run cap ONLY when triggers were produced (zero idle overhead).
+          let admittedRuns = plan.runsToInsert;
+          let admittedNotifications = plan.notificationsToInsert;
+          const totalTriggers = plan.runsToInsert.length + plan.notificationsToInsert.length;
+          if (totalTriggers > 0) {
+            const guardrails = resolveRuleGuardrails(locked.body);
+            const candidates = [
+              ...plan.runsToInsert.map(r => ({ targetKey: `${r.objectRef.type}:${r.objectRef.id}`, objectRef: r.objectRef })),
+              ...plan.notificationsToInsert.map(n => ({ targetKey: `${n.object.type}:${n.object.id}`, objectRef: n.object })),
+            ];
+            const evalRes = await evaluateRuleGuardrailsTx(this.db, tx, {
+              ruleId,
+              owner,
+              ontology: live.document.id,
+              guardrails,
+              candidates,
+            });
+            if (evalRes.stormTripped && evalRes.stormMetrics) {
+              const metrics = evalRes.stormMetrics;
+              const stormError = `Storm breaker tripped: ${metrics.observedTriggers} triggers in ${metrics.windowSeconds}s (limit ${metrics.maxTriggersInWindow})`;
+              const parsedNotify = (locked.body && typeof locked.body === 'object' && 'notify' in (locked.body as Record<string, unknown>))
+                ? notifySchema.safeParse((locked.body as { notify?: unknown }).notify)
+                : undefined;
+              const stormEgressTarget = parsedNotify?.success ? (parsedNotify.data.egressTarget ?? null) : null;
+              const stormEgressType = parsedNotify?.success ? (parsedNotify.data.egressType ?? null) : null;
+
+              // Atomically pause rule in PG (persists across restarts until explicitly resumed).
+              await this.db.query(
+                `UPDATE ${this.db.schema}.object_rules
+                    SET enabled = false,
+                        status = 'paused',
+                        pause_reason = $2,
+                        paused_at = $3::timestamptz,
+                        storm_metrics = $4::jsonb,
+                        error = $5,
+                        last_scan = now()
+                  WHERE id = $1`,
+                [
+                  ruleId,
+                  STORM_BREAKER_PAUSE_REASON,
+                  metrics.trippedAt,
+                  JSON.stringify(metrics),
+                  stormError,
+                ],
+                tx,
+              );
+
+              // Zero-LLM deterministic storm alert persisted into process_notifications.
+              await emitCollapsedNotificationTx(this.db, tx, {
+                owner,
+                actorOwner,
+                tenantId: live.document.id,
+                ontology: live.document.id,
+                ruleId,
+                requestId: `storm-breaker:${ruleId}:${metrics.trippedAt}`,
+                object: metrics.lastObjectRef ?? { type: 'AutomateRule', id: ruleId },
+                trigger: {
+                  ruleId,
+                  revision,
+                  sequence: String(Date.parse(metrics.trippedAt)),
+                  process: {
+                    type: 'AutomateStormBreaker',
+                    to: 'paused',
+                  },
+                },
+                scopes: plan.access.principal.scopes,
+                message: `[STORM_BREAKER_TRIPPED] Rule "${String(locked.name)}" auto-paused: ${metrics.observedTriggers} triggers in ${metrics.windowSeconds}s (limit ${metrics.maxTriggersInWindow})`,
+                availableAt: new Date(metrics.trippedAt),
+                dedupKey: `automate:storm_breaker:${live.document.id}:${ruleId}`,
+                collapseWindowSeconds: 300,
+                egressTarget: stormEgressTarget,
+                egressType: stormEgressType,
+                inboxImmediate: true,
+                now: new Date(metrics.trippedAt),
+              });
+
+              return { status: 'committed' as const, mutated: true };
+            }
+
+            const admittedSet = new Set(evalRes.admittedIndices);
+            admittedRuns = plan.runsToInsert.filter((_, idx) => admittedSet.has(idx));
+            const runOffset = plan.runsToInsert.length;
+            admittedNotifications = plan.notificationsToInsert.filter((_, idx) => admittedSet.has(runOffset + idx));
+          }
+
           if (plan.matchesToUpsert.length) {
             await this.db.query(
               `INSERT INTO ${this.db.schema}.rule_matches(rule_id,type,id,matched,revision,generation,observed_digest)
@@ -2630,19 +2857,19 @@ export class Automation {
             }
           }
 
-          if (plan.notificationsToInsert.length) {
-            await queueNotifications(this.db, tx, plan.notificationsToInsert);
+          if (admittedNotifications.length) {
+            await queueNotifications(this.db, tx, admittedNotifications);
           }
 
-          if (plan.runsToInsert.length) {
+          if (admittedRuns.length) {
             const publication = plan.publication;
-            const configured = publication && plan.runsToInsert.some(run => run.body.proposal?.llm);
+            const configured = publication && admittedRuns.some(run => run.body.proposal?.llm);
             const pin = configured ? pinWorkflowLlm(publication.id, publication.published_revision, plan.release, publication.published_body) : null;
             const inserted = await this.db.query(
               `INSERT INTO ${this.db.schema}.workflow_runs(
-                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth,workflow_revision,workflow_llm_digest,publication_generation
+                 id,owner,actor_owner,ontology,release,request_id,digest,workflow_id,rule_id,body,object_ref,scopes,available_at,process_trigger,trigger_depth,workflow_revision,workflow_llm_digest,publication_generation
                )
-               SELECT u.id,u.owner,u.actor_owner,u.ontology,u.release,u.request_id,u.digest,u.workflow_id,
+               SELECT u.id,u.owner,u.actor_owner,u.ontology,u.release,u.request_id,u.digest,u.workflow_id,$18::uuid,
                       u.body,u.object_ref,u.scopes,COALESCE(u.available_at,now()),u.process_trigger,u.trigger_depth,$15,$16,$17
                FROM unnest(
                  $1::uuid[],$2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::uuid[],
@@ -2651,23 +2878,24 @@ export class Automation {
                ON CONFLICT(owner,request_id) DO NOTHING
                RETURNING id`,
               [
-                plan.runsToInsert.map(r => r.id),
-                plan.runsToInsert.map(r => r.owner),
-                plan.runsToInsert.map(r => r.actorOwner),
-                plan.runsToInsert.map(r => r.ontology),
-                plan.runsToInsert.map(r => r.release),
-                plan.runsToInsert.map(r => r.requestId),
-                plan.runsToInsert.map(r => r.fingerprint),
-                plan.runsToInsert.map(r => r.workflowId),
-                plan.runsToInsert.map(r => JSON.stringify(configured ? publication.published_body : r.body)),
-                plan.runsToInsert.map(r => JSON.stringify(r.objectRef)),
-                plan.runsToInsert.map(r => r.scopes),
-                plan.runsToInsert.map(r => r.availableAt),
-                plan.runsToInsert.map(r => (r.processTrigger ? JSON.stringify(r.processTrigger) : null)),
-                plan.runsToInsert.map(r => r.triggerDepth),
+                admittedRuns.map(r => r.id),
+                admittedRuns.map(r => r.owner),
+                admittedRuns.map(r => r.actorOwner),
+                admittedRuns.map(r => r.ontology),
+                admittedRuns.map(r => r.release),
+                admittedRuns.map(r => r.requestId),
+                admittedRuns.map(r => r.fingerprint),
+                admittedRuns.map(r => r.workflowId),
+                admittedRuns.map(r => JSON.stringify(configured ? publication.published_body : r.body)),
+                admittedRuns.map(r => JSON.stringify(r.objectRef)),
+                admittedRuns.map(r => r.scopes),
+                admittedRuns.map(r => r.availableAt),
+                admittedRuns.map(r => (r.processTrigger ? JSON.stringify(r.processTrigger) : null)),
+                admittedRuns.map(r => r.triggerDepth),
                 publication?.published_revision ?? null,
                 pin,
                 publication?.publication_generation ?? null,
+                ruleId,
               ],
               tx,
             );
@@ -3179,8 +3407,21 @@ export class Automation {
         const fingerprint = digest(related ? [trigger, object] : trigger);
         if ('notify' in input) {
           notificationsToInsert.push({
-            owner, ontology: model.document.id, ruleId, requestId: 'process-rule:' + fingerprint,
-            object, trigger, scopes: access.principal.scopes, message: input.notify.message, availableAt,
+            owner,
+            actorOwner: access.actorOwner,
+            tenantId: model.document.id,
+            ontology: model.document.id,
+            ruleId,
+            requestId: 'process-rule:' + fingerprint,
+            object,
+            trigger,
+            scopes: access.principal.scopes,
+            message: input.notify.message,
+            availableAt,
+            dedupKey: input.notify.dedupKey ?? null,
+            collapseWindowSeconds: input.notify.collapseWindowSeconds ?? null,
+            egressTarget: input.notify.egressTarget ?? null,
+            egressType: input.notify.egressType ?? null,
           });
           continue;
         }
@@ -3320,12 +3561,36 @@ export class Automation {
       const found = (
         await this.db.query(
           `SELECT r.* FROM ${this.db.schema}.workflow_runs r
-            WHERE (r.state='pending' AND r.available_at<=now())
+            WHERE (
+              (r.state='pending' AND r.available_at<=now())
               OR (r.state='working' AND r.lease_until<now() AND r.attempts<r.max_attempts)
               OR (r.state='waiting-proposal' AND EXISTS (
                 SELECT 1 FROM ${this.db.schema}.tasks task WHERE task.id=r.proposal_task
                 AND task.state IN ('completed','failed','canceled')))
               OR (r.state IN ('waiting-proposal','waiting-approval') AND r.proposal_deadline<=now())
+            )
+            AND (
+              r.rule_id IS NULL
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM ${this.db.schema}.object_rules orule
+                  WHERE orule.id = r.rule_id
+                    AND orule.status = 'paused'
+                    AND orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}'
+                )
+                AND (
+                  SELECT count(*)
+                  FROM ${this.db.schema}.workflow_runs active_rule
+                  WHERE active_rule.rule_id = r.rule_id
+                    AND active_rule.state = 'working'
+                    AND active_rule.lease_until >= now()
+                ) < COALESCE(
+                  (SELECT LEAST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max}, GREATEST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.min}, COALESCE((orule.body->>'maxInFlightRuns')::int, ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns})))
+                   FROM ${this.db.schema}.object_rules orule WHERE orule.id = r.rule_id),
+                  ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns}
+                )
+              )
+            )
             ORDER BY
               (SELECT count(*) FROM ${this.db.schema}.workflow_runs active WHERE active.owner=r.owner AND active.state='working' AND active.lease_until>=now()),
               COALESCE((SELECT max(recent.updated_at) FROM ${this.db.schema}.workflow_runs recent WHERE recent.owner=r.owner AND recent.attempts>0), '-infinity'::timestamptz),
@@ -3709,6 +3974,16 @@ export class Automation {
           client,
         )).rows[0];
         if (ended?.proposal_task) await this.cancelProposalTask(client, ended.owner, ended.proposal_task);
+        if (ended && error instanceof ProcessTriggerInactive && row.rule_id && Number(row.step ?? 0) === 0) {
+          const parsedObj = objectRefSchema.safeParse(row.object_ref);
+          if (parsedObj.success) {
+            await this.db.query(
+              `DELETE FROM ${this.db.schema}.automation_rule_cooldowns WHERE rule_id = $1 AND target_key = $2`,
+              [row.rule_id, `${parsedObj.data.type}:${parsedObj.data.id}`],
+              client,
+            );
+          }
+        }
       });
     }
   }

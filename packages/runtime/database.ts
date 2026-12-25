@@ -18,6 +18,7 @@ import { initializeChangeSubscriptions } from './change-subscriptions.js';
 import { initializeLogArchives } from './log-retention.js';
 import { initializeProviderBudgets } from './provider-budgets.js';
 import { initializeProcessNotifications } from './process-notifications.js';
+import { initializeNotificationEgress } from './notification-egress.js';
 import { initializeFunctionArtifacts } from './component-functions.js';
 import { initializeComponentOAuthGrants } from './component-source-oauth.js';
 import { flushFunctionInvocations, initializeFunctionInvocations } from './function-invocations.js';
@@ -1217,6 +1218,7 @@ export class Database {
     await initializeProviderBudgets(this);
     await initializeResourceReservations(this);
     await initializeProcessNotifications(this);
+    await initializeNotificationEgress(this);
     await initializeFunctionArtifacts(this);
     await initializeComponentOAuthGrants(this);
     await initializeFunctionInvocations(this);
