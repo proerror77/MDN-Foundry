@@ -693,11 +693,14 @@ export class Indexing {
     if (!source) throw new NotFound('Datasource mapping is unavailable');
     const type = graph.model.object(source.objectType);
     const quarantine = new QuarantineService(this.db);
-    const validBatch: { ref: { type: string; id: string }; properties: Record<string, unknown> | null }[] = [];
+    await graph.lockWrites();
     const seenIds = new Set<string>();
+    let applied = 0;
 
     for (let i = 0; i < input.rows.length; i++) {
       const rawRow = input.rows[i]!;
+      const sp = `index_row_${i}`;
+      await this.db.query(`SAVEPOINT ${sp}`, [], graph.client);
       try {
         const properties = extractMappedProperties(source, rawRow);
         const rawId = properties[type.primaryKey];
@@ -710,9 +713,16 @@ export class Indexing {
         }
         const ref = { type: type.apiName, id };
         const parsed = graph.model.parseObject(ref, properties);
+        await graph.ingestBatch([{ ref, properties: parsed }], input.source, input.observedAt);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
         seenIds.add(id);
-        validBatch.push({ ref, properties: parsed });
+        applied++;
       } catch (error) {
+        if (error instanceof pg.DatabaseError && (error.code === '40P01' || error.code === '55P03' || error.code === '40001')) {
+          throw error;
+        }
+        await this.db.query(`ROLLBACK TO SAVEPOINT ${sp}`, [], graph.client);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
         const classified = classifyQuarantineError(error);
         const mapped = extractMappedProperties(source, rawRow);
         const rawId = mapped[type.primaryKey];
@@ -738,16 +748,94 @@ export class Indexing {
       }
     }
 
+    const deletions: { ref: { type: string; id: string }; properties: null }[] = [];
     for (const deletedId of input.deleted) {
       if (seenIds.has(deletedId)) continue;
       seenIds.add(deletedId);
-      validBatch.push({ ref: { type: type.apiName, id: deletedId }, properties: null });
+      deletions.push({ ref: { type: type.apiName, id: deletedId }, properties: null });
+    }
+    if (deletions.length > 0) {
+      await graph.ingestBatch(deletions, input.source, input.observedAt);
+      applied += deletions.length;
+    }
+    return applied;
+  }
+
+  private async applyNaturalKeySourceIngest(
+    graph: Objects,
+    input: StoredInput,
+    indexTxId: string,
+    quarantineInvalid: boolean,
+  ): Promise<number> {
+    const sourceDef = graph.model.sources.get(input.source);
+    if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
+    const type = graph.model.object(sourceDef.objectType);
+    const quarantine = quarantineInvalid ? new QuarantineService(this.db) : undefined;
+    await graph.lockWrites();
+    let applied = 0;
+
+    for (let i = 0; i < input.rows.length; i++) {
+      const rawRow = input.rows[i]!;
+      const mapped = extractMappedProperties(sourceDef, rawRow);
+      const upsertItem: UpsertObjectInput = {
+        type: sourceDef.objectType,
+        properties: mapped,
+        ...(input.uniqueKeyName ? { uniqueKeyName: input.uniqueKeyName } : {}),
+        ...(input.uniqueKeyFields ? { uniqueKeyFields: input.uniqueKeyFields } : {}),
+        onUnchanged: input.onUnchanged ?? 'noop',
+        scope: graph.owner,
+      };
+      if (!quarantine) {
+        await graph.ingestByUniqueKey(upsertItem, input.source, input.observedAt);
+        applied++;
+        continue;
+      }
+
+      const sp = `index_uk_row_${i}`;
+      await this.db.query(`SAVEPOINT ${sp}`, [], graph.client);
+      try {
+        await graph.ingestByUniqueKey(upsertItem, input.source, input.observedAt);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
+        applied++;
+      } catch (error) {
+        if (error instanceof pg.DatabaseError && (error.code === '40P01' || error.code === '55P03' || error.code === '40001')) {
+          throw error;
+        }
+        await this.db.query(`ROLLBACK TO SAVEPOINT ${sp}`, [], graph.client);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
+        const classified = classifyQuarantineError(error);
+        const rawId = mapped[type.primaryKey];
+        const rowKey = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId) : null;
+        await quarantine.record(
+          graph.access,
+          graph.model,
+          {
+            owner: graph.owner,
+            tenantId: graph.owner,
+            sourceKind: 'indexer',
+            sourceId: indexTxId,
+            datasource: input.source,
+            objectType: type.apiName,
+            rowKey,
+            rowLocator: `${input.stream}:${input.offset}:row[${i}]`,
+            rawPayload: rawRow,
+            errorCode: classified.code,
+            errorMessage: classified.message,
+          },
+          graph.client,
+        );
+      }
     }
 
-    if (validBatch.length > 0) {
-      await graph.ingestBatch(validBatch, input.source, input.observedAt);
+    if (input.deleted.length > 0) {
+      await graph.ingestBatch(
+        input.deleted.map(id => ({ ref: { type: sourceDef.objectType, id }, properties: null })),
+        input.source,
+        input.observedAt,
+      );
+      applied += input.deleted.length;
     }
-    return validBatch.length;
+    return applied;
   }
 
   async runOne(options?: PartitionWorkerOptions): Promise<boolean> {
@@ -854,29 +942,7 @@ export class Indexing {
           if (applyToProjection) {
             if (input.replacement) await this.applyReplacement(graph, input, input.replacement, String(row.id));
             else if (useNaturalKeyUpsert) {
-              const sourceDef = model.sources.get(input.source)!;
-              const upsertItems: UpsertObjectInput[] = input.rows.map(rawRow => ({
-                type: sourceDef.objectType,
-                properties: extractMappedProperties(sourceDef, rawRow),
-                ...(input.uniqueKeyName ? { uniqueKeyName: input.uniqueKeyName } : {}),
-                ...(input.uniqueKeyFields ? { uniqueKeyFields: input.uniqueKeyFields } : {}),
-                onUnchanged: input.onUnchanged ?? 'noop',
-                scope: String(row.owner),
-              }));
-              const res = await graph.upsertBatch(upsertItems, {
-                quarantineInvalidRows: quarantineInvalid,
-                sourceKind: 'indexer',
-                sourceId: String(row.id),
-                datasource: input.source,
-              });
-              if (input.deleted.length > 0) {
-                await graph.ingestBatch(
-                  input.deleted.map(id => ({ ref: { type: sourceDef.objectType, id }, properties: null })),
-                  input.source,
-                  input.observedAt,
-                );
-              }
-              objects = res.succeeded + input.deleted.length;
+              objects = await this.applyNaturalKeySourceIngest(graph, input, String(row.id), quarantineInvalid);
             } else if (quarantineInvalid) {
               objects = await this.applyWithRowQuarantine(graph, input, String(row.id));
             } else {

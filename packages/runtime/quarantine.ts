@@ -340,6 +340,34 @@ function authorizeQuarantineRowAccess(
   access.requireDataClassification(combineClassification(model.document.classification, rec.classification));
 }
 
+function resolveQuarantineSourcePath(row: Record<string, unknown>, path: string): unknown {
+  return path.split('.').reduce<unknown>((value, key) => {
+    if (!value || typeof value !== 'object') return undefined;
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return undefined;
+    return Object.hasOwn(value, key) ? Reflect.get(value, key) : undefined;
+  }, row);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function mergeQuarantinePatch(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, val] of Object.entries(patch)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    if (isPlainRecord(val) && isPlainRecord(out[key])) {
+      out[key] = mergeQuarantinePatch(out[key] as Record<string, unknown>, val);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
 export class QuarantineService {
   constructor(private readonly db: Database) {}
 
@@ -646,12 +674,32 @@ export class QuarantineService {
             throw new InvalidInput('Quarantined row does not reference a valid ObjectType for replay');
           }
 
-          const mergedPayload: Record<string, unknown> = input.properties
-            ? { ...input.properties }
-            : { ...rec.rawRow, ...(input.patch ?? {}) };
-          delete mergedPayload.__truncated;
-          delete mergedPayload.byteLength;
-          delete mergedPayload.preview;
+          let mergedPayload: Record<string, unknown>;
+          const sourceDef = rec.datasource && model.sources.has(rec.datasource)
+            ? model.sources.get(rec.datasource)
+            : undefined;
+          if (input.properties) {
+            mergedPayload = { ...input.properties };
+          } else {
+            const patchedRaw = mergeQuarantinePatch(rec.rawRow, input.patch ?? {});
+            delete patchedRaw.__truncated;
+            delete patchedRaw.byteLength;
+            delete patchedRaw.preview;
+            if (rec.sourceKind === 'indexer' && sourceDef) {
+              const mapped: Record<string, unknown> = {};
+              for (const [field, path] of Object.entries(sourceDef.properties)) {
+                const resolvedVal = resolveQuarantineSourcePath(patchedRaw, path);
+                if (resolvedVal !== undefined) {
+                  mapped[field] = resolvedVal;
+                } else if (input.patch && Object.hasOwn(input.patch, field)) {
+                  mapped[field] = input.patch[field];
+                }
+              }
+              mergedPayload = mapped;
+            } else {
+              mergedPayload = patchedRaw;
+            }
+          }
 
           const graph = deps.createObjects(client);
           await this.db.query('SAVEPOINT quarantine_replay', [], client);
@@ -661,7 +709,42 @@ export class QuarantineService {
             let action: 'created' | 'updated' | 'noop' = 'created';
             let changed = true;
 
-            if (declaredKeys.length > 0 && (rec.sourceKind === 'upsert' || input.uniqueKeyName || input.uniqueKeyFields || declaredKeys.some(k => k.fields.every(f => mergedPayload[f] !== undefined && mergedPayload[f] !== null)))) {
+            const isIndexerSourceReplay = rec.sourceKind === 'indexer' && Boolean(sourceDef);
+            const hasPopulatedUniqueKey =
+              declaredKeys.length > 0 &&
+              (input.uniqueKeyName !== undefined ||
+                input.uniqueKeyFields !== undefined ||
+                declaredKeys.some(k => k.fields.every(f => mergedPayload[f] !== undefined && mergedPayload[f] !== null)));
+
+            if (isIndexerSourceReplay && sourceDef) {
+              const typeDef = model.object(targetObjectType);
+              const rawPk = mergedPayload[typeDef.primaryKey];
+              const pkId = typeof rawPk === 'number' && Number.isSafeInteger(rawPk) ? String(rawPk) : rawPk;
+              if (hasPopulatedUniqueKey && (input.uniqueKeyName || input.uniqueKeyFields || typeof pkId !== 'string' || !pkId)) {
+                const ingested = await graph.ingestByUniqueKey(
+                  {
+                    type: targetObjectType,
+                    properties: mergedPayload,
+                    ...(input.uniqueKeyName ? { uniqueKeyName: input.uniqueKeyName } : {}),
+                    ...(input.uniqueKeyFields ? { uniqueKeyFields: input.uniqueKeyFields } : {}),
+                    onUnchanged: (input.onUnchanged ?? 'noop') as UpsertOnUnchanged,
+                    scope: scopeOwner,
+                  },
+                  rec.datasource,
+                );
+                objectResult = ingested.object;
+                action = ingested.action;
+                changed = ingested.changed;
+              } else {
+                if (typeof pkId !== 'string' || !pkId) {
+                  throw new InvalidInput(`Replay payload requires primary key "${typeDef.primaryKey}" on ${targetObjectType}`);
+                }
+                const ref = { type: targetObjectType, id: pkId };
+                const parsed = model.parseObject(ref, mergedPayload);
+                await graph.ingestBatch([{ ref, properties: parsed }], rec.datasource);
+                objectResult = await graph.read(ref);
+              }
+            } else if (declaredKeys.length > 0 && (rec.sourceKind === 'upsert' || hasPopulatedUniqueKey)) {
               const upserted = await graph.upsertObject({
                 type: targetObjectType,
                 properties: mergedPayload,

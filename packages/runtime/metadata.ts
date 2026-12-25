@@ -292,6 +292,7 @@ function isUntouchedObjectType(
   const oldObj = baseline.objects.get(typeName);
   const nextObj = candidate.objects.get(typeName);
   if (!oldObj || !nextObj || oldObj.primaryKey !== nextObj.primaryKey) return false;
+  if (digest(baseline.objectUniqueKeys(typeName)) !== digest(candidate.objectUniqueKeys(typeName))) return false;
   for (const [propName, oldProp] of Object.entries(oldObj.properties)) {
     if (oldProp.derived) continue;
     const nextProp = nextObj.properties[propName];

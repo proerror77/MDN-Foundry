@@ -94,6 +94,31 @@ const testOntology: OntologyDocument = {
       ],
       result: { type: 'Customer', id: { parameter: 'customer', path: ['id'] } },
     },
+    {
+      apiName: 'ChangeCustomerEmail',
+      description: 'Update a customer email via single-object editObject Action',
+      objectParameters: { customer: 'Customer' },
+      submissionCriteria: [],
+      parameters: {
+        type: 'object',
+        properties: {
+          customer: { type: 'object' },
+          expectedRevision: { type: 'integer' },
+          newEmail: { type: 'string', minLength: 3 },
+        },
+        required: ['customer', 'expectedRevision', 'newEmail'],
+        additionalProperties: false,
+      },
+      rules: [
+        {
+          op: 'editObject',
+          object: { parameter: 'customer' },
+          expectedRevision: { parameter: 'expectedRevision' },
+          properties: { email: { parameter: 'newEmail' } },
+        },
+      ],
+      result: { type: 'Customer', id: { parameter: 'customer', path: ['id'] } },
+    },
   ],
   functionTypes: [
     {
@@ -202,7 +227,9 @@ async function createRlsFixture(doc: OntologyDocument = testOntology) {
         return { receipt: { type: 'Customer', id: '0' }, objects: [] };
       },
     };
-    const sourceProjections = new Map<string, SourceProjection>([['CustomerFeed', dummyProjection]]);
+    const sourceProjections = new Map<string, SourceProjection>(
+      doc.dataSources.map(ds => [ds.apiName, dummyProjection]),
+    );
     const adminRuntime = assembleRuntime(adminDb, doc.functionTypes, fnHandlers, sourceProjections);
     const publisherPrincipal: Principal = { owner: 'f4-publisher', scopes: ['ontology:read', 'ontology:write'] };
     await setGrants(adminDb, publisherPrincipal.owner, [
@@ -213,8 +240,10 @@ async function createRlsFixture(doc: OntologyDocument = testOntology) {
     const model = await adminMetadata.publish(doc, adminRuntime, publisherAccess);
 
     const extraGrants = [
-      { resource: resource(doc.id, 'datasource', 'CustomerFeed'), permission: 'view_definition' as const },
-      { resource: resource(doc.id, 'datasource', 'CustomerFeed'), permission: 'ingest_source' as const },
+      ...doc.dataSources.flatMap(ds => [
+        { resource: resource(doc.id, 'datasource', ds.apiName), permission: 'view_definition' as const },
+        { resource: resource(doc.id, 'datasource', ds.apiName), permission: 'ingest_source' as const },
+      ]),
       { resource: doc.id, permission: 'manage_definition' as const },
     ];
     await setGrants(adminDb, ownerA.owner, [...businessGrants(model), ...extraGrants]);
@@ -1133,5 +1162,530 @@ test('6. Online DB upgrade from pre-F4 schema with FORCE RLS & non-owner runtime
       await adminDb.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
       await adminDb.close();
     }
+  }
+});
+
+test('7. [P1 PRRT_kwDOV-qiR87I6mod] Release adding or renaming uniqueKeys rebuilds natural keys and rejects conflicting existing data', async () => {
+  const baseDoc: OntologyDocument = {
+    ...testOntology,
+    id: 'Wave2F4RelRebuild',
+    objectTypes: [
+      {
+        ...testOntology.objectTypes[0]!,
+        // Start with NO uniqueKeys declared
+        uniqueKeys: undefined,
+      },
+    ],
+    actionTypes: [],
+    dataSources: [],
+    functionTypes: [],
+  };
+  const f = await createRlsFixture(baseDoc);
+  try {
+    // Create two objects with distinct emails first
+    await f.rlsDb.withOwner(ownerA.owner, async () => {
+      const objs = new Objects(f.rlsDb, f.model, f.accessA);
+      await objs.create({ type: 'Customer', id: 'rel-1' }, { id: 'rel-1', name: 'One', email: 'one@rel.io', orgCode: 'R', externalId: 'E1' });
+      await objs.create({ type: 'Customer', id: 'rel-2' }, { id: 'rel-2', name: 'Two', email: 'two@rel.io', orgCode: 'R', externalId: 'E2' });
+    });
+
+    // Publish v2 adding uniqueKeys WITHOUT changing any property schemas -> must rebuild object_unique_keys!
+    const v2Doc: OntologyDocument = {
+      ...baseDoc,
+      version: '2',
+      objectTypes: [
+        {
+          ...baseDoc.objectTypes[0]!,
+          uniqueKeys: [{ name: 'byEmail', fields: ['email'] }],
+        },
+      ],
+    };
+    const adminMetadata = new Metadata(f.adminDb, baseDoc.id);
+    const adminRuntime = assembleRuntime(f.adminDb, [], new Map(), new Map());
+    const pubPrincipal: Principal = { owner: 'f4-publisher', scopes: ['ontology:read', 'ontology:write'] };
+    const pubAccess = await Access.load(f.adminDb, pubPrincipal);
+    const modelV2 = await adminMetadata.publish(v2Doc, adminRuntime, pubAccess);
+
+    // Pre-existing object rel-1 must now be indexed in object_unique_keys -> identical upsert returns noop!
+    const noopRes = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, modelV2, f.accessA).upsertObject({
+        type: 'Customer',
+        uniqueKeyName: 'byEmail',
+        properties: { name: 'One', email: 'one@rel.io', orgCode: 'R', externalId: 'E1' },
+      }),
+    );
+    assert.equal(noopRes.action, 'noop');
+    assert.equal(noopRes.object.ref.id, 'rel-1');
+
+    // Now create a third object with the SAME orgCode='R', externalId='E1' (not yet unique)
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, modelV2, f.accessA).create(
+        { type: 'Customer', id: 'rel-3' },
+        { id: 'rel-3', name: 'Three', email: 'three@rel.io', orgCode: 'R', externalId: 'E1' },
+      ),
+    );
+
+    // Publishing v3 adding a uniqueKey on [orgCode, externalId] must FAIL with 409 Conflict because rel-1 & rel-3 collide!
+    const v3BadDoc: OntologyDocument = {
+      ...v2Doc,
+      version: '3',
+      objectTypes: [
+        {
+          ...v2Doc.objectTypes[0]!,
+          uniqueKeys: [
+            { name: 'byEmail', fields: ['email'] },
+            { name: 'byOrgExternal', fields: ['orgCode', 'externalId'] },
+          ],
+        },
+      ],
+    };
+    await assert.rejects(
+      () => adminMetadata.publish(v3BadDoc, adminRuntime, pubAccess),
+      (err: unknown) => err instanceof Conflict,
+      'Publishing a release with uniqueKeys violated by existing live objects must fail with Conflict',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('8. [P1 PRRT_kwDOV-qiR87I6mog] Single-object editObject Action synchronizes object_unique_keys and rejects duplicates', async () => {
+  const f = await createRlsFixture();
+  try {
+    const c1 = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).upsertObject({
+        type: 'Customer',
+        properties: { id: 'act-1', name: 'Act One', email: 'act1@example.com' },
+      }),
+    );
+    const c2 = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).upsertObject({
+        type: 'Customer',
+        properties: { id: 'act-2', name: 'Act Two', email: 'act2@example.com' },
+      }),
+    );
+
+    // Attempting to edit act-1's email to act2@example.com via single-object Action must fail with 409 Conflict!
+    await assert.rejects(
+      () =>
+        f.rlsDb.withOwner(ownerA.owner, () =>
+          f.runtime.actions.apply(
+            f.accessA,
+            f.model,
+            'ChangeCustomerEmail',
+            { customer: c1.object.ref, expectedRevision: c1.object.revision, newEmail: 'act2@example.com' },
+            'req-dup-email',
+          ),
+        ),
+      (err: unknown) => err instanceof Conflict,
+      'Single-object edit Action must reject colliding natural-key values',
+    );
+
+    // Changing act-1's email to a fresh value via Action must update object_unique_keys atomically
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.runtime.actions.apply(
+        f.accessA,
+        f.model,
+        'ChangeCustomerEmail',
+        { customer: c1.object.ref, expectedRevision: c1.object.revision, newEmail: 'act1-moved@example.com' },
+        'req-move-email',
+      ),
+    );
+
+    // Upserting the NEW email must match act-1 (noop!)
+    const matchMoved = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).upsertObject({
+        type: 'Customer',
+        uniqueKeyName: 'byEmail',
+        properties: { name: 'Act One', email: 'act1-moved@example.com' },
+      }),
+    );
+    assert.equal(matchMoved.action, 'noop');
+    assert.equal(matchMoved.object.ref.id, 'act-1');
+
+    // Old email act1@example.com must now be FREE (no stale key entry pointing to act-1!)
+    const reclaimOld = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).upsertObject({
+        type: 'Customer',
+        uniqueKeyName: 'byEmail',
+        properties: { name: 'Brand New Owner', email: 'act1@example.com' },
+      }),
+    );
+    assert.equal(reclaimOld.action, 'created');
+    assert.notEqual(reclaimOld.object.ref.id, 'act-1');
+    assert.notEqual(reclaimOld.object.ref.id, c2.object.ref.id);
+  } finally {
+    await f.close();
+  }
+});
+
+test('9. [P1 PRRT_kwDOV-qiR87I6moi] Natural-key indexing preserves source ownership so datasource deletion removes the object', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    // Ingest via upsertByUniqueKey (source-owned!)
+    await indexing.submitNext(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'uk-source-stream',
+      mode: 'stream',
+      observedAt: '2026-12-25T12:00:00.000Z',
+      upsertByUniqueKey: true,
+      uniqueKeyName: 'byEmail',
+      onUnchanged: 'noop',
+      rows: [{ id: 'src-uk-1', name: 'Source Owned', email: 'src-owned@example.com', tier: 'pro' }],
+    });
+    assert.equal(await indexing.runOne(), true);
+
+    // Verify source_values exists and object_edits does NOT mark created=true
+    const sourceRow = (
+      await f.adminDb.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt FROM ${f.adminDb.schema}.source_values WHERE owner=$1 AND type='Customer' AND id='src-uk-1' AND source='CustomerFeed'`,
+        [ownerA.owner],
+      )
+    ).rows[0]!;
+    assert.equal(Number(sourceRow.cnt), 1, 'Natural-key indexing must write source_values baseline');
+
+    const userCreated = (
+      await f.adminDb.query<{ created: boolean }>(
+        `SELECT created FROM ${f.adminDb.schema}.object_edits WHERE owner=$1 AND type='Customer' AND id='src-uk-1'`,
+        [ownerA.owner],
+      )
+    ).rows[0];
+    assert.equal(Boolean(userCreated?.created), false, 'Natural-key indexing must NOT mark object as user-created');
+
+    // Stale older observation must be ignored (source timestamp semantics preserved!)
+    await indexing.submitNext(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'uk-source-stream',
+      mode: 'stream',
+      observedAt: '2026-12-25T11:00:00.000Z',
+      upsertByUniqueKey: true,
+      uniqueKeyName: 'byEmail',
+      rows: [{ name: 'Stale Overwrite Attempt', email: 'src-owned@example.com', tier: 'free' }],
+    });
+    assert.equal(await indexing.runOne(), true);
+    const afterStale = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'src-uk-1' }),
+    );
+    assert.equal(afterStale.properties.name, 'Source Owned');
+    assert.equal(afterStale.revision, 1);
+
+    // Subsequent feed deletion MUST actually delete the object and clear object_unique_keys!
+    await indexing.submitNext(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'uk-source-stream',
+      mode: 'stream',
+      observedAt: '2026-12-25T12:05:00.000Z',
+      upsertByUniqueKey: true,
+      uniqueKeyName: 'byEmail',
+      rows: [],
+      deleted: ['src-uk-1'],
+    });
+    assert.equal(await indexing.runOne(), true);
+
+    await assert.rejects(
+      () => f.rlsDb.withOwner(ownerA.owner, () => new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'src-uk-1' })),
+      (err: unknown) => err instanceof NotFound,
+      'Subsequent datasource deletion must remove natural-key-ingested object',
+    );
+    const ukLeft = Number(
+      (
+        await f.adminDb.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM ${f.adminDb.schema}.object_unique_keys WHERE owner=$1 AND object_id='src-uk-1'`,
+          [ownerA.owner],
+        )
+      ).rows[0]!.cnt,
+    );
+    assert.equal(ukLeft, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test('10. [P2 PRRT_kwDOV-qiR87I6mol] onRowError quarantine isolates ingestion-time natural-key conflicts per row while valid siblings commit', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+    const quarantine = new QuarantineService(f.rlsDb);
+
+    // Seed an existing Customer holding existing@conflict.io
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).upsertObject({
+        type: 'Customer',
+        properties: { id: 'seed-1', name: 'Existing Holder', email: 'existing@conflict.io' },
+      }),
+    );
+
+    // Submit a batch under ordinary PK ingestion + onRowError: 'quarantine' containing:
+    // - row 0: valid new row (sib-1, sib1@ok.io)
+    // - row 1: schema-valid row colliding with seed-1's natural key (existing@conflict.io)
+    // - row 2: schema-valid row colliding with row 0's natural key in the SAME batch (sib1@ok.io)
+    // - row 3: valid new row (sib-2, sib2@ok.io)
+    await indexing.submitNext(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'pk-quarantine-conflicts',
+      mode: 'stream',
+      observedAt: '2026-12-25T12:10:00.000Z',
+      onRowError: 'quarantine',
+      rows: [
+        { id: 'sib-1', name: 'Sibling One', email: 'sib1@ok.io' },
+        { id: 'bad-existing-uk', name: 'Collides Seed', email: 'existing@conflict.io' },
+        { id: 'bad-intra-uk', name: 'Collides Sibling One', email: 'sib1@ok.io' },
+        { id: 'sib-2', name: 'Sibling Two', email: 'sib2@ok.io' },
+      ],
+    });
+    assert.equal(await indexing.runOne(), true);
+
+    // Both valid siblings must have committed cleanly!
+    const sib1 = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'sib-1' }),
+    );
+    const sib2 = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'sib-2' }),
+    );
+    assert.equal(sib1.properties.email, 'sib1@ok.io');
+    assert.equal(sib2.properties.email, 'sib2@ok.io');
+
+    // Both colliding rows must be quarantined individually with UNIQUE_KEY_CONFLICT!
+    const qRows = await f.rlsDb.withOwner(ownerA.owner, () =>
+      quarantine.list(f.accessA, f.model, { sourceKind: 'indexer', status: 'quarantined' }),
+    );
+    assert.equal(qRows.length, 2);
+    assert.deepEqual(qRows.map(r => r.rowKey).sort(), ['bad-existing-uk', 'bad-intra-uk']);
+    for (const q of qRows) {
+      assert.equal(q.errorCode, 'UNIQUE_KEY_CONFLICT');
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('11. [P2 PRRT_kwDOV-qiR87I6mon] Replaying raw quarantined indexer row with patch applies nested/renamed datasource mapping', async () => {
+  const mappedDoc: OntologyDocument = {
+    ...testOntology,
+    id: 'Wave2F4MappedReplay',
+    dataSources: [
+      {
+        apiName: 'NestedCustomerFeed',
+        objectType: 'Customer',
+        function: 'CustomerSourceFn',
+        properties: {
+          id: 'customer.id',
+          name: 'customer.full_name',
+          email: 'contact.email_addr',
+          tier: 'plan.tier_code',
+        },
+      },
+    ],
+  };
+  const f = await createRlsFixture(mappedDoc);
+  try {
+    // Grant datasource permissions for NestedCustomerFeed
+    await setGrants(f.adminDb, ownerA.owner, [
+      ...businessGrants(f.model),
+      { resource: resource(mappedDoc.id, 'datasource', 'NestedCustomerFeed'), permission: 'view_definition' },
+      { resource: resource(mappedDoc.id, 'datasource', 'NestedCustomerFeed'), permission: 'ingest_source' },
+      { resource: mappedDoc.id, permission: 'manage_definition' },
+    ]);
+    const accessA = await Access.load(f.rlsDb, ownerA);
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+    const quarantine = new QuarantineService(f.rlsDb);
+
+    // Submit a raw nested datasource row with an invalid tier_code under onRowError: 'quarantine'
+    await indexing.submitNext(accessA, f.model, {
+      source: 'NestedCustomerFeed',
+      stream: 'nested-stream',
+      mode: 'stream',
+      observedAt: '2026-12-25T12:20:00.000Z',
+      onRowError: 'quarantine',
+      rows: [
+        {
+          customer: { id: 'nest-1', full_name: 'Nested User' },
+          contact: { email_addr: 'nested@example.com' },
+          plan: { tier_code: 'INVALID_TIER' },
+        },
+      ],
+    });
+    assert.equal(await indexing.runOne(), true);
+
+    const qRows = await f.rlsDb.withOwner(ownerA.owner, () =>
+      quarantine.list(accessA, f.model, { sourceKind: 'indexer', status: 'quarantined' }),
+    );
+    assert.equal(qRows.length, 1);
+    const qRow = qRows[0]!;
+    assert.equal(qRow.rowKey, 'nest-1');
+
+    // Replay by patching the nested raw source field `plan.tier_code` (WITHOUT explicit `properties`)!
+    const replayed = await quarantine.replay(
+      accessA,
+      f.model,
+      {
+        id: qRow.id,
+        patch: { plan: { tier_code: 'enterprise' } },
+        resolutionNote: 'Fixed nested source tier_code',
+      },
+      { createObjects: client => new Objects(f.rlsDb, f.model, accessA, client) },
+    );
+    assert.equal(replayed.status, 'replayed');
+    assert.equal(replayed.object?.ref.id, 'nest-1');
+    assert.equal(replayed.object?.properties.name, 'Nested User');
+    assert.equal(replayed.object?.properties.email, 'nested@example.com');
+    assert.equal(replayed.object?.properties.tier, 'enterprise');
+  } finally {
+    await f.close();
+  }
+});
+
+test('12. [P1 PRRT_kwDOV-qiR87I6mop] Quarantining upsertBatch retains publication & owner advisory locks across rolled-back poison rows', async () => {
+  const f = await createRlsFixture();
+  try {
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.rlsDb.transaction(async client => {
+        const graph = new Objects(f.rlsDb, f.model, f.accessA, client);
+        const batch = await graph.upsertBatch(
+          [
+            {
+              // Row 0 has a valid natural key (email) but invalid tier -> fails validation inside row 0 savepoint!
+              type: 'Customer',
+              properties: { id: 'lock-bad-0', name: 'Bad Row', email: 'lockbad0@example.com', tier: 'NO_SUCH_TIER' },
+            },
+            {
+              // Row 1 is valid -> executes after row 0's savepoint rolled back!
+              type: 'Customer',
+              properties: { id: 'lock-good-1', name: 'Good Row', email: 'lockgood1@example.com', tier: 'pro' },
+            },
+          ],
+          { quarantineInvalidRows: true, sourceKind: 'upsert', sourceId: 'lock-preservation-check' },
+        );
+        assert.equal(batch.quarantined, 1);
+        assert.equal(batch.succeeded, 1);
+
+        // Verify THIS transaction STILL holds both the publication shared advisory lock and owner edit advisory lock!
+        const pubLockKey = f.rlsDb.lockKey('publication', f.model.document.id);
+        const ownerLockKey = f.rlsDb.lockKey('objects', f.model.release, ownerA.owner);
+        const held = (
+          await f.rlsDb.query<{ pub_held: boolean; owner_held: boolean }>(
+            `SELECT
+               EXISTS(
+                 SELECT 1 FROM pg_locks
+                 WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted
+                   AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = hashtextextended($1, 0)
+               ) AS pub_held,
+               EXISTS(
+                 SELECT 1 FROM pg_locks
+                 WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted
+                   AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = hashtextextended($2, 0)
+               ) AS owner_held`,
+            [pubLockKey, ownerLockKey],
+            client,
+          )
+        ).rows[0]!;
+        assert.equal(held.pub_held, true, 'Publication advisory lock must remain held after poison-row savepoint rollback');
+        assert.equal(held.owner_held, true, 'Owner edit advisory lock must remain held after poison-row savepoint rollback');
+      }),
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('13. [P1 PRRT_kwDOV-qiR87I6mor] Concurrent cross-key upsert changing natural key triggers post-lock revalidation and retry without overwriting', async () => {
+  const f = await createRlsFixture();
+  const db1 = f.openFreshRlsDb();
+  const db2 = f.openFreshRlsDb();
+  try {
+    const accessA1 = await Access.load(db1, ownerA);
+    const accessA2 = await Access.load(db2, ownerA);
+
+    // Seed obj1 owning BOTH byEmail='old@race.io' AND byOrgExternal=('RACE','EXT-1')
+    const seeded = await db1.withOwner(ownerA.owner, () =>
+      new Objects(db1, f.model, accessA1).upsertObject({
+        type: 'Customer',
+        properties: {
+          id: 'race-obj-1',
+          name: 'Original Customer',
+          email: 'old@race.io',
+          orgCode: 'RACE',
+          externalId: 'EXT-1',
+        },
+      }),
+    );
+    assert.equal(seeded.action, 'created');
+
+    // Deterministic barrier:
+    // Tx1 acquires the exclusive row lock on race-obj-1, updates email from old@race.io -> new@race.io (not yet committed).
+    // While Tx1 holds the row lock, Tx2 starts upsertObject matching old@race.io:
+    //   - Tx2 looks up object_unique_keys -> sees old@race.io -> race-obj-1 (Tx1 uncommitted!)
+    //   - Tx2 blocks waiting on race-obj-1's FOR UPDATE row lock!
+    // Then Tx1 commits. Tx2 wakes up, re-reads race-obj-1 (email is now new@race.io!),
+    // detects stillMatches === false, retries identity resolution -> sees old@race.io is free -> creates a NEW object!
+    let releaseTx1Commit!: () => void;
+    let signalTx1Locked!: () => void;
+    const tx1Locked = new Promise<void>(r => { signalTx1Locked = r; });
+    const allowTx1Commit = new Promise<void>(r => { releaseTx1Commit = r; });
+
+    const tx1Promise = db1.withOwner(ownerA.owner, () =>
+      db1.objectScopedTransaction(async client => {
+        const g1 = new Objects(db1, f.model, accessA1, client);
+        const res = await g1.upsertObject({
+          type: 'Customer',
+          uniqueKeyFields: ['orgCode', 'externalId'],
+          properties: {
+            name: 'Moved Email Customer',
+            email: 'new@race.io',
+            orgCode: 'RACE',
+            externalId: 'EXT-1',
+          },
+        });
+        signalTx1Locked();
+        await allowTx1Commit;
+        return res;
+      }, 'tx1-cross-key'),
+    );
+
+    await tx1Locked;
+
+    // Launch Tx2 while Tx1 still holds the uncommitted lock on race-obj-1!
+    const tx2Promise = db2.withOwner(ownerA.owner, () =>
+      new Objects(db2, f.model, accessA2).upsertObject({
+        type: 'Customer',
+        uniqueKeyName: 'byEmail',
+        properties: {
+          name: 'New Owner Of Old Email',
+          email: 'old@race.io',
+        },
+      }),
+    );
+
+    // Give Tx2 a short window to execute its initial lookup and block on race-obj-1's lock, then commit Tx1!
+    await new Promise(r => setTimeout(r, 150));
+    releaseTx1Commit();
+
+    const [res1, res2] = await Promise.all([tx1Promise, tx2Promise]);
+    assert.equal(res1.action, 'updated');
+    assert.equal(res1.object.ref.id, 'race-obj-1');
+    assert.equal(res1.object.properties.email, 'new@race.io');
+
+    // Tx2 MUST have revalidated, retried, and created a brand-new object WITHOUT overwriting race-obj-1!
+    assert.equal(res2.action, 'created');
+    assert.notEqual(res2.object.ref.id, 'race-obj-1');
+    assert.equal(res2.object.properties.email, 'old@race.io');
+
+    // Verify both live objects exist with their distinct emails intact!
+    const finalObj1 = await db1.withOwner(ownerA.owner, () =>
+      new Objects(db1, f.model, accessA1).read({ type: 'Customer', id: 'race-obj-1' }),
+    );
+    const finalObj2 = await db1.withOwner(ownerA.owner, () =>
+      new Objects(db1, f.model, accessA1).read(res2.object.ref),
+    );
+    assert.equal(finalObj1.properties.email, 'new@race.io');
+    assert.equal(finalObj1.properties.name, 'Moved Email Customer');
+    assert.equal(finalObj2.properties.email, 'old@race.io');
+    assert.equal(finalObj2.properties.name, 'New Owner Of Old Email');
+  } finally {
+    await db1.close();
+    await db2.close();
+    await f.close();
   }
 });
