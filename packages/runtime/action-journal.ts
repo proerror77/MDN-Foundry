@@ -116,6 +116,10 @@ export class JournalObjects extends Objects {
       if (!this.beforeObjects.has(key)) this.beforeObjects.set(key, { ref, before: null });
     }
   }
+  protected override onObjectUpserted(ref: ObjectRef, before: { revision: number; properties: Record<string, unknown> } | null) {
+    const key = digest(ref);
+    if (!this.beforeObjects.has(key)) this.beforeObjects.set(key, { ref, before });
+  }
   protected override onLinksAdded(
     entries: readonly {
       owner: string;

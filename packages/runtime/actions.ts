@@ -270,6 +270,7 @@ export class Actions {
       const verify = async (client: Sql) => { signal.throwIfAborted(); await beforeCommit?.(client); };
       const buffered = !beforeCommit && !execution && ref.type!==documentChunkType && ref.type!==scenarioMetadataType &&
         !processLogTarget(model,ref.type) && !compileMachineryExecution(model).byAction.has(actionName) &&
+        model.objectUniqueKeys(ref.type).length === 0 &&
         !Object.values(model.object(ref.type).properties).some(property=>property.derived) &&
         Object.keys(action.objectParameters).every(parameter=>{
           if (raw[parameter] === undefined || raw[parameter] === null) return true;

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import pg from 'pg';
 import { scenarioInterfaceName } from '../ontology/scenario-definition.js';
 import { HotEditBuffer } from './hot-edit-buffer.js';
 import type { CognitiveStep } from './cognitive-workflow.js';
@@ -42,6 +44,20 @@ import {
 import { lockEdits, stageObject, stageLink, type ScenarioMutation } from './scenario-store.js';
 import { buildSimpleTsQuery, isNumeric, storedPredicate, supportsStoredOrder, supportsStoredPredicate, type Metric } from './stored-query.js';
 import { followWithKernel, queryWithKernel, type KernelClient } from './kernel/client.js';
+import {
+  computeUniqueKeyEntry,
+  extractObjectUniqueKeyEntries,
+  lockNaturalKeys,
+  resolveSelectedUniqueKeys,
+  syncObjectUniqueKeys,
+  type ComputedUniqueKeyEntry,
+} from './unique-keys.js';
+import {
+  QuarantineService,
+  classifyQuarantineError,
+  type QuarantineSourceKind,
+  type UnifiedQuarantinedRowRecord,
+} from './quarantine.js';
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, referenceOffset, type KernelCursor,
   type KernelUse } from './kernel/routing.js';
 
@@ -81,6 +97,51 @@ export type ScenarioObjectWrite = { ref: ObjectRef; fields: Record<string, unkno
 /** One object creation item for `Objects.createBatch`. */
 export type ObjectCreateInput = { ref: ObjectRef; properties: Record<string, unknown>; scope?: string };
 export type ObjectCreateOptions = { scope?: string };
+
+export const upsertOnUnchangedSchema = z.enum(['noop', 'touch']);
+export type UpsertOnUnchanged = z.infer<typeof upsertOnUnchangedSchema>;
+
+export const upsertObjectInputSchema = z.strictObject({
+  type: z.string().min(1).max(80),
+  id: z.string().min(1).max(200).optional(),
+  uniqueKeyName: z.string().min(1).max(80).optional(),
+  uniqueKeyFields: z.array(z.string().min(1).max(80)).min(1).max(16).optional(),
+  properties: z.record(z.string(), z.unknown()),
+  onUnchanged: upsertOnUnchangedSchema.default('noop'),
+  mode: z.enum(['replace', 'merge']).default('replace'),
+  scope: z.string().min(1).max(200).optional(),
+});
+export type UpsertObjectInput = z.input<typeof upsertObjectInputSchema>;
+
+export interface UpsertObjectResult {
+  action: 'created' | 'updated' | 'noop';
+  changed: boolean;
+  object: ObjectData;
+  matchedKey?: string;
+}
+
+export const upsertBatchInputSchema = z.strictObject({
+  items: z.array(upsertObjectInputSchema).min(1).max(1000),
+  quarantineInvalidRows: z.boolean().default(false),
+  sourceKind: z.enum(['pipeline', 'ingest', 'indexer', 'upsert']).default('upsert'),
+  sourceId: z.string().min(1).max(200).optional(),
+  datasource: z.string().max(80).optional(),
+});
+export type UpsertBatchOptions = {
+  quarantineInvalidRows?: boolean;
+  sourceKind?: QuarantineSourceKind;
+  sourceId?: string;
+  datasource?: string;
+};
+export interface UpsertBatchResult {
+  items: UpsertObjectResult[];
+  succeeded: number;
+  created: number;
+  updated: number;
+  noop: number;
+  quarantined: number;
+  quarantinedRows: UnifiedQuarantinedRowRecord[];
+}
 export interface FollowBatchOptions {
   /** Maximum targets per source ref (throws Conflict if exceeded when `truncate` is false; caps cleanly when true). */
   perSourceLimit?: number;
@@ -2507,6 +2568,8 @@ export class Objects {
   }
   /** Hook for `JournalObjects` to record objects actually inserted by `create`/`createBatch` (whose pre-write state was null). */
   protected onObjectsCreated(_refs: readonly ObjectRef[]): void {}
+  /** Hook for `JournalObjects` to record an object touched by `upsertObject` (with its pre-write snapshot). */
+  protected onObjectUpserted(_ref: ObjectRef, _before: { revision: number; properties: Record<string, unknown> } | null): void {}
   /** Hook for `JournalObjects` to record links actually inserted/updated by `link`/`linkBatch` with their pre-write state. */
   protected onLinksAdded(
     _edges: readonly {
@@ -2641,13 +2704,34 @@ export class Objects {
       [this.model.projection, scopeOwner, JSON.stringify(payload), this.model.release,
         change?.action ?? null, change?.requestId ?? null, change?.taskId ?? null,
         change?.executor?.kind ?? null, change?.executor?.id ?? null, this.access.actorOwner], this.client);
+      const insertedSet = new Set(result.rows.map(row => digest({ type: row.type, id: row.id })));
       if (result.rows.length) {
+        const createdEntries = entries.filter(entry => insertedSet.has(digest(entry.ref)));
+        const keysByType = new Map<string, ComputedUniqueKeyEntry[]>();
+        for (const entry of createdEntries) {
+          const ukEntries = extractObjectUniqueKeyEntries(this.model, entry.ref.type, entry.properties);
+          if (ukEntries.length) {
+            const list = keysByType.get(entry.ref.type) ?? [];
+            list.push(...ukEntries);
+            keysByType.set(entry.ref.type, list);
+          }
+        }
+        for (const typeName of [...keysByType.keys()].sort()) {
+          await lockNaturalKeys(this.db, this.model.projection, scopeOwner, typeName, keysByType.get(typeName)!, this.client);
+        }
+        await syncObjectUniqueKeys(
+          this.db,
+          this.model,
+          this.model.projection,
+          scopeOwner,
+          createdEntries.map(entry => ({ ref: entry.ref, properties: entry.properties })),
+          this.client,
+        );
         this.onObjectsCreated(result.rows.map(row => ({ type: row.type, id: row.id })));
       }
       if (result.rows.length < entries.length) {
-        const inserted = new Set(result.rows.map(row => digest({ type: row.type, id: row.id })));
         for (const entry of entries) {
-          if (inserted.has(digest(entry.ref))) continue;
+          if (insertedSet.has(digest(entry.ref))) continue;
           if (digest((await scopedReader.stored(entry.ref)).properties) !== entry.digest) {
             throw new Conflict('Object identity already contains different data');
           }
@@ -2720,6 +2804,13 @@ export class Objects {
       [...scope, JSON.stringify(updated)], this.client);
       if (result.rowCount !== updated.length) throw new OptimisticLockConflict('Object revision changed');
     }
+    const allWritten = [...inserted, ...updated].map(item => ({
+      ref: { type: item.type, id: item.id },
+      properties: item.properties,
+    }));
+    if (allWritten.length) {
+      await syncObjectUniqueKeys(this.db, this.model, this.model.projection, this.owner, allWritten, this.client);
+    }
     await recordObjectEdits(this, journal);
   }
 
@@ -2779,10 +2870,32 @@ export class Objects {
       await this.db.query(`DELETE FROM ${this.db.schema}.objects o USING jsonb_to_recordset($3::jsonb) AS k(type text,id text)
         WHERE o.projection=$1 AND o.owner=$2 AND o.type=k.type AND o.id=k.id`,[...scope, removedJson],this.client);
     }
-    if (written.length) await this.db.query(`INSERT INTO ${this.db.schema}.objects AS o(projection,owner,type,id,properties)
+    if (written.length) {
+      const keysByType = new Map<string, ComputedUniqueKeyEntry[]>();
+      for (const w of written) {
+        const ukEntries = extractObjectUniqueKeyEntries(this.model, w.type, w.properties);
+        if (ukEntries.length) {
+          const list = keysByType.get(w.type) ?? [];
+          list.push(...ukEntries);
+          keysByType.set(w.type, list);
+        }
+      }
+      for (const typeName of [...keysByType.keys()].sort()) {
+        await lockNaturalKeys(this.db, this.model.projection, this.owner, typeName, keysByType.get(typeName)!, this.client);
+      }
+      await this.db.query(`INSERT INTO ${this.db.schema}.objects AS o(projection,owner,type,id,properties)
       SELECT $1,$2,r.type,r.id,r.properties FROM jsonb_to_recordset($3::jsonb) AS r(type text,id text,properties jsonb)
       ON CONFLICT(projection,owner,type,id) DO UPDATE SET properties=excluded.properties,revision=o.revision+1
       WHERE o.properties IS DISTINCT FROM excluded.properties`,[...scope,JSON.stringify(written)],this.client);
+      await syncObjectUniqueKeys(
+        this.db,
+        this.model,
+        this.model.projection,
+        this.owner,
+        written.map(w => ({ ref: { type: w.type, id: w.id }, properties: w.properties })),
+        this.client,
+      );
+    }
   }
   /** Stored rows for source ingestion: the raw value it replaces, and the parsed value when the caller may see it. */
   private async storedSources(refs: readonly ObjectRef[]) {
@@ -2831,9 +2944,846 @@ export class Objects {
     }
     const buffered=HotEditBuffer.for(this.client,this.model,targetOwner,ref);
     if (buffered) { buffered.edit(revision,properties,fields); return; }
+    const ukEntries = [
+      ...extractObjectUniqueKeyEntries(this.model, ref.type, old.properties),
+      ...extractObjectUniqueKeyEntries(this.model, ref.type, properties),
+    ];
+    if (ukEntries.length) {
+      await lockNaturalKeys(this.db, this.model.projection, targetOwner, ref.type, ukEntries, this.client);
+    }
     const result = await this.db.query(`UPDATE ${this.db.schema}.objects SET properties=$4,revision=revision+1 WHERE owner=$1 AND type=$2 AND id=$3 AND revision=$5 AND projection=$6`, [targetOwner, ref.type, ref.id, properties, revision, this.model.projection], this.client);
     if (!result.rowCount) throw new OptimisticLockConflict('Object revision changed');
+    await syncObjectUniqueKeys(this.db, this.model, this.model.projection, targetOwner, [{ ref, properties }], this.client);
     await recordObjectEdit(this.scopeGraph(targetOwner),ref,old.properties,properties,fields,'edit');
+  }
+
+  /**
+   * Resolves and locks a live object target by natural uniqueKeys under `targetScope`,
+   * revalidating after acquiring the exclusive row/object lock that the live row STILL matches
+   * every natural key used to resolve it (retrying cleanly if a concurrent writer changed a key or deleted the row).
+   */
+  private async resolveAndLockNaturalKeyTarget(
+    typeName: string,
+    targetScope: string,
+    explicitId: string | undefined,
+    selectedEntries: readonly ComputedUniqueKeyEntry[],
+    allIncomingEntries: readonly ComputedUniqueKeyEntry[],
+  ): Promise<
+    | {
+        found: true;
+        ref: ObjectRef;
+        existingRevision: number;
+        existingProps: Record<string, unknown>;
+        matchedKey: string;
+      }
+    | {
+        found: false;
+        matchedKey: string;
+      }
+  > {
+    const allDeclaredKeys = this.model.objectUniqueKeys(typeName);
+    const lookupPairs = allIncomingEntries.map(e => ({ key_name: e.keyName, key_digest: e.keyDigest }));
+    const maxAttempts = 6;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const matchRows = (
+        await this.db.query<{
+          key_name: string;
+          object_id: string;
+          revision: string;
+          properties: Record<string, unknown>;
+        }>(
+          `SELECT u.key_name, u.object_id, o.revision::text AS revision, o.properties
+           FROM ${this.db.schema}.object_unique_keys u
+           JOIN ${this.db.schema}.objects o
+             ON o.projection = u.projection AND o.owner = u.owner AND o.type = u.type AND o.id = u.object_id
+           JOIN jsonb_to_recordset($4::jsonb) AS k(key_name text, key_digest text)
+             ON u.key_name = k.key_name AND u.key_digest = k.key_digest
+           WHERE u.projection = $1 AND u.owner = $2 AND u.type = $3`,
+          [this.model.projection, targetScope, typeName, JSON.stringify(lookupPairs)],
+          this.client,
+        )
+      ).rows;
+
+      const matchedIds = new Set<string>();
+      const matchedByKey = new Map<string, string>();
+      for (const row of matchRows) {
+        matchedIds.add(String(row.object_id));
+        matchedByKey.set(String(row.key_name), String(row.object_id));
+      }
+
+      if (explicitId !== undefined) {
+        const explicitRow = (
+          await this.db.query<{ id: string }>(
+            `SELECT id FROM ${this.db.schema}.objects
+             WHERE projection = $1 AND owner = $2 AND type = $3 AND id = $4`,
+            [this.model.projection, targetScope, typeName, explicitId],
+            this.client,
+          )
+        ).rows[0];
+        if (explicitRow) {
+          matchedIds.add(String(explicitRow.id));
+        } else if (matchedIds.size === 1 && !matchedIds.has(explicitId)) {
+          throw new Conflict(
+            `Upsert explicit id "${explicitId}" conflicts with existing ${typeName} matched by natural key`,
+            {
+              code: 'CONFLICT',
+              retryable: false,
+              details: {
+                reason: 'UNIQUE_KEY_CONFLICT',
+                objectType: typeName,
+                explicitId,
+                matchedObjectIds: [...matchedIds].sort(),
+              },
+            },
+          );
+        }
+      }
+
+      if (matchedIds.size > 1) {
+        throw new Conflict(
+          `Natural key upsert on ${typeName} matched multiple distinct existing objects (${[...matchedIds].sort().join(', ')})`,
+          {
+            code: 'CONFLICT',
+            retryable: false,
+            details: {
+              reason: 'UNIQUE_KEY_CONFLICT',
+              objectType: typeName,
+              matchedObjectIds: [...matchedIds].sort(),
+              matchedKeys: Object.fromEntries([...matchedByKey.entries()].sort()),
+            },
+          },
+        );
+      }
+
+      const matchedKey = selectedEntries.find(e => matchedByKey.has(e.keyName))?.keyName ?? selectedEntries[0]!.keyName;
+      if (matchedIds.size === 0) {
+        return { found: false, matchedKey };
+      }
+
+      const existingId = [...matchedIds][0]!;
+      const ref: ObjectRef = { type: typeName, id: existingId };
+      await this.lockObjects([ref], 'exclusive', targetScope);
+
+      // Re-read the live row under exclusive row lock and revalidate that ALL matched keys still hold.
+      const lockedRow = (
+        await this.db.query<{ revision: string; properties: Record<string, unknown> }>(
+          `SELECT revision::text AS revision, properties
+           FROM ${this.db.schema}.objects
+           WHERE projection = $1 AND owner = $2 AND type = $3 AND id = $4
+           FOR UPDATE`,
+          [this.model.projection, targetScope, typeName, existingId],
+          this.client,
+        )
+      ).rows[0];
+      if (!lockedRow) {
+        // Matched row was deleted concurrently while waiting for lock; retry identity resolution.
+        continue;
+      }
+
+      const existingProps = this.model.parseObject(ref, lockedRow.properties);
+      const stillMatches = [...matchedByKey.keys()].every(keyName => {
+        const expectedEntry = allIncomingEntries.find(e => e.keyName === keyName);
+        const keyDef = allDeclaredKeys.find(k => k.name === keyName);
+        if (!expectedEntry || !keyDef) return false;
+        const liveEntry = computeUniqueKeyEntry(keyDef, existingProps);
+        return liveEntry !== null && liveEntry.keyDigest === expectedEntry.keyDigest;
+      });
+      if (!stillMatches) {
+        // A concurrent writer changed one or more natural keys on `existingId` before we acquired its lock;
+        // retry identity resolution cleanly from scratch so we never overwrite the concurrently moved object!
+        continue;
+      }
+
+      return {
+        found: true,
+        ref,
+        existingRevision: Number(lockedRow.revision),
+        existingProps,
+        matchedKey,
+      };
+    }
+
+    throw new Conflict(`Concurrent natural-key updates on ${typeName} prevented stable identity resolution`, {
+      code: 'CONFLICT',
+      retryable: true,
+      details: { reason: 'CONCURRENT_UNIQUE_KEY_CHANGE', objectType: typeName },
+    });
+  }
+
+  /**
+   * Atomically creates or updates an object by its declared natural `uniqueKeys` (single-field or composite),
+   * strictly scoped by `(projection, owner, object_type)` under FORCE RLS.
+   *
+   * - Concurrent upserts for the exact same natural key serialize cleanly via sorted PG transaction advisory locks
+   *   with zero duplicate objects and zero unhandled PG 23505 crashes.
+   * - `onUnchanged: 'noop'` (default) performs ZERO version bump, ZERO edit_history row, ZERO change_commits row,
+   *   and ZERO Automate trigger when the matched live object's normalized properties are unchanged.
+   * - Conflicting natural keys matching two distinct existing objects throw deterministic `409 Conflict`.
+   */
+  async upsertObject(rawInput: UpsertObjectInput): Promise<UpsertObjectResult> {
+    const input = upsertObjectInputSchema.parse(rawInput);
+    if (this.model.scenario) {
+      throw new Conflict('Natural-key upsertObject requires a live publication');
+    }
+    if (this.client === this.db.pool) {
+      return this.db.waitForLocks(
+        () =>
+          this.db.objectScopedTransaction(
+            client => new Objects(this.db, this.model, this.access, client, this.change).upsertObject(input),
+            'upsertObject',
+          ),
+        AbortSignal.timeout(30_000),
+      );
+    }
+
+    const typeDef = this.model.object(input.type);
+    this.writeType(typeDef.apiName);
+    this.assertStoredFields({ type: typeDef.apiName, id: input.id ?? '__upsert__' }, input.properties);
+
+    const targetScope = this.access.resolveWriteScope(this.model, typeDef.apiName, input.scope);
+    if (this.constructor !== Objects && targetScope !== this.owner) {
+      throw new PermissionDenied(
+        `Action on ${typeDef.apiName} requires scoped execution context (${targetScope}); call access.forOrganization() or access.forSharedCatalog()`,
+      );
+    }
+
+    const selectedKeys = resolveSelectedUniqueKeys(this.model, typeDef.apiName, {
+      ...(input.uniqueKeyName !== undefined ? { uniqueKeyName: input.uniqueKeyName } : {}),
+      ...(input.uniqueKeyFields !== undefined ? { uniqueKeyFields: input.uniqueKeyFields } : {}),
+    });
+    const allDeclaredKeys = this.model.objectUniqueKeys(typeDef.apiName);
+
+    // Selected unique keys must have at least one key whose constituent fields are all populated.
+    const selectedEntries: ComputedUniqueKeyEntry[] = [];
+    for (const key of selectedKeys) {
+      const entry = computeUniqueKeyEntry(key, input.properties);
+      if (entry) selectedEntries.push(entry);
+    }
+    if (!selectedEntries.length) {
+      const expected = selectedKeys.map(k => `${k.name}(${k.fields.join(',')})`).join(' or ');
+      throw new InvalidInput(`Upsert for ${typeDef.apiName} requires non-null values for uniqueKey ${expected}`, {
+        code: 'INVALID_INPUT',
+        retryable: false,
+        details: { objectType: typeDef.apiName, uniqueKeys: selectedKeys.map(k => k.name) },
+      });
+    }
+
+    // Collect ALL declared unique keys present in incoming properties for lock ordering & conflict detection.
+    const allIncomingEntries: ComputedUniqueKeyEntry[] = [];
+    for (const key of allDeclaredKeys) {
+      const entry = computeUniqueKeyEntry(key, input.properties);
+      if (entry) allIncomingEntries.push(entry);
+    }
+
+    await this.prepareWrite(targetScope);
+    this.db.recordTouchedScope(this.client, targetScope);
+    await lockNaturalKeys(this.db, this.model.projection, targetScope, typeDef.apiName, allIncomingEntries, this.client);
+
+    const resolved = await this.resolveAndLockNaturalKeyTarget(
+      typeDef.apiName,
+      targetScope,
+      input.id,
+      selectedEntries,
+      allIncomingEntries,
+    );
+
+    const pkName = typeDef.primaryKey;
+    const pkProp = typeDef.properties[pkName]!;
+    const pkIsInteger = pkProp.schema.type === 'integer';
+    const matchedKey = resolved.matchedKey;
+
+    if (resolved.found) {
+      const { ref, existingRevision, existingProps } = resolved;
+      const existingId = ref.id;
+      const existingObj: ObjectData = { ref, revision: existingRevision, properties: existingProps };
+
+      this.access.readRow(this.model, typeDef.apiName, existingProps);
+
+      const incomingWithoutPk: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(input.properties)) {
+        if (k === pkName) continue;
+        incomingWithoutPk[k] = v;
+      }
+      const pkTypedValue = pkIsInteger ? Number(existingId) : existingId;
+      const candidateRaw: Record<string, unknown> =
+        input.mode === 'merge'
+          ? { ...existingProps, ...incomingWithoutPk, [pkName]: pkTypedValue }
+          : { ...incomingWithoutPk, [pkName]: pkTypedValue };
+
+      const nextProps = this.model.parseObject(ref, candidateRaw);
+      // Verify cell-level write permission for any field being modified.
+      const changedFields: Record<string, unknown> = {};
+      const allFieldNames = new Set([...Object.keys(existingProps), ...Object.keys(nextProps)]);
+      for (const field of allFieldNames) {
+        const beforeVal = Object.hasOwn(existingProps, field) ? existingProps[field] : undefined;
+        const afterVal = Object.hasOwn(nextProps, field) ? nextProps[field] : undefined;
+        if (digest({ value: beforeVal }) !== digest({ value: afterVal })) {
+          if (!this.access.cell(this.model, typeDef.apiName, field, existingProps)) {
+            throw new PermissionDenied('Cannot edit a hidden property');
+          }
+          changedFields[field] = afterVal;
+        }
+      }
+      this.access.writeRow(this.model, typeDef.apiName, nextProps);
+
+      // Lock & check any genuinely NEW unique keys in the final merged/normalized object
+      // (skipping keys already locked from incoming AND keys unchanged on existingProps to avoid lock-order inversion).
+      const finalEntries = extractObjectUniqueKeyEntries(this.model, typeDef.apiName, nextProps);
+      const existingDigestSet = new Set(
+        extractObjectUniqueKeyEntries(this.model, typeDef.apiName, existingProps).map(e => `${e.keyName}\0${e.keyDigest}`),
+      );
+      const incomingDigestSet = new Set(allIncomingEntries.map(e => `${e.keyName}\0${e.keyDigest}`));
+      const extraEntries = finalEntries.filter(
+        e => !incomingDigestSet.has(`${e.keyName}\0${e.keyDigest}`) && !existingDigestSet.has(`${e.keyName}\0${e.keyDigest}`),
+      );
+      if (extraEntries.length) {
+        await lockNaturalKeys(this.db, this.model.projection, targetScope, typeDef.apiName, extraEntries, this.client);
+        const extraConflict = (
+          await this.db.query<{ key_name: string; object_id: string }>(
+            `SELECT u.key_name, u.object_id
+             FROM ${this.db.schema}.object_unique_keys u
+             JOIN jsonb_to_recordset($4::jsonb) AS k(key_name text, key_digest text)
+               ON u.key_name = k.key_name AND u.key_digest = k.key_digest
+             WHERE u.projection = $1 AND u.owner = $2 AND u.type = $3 AND u.object_id <> $5
+             LIMIT 1`,
+            [
+              this.model.projection,
+              targetScope,
+              typeDef.apiName,
+              JSON.stringify(extraEntries.map(e => ({ key_name: e.keyName, key_digest: e.keyDigest }))),
+              existingId,
+            ],
+            this.client,
+          )
+        ).rows[0];
+        if (extraConflict) {
+          throw new Conflict(
+            `Natural key "${extraConflict.key_name}" on ${typeDef.apiName} already belongs to object "${extraConflict.object_id}"`,
+            {
+              code: 'CONFLICT',
+              retryable: false,
+              details: {
+                reason: 'UNIQUE_KEY_CONFLICT',
+                objectType: typeDef.apiName,
+                keyName: extraConflict.key_name,
+                conflictingObjectIds: [existingId, String(extraConflict.object_id)].sort(),
+              },
+            },
+          );
+        }
+      }
+
+      const unchanged = Object.keys(changedFields).length === 0;
+      if (unchanged && input.onUnchanged === 'noop') {
+        return {
+          action: 'noop',
+          changed: false,
+          object: this.visible(existingObj),
+          matchedKey,
+        };
+      }
+
+      const updateRes = await this.db.query<{ revision: string }>(
+        `UPDATE ${this.db.schema}.objects
+         SET properties = $4, revision = revision + 1
+         WHERE projection = $1 AND owner = $2 AND type = $3 AND id = $5 AND revision = $6
+         RETURNING revision::text AS revision`,
+        [this.model.projection, targetScope, typeDef.apiName, nextProps, existingId, existingRevision],
+        this.client,
+      );
+      if (!updateRes.rowCount) {
+        throw new OptimisticLockConflict('Object revision changed');
+      }
+      const nextRevision = Number(updateRes.rows[0]!.revision);
+      await syncObjectUniqueKeys(
+        this.db,
+        this.model,
+        this.model.projection,
+        targetScope,
+        [{ ref, properties: nextProps }],
+        this.client,
+      );
+      await recordObjectEdit(
+        this.scopeGraph(targetScope),
+        ref,
+        existingProps,
+        nextProps,
+        unchanged ? nextProps : changedFields,
+        'edit',
+      );
+      this.onObjectUpserted(ref, { revision: existingRevision, properties: existingProps });
+      return {
+        action: 'updated',
+        changed: !unchanged,
+        object: this.visible({ ref, revision: nextRevision, properties: nextProps }),
+        matchedKey,
+      };
+    }
+
+    // No existing object matched: atomically create a new object!
+    const rawPk = input.properties[pkName];
+    let newId: string;
+    if (input.id !== undefined) {
+      newId = input.id;
+    } else if (typeof rawPk === 'number' && Number.isSafeInteger(rawPk)) {
+      newId = String(rawPk);
+    } else if (typeof rawPk === 'string' && rawPk.length > 0) {
+      newId = rawPk;
+    } else if (!pkIsInteger) {
+      newId = randomUUID();
+    } else {
+      throw new InvalidInput(`Upsert create for ${typeDef.apiName} requires integer primary key "${pkName}"`);
+    }
+
+    const ref: ObjectRef = { type: typeDef.apiName, id: newId };
+    await this.lockObjects([ref], 'exclusive', targetScope);
+    const pkTypedValue = pkIsInteger ? Number(newId) : newId;
+    const createProps = this.model.parseObject(ref, { ...input.properties, [pkName]: pkTypedValue });
+    this.access.writeRow(this.model, typeDef.apiName, createProps);
+
+    // Ensure any derived/defaulted unique keys are also locked before insert.
+    const createEntries = extractObjectUniqueKeyEntries(this.model, typeDef.apiName, createProps);
+    const incomingDigestSet = new Set(allIncomingEntries.map(e => `${e.keyName}\0${e.keyDigest}`));
+    const extraCreateEntries = createEntries.filter(e => !incomingDigestSet.has(`${e.keyName}\0${e.keyDigest}`));
+    if (extraCreateEntries.length) {
+      await lockNaturalKeys(this.db, this.model.projection, targetScope, typeDef.apiName, extraCreateEntries, this.client);
+    }
+
+    const { change } = this;
+    const isBitemporal = Boolean(typeDef.bitemporal);
+    const insertRes = await this.db.query<{ revision: string }>(
+      `WITH now_ts AS MATERIALIZED (
+         SELECT clock_timestamp() AS raw_at
+       ), ts AS MATERIALIZED (
+         SELECT raw_at, to_char(raw_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM now_ts
+       ), inserted AS (
+         INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,properties)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT(projection,owner,type,id) DO NOTHING
+         RETURNING revision
+       ), upserted_edits AS (
+         INSERT INTO ${this.db.schema}.object_edits(projection,owner,type,id,overrides,deleted,created)
+         SELECT $1,$2,$3,$4,
+           COALESCE((SELECT jsonb_object_agg(kv.key,jsonb_build_object('value',kv.value,'at',ts.at))
+             FROM jsonb_each($5::jsonb) AS kv(key,value)),'{}'::jsonb),
+           false,true
+         FROM inserted CROSS JOIN ts
+         ON CONFLICT(projection,owner,type,id) DO UPDATE
+         SET overrides=excluded.overrides,deleted=excluded.deleted,created=excluded.created
+       ), history AS (
+         INSERT INTO ${this.db.schema}.edit_history(projection,owner,type,id,release,operation,before_values,after_values,
+           actor,action,request_id,task_id,executor_kind,executor_id,valid_from)
+         SELECT $1,$2,$3,$4,$6,'create',NULL,$5::jsonb,$12,$7,$8,$9,$10,$11,
+           CASE WHEN $13 THEN ts.raw_at ELSE NULL END
+         FROM inserted CROSS JOIN ts
+       )
+       SELECT revision::text AS revision FROM inserted`,
+      [
+        this.model.projection,
+        targetScope,
+        typeDef.apiName,
+        newId,
+        JSON.stringify(createProps),
+        this.model.release,
+        change?.action ?? null,
+        change?.requestId ?? null,
+        change?.taskId ?? null,
+        change?.executor?.kind ?? null,
+        change?.executor?.id ?? null,
+        this.access.actorOwner,
+        isBitemporal,
+      ],
+      this.client,
+    );
+    if (!insertRes.rowCount) {
+      throw new Conflict(`Object ${typeDef.apiName}:${newId} already exists with a different natural key`, {
+        code: 'CONFLICT',
+        retryable: false,
+        details: { reason: 'UNIQUE_KEY_CONFLICT', objectType: typeDef.apiName, objectId: newId },
+      });
+    }
+
+    await syncObjectUniqueKeys(
+      this.db,
+      this.model,
+      this.model.projection,
+      targetScope,
+      [{ ref, properties: createProps }],
+      this.client,
+    );
+    this.onObjectsCreated([ref]);
+    return {
+      action: 'created',
+      changed: true,
+      object: this.visible({ ref, revision: Number(insertRes.rows[0]!.revision), properties: createProps }),
+      matchedKey,
+    };
+  }
+
+  /**
+   * Resolves identity by declared natural `uniqueKeys` and applies a datasource observation using
+   * full source ingestion semantics (`source_values`, source timestamps, conflict policy, and
+   * `edit_history` with `operation='source'`), NEVER setting `object_edits.created = true` so
+   * subsequent datasource deletions and source reconciliation remain 100% effective.
+   */
+  async ingestByUniqueKey(
+    rawInput: UpsertObjectInput,
+    source = 'default',
+    observedAt?: string,
+  ): Promise<UpsertObjectResult> {
+    const input = upsertObjectInputSchema.parse(rawInput);
+    if (this.model.scenario) {
+      throw new Conflict('Source ingestion is unavailable inside a scenario');
+    }
+    if (this.client === this.db.pool) {
+      return this.db.waitForLocks(
+        () =>
+          this.db.objectScopedTransaction(
+            client => new Objects(this.db, this.model, this.access, client, this.change).ingestByUniqueKey(input, source, observedAt),
+            'ingestByUniqueKey',
+          ),
+        AbortSignal.timeout(30_000),
+      );
+    }
+
+    const typeDef = this.model.object(input.type);
+    this.writeType(typeDef.apiName);
+    this.assertStoredFields({ type: typeDef.apiName, id: input.id ?? '__ingest__' }, input.properties);
+    const targetScope = this.access.resolveWriteScope(this.model, typeDef.apiName, input.scope ?? this.owner);
+    if (targetScope !== this.owner) {
+      throw new PermissionDenied(`Source ingestion on ${typeDef.apiName} requires matching scope (${targetScope})`);
+    }
+
+    const selectedKeys = resolveSelectedUniqueKeys(this.model, typeDef.apiName, {
+      ...(input.uniqueKeyName !== undefined ? { uniqueKeyName: input.uniqueKeyName } : {}),
+      ...(input.uniqueKeyFields !== undefined ? { uniqueKeyFields: input.uniqueKeyFields } : {}),
+    });
+    const allDeclaredKeys = this.model.objectUniqueKeys(typeDef.apiName);
+
+    const selectedEntries: ComputedUniqueKeyEntry[] = [];
+    for (const key of selectedKeys) {
+      const entry = computeUniqueKeyEntry(key, input.properties);
+      if (entry) selectedEntries.push(entry);
+    }
+    if (!selectedEntries.length) {
+      const expected = selectedKeys.map(k => `${k.name}(${k.fields.join(',')})`).join(' or ');
+      throw new InvalidInput(`Natural-key source ingestion for ${typeDef.apiName} requires non-null values for uniqueKey ${expected}`, {
+        code: 'INVALID_INPUT',
+        retryable: false,
+        details: { objectType: typeDef.apiName, uniqueKeys: selectedKeys.map(k => k.name) },
+      });
+    }
+
+    const allIncomingEntries: ComputedUniqueKeyEntry[] = [];
+    for (const key of allDeclaredKeys) {
+      const entry = computeUniqueKeyEntry(key, input.properties);
+      if (entry) allIncomingEntries.push(entry);
+    }
+
+    await this.prepareWrite(targetScope);
+    this.db.recordTouchedScope(this.client, targetScope);
+    await lockNaturalKeys(this.db, this.model.projection, targetScope, typeDef.apiName, allIncomingEntries, this.client);
+
+    const target = await this.resolveAndLockNaturalKeyTarget(
+      typeDef.apiName,
+      targetScope,
+      input.id,
+      selectedEntries,
+      allIncomingEntries,
+    );
+
+    const pkName = typeDef.primaryKey;
+    const pkProp = typeDef.properties[pkName]!;
+    const pkIsInteger = pkProp.schema.type === 'integer';
+    const matchedKey = target.matchedKey;
+
+    let ref: ObjectRef;
+    let existingRevision = 0;
+    let existingProps: Record<string, unknown> | null = null;
+    if (target.found) {
+      ref = target.ref;
+      existingRevision = target.existingRevision;
+      existingProps = target.existingProps;
+    } else {
+      const rawPk = input.properties[pkName];
+      let newId: string;
+      if (input.id !== undefined) {
+        newId = input.id;
+      } else if (typeof rawPk === 'number' && Number.isSafeInteger(rawPk)) {
+        newId = String(rawPk);
+      } else if (typeof rawPk === 'string' && rawPk.length > 0) {
+        newId = rawPk;
+      } else if (!pkIsInteger) {
+        newId = randomUUID();
+      } else {
+        throw new InvalidInput(`Natural-key source ingestion for ${typeDef.apiName} requires integer primary key "${pkName}"`);
+      }
+      ref = { type: typeDef.apiName, id: newId };
+      await this.lockObjects([ref], 'exclusive', targetScope);
+      // Verify PK is not already occupied by another live object with a different natural key.
+      const existingByPk = (
+        await this.db.query<{ revision: string; properties: Record<string, unknown> }>(
+          `SELECT revision::text AS revision, properties FROM ${this.db.schema}.objects
+           WHERE projection = $1 AND owner = $2 AND type = $3 AND id = $4 FOR UPDATE`,
+          [this.model.projection, targetScope, typeDef.apiName, newId],
+          this.client,
+        )
+      ).rows[0];
+      if (existingByPk) {
+        throw new Conflict(`Object ${typeDef.apiName}:${newId} already exists with a different natural key`, {
+          code: 'CONFLICT',
+          retryable: false,
+          details: { reason: 'UNIQUE_KEY_CONFLICT', objectType: typeDef.apiName, objectId: newId },
+        });
+      }
+    }
+
+    const pkTypedValue = pkIsInteger ? Number(ref.id) : ref.id;
+    const incomingWithoutPk: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input.properties)) {
+      if (k === pkName) continue;
+      incomingWithoutPk[k] = v;
+    }
+    const candidateProps = this.model.parseObject(ref, { ...incomingWithoutPk, [pkName]: pkTypedValue });
+    this.access.sourceRow(this.model, typeDef.apiName, candidateProps);
+    if (existingProps) {
+      this.access.sourceRow(this.model, typeDef.apiName, existingProps);
+    }
+
+    const [resolvedSource] = await resolveSourceEdits(
+      this,
+      [{ ref, incoming: candidateProps, before: existingProps }],
+      source,
+      observedAt,
+    );
+    const finalValue = resolvedSource!.value;
+    const isCurrent = resolvedSource!.current;
+
+    if (finalValue) {
+      this.access.sourceRow(this.model, typeDef.apiName, finalValue);
+    }
+
+    if (!isCurrent || finalValue === null) {
+      if (existingProps) {
+        return {
+          action: 'noop',
+          changed: false,
+          object: this.visible({ ref, revision: existingRevision, properties: existingProps }),
+          matchedKey,
+        };
+      }
+      // User tombstone (object_edits.deleted = true) kept object deleted; return noop placeholder.
+      return {
+        action: 'noop',
+        changed: false,
+        object: { ref, revision: 0, properties: candidateProps },
+        matchedKey,
+      };
+    }
+
+    const unchanged = existingProps !== null && digest(existingProps) === digest(finalValue);
+    if (unchanged && input.onUnchanged === 'noop') {
+      return {
+        action: 'noop',
+        changed: false,
+        object: this.visible({ ref, revision: existingRevision, properties: existingProps! }),
+        matchedKey,
+      };
+    }
+
+    // Lock & check any genuinely NEW unique keys in the final resolved object
+    // (skipping keys already locked from incoming AND keys unchanged on existingProps to avoid lock-order inversion).
+    const finalEntries = extractObjectUniqueKeyEntries(this.model, typeDef.apiName, finalValue);
+    const existingDigestSet = new Set(
+      existingProps
+        ? extractObjectUniqueKeyEntries(this.model, typeDef.apiName, existingProps).map(e => `${e.keyName}\0${e.keyDigest}`)
+        : [],
+    );
+    const incomingDigestSet = new Set(allIncomingEntries.map(e => `${e.keyName}\0${e.keyDigest}`));
+    const extraEntries = finalEntries.filter(
+      e => !incomingDigestSet.has(`${e.keyName}\0${e.keyDigest}`) && !existingDigestSet.has(`${e.keyName}\0${e.keyDigest}`),
+    );
+    if (extraEntries.length) {
+      await lockNaturalKeys(this.db, this.model.projection, targetScope, typeDef.apiName, extraEntries, this.client);
+    }
+
+    let nextRevision: number;
+    if (existingProps !== null) {
+      const upd = await this.db.query<{ revision: string }>(
+        `UPDATE ${this.db.schema}.objects
+         SET properties = $4, revision = revision + 1
+         WHERE projection = $1 AND owner = $2 AND type = $3 AND id = $5
+         RETURNING revision::text AS revision`,
+        [this.model.projection, targetScope, typeDef.apiName, finalValue, ref.id],
+        this.client,
+      );
+      nextRevision = Number(upd.rows[0]!.revision);
+    } else {
+      const ins = await this.db.query<{ revision: string }>(
+        `INSERT INTO ${this.db.schema}.objects(projection,owner,type,id,properties)
+         VALUES ($1,$2,$3,$4,$5)
+         RETURNING revision::text AS revision`,
+        [this.model.projection, targetScope, typeDef.apiName, ref.id, finalValue],
+        this.client,
+      );
+      nextRevision = Number(ins.rows[0]!.revision);
+    }
+
+    await syncObjectUniqueKeys(
+      this.db,
+      this.model,
+      this.model.projection,
+      targetScope,
+      [{ ref, properties: finalValue }],
+      this.client,
+    );
+
+    return {
+      action: existingProps !== null ? 'updated' : 'created',
+      changed: !unchanged,
+      object: this.visible({ ref, revision: nextRevision, properties: finalValue }),
+      matchedKey,
+    };
+  }
+
+  /**
+   * Batch natural-key upsert with optional atomic per-row quarantine (`quarantineInvalidRows: true`).
+   * When `quarantineInvalidRows` is true, publication & owner write locks are acquired OUTSIDE
+   * per-row savepoints so a rolled-back invalid row never releases locks or leaves `writeReady` stale.
+   */
+  async upsertBatch(
+    items: readonly UpsertObjectInput[],
+    options: UpsertBatchOptions = {},
+  ): Promise<UpsertBatchResult> {
+    if (!items.length) {
+      return { items: [], succeeded: 0, created: 0, updated: 0, noop: 0, quarantined: 0, quarantinedRows: [] };
+    }
+    if (this.client === this.db.pool) {
+      return this.db.waitForLocks(
+        () =>
+          this.db.transaction(client =>
+            new Objects(this.db, this.model, this.access, client, this.change).upsertBatch(items, options),
+          ),
+        AbortSignal.timeout(30_000),
+      );
+    }
+
+    const quarantine = options.quarantineInvalidRows ? new QuarantineService(this.db) : undefined;
+    const sourceKind: QuarantineSourceKind = options.sourceKind ?? 'upsert';
+    const sourceId = options.sourceId ?? this.change?.requestId ?? `upsert_batch:${randomUUID().slice(0, 12)}`;
+    const results: UpsertObjectResult[] = [];
+    const quarantinedRows: UnifiedQuarantinedRowRecord[] = [];
+    let created = 0;
+    let updated = 0;
+    let noop = 0;
+
+    // Pre-acquire publication + owner write locks OUTSIDE all per-row savepoints so rolling back
+    // a malformed row can NEVER release locks acquired inside a savepoint while leaving writeReady cached.
+    if (quarantine) {
+      const scopesToPrepare = new Set<string>([this.owner]);
+      for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const typeName = typeof rawItem.type === 'string' ? rawItem.type : undefined;
+        if (!typeName || !this.model.objects.has(typeName)) continue;
+        try {
+          scopesToPrepare.add(this.access.resolveWriteScope(this.model, typeName, rawItem.scope));
+        } catch {
+          // Invalid scope for an individual row will be caught and quarantined inside its row savepoint.
+        }
+      }
+      for (const scopeOwner of [...scopesToPrepare].sort()) {
+        if (this.access.canWriteScope(scopeOwner, this.model.document.id)) {
+          await this.prepareWrite(scopeOwner);
+          this.db.recordTouchedScope(this.client, scopeOwner);
+        }
+      }
+    }
+
+    for (let i = 0; i < items.length; i++) {
+      const rawItem = items[i]!;
+      if (!quarantine) {
+        const res = await this.upsertObject(rawItem);
+        results.push(res);
+        if (res.action === 'created') created++;
+        else if (res.action === 'updated') updated++;
+        else noop++;
+        continue;
+      }
+
+      const sp = `upsert_row_${i}`;
+      const readyBeforeRow = new Set(this.writeReady);
+      await this.db.query(`SAVEPOINT ${sp}`, [], this.client);
+      try {
+        const res = await this.upsertObject(rawItem);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], this.client);
+        results.push(res);
+        if (res.action === 'created') created++;
+        else if (res.action === 'updated') updated++;
+        else noop++;
+      } catch (error) {
+        // Never quarantine transient PostgreSQL concurrency / deadlock / lock-timeout errors.
+        if (error instanceof pg.DatabaseError && (error.code === '40P01' || error.code === '55P03' || error.code === '40001')) {
+          throw error;
+        }
+        await this.db.query(`ROLLBACK TO SAVEPOINT ${sp}`, [], this.client);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], this.client);
+        // Invalidate any writeReady scope that was newly cached inside the rolled-back savepoint.
+        for (const cachedScope of [...this.writeReady]) {
+          if (!readyBeforeRow.has(cachedScope)) this.writeReady.delete(cachedScope);
+        }
+        const classified = classifyQuarantineError(error);
+        const rawObj = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Partial<UpsertObjectInput>;
+        const rawProps = rawObj.properties && typeof rawObj.properties === 'object' && !Array.isArray(rawObj.properties)
+          ? rawObj.properties
+          : rawItem;
+        const objectType = typeof rawObj.type === 'string' && rawObj.type ? rawObj.type : null;
+        const targetScope = objectType && this.model.objects.has(objectType)
+          ? this.access.resolveWriteScope(this.model, objectType, rawObj.scope)
+          : this.owner;
+        const rowKeyCandidate =
+          rawObj.id
+          ?? (rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps)
+            ? (typeof (rawProps as Record<string, unknown>).externalId === 'string'
+              ? String((rawProps as Record<string, unknown>).externalId)
+              : typeof (rawProps as Record<string, unknown>).id === 'string'
+                ? String((rawProps as Record<string, unknown>).id)
+                : typeof (rawProps as Record<string, unknown>).email === 'string'
+                  ? String((rawProps as Record<string, unknown>).email)
+                  : null)
+            : null);
+
+        const qRow = await quarantine.record(
+          this.access,
+          this.model,
+          {
+            owner: targetScope,
+            tenantId: targetScope,
+            sourceKind,
+            sourceId,
+            datasource: options.datasource ?? '',
+            objectType,
+            rowKey: rowKeyCandidate,
+            rowLocator: `batch[${i}]${rowKeyCandidate ? `:${rowKeyCandidate}` : ''}`,
+            rawPayload: rawProps,
+            errorCode: classified.code,
+            errorMessage: classified.message,
+          },
+          this.client,
+        );
+        quarantinedRows.push(qRow);
+      }
+    }
+
+    return {
+      items: results,
+      succeeded: results.length,
+      created,
+      updated,
+      noop,
+      quarantined: quarantinedRows.length,
+      quarantinedRows,
+    };
   }
   private async journalCrossScopeLinkRemovals(
     crossRemoved: readonly {

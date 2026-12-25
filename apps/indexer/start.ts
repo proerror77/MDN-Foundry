@@ -7,7 +7,7 @@ import { ObservationInterests } from '../../packages/runtime/observation-interes
 import { ProcessNotifications } from '../../packages/runtime/process-notifications.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js';
-import { Indexing } from '../../packages/runtime/indexing.js';
+import { Indexing, type IndexingRunOptions } from '../../packages/runtime/indexing.js';
 import { Scenarios } from '../../packages/runtime/scenarios.js';
 import { ScenarioEvaluations } from '../../packages/runtime/scenario-evaluation.js';
 import { MachineryReviews } from '../../packages/runtime/machinery-reviews.js';
@@ -17,7 +17,11 @@ import { ChangeSubscriptions } from '../../packages/runtime/change-subscriptions
 import { SemanticIndexer } from '../../packages/runtime/semantic-indexer.js';
 import { Tasks } from '../../packages/runtime/tasks.js';
 
-export async function startIndexer(installation: Installation) {
+export interface StartIndexerOptions {
+  indexing?: IndexingRunOptions;
+}
+
+export async function startIndexer(installation: Installation, options: StartIndexerOptions = {}) {
   const { db, metadata } = openInstallation(installation);
   await assertOwnerIsolation(db);
   const notifications = new ProcessNotifications(db, metadata);
@@ -104,7 +108,7 @@ export async function startIndexer(installation: Installation) {
       await delay(3600_000, undefined, { signal: controller.signal }).catch(() => {});
     }
   }
-  const jobs = [indexing.run(controller.signal), dispatch(), deliverEffects(), reviewProcesses(), pruneFunctionInvocations()];
+  const jobs = [indexing.run(controller.signal, options.indexing), dispatch(), deliverEffects(), reviewProcesses(), pruneFunctionInvocations()];
   try { await Promise.all(jobs); }
   catch (error) { if (!controller.signal.aborted) throw error; }
   finally { controller.abort(); await Promise.allSettled(jobs); await db.close(); }

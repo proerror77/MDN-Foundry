@@ -1,19 +1,229 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { z } from 'zod';
-import { Conflict, NotFound, digest } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
+import { foundryEnv } from '../core/env-compat.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import { Access, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
-import { Objects } from './objects.js';
+import { Objects, upsertOnUnchangedSchema, type UpsertObjectInput } from './objects.js';
+import type { ConcurrentIndexSpec } from './online-migration.js';
+import { QuarantineService, classifyQuarantineError } from './quarantine.js';
+import { computeUniqueKeyEntry, resolveSelectedUniqueKeys } from './unique-keys.js';
+
+export const INDEX_PARTITION_LEASES_TABLE = 'index_partition_leases' as const;
+
+export const INDEX_PARTITION_INDEXES: readonly ConcurrentIndexSpec[] = [
+  {
+    name: 'index_transactions_partition_queue',
+    table: 'index_transactions',
+    definition: `(state, partition_hash, submitted_at) WHERE state IN ('pending', 'canceled')`,
+  },
+  {
+    name: 'index_transactions_pending_entity_keys',
+    table: 'index_transactions',
+    definition: `USING GIN (entity_keys) WHERE state IN ('pending', 'canceled')`,
+  },
+];
+
+class PartitionLeaseLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PartitionLeaseLostError';
+  }
+}
+
+interface WaitForGraphNode {
+  id: string;
+  owner: string;
+  ontology: string;
+  source: string;
+  stream: string;
+  enqueueSeq: string | null;
+  submittedAt: string;
+  isReadyHead: boolean;
+}
+
+interface WaitForGraphEdge {
+  fromId: string;
+  toId: string;
+}
+
+/**
+ * Iterative Tarjan Strongly Connected Components (O(V + E), zero recursion-stack limit,
+ * zero arbitrary depth cutoff). Returns every SCC representing a mathematically proven cycle
+ * (size >= 2 or explicit self-loop).
+ */
+function findCyclicSccs(
+  nodeIds: readonly string[],
+  adjacency: ReadonlyMap<string, readonly string[]>,
+): string[][] {
+  let nextIndex = 0;
+  const index = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const tarjanStack: string[] = [];
+  const cyclicSccs: string[][] = [];
+
+  type Frame = { node: string; neighbors: readonly string[]; cursor: number };
+
+  for (const root of nodeIds) {
+    if (index.has(root)) continue;
+    const callStack: Frame[] = [];
+    index.set(root, nextIndex);
+    lowlink.set(root, nextIndex);
+    nextIndex++;
+    tarjanStack.push(root);
+    onStack.add(root);
+    callStack.push({ node: root, neighbors: adjacency.get(root) ?? [], cursor: 0 });
+
+    while (callStack.length > 0) {
+      const frame = callStack[callStack.length - 1]!;
+      if (frame.cursor < frame.neighbors.length) {
+        const w = frame.neighbors[frame.cursor++]!;
+        if (!index.has(w)) {
+          index.set(w, nextIndex);
+          lowlink.set(w, nextIndex);
+          nextIndex++;
+          tarjanStack.push(w);
+          onStack.add(w);
+          callStack.push({ node: w, neighbors: adjacency.get(w) ?? [], cursor: 0 });
+        } else if (onStack.has(w)) {
+          const curLow = lowlink.get(frame.node)!;
+          const wIdx = index.get(w)!;
+          if (wIdx < curLow) lowlink.set(frame.node, wIdx);
+        }
+      } else {
+        callStack.pop();
+        const v = frame.node;
+        const vLow = lowlink.get(v)!;
+        if (callStack.length > 0) {
+          const parent = callStack[callStack.length - 1]!.node;
+          const pLow = lowlink.get(parent)!;
+          if (vLow < pLow) lowlink.set(parent, vLow);
+        }
+        if (vLow === index.get(v)!) {
+          const scc: string[] = [];
+          while (true) {
+            const w = tarjanStack.pop()!;
+            onStack.delete(w);
+            scc.push(w);
+            if (w === v) break;
+          }
+          const hasSelfLoop = scc.length === 1 && (adjacency.get(v)?.includes(v) ?? false);
+          if (scc.length >= 2 || hasSelfLoop) {
+            cyclicSccs.push(scc);
+          }
+        }
+      }
+    }
+  }
+  return cyclicSccs;
+}
+
+function compareCycleScores(
+  a: { seq: bigint | null; atMs: number; id: string },
+  b: { seq: bigint | null; atMs: number; id: string },
+): number {
+  if (a.seq !== b.seq) {
+    if (a.seq === null) return 1;
+    if (b.seq === null) return -1;
+    return a.seq < b.seq ? -1 : 1;
+  }
+  if (a.atMs !== b.atMs) return a.atMs < b.atMs ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * Given the unapplied wait-for graph, computes the deterministic cycle-breaker ready stream-head
+ * for every proven cyclic SCC (ordered by minimum cycle-member (enqueueSeq, submittedAt, id)).
+ */
+function selectProvenCycleBreakerHeads(
+  nodes: readonly WaitForGraphNode[],
+  edges: readonly WaitForGraphEdge[],
+): string[] {
+  if (!nodes.length || !edges.length) return [];
+  const nodeById = new Map<string, WaitForGraphNode>();
+  const adjacency = new Map<string, string[]>();
+  for (const n of nodes) {
+    nodeById.set(n.id, n);
+  }
+  for (const e of edges) {
+    if (!nodeById.has(e.fromId) || !nodeById.has(e.toId)) continue;
+    let list = adjacency.get(e.fromId);
+    if (!list) {
+      list = [];
+      adjacency.set(e.fromId, list);
+    }
+    list.push(e.toId);
+  }
+  const cyclicSccs = findCyclicSccs(
+    nodes.map(n => n.id),
+    adjacency,
+  );
+  if (!cyclicSccs.length) return [];
+
+  const winners: Array<{ seq: bigint | null; atMs: number; id: string }> = [];
+  for (const scc of cyclicSccs) {
+    const sccSet = new Set(scc);
+    const sccNodes = scc.map(id => nodeById.get(id)!).filter(Boolean);
+    // Only ready stream-heads with ZERO outgoing wait-for dependencies outside their own SCC
+    // are eligible for cycle-breaking (preserving external offset gaps & downstream SCC precedence).
+    const readyHeads = sccNodes.filter(
+      n => n.isReadyHead && (adjacency.get(n.id) ?? []).every(targetId => sccSet.has(targetId)),
+    );
+    if (!readyHeads.length) continue;
+
+    // Score each ready head by the minimum (enqueueSeq, submittedAt) across cycle-member rows in its own stream.
+    let best: { seq: bigint | null; atMs: number; id: string } | undefined;
+    for (const head of readyHeads) {
+      let minSeq: bigint | null = null;
+      let minAtMs = Number.POSITIVE_INFINITY;
+      for (const m of sccNodes) {
+        if (m.source !== head.source || m.stream !== head.stream) continue;
+        const seq = m.enqueueSeq !== null ? BigInt(m.enqueueSeq) : null;
+        if (seq !== null && (minSeq === null || seq < minSeq)) minSeq = seq;
+        const atMs = Date.parse(m.submittedAt);
+        if (Number.isFinite(atMs) && atMs < minAtMs) minAtMs = atMs;
+      }
+      const candidate = { seq: minSeq, atMs: minAtMs, id: head.id };
+      if (!best || compareCycleScores(candidate, best) < 0) {
+        best = candidate;
+      }
+    }
+    if (best) winners.push(best);
+  }
+
+  winners.sort(compareCycleScores);
+  return winners.map(w => w.id);
+}
+
+export function indexPartitionLeasesTableDdl(schema: string): string {
+  return `
+    CREATE TABLE IF NOT EXISTS ${schema}.index_partition_leases (
+      partition_count integer NOT NULL CHECK (partition_count >= 1 AND partition_count <= 256),
+      partition_id integer NOT NULL CHECK (partition_id >= 0 AND partition_id < partition_count),
+      holder_id text NOT NULL,
+      fence_token bigint NOT NULL DEFAULT 1,
+      lease_until timestamptz NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (partition_count, partition_id)
+    );
+  `;
+}
 
 export const indexingStreamInputSchema = z.strictObject({
   source: z.string().min(1).max(80), stream: z.string().min(1).max(128),
   mode: z.enum(['batch','stream']).default('stream'), observedAt: z.iso.datetime({offset:true}),
   rows: z.array(z.record(z.string(),z.unknown())).max(1000),
   deleted: z.array(z.string().min(1).max(200)).max(1000).default([]),
+  onRowError: z.enum(['fail', 'quarantine']).optional(),
+  upsertByUniqueKey: z.boolean().optional(),
+  uniqueKeyName: z.string().min(1).max(80).optional(),
+  uniqueKeyFields: z.array(z.string().min(1).max(80)).min(1).max(16).optional(),
+  onUnchanged: upsertOnUnchangedSchema.optional(),
 });
 export const indexingInputSchema = indexingStreamInputSchema.extend({
   offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
@@ -26,6 +236,80 @@ type StoredInput = z.output<typeof storedInputSchema>;
 
 export type IndexingInput = z.input<typeof indexingInputSchema>;
 export type IndexingStreamInput = z.input<typeof indexingStreamInputSchema>;
+
+export interface PartitionWorkerOptions {
+  partitionCount?: number;
+  partitionId?: number;
+  holderId?: string;
+  leaseMs?: number;
+  quarantineInvalidRows?: boolean;
+}
+
+export interface IndexingRunOptions {
+  partitionCount?: number;
+  partitionId?: number;
+  workerConcurrency?: number;
+  holderIdPrefix?: string;
+  leaseMs?: number;
+  quarantineInvalidRows?: boolean;
+}
+
+export interface PartitionLeaseRecord {
+  partitionCount: number;
+  partitionId: number;
+  holderId: string;
+  fenceToken: number;
+  leaseUntil: Date;
+  updatedAt: Date;
+}
+
+/**
+ * Deterministic 31-bit non-negative partition hash for `(owner, objectType, objectId)`.
+ * Identical across processes, Node versions, and rebalances so the same object ALWAYS maps to the same hash.
+ */
+export function computePartitionHash(owner: string, objectType: string, objectId: string): number {
+  const hash = createHash('sha256')
+    .update(`${owner}\0${objectType}\0${objectId}`)
+    .digest();
+  return hash.readUInt32BE(0) & 0x7fffffff;
+}
+
+/**
+ * Deterministic partition assignment `hash(owner, objectType, objectId) % partitionCount`.
+ */
+export function computeIndexPartition(
+  owner: string,
+  objectType: string,
+  objectId: string,
+  partitionCount: number,
+): number {
+  if (!Number.isInteger(partitionCount) || partitionCount < 1 || partitionCount > 256) {
+    throw new InvalidInput('partitionCount must be an integer between 1 and 256');
+  }
+  return computePartitionHash(owner, objectType, objectId) % partitionCount;
+}
+
+function configuredIndexerPartitionCount(explicit?: number): number {
+  const envVal = foundryEnv('INDEXER_PARTITIONS');
+  const raw = explicit ?? (envVal ? Number.parseInt(envVal, 10) : 1);
+  if (!Number.isFinite(raw) || raw < 1) return 1;
+  return Math.min(256, Math.floor(raw));
+}
+
+function configuredIndexerPartitionId(explicit?: number): number | undefined {
+  if (explicit !== undefined) return explicit;
+  const envVal = foundryEnv('INDEXER_PARTITION_ID');
+  if (!envVal) return undefined;
+  const parsed = Number.parseInt(envVal, 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function configuredIndexerConcurrency(explicit: number | undefined, partitionCount: number): number {
+  const envVal = foundryEnv('INDEXER_CONCURRENCY');
+  const raw = explicit ?? (envVal ? Number.parseInt(envVal, 10) : partitionCount);
+  if (!Number.isFinite(raw) || raw < 1) return 1;
+  return Math.min(32, Math.max(1, Math.floor(raw)));
+}
 
 export async function initializeIndexing(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.index_streams (
@@ -46,7 +330,18 @@ export async function initializeIndexing(db: Database) {
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS actor_owner text;
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS applied_to_projection boolean;
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS retry_at timestamptz;
-    CREATE INDEX IF NOT EXISTS index_transactions_queue ON ${db.schema}.index_transactions(state,submitted_at);`);
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS partition_key text;
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS partition_hash integer;
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS enqueue_seq bigint GENERATED BY DEFAULT AS IDENTITY;
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS entity_keys text[] NOT NULL DEFAULT '{}'::text[];
+    CREATE INDEX IF NOT EXISTS index_transactions_queue ON ${db.schema}.index_transactions(state,submitted_at);
+    CREATE INDEX IF NOT EXISTS index_transactions_partition_queue
+      ON ${db.schema}.index_transactions(state, partition_hash, submitted_at)
+      WHERE state IN ('pending', 'canceled');
+    CREATE INDEX IF NOT EXISTS index_transactions_pending_entity_keys
+      ON ${db.schema}.index_transactions USING GIN (entity_keys)
+      WHERE state IN ('pending', 'canceled');
+    ${indexPartitionLeasesTableDdl(db.schema)}`);
 }
 
 function authorize(access: Access, model: PublishedOntology, name: string) {
@@ -66,12 +361,21 @@ export function resolveSourcePath(row: Record<string, unknown>, path: string): u
   }, row);
 }
 
+function extractMappedProperties(
+  source: NonNullable<ReturnType<PublishedOntology['sources']['get']>>,
+  row: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(source.properties).map(([field, path]) => [field, resolveSourcePath(row, path)]),
+  );
+}
+
 function mapRows(model: PublishedOntology, input: z.output<typeof indexingInputSchema>) {
   const source = model.sources.get(input.source);
   if (!source) throw new NotFound('Datasource mapping is unavailable');
   const type = model.object(source.objectType);
   const rows = input.rows.map(row => {
-    const properties = Object.fromEntries(Object.entries(source.properties).map(([field,path]) => [field, resolveSourcePath(row, path)]));
+    const properties = extractMappedProperties(source, row);
     const rawId = properties[type.primaryKey];
     const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (typeof id !== 'string' || !id) throw new Conflict('Datasource row requires its declared primary key');
@@ -83,25 +387,360 @@ function mapRows(model: PublishedOntology, input: z.output<typeof indexingInputS
   return [...rows,...input.deleted.map(id=>({ref:{type:type.apiName,id},properties:null}))];
 }
 
+function deriveRoutingKeyForRow(
+  model: PublishedOntology,
+  sourceName: string,
+  row: Record<string, unknown>,
+  options: { upsertByUniqueKey?: boolean; uniqueKeyName?: string; uniqueKeyFields?: readonly string[] } = {},
+): { objectType: string; routingId: string; id?: string; hasNaturalKey: boolean; entityKeys: string[] } {
+  const source = model.sources.get(sourceName);
+  if (!source) throw new NotFound('Datasource mapping is unavailable');
+  const type = model.object(source.objectType);
+  const mapped = extractMappedProperties(source, row);
+  const rawId = mapped[type.primaryKey];
+  const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : (typeof rawId === 'string' && rawId ? rawId : undefined);
+  const useNaturalKey = Boolean(options.upsertByUniqueKey || options.uniqueKeyName || options.uniqueKeyFields);
+
+  const entityKeySet = new Set<string>();
+  if (id) entityKeySet.add(`${type.apiName}:id:${id}`);
+
+  const allDeclaredKeys = model.objectUniqueKeys(type.apiName);
+  for (const key of allDeclaredKeys) {
+    const entry = computeUniqueKeyEntry(key, mapped);
+    if (entry) entityKeySet.add(`${type.apiName}:uk:${entry.keyName}:${entry.keyDigest}`);
+  }
+
+  // When natural-key upsert mode is active, ALWAYS prioritize the canonical selected natural key
+  // over primary key `id` so ID-ful creates/updates and ID-less updates route to the exact same partition!
+  if (useNaturalKey) {
+    const keys = resolveSelectedUniqueKeys(model, type.apiName, {
+      ...(options.uniqueKeyName ? { uniqueKeyName: options.uniqueKeyName } : {}),
+      ...(options.uniqueKeyFields ? { uniqueKeyFields: options.uniqueKeyFields } : {}),
+    });
+    for (const key of keys) {
+      const entry = computeUniqueKeyEntry(key, mapped);
+      if (entry) {
+        const ukToken = `uk:${entry.keyName}:${entry.keyDigest}`;
+        entityKeySet.add(`${type.apiName}:${ukToken}`);
+        return {
+          objectType: type.apiName,
+          routingId: ukToken,
+          ...(id ? { id } : {}),
+          hasNaturalKey: true,
+          entityKeys: [...entityKeySet].sort(),
+        };
+      }
+    }
+  }
+
+  if (id) {
+    return {
+      objectType: type.apiName,
+      routingId: id,
+      id,
+      hasNaturalKey: false,
+      entityKeys: [...entityKeySet].sort(),
+    };
+  }
+  const rawToken = `raw:${digest(row)}`;
+  entityKeySet.add(`${type.apiName}:${rawToken}`);
+  return {
+    objectType: type.apiName,
+    routingId: rawToken,
+    hasNaturalKey: false,
+    entityKeys: [...entityKeySet].sort(),
+  };
+}
+
+function collectBatchEntityKeys(
+  model: PublishedOntology,
+  input: Pick<z.output<typeof indexingInputSchema>, 'source' | 'rows' | 'deleted' | 'upsertByUniqueKey' | 'uniqueKeyName' | 'uniqueKeyFields'>,
+): string[] {
+  const source = model.sources.get(input.source);
+  if (!source) return [];
+  const keys = new Set<string>();
+  for (const row of input.rows) {
+    for (const key of deriveRoutingKeyForRow(model, input.source, row, input).entityKeys) {
+      keys.add(key);
+    }
+  }
+  for (const delId of input.deleted) {
+    keys.add(`${source.objectType}:id:${delId}`);
+  }
+  return [...keys].sort();
+}
+
+function deriveTransactionPartition(
+  owner: string,
+  model: PublishedOntology,
+  input: Pick<z.output<typeof indexingInputSchema>, 'source' | 'stream' | 'rows' | 'deleted' | 'upsertByUniqueKey' | 'uniqueKeyName' | 'uniqueKeyFields'>,
+): { partitionKey: string; partitionHash: number } {
+  const source = model.sources.get(input.source);
+  if (source && input.rows.length + input.deleted.length === 1) {
+    if (input.rows.length === 1) {
+      const { objectType, routingId } = deriveRoutingKeyForRow(model, input.source, input.rows[0]!, input);
+      return {
+        partitionKey: JSON.stringify([owner, objectType, routingId]),
+        partitionHash: computePartitionHash(owner, objectType, routingId),
+      };
+    }
+    const deletedId = input.deleted[0]!;
+    return {
+      partitionKey: JSON.stringify([owner, source.objectType, deletedId]),
+      partitionHash: computePartitionHash(owner, source.objectType, deletedId),
+    };
+  }
+  return {
+    partitionKey: JSON.stringify([owner, model.document.id, input.source, input.stream]),
+    partitionHash: computePartitionHash(owner, `${model.document.id}:${input.source}`, input.stream),
+  };
+}
+
 export class Indexing {
   constructor(private readonly db: Database, private readonly metadata = new Metadata(db)) {}
+
+  async acquirePartitionLease(
+    partitionCount: number,
+    partitionId: number,
+    holderId: string,
+    leaseMs = 15_000,
+    client?: Sql,
+  ): Promise<{ acquired: true; fenceToken: number; leaseUntil: Date } | { acquired: false }> {
+    if (!Number.isInteger(partitionCount) || partitionCount < 1 || partitionCount > 256) {
+      throw new InvalidInput('partitionCount must be an integer between 1 and 256');
+    }
+    if (!Number.isInteger(partitionId) || partitionId < 0 || partitionId >= partitionCount) {
+      throw new InvalidInput(`partitionId must be in [0, ${partitionCount - 1}]`);
+    }
+    const clampedLeaseMs = Math.max(500, Math.min(300_000, Math.floor(leaseMs)));
+    const { rows } = await this.db.query<{ fence_token: string; lease_until: Date }>(
+      `INSERT INTO ${this.db.schema}.index_partition_leases(partition_count, partition_id, holder_id, fence_token, lease_until, updated_at)
+       VALUES ($1, $2, $3, 1, clock_timestamp() + ($4::int * interval '1 millisecond'), clock_timestamp())
+       ON CONFLICT (partition_count, partition_id) DO UPDATE
+         SET holder_id = excluded.holder_id,
+             fence_token = CASE
+               WHEN ${this.db.schema}.index_partition_leases.holder_id = excluded.holder_id
+                 THEN ${this.db.schema}.index_partition_leases.fence_token
+               ELSE ${this.db.schema}.index_partition_leases.fence_token + 1
+             END,
+             lease_until = excluded.lease_until,
+             updated_at = clock_timestamp()
+         WHERE ${this.db.schema}.index_partition_leases.holder_id = excluded.holder_id
+            OR ${this.db.schema}.index_partition_leases.lease_until <= clock_timestamp()
+       RETURNING fence_token::text AS fence_token, lease_until`,
+      [partitionCount, partitionId, holderId, clampedLeaseMs],
+      client ?? this.db.pool,
+    );
+    if (!rows.length) return { acquired: false };
+    return {
+      acquired: true,
+      fenceToken: Number(rows[0]!.fence_token),
+      leaseUntil: rows[0]!.lease_until,
+    };
+  }
+
+  async releasePartitionLease(
+    partitionCount: number,
+    partitionId: number,
+    holderId: string,
+    client?: Sql,
+  ): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM ${this.db.schema}.index_partition_leases
+       WHERE partition_count = $1 AND partition_id = $2 AND holder_id = $3`,
+      [partitionCount, partitionId, holderId],
+      client ?? this.db.pool,
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async listPartitionLeases(client?: Sql): Promise<PartitionLeaseRecord[]> {
+    const { rows } = await this.db.query<{
+      partition_count: number;
+      partition_id: number;
+      holder_id: string;
+      fence_token: string;
+      lease_until: Date;
+      updated_at: Date;
+    }>(
+      `SELECT partition_count, partition_id, holder_id, fence_token::text AS fence_token, lease_until, updated_at
+       FROM ${this.db.schema}.index_partition_leases
+       ORDER BY partition_count, partition_id`,
+      [],
+      client ?? this.db.pool,
+    );
+    return rows.map(r => ({
+      partitionCount: Number(r.partition_count),
+      partitionId: Number(r.partition_id),
+      holderId: String(r.holder_id),
+      fenceToken: Number(r.fence_token),
+      leaseUntil: r.lease_until,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  /**
+   * Resolves canonical natural-key routing tokens for primary-key-only rows or deletions by checking
+   * both `object_unique_keys` (live projection under FORCE RLS) and pending `index_transactions`.
+   */
+  private async resolveNaturalKeysForIds(
+    client: Sql,
+    access: Access,
+    model: PublishedOntology,
+    sourceName: string,
+    objectType: string,
+    ids: readonly string[],
+    preferredKeyNames: readonly string[],
+  ): Promise<Map<string, { primaryUk?: string; allUkKeys: string[]; hasPendingUkRoute: boolean }>> {
+    const out = new Map<string, { primaryUk?: string; allUkKeys: string[]; hasPendingUkRoute: boolean }>();
+    const uniqueIds = [...new Set(ids)].filter(Boolean);
+    if (!uniqueIds.length) return out;
+    const owner = access.principal.owner;
+    const declaredKeys = model.objectUniqueKeys(objectType);
+    if (!declaredKeys.length) return out;
+
+    const preferredOrder = preferredKeyNames.length ? preferredKeyNames : declaredKeys.map(k => k.name);
+    const idTokens = uniqueIds.map(id => `${objectType}:id:${id}`);
+
+    // 1. Check live object_unique_keys under the actor's RLS session.
+    const liveByObj = new Map<string, Map<string, string>>();
+    await this.db.withTransactionOwner(
+      client,
+      access.actorOwner,
+      async () => {
+        const res = await this.db.query<{ object_id: string; key_name: string; key_digest: string }>(
+          `SELECT object_id, key_name, key_digest
+           FROM ${this.db.schema}.object_unique_keys
+           WHERE projection = $1 AND owner = $2 AND type = $3 AND object_id = ANY($4::text[])`,
+          [model.projection, owner, objectType, uniqueIds],
+          client,
+        );
+        for (const row of res.rows) {
+          const objId = String(row.object_id);
+          let byKey = liveByObj.get(objId);
+          if (!byKey) {
+            byKey = new Map();
+            liveByObj.set(objId, byKey);
+          }
+          byKey.set(String(row.key_name), String(row.key_digest));
+        }
+      },
+      { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id },
+    );
+
+    // 2. Check pending index_transactions in case the entity was just enqueued and hasn't applied yet.
+    const pendingByObj = new Map<string, Map<string, string>>();
+    const pendingUkRouted = new Set<string>();
+    const pendingRes = await this.db.query<{ input: unknown; partition_key: string | null }>(
+      `SELECT input, partition_key
+       FROM ${this.db.schema}.index_transactions
+       WHERE owner = $1 AND ontology = $2 AND source = $3
+         AND state IN ('pending', 'canceled')
+         AND applied_at IS NULL
+         AND entity_keys && $4::text[]
+       ORDER BY enqueue_seq DESC, submitted_at DESC`,
+      [owner, model.document.id, sourceName, idTokens],
+      client,
+    );
+    const idSet = new Set(uniqueIds);
+    const ukPrefix = `${objectType}:uk:`;
+    for (const row of pendingRes.rows) {
+      const parsedInput = storedInputSchema.safeParse(row.input);
+      if (!parsedInput.success) continue;
+      const txInput = parsedInput.data;
+      const txUseUk = Boolean(txInput.upsertByUniqueKey || txInput.uniqueKeyName || txInput.uniqueKeyFields);
+      const routedByUk = txUseUk || (typeof row.partition_key === 'string' && row.partition_key.includes('"uk:'));
+      for (const txRow of txInput.rows) {
+        const derived = deriveRoutingKeyForRow(model, sourceName, txRow, txInput);
+        if (!derived.id || !idSet.has(derived.id)) continue;
+        if (routedByUk && derived.hasNaturalKey) pendingUkRouted.add(derived.id);
+        let byKey = pendingByObj.get(derived.id);
+        if (!byKey) {
+          byKey = new Map();
+          pendingByObj.set(derived.id, byKey);
+        }
+        for (const ek of derived.entityKeys) {
+          if (!ek.startsWith(ukPrefix)) continue;
+          const rest = ek.slice(ukPrefix.length);
+          const sep = rest.indexOf(':');
+          if (sep > 0) {
+            const keyName = rest.slice(0, sep);
+            const keyDigest = rest.slice(sep + 1);
+            if (!byKey.has(keyName)) byKey.set(keyName, keyDigest);
+          }
+        }
+      }
+    }
+
+    for (const objId of uniqueIds) {
+      const merged = new Map<string, string>();
+      for (const [k, d] of liveByObj.get(objId)?.entries() ?? []) merged.set(k, d);
+      for (const [k, d] of pendingByObj.get(objId)?.entries() ?? []) merged.set(k, d);
+      if (!merged.size) continue;
+      let primaryUk: string | undefined;
+      for (const keyName of preferredOrder) {
+        const keyDigest = merged.get(keyName);
+        if (keyDigest) {
+          primaryUk = `uk:${keyName}:${keyDigest}`;
+          break;
+        }
+      }
+      const allUkKeys = [...merged.entries()]
+        .map(([k, d]) => `${objectType}:uk:${k}:${d}`)
+        .sort();
+      out.set(objId, {
+        ...(primaryUk ? { primaryUk } : {}),
+        allUkKeys,
+        hasPendingUkRoute: pendingUkRouted.has(objId),
+      });
+    }
+    return out;
+  }
+
   async submit(access: Access, model: PublishedOntology, raw: unknown) {
     const input = indexingInputSchema.parse(raw);
     if (JSON.stringify(input).length > 2_000_000) throw new Conflict('Source transaction exceeds the payload limit');
     if (model.scenario) throw new Conflict('Indexing requires a live publication');
     await access.refresh(); authorize(access,model,input.source);
     const fingerprint = digest({input,release:model.release});
+    const usesUpsertOrQuarantine = Boolean(input.upsertByUniqueKey || input.uniqueKeyName || input.uniqueKeyFields || input.onRowError === 'quarantine');
+    const useNaturalKey = Boolean(input.upsertByUniqueKey || input.uniqueKeyName || input.uniqueKeyFields);
+    const sourceDef = model.sources.get(input.source);
     return this.db.transaction(async client => {
       await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))',[this.db.lockKey('publication', model.document.id)],client);
       if ((await this.metadata.active(model.document.id,client)).release !== model.release) throw new Conflict('Indexing publication changed');
       const findPrevious = () => this.db.query(`SELECT id,digest,state,input,release FROM ${this.db.schema}.index_transactions WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 AND offset_value=$5`,[access.principal.owner,model.document.id,input.source,input.stream,input.offset],client);
       let row = (await findPrevious()).rows[0];
       if (!row) {
-        mapRows(model,input);
+        if (!usesUpsertOrQuarantine) mapRows(model,input);
+        const entityKeySet = new Set(collectBatchEntityKeys(model, input));
+        let partition = deriveTransactionPartition(access.principal.owner, model, input);
+        if (sourceDef && input.deleted.length > 0 && model.objectUniqueKeys(sourceDef.objectType).length > 0) {
+          const preferredNames = useNaturalKey
+            ? resolveSelectedUniqueKeys(model, sourceDef.objectType, {
+                ...(input.uniqueKeyName ? { uniqueKeyName: input.uniqueKeyName } : {}),
+                ...(input.uniqueKeyFields ? { uniqueKeyFields: input.uniqueKeyFields } : {}),
+              }).map(k => k.name)
+            : [];
+          const resolved = await this.resolveNaturalKeysForIds(client, access, model, input.source, sourceDef.objectType, input.deleted, preferredNames);
+          for (const info of resolved.values()) {
+            for (const uk of info.allUkKeys) entityKeySet.add(uk);
+          }
+          if (input.rows.length === 0 && input.deleted.length === 1) {
+            const info = resolved.get(input.deleted[0]!);
+            if (info?.primaryUk && (useNaturalKey || info.hasPendingUkRoute)) {
+              partition = {
+                partitionKey: JSON.stringify([access.principal.owner, sourceDef.objectType, info.primaryUk]),
+                partitionHash: computePartitionHash(access.principal.owner, sourceDef.objectType, info.primaryUk),
+              };
+            }
+          }
+        }
+        const entityKeys = [...entityKeySet].sort();
         await this.db.query(`INSERT INTO ${this.db.schema}.index_streams(owner,ontology,source,stream) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[access.principal.owner,model.document.id,input.source,input.stream],client);
         await this.db.query(`SELECT applied_offset FROM ${this.db.schema}.index_streams WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 FOR UPDATE`,[access.principal.owner,model.document.id,input.source,input.stream],client);
-        await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,access.actorOwner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes)],client);
+        await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[]) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,access.actorOwner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes),partition.partitionKey,partition.partitionHash,entityKeys],client);
         row = (await findPrevious()).rows[0]!;
       }
       // Producer identity is the immutable payload at this offset. Its original publication stays pinned across retries.
@@ -121,13 +760,15 @@ export class Indexing {
     access: Access,
     model: PublishedOntology,
     raw: unknown,
-    options: { client?: Sql; provenance?: string; replacement?: z.output<typeof replacementSchema> } = {},
+    options: { client?: Sql; provenance?: string; replacement?: z.output<typeof replacementSchema>; partitionHash?: number; partitionKey?: string; entityKeys?: readonly string[] } = {},
   ) {
     const base = indexingStreamInputSchema.parse(raw);
     if (JSON.stringify(base).length > 2_000_000) throw new Conflict('Source transaction exceeds the payload limit');
     if (model.scenario) throw new Conflict('Indexing requires a live publication');
     await access.refresh(options.client);
-    authorize(access, model, base.source);
+    const sourceDef = authorize(access, model, base.source);
+    const usesUpsertOrQuarantine = Boolean(base.upsertByUniqueKey || base.uniqueKeyName || base.uniqueKeyFields || base.onRowError === 'quarantine');
+    const useNaturalKey = Boolean(base.upsertByUniqueKey || base.uniqueKeyName || base.uniqueKeyFields);
     const run = async (client: Sql) => {
       await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [this.db.lockKey('publication', model.document.id)], client);
       if ((await this.metadata.active(model.document.id, client)).release !== model.release) throw new Conflict('Indexing publication changed');
@@ -151,13 +792,41 @@ export class Indexing {
       if (!Number.isSafeInteger(offset)) throw new Conflict('Stream offset exceeds safe integer range');
       const input: StoredInput = options.replacement
         ? { ...base, offset, replacement: replacementSchema.parse(options.replacement) } : { ...base, offset };
-      mapRows(model, input);
+      if (!usesUpsertOrQuarantine) mapRows(model, input);
+
+      let derived = options.partitionHash !== undefined
+        ? { partitionKey: options.partitionKey ?? JSON.stringify([access.principal.owner, model.document.id, base.source, base.stream]), partitionHash: options.partitionHash }
+        : deriveTransactionPartition(access.principal.owner, model, base);
+      const entityKeySet = new Set(options.entityKeys ?? collectBatchEntityKeys(model, base));
+      if (!options.entityKeys && base.deleted.length > 0 && model.objectUniqueKeys(sourceDef.objectType).length > 0) {
+        const preferredNames = useNaturalKey
+          ? resolveSelectedUniqueKeys(model, sourceDef.objectType, {
+              ...(base.uniqueKeyName ? { uniqueKeyName: base.uniqueKeyName } : {}),
+              ...(base.uniqueKeyFields ? { uniqueKeyFields: base.uniqueKeyFields } : {}),
+            }).map(k => k.name)
+          : [];
+        const resolved = await this.resolveNaturalKeysForIds(client, access, model, base.source, sourceDef.objectType, base.deleted, preferredNames);
+        for (const info of resolved.values()) {
+          for (const uk of info.allUkKeys) entityKeySet.add(uk);
+        }
+        if (options.partitionHash === undefined && base.rows.length === 0 && base.deleted.length === 1) {
+          const info = resolved.get(base.deleted[0]!);
+          if (info?.primaryUk && (useNaturalKey || info.hasPendingUkRoute)) {
+            derived = {
+              partitionKey: JSON.stringify([access.principal.owner, sourceDef.objectType, info.primaryUk]),
+              partitionHash: computePartitionHash(access.principal.owner, sourceDef.objectType, info.primaryUk),
+            };
+          }
+        }
+      }
+      const entityKeys = [...entityKeySet].sort();
+
       const id = randomUUID();
       const fingerprint = digest({ input, release: model.release });
       await this.db.query(
-        `INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-        [id, access.principal.owner, access.actorOwner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes)],
+        `INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[])`,
+        [id, access.principal.owner, access.actorOwner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes), derived.partitionKey, derived.partitionHash, entityKeys],
         client,
       );
       await access.refresh(client);
@@ -166,6 +835,195 @@ export class Indexing {
     };
     return options.client ? run(options.client) : this.db.transaction(run);
   }
+
+  /**
+   * Deterministically partitions a stream batch by `hash(owner, object_type, routing_key) % partitionCount`
+   * into per-partition ordered sub-streams (`${stream}#p${partitionId}`) inside a single atomic transaction.
+   * Events for the SAME logical entity ALWAYS route to the exact same partition (using canonical natural-key
+   * routing when `upsertByUniqueKey` is active, regardless of whether `id` is present or omitted) and execute
+   * strictly in causal order even across `partitionCount` rebalances.
+   */
+  async submitPartitioned(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    options: { partitionCount: number; client?: Sql; provenance?: string },
+  ) {
+    const { partitionCount } = options;
+    if (!Number.isInteger(partitionCount) || partitionCount < 1 || partitionCount > 256) {
+      throw new InvalidInput('partitionCount must be an integer between 1 and 256');
+    }
+    const base = indexingStreamInputSchema.parse(raw);
+    if (partitionCount === 1) {
+      const submitted = await this.submitNext(access, model, base, {
+        client: options.client,
+        provenance: options.provenance,
+      });
+      return {
+        partitionCount: 1,
+        transactions: [{ ...submitted, partitionId: 0, stream: base.stream, rows: base.rows.length + base.deleted.length }],
+      };
+    }
+
+    await access.refresh(options.client);
+    const source = authorize(access, model, base.source);
+    const owner = access.principal.owner;
+    const useNaturalKey = Boolean(base.upsertByUniqueKey || base.uniqueKeyName || base.uniqueKeyFields);
+    const preferredKeyNames = useNaturalKey && model.objectUniqueKeys(source.objectType).length > 0
+      ? resolveSelectedUniqueKeys(model, source.objectType, {
+          ...(base.uniqueKeyName ? { uniqueKeyName: base.uniqueKeyName } : {}),
+          ...(base.uniqueKeyFields ? { uniqueKeyFields: base.uniqueKeyFields } : {}),
+        }).map(k => k.name)
+      : [];
+
+    const run = async (client: Sql) => {
+      const derivedRows = base.rows.map(row => ({
+        row,
+        derived: deriveRoutingKeyForRow(model, base.source, row, base),
+      }));
+
+      // Collect any ID-only rows (missing natural key) and all deletions so we can resolve their
+      // canonical natural-key routing token from `object_unique_keys` or pending `index_transactions`.
+      const idsNeedingLookup: string[] = [...base.deleted];
+      for (const item of derivedRows) {
+        if (useNaturalKey && !item.derived.hasNaturalKey && item.derived.id) {
+          idsNeedingLookup.push(item.derived.id);
+        }
+      }
+      const resolvedById = idsNeedingLookup.length > 0 && model.objectUniqueKeys(source.objectType).length > 0
+        ? await this.resolveNaturalKeysForIds(
+            client,
+            access,
+            model,
+            base.source,
+            source.objectType,
+            idsNeedingLookup,
+            preferredKeyNames,
+          )
+        : new Map<string, { primaryUk?: string; allUkKeys: string[]; hasPendingUkRoute: boolean }>();
+
+      // Also track any natural keys declared by earlier rows within THIS same batch!
+      const inBatchUkById = new Map<string, { primaryUk: string; allUkKeys: string[] }>();
+      for (const item of derivedRows) {
+        if (item.derived.hasNaturalKey && item.derived.id) {
+          inBatchUkById.set(item.derived.id, {
+            primaryUk: item.derived.routingId,
+            allUkKeys: item.derived.entityKeys.filter(k => k.startsWith(`${source.objectType}:uk:`)),
+          });
+        }
+      }
+
+      const buckets = new Map<number, {
+        rows: Record<string, unknown>[];
+        deleted: string[];
+        representativeHash: number;
+        representativeKey: string;
+        entityKeys: Set<string>;
+      }>();
+
+      for (const item of derivedRows) {
+        let routingId = item.derived.routingId;
+        const rowEntityKeys = new Set(item.derived.entityKeys);
+        if (useNaturalKey && !item.derived.hasNaturalKey && item.derived.id) {
+          const fromBatch = inBatchUkById.get(item.derived.id);
+          const fromDb = resolvedById.get(item.derived.id);
+          if (fromBatch) {
+            routingId = fromBatch.primaryUk;
+            for (const uk of fromBatch.allUkKeys) rowEntityKeys.add(uk);
+          } else if (fromDb?.primaryUk) {
+            routingId = fromDb.primaryUk;
+            for (const uk of fromDb.allUkKeys) rowEntityKeys.add(uk);
+          }
+        }
+        const hash = computePartitionHash(owner, item.derived.objectType, routingId);
+        const pid = hash % partitionCount;
+        let bucket = buckets.get(pid);
+        if (!bucket) {
+          bucket = {
+            rows: [],
+            deleted: [],
+            representativeHash: hash,
+            representativeKey: JSON.stringify([owner, item.derived.objectType, routingId]),
+            entityKeys: new Set<string>(),
+          };
+          buckets.set(pid, bucket);
+        }
+        bucket.rows.push(item.row);
+        for (const ek of rowEntityKeys) bucket.entityKeys.add(ek);
+      }
+
+      for (const delId of base.deleted) {
+        const fromBatch = inBatchUkById.get(delId);
+        const fromDb = resolvedById.get(delId);
+        let routingId = delId;
+        const delEntityKeys = new Set<string>([`${source.objectType}:id:${delId}`]);
+        if (fromBatch) {
+          if (useNaturalKey) routingId = fromBatch.primaryUk;
+          for (const uk of fromBatch.allUkKeys) delEntityKeys.add(uk);
+        } else if (fromDb) {
+          if (fromDb.primaryUk && (useNaturalKey || fromDb.hasPendingUkRoute)) {
+            routingId = fromDb.primaryUk;
+          }
+          for (const uk of fromDb.allUkKeys) delEntityKeys.add(uk);
+        }
+        const hash = computePartitionHash(owner, source.objectType, routingId);
+        const pid = hash % partitionCount;
+        let bucket = buckets.get(pid);
+        if (!bucket) {
+          bucket = {
+            rows: [],
+            deleted: [],
+            representativeHash: hash,
+            representativeKey: JSON.stringify([owner, source.objectType, routingId]),
+            entityKeys: new Set<string>(),
+          };
+          buckets.set(pid, bucket);
+        }
+        bucket.deleted.push(delId);
+        for (const ek of delEntityKeys) bucket.entityKeys.add(ek);
+      }
+
+      const transactions: Array<{
+        id: string;
+        state: string;
+        offset: number;
+        provenance: string;
+        partitionId: number;
+        stream: string;
+        rows: number;
+      }> = [];
+      for (const pid of [...buckets.keys()].sort((a, b) => a - b)) {
+        const bucket = buckets.get(pid)!;
+        const partitionStream = `${base.stream}#p${pid}`;
+        const submitted = await this.submitNext(
+          access,
+          model,
+          {
+            ...base,
+            stream: partitionStream,
+            rows: bucket.rows,
+            deleted: bucket.deleted,
+          },
+          {
+            client,
+            provenance: options.provenance ?? 'partitioned_stream',
+            partitionHash: bucket.representativeHash,
+            partitionKey: bucket.representativeKey,
+            entityKeys: [...bucket.entityKeys].sort(),
+          },
+        );
+        transactions.push({
+          ...submitted,
+          partitionId: pid,
+          stream: partitionStream,
+          rows: bucket.rows.length + bucket.deleted.length,
+        });
+      }
+      return { partitionCount, transactions };
+    };
+    return options.client ? run(options.client) : this.db.transaction(run);
+  }
+
   async inspect(access: Access, model: PublishedOntology, id: string, includeStream = false) {
     z.uuid().parse(id); await access.refresh();
     // Keep ordinary receipt polling point-only. A diagnostic read uses one snapshot, even while
@@ -225,7 +1083,10 @@ export class Indexing {
       const row=(await this.db.query(`SELECT * FROM ${this.db.schema}.index_transactions WHERE id=$1 AND owner=$2 FOR UPDATE`,[id,access.principal.owner],client)).rows[0];
       if (!row || row.state !== 'failed') throw new Conflict('Only failed index transactions can retry');
       const input=storedInputSchema.parse(row.input);
-      authorize(access,model,input.source); mapRows(model,input);
+      authorize(access,model,input.source);
+      if (!input.upsertByUniqueKey && !input.uniqueKeyName && !input.uniqueKeyFields && input.onRowError !== 'quarantine') {
+        mapRows(model,input);
+      }
       if ((await this.metadata.active(model.document.id,client,true)).release !== model.release) throw new Conflict('Indexing publication changed');
       // Original input/digest remain immutable; a retry is only allowed for its pinned publication.
       if (row.release !== model.release) throw new Conflict('Retry the original publication or submit a new stream for the new publication');
@@ -302,29 +1163,392 @@ export class Indexing {
       [...scope, input.stream, input.observedAt, replacement.fingerprint], client,
     );
   }
-  async runOne(): Promise<boolean> {
-    return profileDatabase(profile => this.applyOne(profile));
+
+  private async applyWithRowQuarantine(
+    graph: Objects,
+    input: StoredInput,
+    indexTxId: string,
+  ): Promise<number> {
+    const source = graph.model.sources.get(input.source);
+    if (!source) throw new NotFound('Datasource mapping is unavailable');
+    const type = graph.model.object(source.objectType);
+    const quarantine = new QuarantineService(this.db);
+    await graph.lockWrites();
+    const seenIds = new Set<string>();
+    let applied = 0;
+
+    for (let i = 0; i < input.rows.length; i++) {
+      const rawRow = input.rows[i]!;
+      const sp = `index_row_${i}`;
+      await this.db.query(`SAVEPOINT ${sp}`, [], graph.client);
+      try {
+        const properties = extractMappedProperties(source, rawRow);
+        const rawId = properties[type.primaryKey];
+        const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
+        if (typeof id !== 'string' || !id) {
+          throw new Conflict('Datasource row requires its declared primary key');
+        }
+        if (seenIds.has(id)) {
+          throw new Conflict(`Duplicate primary key "${id}" in source transaction`);
+        }
+        const ref = { type: type.apiName, id };
+        const parsed = graph.model.parseObject(ref, properties);
+        await graph.ingestBatch([{ ref, properties: parsed }], input.source, input.observedAt);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
+        seenIds.add(id);
+        applied++;
+      } catch (error) {
+        if (error instanceof pg.DatabaseError && (error.code === '40P01' || error.code === '55P03' || error.code === '40001')) {
+          throw error;
+        }
+        await this.db.query(`ROLLBACK TO SAVEPOINT ${sp}`, [], graph.client);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
+        const classified = classifyQuarantineError(error);
+        const mapped = extractMappedProperties(source, rawRow);
+        const rawId = mapped[type.primaryKey];
+        const rowKey = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId) : null;
+        await quarantine.record(
+          graph.access,
+          graph.model,
+          {
+            owner: graph.owner,
+            tenantId: graph.owner,
+            sourceKind: 'indexer',
+            sourceId: indexTxId,
+            datasource: input.source,
+            objectType: type.apiName,
+            rowKey,
+            rowLocator: `${input.stream}:${input.offset}:row[${i}]`,
+            rawPayload: rawRow,
+            observedAt: input.observedAt,
+            errorCode: classified.code,
+            errorMessage: classified.message,
+          },
+          graph.client,
+        );
+      }
+    }
+
+    const deletions: { ref: { type: string; id: string }; properties: null }[] = [];
+    for (const deletedId of input.deleted) {
+      if (seenIds.has(deletedId)) continue;
+      seenIds.add(deletedId);
+      deletions.push({ ref: { type: type.apiName, id: deletedId }, properties: null });
+    }
+    if (deletions.length > 0) {
+      await graph.ingestBatch(deletions, input.source, input.observedAt);
+      applied += deletions.length;
+    }
+    return applied;
   }
-  private async applyOne(profile: DatabaseProfile): Promise<boolean> {
+
+  private async applyNaturalKeySourceIngest(
+    graph: Objects,
+    input: StoredInput,
+    indexTxId: string,
+    quarantineInvalid: boolean,
+  ): Promise<number> {
+    const sourceDef = graph.model.sources.get(input.source);
+    if (!sourceDef) throw new NotFound('Datasource mapping is unavailable');
+    const type = graph.model.object(sourceDef.objectType);
+    const quarantine = quarantineInvalid ? new QuarantineService(this.db) : undefined;
+    await graph.lockWrites();
+    let applied = 0;
+
+    for (let i = 0; i < input.rows.length; i++) {
+      const rawRow = input.rows[i]!;
+      const mapped = extractMappedProperties(sourceDef, rawRow);
+      const upsertItem: UpsertObjectInput = {
+        type: sourceDef.objectType,
+        properties: mapped,
+        ...(input.uniqueKeyName ? { uniqueKeyName: input.uniqueKeyName } : {}),
+        ...(input.uniqueKeyFields ? { uniqueKeyFields: input.uniqueKeyFields } : {}),
+        onUnchanged: input.onUnchanged ?? 'noop',
+        scope: graph.owner,
+      };
+      if (!quarantine) {
+        await graph.ingestByUniqueKey(upsertItem, input.source, input.observedAt);
+        applied++;
+        continue;
+      }
+
+      const sp = `index_uk_row_${i}`;
+      await this.db.query(`SAVEPOINT ${sp}`, [], graph.client);
+      try {
+        await graph.ingestByUniqueKey(upsertItem, input.source, input.observedAt);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
+        applied++;
+      } catch (error) {
+        if (error instanceof pg.DatabaseError && (error.code === '40P01' || error.code === '55P03' || error.code === '40001')) {
+          throw error;
+        }
+        await this.db.query(`ROLLBACK TO SAVEPOINT ${sp}`, [], graph.client);
+        await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], graph.client);
+        const classified = classifyQuarantineError(error);
+        const rawId = mapped[type.primaryKey];
+        const rowKey = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId) : null;
+        await quarantine.record(
+          graph.access,
+          graph.model,
+          {
+            owner: graph.owner,
+            tenantId: graph.owner,
+            sourceKind: 'indexer',
+            sourceId: indexTxId,
+            datasource: input.source,
+            objectType: type.apiName,
+            rowKey,
+            rowLocator: `${input.stream}:${input.offset}:row[${i}]`,
+            rawPayload: rawRow,
+            observedAt: input.observedAt,
+            errorCode: classified.code,
+            errorMessage: classified.message,
+          },
+          graph.client,
+        );
+      }
+    }
+
+    if (input.deleted.length > 0) {
+      await graph.ingestBatch(
+        input.deleted.map(id => ({ ref: { type: sourceDef.objectType, id }, properties: null })),
+        input.source,
+        input.observedAt,
+      );
+      applied += input.deleted.length;
+    }
+    return applied;
+  }
+
+  async runOne(options?: PartitionWorkerOptions): Promise<boolean> {
+    return profileDatabase(profile => this.applyOne(profile, options));
+  }
+
+  private async applyOne(profile: DatabaseProfile, options?: PartitionWorkerOptions): Promise<boolean> {
     let selected: string | undefined, source: string | undefined, objects: number | undefined, state = 'applied';
     let sqlState: string | undefined, retryMs: number | undefined, attempt = 0;
     const started = performance.now();
+
+    const partitionCount = options?.partitionCount ?? 1;
+    const partitionId = options?.partitionId;
+    const partitioned = partitionCount > 1;
+    if (partitioned && (partitionId === undefined || !Number.isInteger(partitionId) || partitionId < 0 || partitionId >= partitionCount)) {
+      throw new InvalidInput(`Partitioned indexing requires partitionId in [0, ${partitionCount - 1}]`);
+    }
+    const holderId = options?.holderId ?? `indexer-p${partitionId ?? 0}`;
+    let leaseFenceToken: number | undefined;
+    if (partitioned) {
+      const lease = await this.acquirePartitionLease(partitionCount, partitionId!, holderId, options?.leaseMs ?? 15_000);
+      if (!lease.acquired) return false;
+      leaseFenceToken = lease.fenceToken;
+    }
+
     try {
       return await this.db.objectScopedTransaction(async client => {
-        const row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
+        if (partitioned) {
+          await this.db.query(
+            `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+            [this.db.lockKey('index-partition', String(partitionCount), String(partitionId!))],
+            client,
+          );
+          const leaseValid = (
+            await this.db.query<{ ok: boolean }>(
+              `SELECT EXISTS(
+                 SELECT 1 FROM ${this.db.schema}.index_partition_leases
+                 WHERE partition_count = $1 AND partition_id = $2
+                   AND holder_id = $3 AND fence_token = $4 AND lease_until > clock_timestamp()
+               ) AS ok`,
+              [partitionCount, partitionId!, holderId, leaseFenceToken!],
+              client,
+            )
+          ).rows[0]?.ok;
+          if (!leaseValid) {
+            selected = undefined;
+            return false;
+          }
+        }
+
+        const partitionPredicate = partitioned
+          ? `AND MOD(COALESCE(t.partition_hash, abs(hashtext(jsonb_build_array(t.owner, t.ontology, t.source, t.stream)::text))), $2::int) = $3::int`
+          : '';
+        const queryParams = partitioned ? [selected ?? null, partitionCount, partitionId!] : [selected ?? null];
+
+        // Entity-scoped cross-stream precedence: another stream `prev` sharing an entity with `alias`
+        // blocks `alias` iff `prev` precedes the minimum enqueue_seq among ALL unapplied rows in
+        // `alias`'s own stream that actually touch the SAME shared entity key(s).
+        const entityScopedPrecedenceClause = (alias: string) => `NOT EXISTS (
+          SELECT 1 FROM ${this.db.schema}.index_transactions prev
+          CROSS JOIN LATERAL (
+            SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
+            FROM ${this.db.schema}.index_transactions mine
+            WHERE mine.owner = ${alias}.owner
+              AND mine.ontology = ${alias}.ontology
+              AND mine.source = ${alias}.source
+              AND mine.stream = ${alias}.stream
+              AND mine.state IN ('pending', 'canceled')
+              AND mine.applied_at IS NULL
+              AND mine.entity_keys && ${alias}.entity_keys
+              AND mine.entity_keys && prev.entity_keys
+          ) shared_min
+          WHERE prev.owner = ${alias}.owner
+            AND prev.ontology = ${alias}.ontology
+            AND (prev.source <> ${alias}.source OR prev.stream <> ${alias}.stream)
+            AND prev.state IN ('pending', 'canceled')
+            AND prev.applied_at IS NULL
+            AND prev.id <> ${alias}.id
+            AND cardinality(${alias}.entity_keys) > 0
+            AND prev.entity_keys && ${alias}.entity_keys
+            AND (
+              prev.enqueue_seq < shared_min.min_seq
+              OR (prev.enqueue_seq IS NOT DISTINCT FROM shared_min.min_seq AND prev.submitted_at < shared_min.min_at)
+            )
+        )`;
+
+        let row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
           JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
           WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
             AND (t.retry_at IS NULL OR t.retry_at <= now())
             AND ($1::uuid IS NULL OR t.id=$1)
-          ORDER BY t.submitted_at FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`,[selected ?? null],client)).rows[0];
+            ${partitionPredicate}
+            AND ${entityScopedPrecedenceClause('t')}
+          ORDER BY t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+
+        // Tier-2 cycle breaker: complete O(V + E) iterative Tarjan SCC over the unapplied wait-for graph
+        // (zero arbitrary depth cap; fires ONLY on mathematically proven cycles, never on offset gaps!).
+        if (!row) {
+          const graphRes = (
+            await this.db.query<{ nodes: WaitForGraphNode[]; edges: WaitForGraphEdge[] }>(
+              `WITH unapplied AS (
+                 SELECT t.id, t.owner, t.ontology, t.source, t.stream, t.offset_value,
+                        t.enqueue_seq, t.submitted_at, t.entity_keys,
+                        (t.offset_value = s.applied_offset + 1 AND (t.retry_at IS NULL OR t.retry_at <= now())) AS is_ready_head
+                 FROM ${this.db.schema}.index_transactions t
+                 JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
+                 WHERE t.state IN ('pending', 'canceled')
+                   AND t.applied_at IS NULL
+                   AND t.offset_value > s.applied_offset
+               ),
+               edges AS (
+                 -- Edge Type 1: non-head unapplied row waits on its own stream's ready head (no edge if stream is gapped/backed-off)
+                 SELECT u.id AS from_id, v.id AS to_id
+                 FROM unapplied u
+                 JOIN unapplied v
+                   ON v.owner = u.owner
+                  AND v.ontology = u.ontology
+                  AND v.source = u.source
+                  AND v.stream = u.stream
+                  AND v.is_ready_head
+                  AND v.offset_value < u.offset_value
+                 UNION
+                 -- Edge Type 2: ready stream-head waits on an earlier unapplied row in another stream sharing entity_keys
+                 SELECT u.id AS from_id, v.id AS to_id
+                 FROM unapplied u
+                 JOIN unapplied v
+                   ON v.owner = u.owner
+                  AND v.ontology = u.ontology
+                  AND (v.source <> u.source OR v.stream <> u.stream)
+                  AND v.id <> u.id
+                  AND u.is_ready_head
+                  AND cardinality(u.entity_keys) > 0
+                  AND v.entity_keys && u.entity_keys
+                 CROSS JOIN LATERAL (
+                   SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
+                   FROM unapplied mine
+                   WHERE mine.owner = u.owner
+                     AND mine.ontology = u.ontology
+                     AND mine.source = u.source
+                     AND mine.stream = u.stream
+                     AND mine.entity_keys && u.entity_keys
+                     AND mine.entity_keys && v.entity_keys
+                 ) shared_min
+                 WHERE v.enqueue_seq < shared_min.min_seq
+                    OR (v.enqueue_seq IS NOT DISTINCT FROM shared_min.min_seq AND v.submitted_at < shared_min.min_at)
+               ),
+               edge_nodes AS (
+                 SELECT from_id AS id FROM edges
+                 UNION
+                 SELECT to_id AS id FROM edges
+               )
+               SELECT
+                 COALESCE((
+                   SELECT json_agg(json_build_object(
+                     'id', u.id,
+                     'owner', u.owner,
+                     'ontology', u.ontology,
+                     'source', u.source,
+                     'stream', u.stream,
+                     'enqueueSeq', u.enqueue_seq::text,
+                     'submittedAt', u.submitted_at,
+                     'isReadyHead', u.is_ready_head
+                   ))
+                   FROM unapplied u
+                   JOIN edge_nodes en ON en.id = u.id
+                 ), '[]'::json) AS nodes,
+                 COALESCE((
+                   SELECT json_agg(json_build_object('fromId', e.from_id, 'toId', e.to_id))
+                   FROM edges e
+                 ), '[]'::json) AS edges`,
+              [],
+              client,
+            )
+          ).rows[0];
+          const winnerIds = graphRes
+            ? selectProvenCycleBreakerHeads(graphRes.nodes ?? [], graphRes.edges ?? [])
+            : [];
+          if (winnerIds.length > 0) {
+            const tier2Params = partitioned
+              ? [selected ?? null, partitionCount, partitionId!, winnerIds]
+              : [selected ?? null, winnerIds];
+            const winnerParam = partitioned ? '$4::uuid[]' : '$2::uuid[]';
+            row = (
+              await this.db.query(
+                `SELECT t.*
+                 FROM ${this.db.schema}.index_transactions t
+                 JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
+                 WHERE t.id = ANY(${winnerParam})
+                   AND t.state IN ('pending', 'canceled')
+                   AND t.applied_at IS NULL
+                   AND t.offset_value = s.applied_offset + 1
+                   AND (t.retry_at IS NULL OR t.retry_at <= now())
+                   AND ($1::uuid IS NULL OR t.id = $1)
+                   ${partitionPredicate}
+                 ORDER BY array_position(${winnerParam}, t.id) ASC
+                 FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`,
+                tier2Params,
+                client,
+              )
+            ).rows[0];
+          }
+        }
         // The existing exclusive fallback reruns this callback. It must not switch to another stream.
         if (!row) { selected = undefined; return false; }
         selected=String(row.id); source=String(row.source);
         attempt = Number(row.attempts) + 1;
+        const assertLeaseStillValidForCommit = async () => {
+          if (!partitioned) return;
+          const fenced = await this.db.query<{ fence_token: string }>(
+            `SELECT fence_token::text AS fence_token
+             FROM ${this.db.schema}.index_partition_leases
+             WHERE partition_count = $1
+               AND partition_id = $2
+               AND holder_id = $3
+               AND fence_token = $4
+               AND lease_until > clock_timestamp()
+             FOR UPDATE`,
+            [partitionCount, partitionId!, holderId, leaseFenceToken!],
+            client,
+          );
+          if (!fenced.rowCount) {
+            throw new PartitionLeaseLostError(
+              `Partition lease (${partitionCount}:${partitionId!}, holder=${holderId}, token=${leaseFenceToken!}) expired or was superseded before commit`,
+            );
+          }
+        };
         if (row.state === 'canceled') {
           state='canceled';
           await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,row.offset_value],client);
           await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET applied_at=now() WHERE id=$1`,[row.id],client);
+          await assertLeaseStillValidForCommit();
           return true;
         }
         const actorOwner = row.actor_owner ? String(row.actor_owner) : String(row.owner);
@@ -345,6 +1569,20 @@ export class Indexing {
           SELECT set_config('lock_timeout','2s',true)
           WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1ms' AND interval '2s'`,[],client);
         try {
+          const rowEntityKeys = Array.isArray(row.entity_keys) ? (row.entity_keys as string[]).filter(Boolean) : [];
+          if (rowEntityKeys.length > 0) {
+            const sortedLockKeys = [...new Set(rowEntityKeys)]
+              .sort()
+              .map(ek => this.db.lockKey('index-entity', String(row.owner), String(row.ontology), ek));
+            await this.db.query(
+              `WITH ordered AS MATERIALIZED (
+                 SELECT k FROM unnest($1::text[]) WITH ORDINALITY AS u(k, ord) ORDER BY ord ASC
+               )
+               SELECT count(*) FROM (SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM ordered) locked`,
+              [sortedLockKeys],
+              client,
+            );
+          }
           await graph.lockWrites();
           const latest = (await this.db.query<{ replacement_at: Date; replacement_digest: string }>(
             `SELECT replacement_at,replacement_digest FROM ${this.db.schema}.index_streams
@@ -356,9 +1594,15 @@ export class Indexing {
             throw new Conflict('One snapshot observation time contains different datasource outputs');
           // Objects resolves source values with user edits and journals changes in this transaction.
           const applyToProjection = observed > watermark;
+          const quarantineInvalid = input.onRowError === 'quarantine' || options?.quarantineInvalidRows === true;
+          const useNaturalKeyUpsert = Boolean(input.upsertByUniqueKey || input.uniqueKeyName || input.uniqueKeyFields);
           if (applyToProjection) {
             if (input.replacement) await this.applyReplacement(graph, input, input.replacement, String(row.id));
-            else {
+            else if (useNaturalKeyUpsert) {
+              objects = await this.applyNaturalKeySourceIngest(graph, input, String(row.id), quarantineInvalid);
+            } else if (quarantineInvalid) {
+              objects = await this.applyWithRowQuarantine(graph, input, String(row.id));
+            } else {
               const batch=mapRows(model,input); objects=batch.length;
               await graph.ingestBatch(batch,input.source,input.observedAt);
             }
@@ -366,6 +1610,7 @@ export class Indexing {
           await access.refresh(client,[String(row.ontology)]);
           await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,input.offset],client);
           await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,retry_at=NULL,applied_at=now(),applied_to_projection=$2 WHERE id=$1`,[row.id,applyToProjection],client);
+          await assertLeaseStillValidForCommit();
           return true;
         } catch (error) {
           // Never infer lock contention from cancellation (57014) or an ambiguous commit.
@@ -379,10 +1624,15 @@ export class Indexing {
             SET state=$2,attempts=attempts+1,error='LockUnavailable',
               retry_at=clock_timestamp()+$3::int * interval '1 millisecond'
             WHERE id=$1`, [selected, state, retryMs ?? null], client);
+          await assertLeaseStillValidForCommit();
           return true;
         }
       }, 'indexing.apply');
     } catch (error) {
+      if (error instanceof PartitionLeaseLostError) {
+        state = 'lease_lost';
+        return false;
+      }
       if (!selected) throw error;
       state='failed';
       retryMs = undefined;
@@ -393,13 +1643,26 @@ export class Indexing {
     } finally {
       if (selected) console.info(JSON.stringify({
         event: 'index_apply', transactionId: selected, source, objects, state, attempt, sqlState, retryMs,
+        ...(partitioned ? { partitionCount, partitionId } : {}),
         durationMs: Math.round(performance.now() - started), db: profileSummary(profile),
       }));
     }
   }
-  async run(signal: AbortSignal) {
+
+  async run(signal: AbortSignal, options: IndexingRunOptions = {}) {
+    const partitionCount = configuredIndexerPartitionCount(options.partitionCount);
+    const pinnedPartition = configuredIndexerPartitionId(options.partitionId);
+    if (pinnedPartition !== undefined && (pinnedPartition < 0 || pinnedPartition >= partitionCount)) {
+      throw new InvalidInput(`Indexer partitionId ${pinnedPartition} out of range for partitionCount ${partitionCount}`);
+    }
+    const holderPrefix = options.holderIdPrefix ?? `indexer-${randomUUID().slice(0, 8)}`;
+    const leaseMs = options.leaseMs ?? 15_000;
+
     let listener: pg.PoolClient | undefined;
-    let wake: (() => void) | undefined;
+    const waiters = new Set<() => void>();
+    const wakeAll = () => {
+      for (const wake of [...waiters]) wake();
+    };
     let listenerBroken = true;
     let reconnecting: Promise<void> | undefined;
     const connectListener = async () => {
@@ -416,10 +1679,10 @@ export class Indexing {
       }
       listener = client;
       listenerBroken = false;
-      client.on('notification', () => wake?.());
+      client.on('notification', () => wakeAll());
       client.on('error', () => {
         if (listener === client) listenerBroken = true;
-        wake?.();
+        wakeAll();
       });
       try {
         await client.query('LISTEN eigos_indexing');
@@ -441,31 +1704,91 @@ export class Indexing {
       }
       await reconnecting;
     };
-    const abort = () => wake?.();
+    const waitIdle = (ms = 1000) =>
+      new Promise<void>(resolve => {
+        if (signal.aborted) return resolve();
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', done);
+          waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        signal.addEventListener('abort', done, { once: true });
+        waiters.add(done);
+      });
+
+    const abort = () => wakeAll();
     signal.addEventListener('abort', abort);
-    try {
-      await ensureListener();
+
+    const assignedPartitions: number[] =
+      partitionCount === 1
+        ? [0]
+        : pinnedPartition !== undefined
+          ? [pinnedPartition]
+          : Array.from({ length: partitionCount }, (_, i) => i);
+    const workerConcurrency =
+      partitionCount === 1 || pinnedPartition !== undefined
+        ? 1
+        : Math.min(assignedPartitions.length, configuredIndexerConcurrency(options.workerConcurrency, assignedPartitions.length));
+
+    const workerSlices: number[][] = Array.from({ length: workerConcurrency }, () => []);
+    assignedPartitions.forEach((pid, idx) => {
+      workerSlices[idx % workerConcurrency]!.push(pid);
+    });
+
+    const runWorkerLoop = async (workerIndex: number, slice: number[]) => {
+      const holderId = `${holderPrefix}-w${workerIndex}`;
       let consecutiveErrors = 0;
-      while (!signal.aborted) {
-        try {
-          await ensureListener();
-          const ran = await this.runOne();
-          consecutiveErrors = 0;
-          if (ran) continue;
-          await Promise.race([new Promise<void>(resolve => { wake = resolve; }), delay(1000, undefined, { signal }).catch(() => {})]);
-        } catch (error) {
-          if (signal.aborted) break;
-          consecutiveErrors++;
-          const backoffMs = Math.min(30_000, 250 * (2 ** Math.min(consecutiveErrors - 1, 7)));
-          console.error(JSON.stringify({
-            event: 'indexing_loop_error',
-            consecutiveErrors,
-            backoffMs,
-            message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown indexing loop error',
-          }));
-          await delay(backoffMs, undefined, { signal }).catch(() => {});
+      try {
+        while (!signal.aborted) {
+          try {
+            await ensureListener();
+            let ranAny = false;
+            for (const pid of slice) {
+              if (signal.aborted) break;
+              const ran = await this.runOne(
+                partitionCount > 1
+                  ? {
+                      partitionCount,
+                      partitionId: pid,
+                      holderId: `${holderId}-p${pid}`,
+                      leaseMs,
+                      quarantineInvalidRows: options.quarantineInvalidRows,
+                    }
+                  : { quarantineInvalidRows: options.quarantineInvalidRows },
+              );
+              if (ran) ranAny = true;
+            }
+            consecutiveErrors = 0;
+            if (ranAny) continue;
+            await waitIdle(1000);
+          } catch (error) {
+            if (signal.aborted) break;
+            consecutiveErrors++;
+            const backoffMs = Math.min(30_000, 250 * (2 ** Math.min(consecutiveErrors - 1, 7)));
+            console.error(JSON.stringify({
+              event: 'indexing_loop_error',
+              workerIndex,
+              consecutiveErrors,
+              backoffMs,
+              message: error instanceof Error ? error.message.slice(0, 240) : 'Unknown indexing loop error',
+            }));
+            await delay(backoffMs, undefined, { signal }).catch(() => {});
+          }
+        }
+      } finally {
+        if (partitionCount > 1) {
+          for (const pid of slice) {
+            await this.releasePartitionLease(partitionCount, pid, `${holderId}-p${pid}`).catch(() => {});
+          }
         }
       }
+    };
+
+    try {
+      await ensureListener();
+      await Promise.all(workerSlices.map((slice, idx) => runWorkerLoop(idx, slice)));
     } finally {
       signal.removeEventListener('abort', abort);
       await reconnecting;

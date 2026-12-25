@@ -3,6 +3,7 @@ import type { ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
 import type { ObjectChange, LinkChange } from './action-journal.js';
+import { extractObjectUniqueKeyEntries, lockNaturalKeys, syncObjectUniqueKeys } from './unique-keys.js';
 
 type Properties = Record<string,unknown>;
 type Version = { revision:number; properties:Properties };
@@ -73,6 +74,23 @@ export class HotEditBuffer {
     const result=await this.db.query(`UPDATE ${s}.objects SET properties=$5,revision=$6
       WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 AND revision=$7`,[...base,this.current.properties,this.current.revision,this.original.revision],this.client);
     if (result.rowCount!==1) throw new OptimisticLockConflict('Object revision changed');
+    if (this.model.objectUniqueKeys(this.ref.type).length > 0) {
+      const ukEntries = [
+        ...extractObjectUniqueKeyEntries(this.model, this.ref.type, this.original.properties),
+        ...extractObjectUniqueKeyEntries(this.model, this.ref.type, this.current.properties),
+      ];
+      if (ukEntries.length > 0) {
+        await lockNaturalKeys(this.db, this.model.projection, this.owner, this.ref.type, ukEntries, this.client);
+      }
+      await syncObjectUniqueKeys(
+        this.db,
+        this.model,
+        this.model.projection,
+        this.owner,
+        [{ ref: this.ref, properties: this.current.properties }],
+        this.client,
+      );
+    }
     const fields=Object.assign({},...this.steps.map(step=>step.fields));
     const overrides=Object.fromEntries(Object.entries(fields).map(([name,value])=>[name,{value}]));
     await this.db.query(`WITH legacy AS (

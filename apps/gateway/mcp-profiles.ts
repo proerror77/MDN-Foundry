@@ -62,7 +62,12 @@ export const MCP_INGEST_TOOLS: ReadonlySet<string> = new Set([
   'ontology_list_pipelines',
   'ontology_run_pipeline',
   'ontology_get_pipeline_build',
+  'ontology_upsert_object',
+  'ontology_upsert_objects',
   'ontology_list_quarantined_rows',
+  'ontology_get_quarantined_row',
+  'ontology_replay_quarantined_row',
+  'ontology_dismiss_quarantined_row',
   'ontology_replay_quarantined_rows',
   // Time-series
   'ontology_ingest_time_series',
