@@ -167,8 +167,13 @@ function selectProvenCycleBreakerHeads(
 
   const winners: Array<{ seq: bigint | null; atMs: number; id: string }> = [];
   for (const scc of cyclicSccs) {
+    const sccSet = new Set(scc);
     const sccNodes = scc.map(id => nodeById.get(id)!).filter(Boolean);
-    const readyHeads = sccNodes.filter(n => n.isReadyHead);
+    // Only ready stream-heads with ZERO outgoing wait-for dependencies outside their own SCC
+    // are eligible for cycle-breaking (preserving external offset gaps & downstream SCC precedence).
+    const readyHeads = sccNodes.filter(
+      n => n.isReadyHead && (adjacency.get(n.id) ?? []).every(targetId => sccSet.has(targetId)),
+    );
     if (!readyHeads.length) continue;
 
     // Score each ready head by the minimum (enqueueSeq, submittedAt) across cycle-member rows in its own stream.

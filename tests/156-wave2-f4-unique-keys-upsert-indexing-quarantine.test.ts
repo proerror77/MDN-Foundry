@@ -2503,3 +2503,113 @@ test('21. [P1 Codex Round 6] Complete Tarjan SCC cycle detection breaks and drai
     await f.close();
   }
 });
+
+test('22. [P1 Codex Round 7] Cycle-breaker disqualifies SCC heads with external dependencies outside their SCC (A1(X,W) -> C2(W) with missing C1)', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    // Exact Codex Round 7 probe:
+    // A2(Y) @ 19:04, B2(X) @ 19:05, C2(W) @ 19:01 (C1 missing!), B1(Y) @ 19:02, A1(X, W) @ 19:03.
+    // Cyclic SCC is {A1, B2, B1, A2}, but A1(X, W) ALSO has external edge A1 -> C2(W) outside the SCC!
+    // B1(Y) has ONLY internal edge B1 -> A2 inside the SCC -> B1 MUST break the cycle, NOT A1!
+    const a2Y = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scc-A',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T19:04:00.000Z',
+      rows: [{ id: 'scc-Y', name: 'A2-Y', email: 'sccy@review.io', tier: 'pro', seq: 2 }],
+    });
+    const b2X = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scc-B',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T19:05:00.000Z',
+      rows: [{ id: 'scc-X', name: 'B2-X', email: 'sccx@review.io', tier: 'pro', seq: 2 }],
+    });
+    const c2W = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scc-C',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T19:01:00.000Z',
+      rows: [{ id: 'scc-W', name: 'C2-W', email: 'sccw@review.io', tier: 'free', seq: 1 }],
+    });
+    const b1Y = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scc-B',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T19:02:00.000Z',
+      rows: [{ id: 'scc-Y', name: 'B1-Y', email: 'sccy@review.io', tier: 'free', seq: 1 }],
+    });
+    const a1XW = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scc-A',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T19:03:00.000Z',
+      rows: [
+        { id: 'scc-X', name: 'A1-X', email: 'sccx@review.io', tier: 'free', seq: 1 },
+        { id: 'scc-W', name: 'A1-W', email: 'sccw@review.io', tier: 'pro', seq: 2 },
+      ],
+    });
+
+    // While C1 is missing:
+    // Drain 1 -> B1(Y) (breaks cycle cleanly since B1 has 0 external edges!)
+    // Drain 2 -> B2(X) (now runnable via Tier 1!)
+    // Drain 3 -> false! A1(X, W) MUST wait on C2(W), NOT bypass the missing C1 gap!
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, b1Y.id)).state, 'applied', 'B1(Y) must break the cycle (zero external edges)');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1XW.id)).state, 'pending', 'A1(X,W) must NOT run ahead of C2(W)');
+
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, b2X.id)).state, 'applied');
+
+    assert.equal(await indexing.runOne(), false, 'A1(X,W) must remain blocked while C1 is missing');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1XW.id)).state, 'pending');
+    assert.equal((await indexing.inspect(f.accessA, f.model, c2W.id)).state, 'pending');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2Y.id)).state, 'pending');
+
+    // Now C1(Z) arrives at minute 00, closing stream scc-C!
+    const c1Z = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scc-C',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T19:00:00.000Z',
+      rows: [{ id: 'scc-Z', name: 'C1-Z', email: 'sccz@review.io', tier: 'free', seq: 1 }],
+    });
+
+    // Drain remaining 4 transactions cleanly: C1(Z) -> C2(W) -> A1(X, W) -> A2(Y)!
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, c1Z.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, c2W.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1XW.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2Y.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), false);
+
+    // Entity W history MUST be strictly [C2-W, A1-W] (C2 applied first at 19:01, then A1 at 19:03)!
+    const wHistory = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new EditHistory(f.rlsDb).read(new Objects(f.rlsDb, f.model, f.accessA), { type: 'Customer', id: 'scc-W' }),
+    );
+    assert.deepEqual(
+      wHistory.items.map(item => item.after?.name),
+      ['C2-W', 'A1-W'],
+      'Entity W must preserve exact causal order [C2-W, A1-W]',
+    );
+
+    // Verify B2-X (19:05) was NOT overwritten by stale A1-X (19:03)
+    const xObj = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'scc-X' }),
+    );
+    assert.equal(xObj.properties.name, 'B2-X');
+  } finally {
+    await f.close();
+  }
+});
