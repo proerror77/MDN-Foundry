@@ -1040,7 +1040,9 @@ test('6. Online DB upgrade from pre-F4 schema with FORCE RLS & non-owner runtime
     await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
     await adminDb.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
 
-    // Simulate a pre-F4 database state: drop F4 tables/columns and remove F4 migration ledger entry
+    // Simulate a pre-F4 database state: drop F4 tables/triggers/columns and remove F4 migration ledger entry
+    await adminDb.query(`DROP TRIGGER IF EXISTS eigos_cleanup_object_unique_keys ON ${adminDb.schema}.objects`);
+    await adminDb.query(`DROP FUNCTION IF EXISTS ${adminDb.schema}.cleanup_object_unique_keys()`);
     await adminDb.query(`DROP TABLE IF EXISTS ${adminDb.schema}.object_unique_keys CASCADE`);
     await adminDb.query(`DROP TABLE IF EXISTS ${adminDb.schema}.index_partition_leases CASCADE`);
     await adminDb.query(`ALTER TABLE ${adminDb.schema}.index_transactions DROP COLUMN IF EXISTS partition_key, DROP COLUMN IF EXISTS partition_hash`);

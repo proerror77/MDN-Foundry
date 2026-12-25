@@ -30,7 +30,13 @@ import {
 } from './full-text-search.js';
 import { MEDIA_SET_INDEXES, MEDIA_SET_TABLES, mediaSetTableDdl } from './media-sets.js';
 import { DATASET_INDEXES, DATASET_TABLES, datasetTableDdl } from './datasets.js';
-import { OBJECT_UNIQUE_KEYS_INDEXES, OBJECT_UNIQUE_KEYS_TABLE, objectUniqueKeysTableDdl } from './unique-keys.js';
+import {
+  OBJECT_UNIQUE_KEYS_INDEXES,
+  OBJECT_UNIQUE_KEYS_TABLE,
+  objectUniqueKeysDeleteTriggerDdl,
+  objectUniqueKeysDeleteTriggerFunctionDdl,
+  objectUniqueKeysTableDdl,
+} from './unique-keys.js';
 import { INDEX_PARTITION_INDEXES, INDEX_PARTITION_LEASES_TABLE, indexPartitionLeasesTableDdl } from './indexing.js';
 import {
   QUARANTINED_ROWS_EXPAND_COLUMNS,
@@ -1825,10 +1831,24 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       const hasTable = async (name: string) =>
         Boolean((await db.query<{ r: string | null }>('SELECT to_regclass($1) AS r', [`${s}.${name}`])).rows[0]?.r);
 
-      // 1. Natural-key uniqueness enforcement table (projection + owner RLS)
+      // 1. Natural-key uniqueness enforcement table (projection + owner RLS + atomic DELETE cleanup trigger)
       await runLockSafeDdl(db, objectUniqueKeysTableDdl(s), opts);
       for (const idx of OBJECT_UNIQUE_KEYS_INDEXES) {
         await createIndexConcurrently(db, idx, opts);
+      }
+      await runLockSafeDdl(db, objectUniqueKeysDeleteTriggerFunctionDdl(s), opts);
+      await propagateFunctionExecuteOnline(db, `${s}.cleanup_object_unique_keys()`, ['objects', 'releases'], opts);
+      const hasUkTrigger = (
+        await db.query<{ exists: boolean }>(
+          `SELECT EXISTS(
+             SELECT 1 FROM pg_trigger
+              WHERE tgrelid = to_regclass($1) AND tgname = 'eigos_cleanup_object_unique_keys' AND NOT tgisinternal
+           ) AS exists`,
+          [`${s}.objects`],
+        )
+      ).rows[0]?.exists;
+      if (!hasUkTrigger) {
+        await runLockSafeDdl(db, objectUniqueKeysDeleteTriggerDdl(s), opts);
       }
       await propagateOwnerRlsOnline(db, OBJECT_UNIQUE_KEYS_TABLE, ['objects'], opts);
       await propagateTableGrantsOnline(db, OBJECT_UNIQUE_KEYS_TABLE, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);

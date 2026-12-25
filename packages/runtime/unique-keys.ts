@@ -25,18 +25,47 @@ export function objectUniqueKeysTableDdl(schema: string): string {
       key_digest text NOT NULL,
       object_id text NOT NULL,
       key_values jsonb NOT NULL,
-      PRIMARY KEY (projection, owner, type, key_name, key_digest),
-      FOREIGN KEY (projection, owner, type, object_id)
-        REFERENCES ${schema}.objects(projection, owner, type, id) ON DELETE CASCADE
+      PRIMARY KEY (projection, owner, type, key_name, key_digest)
     );
   `;
 }
 
+export function objectUniqueKeysDeleteTriggerFunctionDdl(schema: string): string {
+  return `
+    CREATE OR REPLACE FUNCTION ${schema}.cleanup_object_unique_keys() RETURNS trigger
+    LANGUAGE plpgsql AS $uk_trg$
+    BEGIN
+      DELETE FROM ${schema}.object_unique_keys
+       WHERE projection = OLD.projection AND owner = OLD.owner AND type = OLD.type AND object_id = OLD.id;
+      RETURN OLD;
+    END $uk_trg$;
+  `;
+}
+
+export function objectUniqueKeysDeleteTriggerDdl(schema: string): string {
+  return `CREATE TRIGGER eigos_cleanup_object_unique_keys AFTER DELETE ON ${schema}.objects FOR EACH ROW EXECUTE FUNCTION ${schema}.cleanup_object_unique_keys()`;
+}
+
 export async function initializeObjectUniqueKeys(db: Database): Promise<void> {
+  const s = db.schema;
+  const rel = pg.escapeLiteral(`${s}.objects`);
+  const createTrigger = pg.escapeLiteral(objectUniqueKeysDeleteTriggerDdl(s));
   await db.query(`
-    ${objectUniqueKeysTableDdl(db.schema)}
+    ${objectUniqueKeysTableDdl(s)}
     CREATE INDEX IF NOT EXISTS object_unique_keys_object_idx
-      ON ${db.schema}.object_unique_keys (projection, owner, type, object_id);
+      ON ${s}.object_unique_keys (projection, owner, type, object_id);
+    ${objectUniqueKeysDeleteTriggerFunctionDdl(s)}
+    DO $uk_attach$
+    DECLARE
+      rel_oid regclass := pg_catalog.to_regclass(${rel});
+    BEGIN
+      IF rel_oid IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger
+         WHERE tgrelid = rel_oid AND tgname = 'eigos_cleanup_object_unique_keys' AND NOT tgisinternal
+      ) THEN
+        EXECUTE ${createTrigger};
+      END IF;
+    END $uk_attach$;
   `);
 }
 
