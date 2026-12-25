@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
@@ -263,6 +263,11 @@ export interface NotificationEgressDispatcherOptions {
   claimLeaseMs?: number;
   dnsLookup?: typeof defaultDnsLookup;
   staticTargets?: Readonly<Record<string, Partial<NotificationEgressTargetConfig> & { url: string; egressType?: NotificationEgressType }>>;
+  /**
+   * When true, background worker sweeps skip Data Health alerts (`delivery_id LIKE 'dh_del_%'`)
+   * so an independently configured legacy `DataHealthAlertDeliverer` remains the sole delivery owner.
+   */
+  excludeDataHealthAlerts?: boolean;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
 }
@@ -856,6 +861,7 @@ export class NotificationEgressDispatcher {
   private readonly configuredClaimLeaseMs?: number;
   private readonly dnsLookup: typeof defaultDnsLookup;
   private readonly staticTargets: Map<string, NotificationEgressTargetConfig>;
+  private readonly excludeDataHealthAlerts: boolean;
   private readonly clock: () => Date;
 
   constructor(private readonly db: Database, options: NotificationEgressDispatcherOptions = {}) {
@@ -867,6 +873,7 @@ export class NotificationEgressDispatcher {
       ? Math.min(300_000, Math.max(500, Math.floor(options.claimLeaseMs)))
       : undefined;
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+    this.excludeDataHealthAlerts = Boolean(options.excludeDataHealthAlerts);
     this.clock = options.now ?? (() => new Date());
     this.staticTargets = parseStaticTargetsFromEnv(env, this.allowLocalHttp);
     for (const [name, raw] of Object.entries(options.staticTargets ?? {})) {
@@ -1346,6 +1353,8 @@ export class NotificationEgressDispatcher {
             error: reason,
             now: claimStartNow,
           });
+          const effectiveShortCircuitState =
+            notification.deliveryState === 'delivery_unknown' ? 'delivery_unknown' as const : 'rejected' as const;
           return {
             shortCircuit: {
               notificationId: notification.id,
@@ -1356,7 +1365,7 @@ export class NotificationEgressDispatcher {
               egressTarget: notification.egressTarget,
               egressType,
               outcome: 'transport_rejected' as const,
-              deliveryState: 'rejected' as const,
+              deliveryState: effectiveShortCircuitState,
               attemptCount: nextAttempt,
               httpStatus: null,
               businessCode: null,
@@ -1395,6 +1404,8 @@ export class NotificationEgressDispatcher {
             error: errMsg,
             now: claimStartNow,
           });
+          const effectiveSsrfState =
+            notification.deliveryState === 'delivery_unknown' ? 'delivery_unknown' as const : 'rejected' as const;
           return {
             shortCircuit: {
               notificationId: notification.id,
@@ -1405,7 +1416,7 @@ export class NotificationEgressDispatcher {
               egressTarget: target.name,
               egressType,
               outcome: 'transport_rejected' as const,
-              deliveryState: 'rejected' as const,
+              deliveryState: effectiveSsrfState,
               attemptCount: nextAttempt,
               httpStatus: null,
               businessCode: null,
@@ -1624,6 +1635,8 @@ export class NotificationEgressDispatcher {
             claimToken,
             now: freshNow(),
           });
+          const effectiveCapState =
+            current.deliveryState === 'delivery_unknown' ? 'delivery_unknown' as const : 'rejected' as const;
           return {
             shortCircuit: {
               notificationId: current.id,
@@ -1634,7 +1647,7 @@ export class NotificationEgressDispatcher {
               egressTarget: target.name,
               egressType,
               outcome: 'cap_exceeded' as const,
-              deliveryState: 'rejected' as const,
+              deliveryState: effectiveCapState,
               attemptCount: nextAttempt,
               httpStatus: null,
               businessCode: null,
@@ -1895,12 +1908,20 @@ export class NotificationEgressDispatcher {
 
     // Phase 3: Fenced completion — update `process_notifications` ONLY if our exact
     // `delivery_claim_token` still holds the claim AND state is not already terminal `delivered`.
+    // Ordinary retry of a `delivery_unknown` notification ONLY resolves it when the retry
+    // succeeds (`delivered`); a rejected retry does NOT prove whether the earlier lost-receipt
+    // attempt succeeded and MUST retain monotonic `delivery_unknown` until confirmed delivered
+    // or explicitly reconciled out-of-band via `reconcileDelivery`.
+    const resolvedByRetry = wasUnknown && resultingState === 'delivered';
+    const effectiveState: Exclude<NotificationDeliveryState, 'local_only'> =
+      wasUnknown && resultingState === 'rejected' ? 'delivery_unknown' : resultingState;
     const attempt = await this.db.withOwner(actorOwner, () =>
       this.db.transaction(tx =>
         this.recordAttemptTx(tx, {
           notification,
           actorOwner,
           deliveryId,
+          attemptId,
           attemptNumber,
           egressTarget: target.name,
           egressType,
@@ -1910,7 +1931,8 @@ export class NotificationEgressDispatcher {
           businessCode,
           receiptId,
           error: errorMsg,
-          reconciled: wasUnknown && (resultingState === 'delivered' || resultingState === 'rejected'),
+          reconciled: resolvedByRetry,
+          explicitReconcile: false,
           claimToken,
           now: finishedAt,
         }),
@@ -1926,7 +1948,7 @@ export class NotificationEgressDispatcher {
       egressTarget: target.name,
       egressType,
       outcome,
-      deliveryState: resultingState,
+      deliveryState: effectiveState,
       attemptCount: attemptNumber,
       httpStatus,
       businessCode,
@@ -1934,8 +1956,8 @@ export class NotificationEgressDispatcher {
       error: errorMsg,
       deliverySemantics: NOTIFICATION_DELIVERY_SEMANTICS,
       duplicateRiskOnRetry: !target.idempotentReceiver,
-      deliveredAt: resultingState === 'delivered' ? finishedAt.toISOString() : null,
-      reconciledAt: wasUnknown && (resultingState === 'delivered' || resultingState === 'rejected') ? finishedAt.toISOString() : null,
+      deliveredAt: effectiveState === 'delivered' ? finishedAt.toISOString() : null,
+      reconciledAt: resolvedByRetry ? finishedAt.toISOString() : null,
       attempt,
     };
   }
@@ -1946,6 +1968,7 @@ export class NotificationEgressDispatcher {
       notification: ProcessNotificationRecord;
       actorOwner: string;
       deliveryId: string;
+      attemptId?: string;
       attemptNumber: number;
       egressTarget: string;
       egressType: 'webhook' | 'feishu_webhook';
@@ -1956,12 +1979,22 @@ export class NotificationEgressDispatcher {
       receiptId: string | null;
       error: string | null;
       reconciled?: boolean;
+      explicitReconcile?: boolean;
       claimToken?: string;
       now: Date;
     },
   ): Promise<ProcessNotificationDeliveryAttemptRecord> {
     const s = this.db.schema;
     const nowIso = params.now.toISOString();
+    // Monotonic unresolved protection: an ordinary retry that finishes `rejected` MUST NOT
+    // downgrade a prior `delivery_unknown` notification; only confirmed `delivered` or an
+    // explicit out-of-band operator reconciliation (`explicitReconcile: true`) resolves it.
+    const preserveUnknown =
+      params.notification.deliveryState === 'delivery_unknown'
+      && params.resultingState === 'rejected'
+      && !params.explicitReconcile;
+    const effectiveState: Exclude<NotificationDeliveryState, 'local_only'> =
+      preserveUnknown ? 'delivery_unknown' : params.resultingState;
 
     // Fence state transition against stale/superseded claims and terminal `delivered` rows.
     const updateRes = params.claimToken
@@ -1985,7 +2018,7 @@ export class NotificationEgressDispatcher {
           [
             params.notification.id,
             params.deliveryId,
-            params.resultingState,
+            effectiveState,
             params.attemptNumber,
             params.egressType,
             params.httpStatus,
@@ -1993,7 +2026,7 @@ export class NotificationEgressDispatcher {
             params.error,
             params.receiptId,
             nowIso,
-            Boolean(params.reconciled),
+            Boolean(params.reconciled && !preserveUnknown),
             params.claimToken,
           ],
           tx,
@@ -2017,7 +2050,7 @@ export class NotificationEgressDispatcher {
           [
             params.notification.id,
             params.deliveryId,
-            params.resultingState,
+            effectiveState,
             params.attemptNumber,
             params.egressType,
             params.httpStatus,
@@ -2025,7 +2058,7 @@ export class NotificationEgressDispatcher {
             params.error,
             params.receiptId,
             nowIso,
-            Boolean(params.reconciled),
+            Boolean(params.reconciled && !preserveUnknown),
           ],
           tx,
         );
@@ -2073,10 +2106,226 @@ export class NotificationEgressDispatcher {
       ontology: params.notification.ontology,
       availableAt: params.notification.dueAt,
       inboxState: params.notification.state,
-      deliveryState: params.resultingState,
+      deliveryState: effectiveState,
+    });
+
+    await this.syncLinkedDataHealthAlertTx(tx, {
+      notification: params.notification,
+      actorOwner: params.actorOwner,
+      attemptId: params.attemptId ?? `pn_att_${String(attemptRow!.id).replaceAll('-', '')}`,
+      outcome: params.outcome,
+      resultingState: params.resultingState,
+      httpStatus: params.httpStatus,
+      businessCode: params.businessCode,
+      receiptId: params.receiptId,
+      error: params.error,
+      explicitReconcile: Boolean(params.explicitReconcile),
+      nowIso,
     });
 
     return mapDeliveryAttemptRow(attemptRow!);
+  }
+
+  /**
+   * Synchronizes any linked `data_health_alerts` row (and its immutable
+   * `data_health_delivery_attempts` audit ledger + `data_health_alert_dispatch` index)
+   * atomically inside the same RLS transaction when F3 delivers or reconciles a Data Health alert.
+   */
+  private async syncLinkedDataHealthAlertTx(
+    tx: Sql,
+    params: {
+      notification: ProcessNotificationRecord;
+      actorOwner: string;
+      attemptId: string;
+      outcome: NotificationDeliveryAttemptOutcome;
+      resultingState: Exclude<NotificationDeliveryState, 'local_only'>;
+      httpStatus: number | null;
+      businessCode: string | null;
+      receiptId: string | null;
+      error: string | null;
+      explicitReconcile: boolean;
+      nowIso: string;
+    },
+  ): Promise<void> {
+    if (params.resultingState === 'pending') return;
+    const s = this.db.schema;
+    const hasDhTable = Boolean(
+      (
+        await this.db.query<{ present: string | null }>(
+          `SELECT to_regclass($1)::text AS present`,
+          [`${s}.data_health_alerts`],
+          tx,
+        )
+      ).rows[0]?.present,
+    );
+    if (!hasDhTable) return;
+
+    const alertRow = (
+      await this.db.query<{
+        id: string;
+        check_id: string | null;
+        delivery_id: string;
+        delivery_state: string;
+        egress_target: string | null;
+        emitted_at: Date | string;
+      }>(
+        `SELECT id, check_id, delivery_id, delivery_state, egress_target, emitted_at
+           FROM ${s}.data_health_alerts
+          WHERE owner = $1 AND ontology = $2 AND notification_id = $3
+          FOR UPDATE`,
+        [params.notification.owner, params.notification.ontology, params.notification.id],
+        tx,
+      )
+    ).rows[0];
+    if (!alertRow || alertRow.egress_target == null || alertRow.check_id == null) return;
+    if (alertRow.delivery_state === 'delivered') return;
+
+    const dhOutcome: 'delivered' | 'business_rejected' | 'transport_rejected' | 'disconnect_after_send' =
+      params.outcome === 'delivered'
+        ? 'delivered'
+        : params.outcome === 'business_rejected'
+          ? 'business_rejected'
+          : params.outcome === 'delivery_unknown'
+            ? 'disconnect_after_send'
+            : 'transport_rejected';
+    const dhResultingState: 'delivered' | 'delivery_unknown' | 'rejected' = params.resultingState;
+    const nextAlertState: 'delivered' | 'delivery_unknown' | 'rejected' =
+      alertRow.delivery_state === 'delivery_unknown' && dhResultingState === 'rejected' && !params.explicitReconcile
+        ? 'delivery_unknown'
+        : dhResultingState;
+    const errorCode =
+      params.outcome === 'cap_exceeded'
+        ? 'DAILY_CAP_EXCEEDED'
+        : params.outcome === 'delivery_unknown'
+          ? 'DISCONNECT_AFTER_SEND'
+          : params.outcome === 'business_rejected'
+            ? (params.businessCode ? `BUSINESS_REJECTED:${params.businessCode}` : 'BUSINESS_REJECTED')
+            : params.outcome === 'transport_rejected'
+              ? (params.httpStatus ? `HTTP_${params.httpStatus}` : 'TRANSPORT_REJECTED')
+              : null;
+    const payloadFingerprint = createHash('sha256')
+      .update(
+        JSON.stringify({
+          outcome: dhOutcome,
+          httpStatus: params.httpStatus,
+          businessCode: params.businessCode,
+          receiptId: params.receiptId,
+          error: params.error,
+        }),
+      )
+      .digest('hex');
+
+    const seqStats = (
+      await this.db.query<{ cnt: number; max_seq: number }>(
+        `SELECT count(*)::int AS cnt, coalesce(max(attempt_sequence), 0)::int AS max_seq
+           FROM ${s}.data_health_delivery_attempts
+          WHERE owner = $1 AND alert_id = $2`,
+        [params.notification.owner, alertRow.id],
+        tx,
+      )
+    ).rows[0] ?? { cnt: 0, max_seq: 0 };
+    const nextSeq = Number(seqStats.max_seq) + 1;
+    const nextAttemptCount = Number(seqStats.cnt) + 1;
+
+    await this.db.query(
+      `INSERT INTO ${s}.data_health_delivery_attempts (
+         id, owner, ontology, alert_id, delivery_id, attempt_id, attempt_sequence,
+         outcome, resulting_delivery_state, http_status, business_code, receipt_id,
+         error_code, payload_fingerprint, recorded_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::timestamptz)
+       ON CONFLICT (owner, alert_id, delivery_id, attempt_id) DO NOTHING`,
+      [
+        randomUUID(),
+        params.notification.owner,
+        params.notification.ontology,
+        alertRow.id,
+        alertRow.delivery_id,
+        params.attemptId,
+        nextSeq,
+        dhOutcome,
+        dhResultingState,
+        params.httpStatus,
+        params.businessCode,
+        params.receiptId,
+        errorCode,
+        payloadFingerprint,
+        params.nowIso,
+      ],
+      tx,
+    );
+
+    await this.db.query(
+      `UPDATE ${s}.data_health_alerts
+          SET delivery_state = $4,
+              delivery_attempt_count = $5,
+              last_delivery_attempt_id = $6,
+              delivery_receipt_id = $7,
+              delivery_http_status = $8,
+              delivery_business_code = $9,
+              delivery_error = $10,
+              last_delivery_attempt_at = $11::timestamptz,
+              delivered_at = CASE WHEN $4 = 'delivered' THEN $11::timestamptz ELSE NULL END
+        WHERE owner = $1 AND ontology = $2 AND id = $3`,
+      [
+        params.notification.owner,
+        params.notification.ontology,
+        alertRow.id,
+        nextAlertState,
+        nextAttemptCount,
+        params.attemptId,
+        params.receiptId,
+        params.httpStatus,
+        params.businessCode,
+        params.error,
+        params.nowIso,
+      ],
+      tx,
+    );
+
+    const hasDhDispatch = Boolean(
+      (
+        await this.db.query<{ present: string | null }>(
+          `SELECT to_regclass($1)::text AS present`,
+          [`${s}.data_health_alert_dispatch`],
+          tx,
+        )
+      ).rows[0]?.present,
+    );
+    if (!hasDhDispatch) return;
+
+    if (nextAlertState === 'delivery_unknown') {
+      const emittedIso = alertRow.emitted_at instanceof Date
+        ? alertRow.emitted_at.toISOString()
+        : String(alertRow.emitted_at);
+      await this.db.query(
+        `INSERT INTO ${s}.data_health_alert_dispatch (
+           alert_id, check_id, owner, actor_owner, ontology, delivery_state, emitted_at, updated_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,now())
+         ON CONFLICT (alert_id) DO UPDATE SET
+           delivery_state = excluded.delivery_state,
+           claim_token = NULL,
+           lease_until = NULL,
+           updated_at = now()`,
+        [
+          alertRow.id,
+          alertRow.check_id,
+          params.notification.owner,
+          params.actorOwner,
+          params.notification.ontology,
+          nextAlertState,
+          emittedIso,
+        ],
+        tx,
+      );
+    } else {
+      await this.db.query(
+        `DELETE FROM ${s}.data_health_alert_dispatch WHERE alert_id = $1`,
+        [alertRow.id],
+        tx,
+      );
+    }
   }
 
   /**
@@ -2139,6 +2388,7 @@ export class NotificationEgressDispatcher {
           receiptId: input.receiptId ?? null,
           error: input.outcome === 'rejected' ? (input.error ?? 'Reconciled as rejected') : null,
           reconciled: true,
+          explicitReconcile: true,
           now,
         });
         const updated = (
@@ -2251,12 +2501,14 @@ export class NotificationEgressDispatcher {
     options?: {
       limit?: number;
       includeUnknown?: boolean;
+      excludeDataHealthAlerts?: boolean;
       signal?: AbortSignal;
       now?: Date;
     },
   ): Promise<Omit<NotificationSweepResult, 'results'>> {
     const s = this.db.schema;
     const limit = Math.min(200, Math.max(1, Math.floor(options?.limit ?? 20)));
+    const excludeDataHealthAlerts = options?.excludeDataHealthAlerts ?? this.excludeDataHealthAlerts;
     const states: ('pending' | 'delivery_unknown')[] = options?.includeUnknown
       ? ['pending', 'delivery_unknown']
       : ['pending'];
@@ -2282,71 +2534,6 @@ export class NotificationEgressDispatcher {
       fromDispatch: boolean;
     }
 
-    let claimed: Claimed[] = [];
-    if (hasDispatch) {
-      claimed = await this.db.transaction(async client => {
-        const { rows } = await this.db.query<{
-          notification_id: string;
-          owner: string;
-          actor_owner: string;
-          ontology: string;
-        }>(
-          `WITH candidates AS (
-             SELECT notification_id
-               FROM ${s}.process_notification_dispatch
-              WHERE inbox_state = 'delivered'
-                AND delivery_state = ANY($1::text[])
-                AND available_at <= $2::timestamptz
-                AND (lease_until IS NULL OR lease_until <= $2::timestamptz)
-              ORDER BY available_at ASC, notification_id ASC
-              LIMIT $3
-              FOR UPDATE SKIP LOCKED
-           )
-           UPDATE ${s}.process_notification_dispatch d
-              SET claim_token = $4,
-                  lease_until = $5::timestamptz,
-                  updated_at = now()
-             FROM candidates
-            WHERE d.notification_id = candidates.notification_id
-            RETURNING d.notification_id, d.owner, d.actor_owner, d.ontology`,
-          [states, nowIso, limit, claimToken, leaseUntilIso],
-          client,
-        );
-        return rows.map(r => ({
-          notificationId: String(r.notification_id),
-          owner: String(r.owner),
-          actorOwner: String(r.actor_owner),
-          ontology: String(r.ontology),
-          fromDispatch: true,
-        }));
-      });
-    } else if (!this.db.ownerIsolation) {
-      const { rows } = await this.db.query<{
-        id: string;
-        owner: string;
-        actor_owner: string | null;
-        ontology: string;
-      }>(
-        `SELECT id, owner, actor_owner, ontology
-           FROM ${s}.process_notifications
-          WHERE delivery_state = ANY($1::text[])
-            AND egress_target IS NOT NULL
-            AND available_at <= $2::timestamptz
-            AND state = 'delivered'
-            AND (delivery_claim_token IS NULL OR delivery_claim_expires_at <= $2::timestamptz)
-          ORDER BY available_at ASC, created_at ASC, id ASC
-          LIMIT $3`,
-        [states, nowIso, limit],
-      );
-      claimed = rows.map(r => ({
-        notificationId: String(r.id),
-        owner: String(r.owner),
-        actorOwner: String(r.actor_owner ?? r.owner),
-        ontology: String(r.ontology),
-        fromDispatch: false,
-      }));
-    }
-
     const summary = {
       swept: 0,
       delivered: 0,
@@ -2355,47 +2542,148 @@ export class NotificationEgressDispatcher {
       capExceeded: 0,
     };
 
-    for (const item of claimed) {
-      if (options?.signal?.aborted) {
-        if (item.fromDispatch) {
-          await this.db.query(
-            `UPDATE ${s}.process_notification_dispatch SET claim_token = NULL, lease_until = NULL WHERE notification_id = $1 AND claim_token = $2`,
-            [item.notificationId, claimToken],
-          ).catch(() => {});
-        }
-        continue;
-      }
-      try {
-        const model = await metadata.active(item.ontology);
-        const res = await this.deliverNotificationScoped(
-          item.owner,
-          item.actorOwner,
-          model,
-          item.notificationId,
-          { signal: options?.signal, now: options?.now },
+    const skippedIds: string[] = [];
+    const maxPages = excludeDataHealthAlerts ? 5 : 1;
+    let remaining = limit;
+
+    for (let page = 0; page < maxPages && remaining > 0; page++) {
+      if (options?.signal?.aborted) break;
+      let claimed: Claimed[] = [];
+      if (hasDispatch) {
+        claimed = await this.db.transaction(async client => {
+          const { rows } = await this.db.query<{
+            notification_id: string;
+            owner: string;
+            actor_owner: string;
+            ontology: string;
+          }>(
+            `WITH candidates AS (
+               SELECT notification_id
+                 FROM ${s}.process_notification_dispatch
+                WHERE inbox_state = 'delivered'
+                  AND delivery_state = ANY($1::text[])
+                  AND available_at <= $2::timestamptz
+                  AND (lease_until IS NULL OR lease_until <= $2::timestamptz)
+                  AND NOT (notification_id = ANY($6::uuid[]))
+                ORDER BY available_at ASC, notification_id ASC
+                LIMIT $3
+                FOR UPDATE SKIP LOCKED
+             )
+             UPDATE ${s}.process_notification_dispatch d
+                SET claim_token = $4,
+                    lease_until = $5::timestamptz,
+                    updated_at = now()
+               FROM candidates
+              WHERE d.notification_id = candidates.notification_id
+              RETURNING d.notification_id, d.owner, d.actor_owner, d.ontology`,
+            [states, nowIso, remaining, claimToken, leaseUntilIso, skippedIds],
+            client,
+          );
+          return rows.map(r => ({
+            notificationId: String(r.notification_id),
+            owner: String(r.owner),
+            actorOwner: String(r.actor_owner),
+            ontology: String(r.ontology),
+            fromDispatch: true,
+          }));
+        });
+      } else if (!this.db.ownerIsolation) {
+        const { rows } = await this.db.query<{
+          id: string;
+          owner: string;
+          actor_owner: string | null;
+          ontology: string;
+        }>(
+          `SELECT id, owner, actor_owner, ontology
+             FROM ${s}.process_notifications
+            WHERE delivery_state = ANY($1::text[])
+              AND egress_target IS NOT NULL
+              AND available_at <= $2::timestamptz
+              AND state = 'delivered'
+              AND (delivery_claim_token IS NULL OR delivery_claim_expires_at <= $2::timestamptz)
+              AND ($4::boolean = false OR COALESCE(delivery_id, '') NOT LIKE 'dh_del_%')
+            ORDER BY available_at ASC, created_at ASC, id ASC
+            LIMIT $3`,
+          [states, nowIso, remaining, excludeDataHealthAlerts],
         );
-        summary.swept++;
-        if (res.outcome === 'delivered') summary.delivered++;
-        else if (res.outcome === 'delivery_unknown') summary.deliveryUnknown++;
-        else if (res.outcome === 'cap_exceeded') {
-          summary.rejected++;
-          summary.capExceeded++;
-        } else summary.rejected++;
-      } catch (err) {
-        if (item.fromDispatch) {
-          if (err instanceof NotFound) {
-            await this.db.query(
-              `DELETE FROM ${s}.process_notification_dispatch WHERE notification_id = $1 AND claim_token = $2`,
-              [item.notificationId, claimToken],
-            ).catch(() => {});
-          } else {
+        claimed = rows.map(r => ({
+          notificationId: String(r.id),
+          owner: String(r.owner),
+          actorOwner: String(r.actor_owner ?? r.owner),
+          ontology: String(r.ontology),
+          fromDispatch: false,
+        }));
+      }
+
+      if (!claimed.length) break;
+
+      let skippedInPage = 0;
+      for (const item of claimed) {
+        if (options?.signal?.aborted) {
+          if (item.fromDispatch) {
             await this.db.query(
               `UPDATE ${s}.process_notification_dispatch SET claim_token = NULL, lease_until = NULL WHERE notification_id = $1 AND claim_token = $2`,
               [item.notificationId, claimToken],
             ).catch(() => {});
           }
+          continue;
+        }
+        if (excludeDataHealthAlerts) {
+          const isDataHealth = await this.db.withOwner(item.actorOwner, async () => {
+            const { rows } = await this.db.query<{ is_dh: boolean }>(
+              `SELECT (COALESCE(delivery_id, '') LIKE 'dh_del_%' OR trigger->'process'->>'type' = 'DataHealthCheck') AS is_dh
+                 FROM ${s}.process_notifications
+                WHERE id = $1 AND owner = $2 AND ontology = $3`,
+              [item.notificationId, item.owner, item.ontology],
+            );
+            return Boolean(rows[0]?.is_dh);
+          });
+          if (isDataHealth) {
+            skippedIds.push(item.notificationId);
+            skippedInPage++;
+            if (item.fromDispatch) {
+              await this.db.query(
+                `UPDATE ${s}.process_notification_dispatch SET claim_token = NULL, lease_until = NULL WHERE notification_id = $1 AND claim_token = $2`,
+                [item.notificationId, claimToken],
+              ).catch(() => {});
+            }
+            continue;
+          }
+        }
+        try {
+          const model = await metadata.active(item.ontology);
+          const res = await this.deliverNotificationScoped(
+            item.owner,
+            item.actorOwner,
+            model,
+            item.notificationId,
+            { signal: options?.signal, now: options?.now },
+          );
+          summary.swept++;
+          remaining--;
+          if (res.outcome === 'delivered') summary.delivered++;
+          else if (res.outcome === 'delivery_unknown') summary.deliveryUnknown++;
+          else if (res.outcome === 'cap_exceeded') {
+            summary.rejected++;
+            summary.capExceeded++;
+          } else summary.rejected++;
+        } catch (err) {
+          if (item.fromDispatch) {
+            if (err instanceof NotFound) {
+              await this.db.query(
+                `DELETE FROM ${s}.process_notification_dispatch WHERE notification_id = $1 AND claim_token = $2`,
+                [item.notificationId, claimToken],
+              ).catch(() => {});
+            } else {
+              await this.db.query(
+                `UPDATE ${s}.process_notification_dispatch SET claim_token = NULL, lease_until = NULL WHERE notification_id = $1 AND claim_token = $2`,
+                [item.notificationId, claimToken],
+              ).catch(() => {});
+            }
+          }
         }
       }
+      if (skippedInPage === 0) break;
     }
 
     return summary;

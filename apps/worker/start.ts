@@ -15,7 +15,9 @@ import { configuredAllowLocalHttp, configuredDataConnectionOptions, type DataCon
 import {
   configuredDataHealthAlertDeliverer,
   DataHealthEngine,
+  DataHealthScheduler,
   type DataHealthAlertDeliverer,
+  type DataHealthScheduledAlertEvent,
 } from '../../packages/runtime/data-health.js';
 import {
   NotificationEgressDispatcher,
@@ -37,8 +39,11 @@ export function createWorker(
     configuredWorkflows?: boolean;
     modelEgress?: ModelEgressGateway;
     dataHealth?: boolean;
+    dataHealthScheduler?: DataHealthScheduler;
     dataHealthAlertDeliverer?: DataHealthAlertDeliverer;
     dataHealthIntervalSeconds?: number;
+    dataHealthLeaseMs?: number;
+    dataHealthOnAlert?: (event: DataHealthScheduledAlertEvent) => Promise<void> | void;
     notificationEgress?: boolean;
     notificationEgressDispatcher?: NotificationEgressDispatcher;
   },
@@ -70,11 +75,12 @@ export function createWorker(
       })
     : undefined;
   const dataHealthEnabled = options?.dataHealth ?? true;
-  const dataHealthEngine = dataHealthEnabled ? new DataHealthEngine(db) : undefined;
   const dataHealthDeliverer = dataHealthEnabled
     ? (options?.dataHealthAlertDeliverer ?? configuredDataHealthAlertDeliverer(env, { allowLocalHttp: resolvedAllowLocalHttp }))
     : undefined;
-  const dataHealthIntervalSeconds = options?.dataHealthIntervalSeconds;
+  const dataHealthEngine = dataHealthEnabled
+    ? new DataHealthEngine(db, { externalEgressOwner: dataHealthDeliverer ? 'legacy' : 'f3' })
+    : undefined;
   const notificationEgressEnabled = options?.notificationEgress ?? true;
   const notificationEgressDispatcher = notificationEgressEnabled
     ? (options?.notificationEgressDispatcher ?? new NotificationEgressDispatcher(db, {
@@ -82,7 +88,19 @@ export function createWorker(
         secrets: computeSecrets,
         allowedSecretRefs: configuredNotificationEgressSecretAllowlist(env),
         dnsLookup: connOpts?.dnsLookup,
+        excludeDataHealthAlerts: Boolean(dataHealthDeliverer),
         env,
+      }))
+    : undefined;
+  const dataHealthIntervalSeconds = options?.dataHealthIntervalSeconds;
+  const dataHealthScheduler = dataHealthEnabled
+    ? (options?.dataHealthScheduler ?? new DataHealthScheduler(db, {
+        engine: dataHealthEngine,
+        notificationEgress: notificationEgressDispatcher,
+        alertDeliverer: dataHealthDeliverer,
+        defaultIntervalSeconds: dataHealthIntervalSeconds,
+        leaseMs: options?.dataHealthLeaseMs,
+        onAlert: options?.dataHealthOnAlert,
       }))
     : undefined;
   const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, {
@@ -100,17 +118,17 @@ export function createWorker(
     undefined,
     pipelineSync ? { tickOne: () => pipelineSync.tickOne(metadata) } : undefined,
     new WorkflowMonitors(db, metadata, metadata.ontologyId, new Automation(db,metadata,capabilities.actions)),
-    dataHealthEngine
+    dataHealthScheduler
       ? {
           tickOne: () =>
-            dataHealthEngine.tickOne(
+            dataHealthScheduler.tickOne(
               metadata,
               dataHealthIntervalSeconds !== undefined ? { defaultIntervalSeconds: dataHealthIntervalSeconds } : undefined,
             ),
-          ...(dataHealthDeliverer
+          ...(dataHealthDeliverer || notificationEgressDispatcher
             ? {
                 sweepAlerts: (signal: AbortSignal) =>
-                  dataHealthEngine.sweepPendingAlertsForWorker(metadata, dataHealthDeliverer, { signal }),
+                  dataHealthScheduler.sweepAlerts(metadata, { signal }),
               }
             : {}),
           ...(dataHealthIntervalSeconds !== undefined
@@ -121,7 +139,10 @@ export function createWorker(
     notificationEgressDispatcher
       ? {
           sweepDeliveries: (signal: AbortSignal) =>
-            notificationEgressDispatcher.sweepPendingDeliveriesForWorker(metadata, { signal }),
+            notificationEgressDispatcher.sweepPendingDeliveriesForWorker(metadata, {
+              signal,
+              excludeDataHealthAlerts: Boolean(dataHealthDeliverer),
+            }),
         }
       : undefined,
   );

@@ -12,7 +12,16 @@ import type { PublishedOntology } from './metadata.js';
 import { Functions, type FunctionComputeBridge } from './functions.js';
 import { Objects, querySchema, scopedViewTables } from './objects.js';
 import { scenarioMetadataType } from './scenario-metadata.js';
-import { pgvectorNamespace } from './semantic-pgvector.js';
+import {
+  applyPgvectorHnswEfSearch,
+  configuredHnswEfSearch,
+  enablePgvectorHnswIndex,
+  normalizeHnswEfSearch,
+  pgvectorNamespace,
+  probePgvectorHnswCapability,
+  type PgvectorHnswCapability,
+  type VectorIndexBackend,
+} from './semantic-pgvector.js';
 import {
   isLocalEmbeddingFunction,
   semanticIndexBinding,
@@ -86,19 +95,21 @@ type Backend = 'jsonb' | 'pgvector';
 type CandidateSnapshot = { candidates: Candidate[]; client: Sql; namespace?: string; match: string; values: unknown[] };
 type ScoredCandidate = { ordinal: number; score: number };
 export interface SemanticSearchOptions {
-  /** Default bounded concurrency for embedding calls during batch indexing (clamped to 1..16, default: 6). */
+  /** Default bounded concurrency for embedding calls during batch indexing (clamped to 1..64, default: 6). */
   embedConcurrency?: number;
+  /** Optional HNSW `hnsw.ef_search` query tuning when pgvector HNSW is active (clamped to 1..1000, default: 64). */
+  hnswEfSearch?: number;
   /** Optional explicit runtime allowlist of local non-egress embedding Function names (still validated free of external egress). */
   localEmbeddingFunctions?: readonly string[];
 }
 export interface SemanticIndexOptions {
-  /** Override bounded embedding concurrency for this indexing batch (clamped to 1..16). */
+  /** Override bounded embedding concurrency for this indexing batch (clamped to 1..64). */
   concurrency?: number;
   /** Optional external abort signal for cancelling in-flight embeddings and writes. */
   signal?: AbortSignal;
 }
 const DEFAULT_EMBED_CONCURRENCY = 6;
-const MAX_EMBED_CONCURRENCY = 16;
+const MAX_EMBED_CONCURRENCY = 64;
 const normalizeConcurrency = (value: number | undefined): number => {
   if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_EMBED_CONCURRENCY;
   const rounded = Math.trunc(value);
@@ -225,6 +236,7 @@ async function checkSemanticScenario(
 }
 export class SemanticSearch {
   private readonly defaultEmbedConcurrency: number;
+  private readonly hnswEfSearch: number;
   private readonly localEmbeddingFunctions: ReadonlySet<string>;
   constructor(
     private readonly db: Database,
@@ -236,7 +248,19 @@ export class SemanticSearch {
       ? Number(rawConcurrency)
       : undefined;
     this.defaultEmbedConcurrency = normalizeConcurrency(options?.embedConcurrency ?? envConcurrency);
+    this.hnswEfSearch = normalizeHnswEfSearch(options?.hnswEfSearch ?? configuredHnswEfSearch());
     this.localEmbeddingFunctions = new Set(options?.localEmbeddingFunctions ?? []);
+  }
+  /** Reports whether `pgvector` HNSW or fallback vector indexing is active on the connected database. */
+  async vectorIndexDiagnostics(options?: {
+    dimensions?: number;
+    ontology?: string;
+    indexName?: string;
+  }): Promise<PgvectorHnswCapability> {
+    return probePgvectorHnswCapability(this.db, this.db.pool, {
+      ...options,
+      efSearch: this.hnswEfSearch,
+    });
   }
   private isLocalEmbedder(model: PublishedOntology, name: string): boolean {
     return isLocalEmbeddingFunction(model, name, this.localEmbeddingFunctions);
@@ -300,6 +324,24 @@ export class SemanticSearch {
         throw new Conflict('Concurrent semantic configuration differs');
       await access.refresh(client);
       return { ...input, release: model.release, binding, modelVersion };
+    }).then(async configured => {
+      // Opportunistically provision partial HNSW index CONCURRENTLY outside any transaction
+      // when pgvector + HNSW are available and role permits DDL (never taking a table-wide write lock).
+      if (input.dimensions >= 1 && input.dimensions <= 2000) {
+        try {
+          await enablePgvectorHnswIndex(this.db, {
+            ontology: model.document.id,
+            indexName: input.name,
+            dimensions: input.dimensions,
+            m: 16,
+            efConstruction: 64,
+            concurrent: true,
+          });
+        } catch {
+          // Non-fatal under RLS runtime roles or standard PG without pgvector.
+        }
+      }
+      return configured;
     });
   }
   private async configuration(
@@ -778,9 +820,19 @@ export class SemanticSearch {
         !access.canSeeModelData(model.document.classification) ||
         !access.canSeeModelData(model.object(configuration.type).classification)
       ) {
-        const namespace = await pgvectorNamespace(this.db, client);
+        const cap = await probePgvectorHnswCapability(this.db, client, {
+          dimensions: configuration.dimensions,
+          ontology: model.document.id,
+          indexName: configuration.name,
+          efSearch: this.hnswEfSearch,
+        });
+        const namespace = cap.namespace ?? undefined;
         const backend: Backend = namespace ? 'pgvector' : 'jsonb';
-        return { backend, value: await read({ candidates: [], client, namespace, match: '', values: [] }) };
+        return {
+          backend,
+          vectorIndexBackend: cap.vectorIndexBackend,
+          value: await read({ candidates: [], client, namespace, match: '', values: [] }),
+        };
       }
       let seen = 0;
       const accept = (objects: ObjectData[]) => {
@@ -814,7 +866,16 @@ export class SemanticSearch {
       const revisionJoin = model.scenario
         ? '(v.type,v.id,v.text_digest)=(accepted.type,accepted.id,accepted.text_digest)'
         : '(v.type,v.id,v.revision,v.text_digest)=(accepted.type,accepted.id,accepted.revision,accepted.text_digest)';
-      const namespace = await pgvectorNamespace(this.db, client);
+      const cap = await probePgvectorHnswCapability(this.db, client, {
+        dimensions: configuration.dimensions,
+        ontology: model.document.id,
+        indexName: configuration.name,
+        efSearch: this.hnswEfSearch,
+      });
+      const namespace = cap.namespace ?? undefined;
+      if (cap.vectorIndexBackend === 'pgvector_hnsw') {
+        await applyPgvectorHnswEfSearch(this.db, client, this.hnswEfSearch);
+      }
       const match = `FROM (
           SELECT DISTINCT ON (accepted.ordinal) accepted.ordinal, v.vector${namespace ? ', v.pg_embedding' : ''}
           FROM ${this.db.schema}.semantic_vectors v
@@ -824,7 +885,11 @@ export class SemanticSearch {
           ORDER BY accepted.ordinal, array_position($4::text[], v.owner)
         ) matched`;
       const backend: Backend = namespace ? 'pgvector' : 'jsonb';
-      return { backend, value: await read({ candidates, client, namespace, match, values }) };
+      return {
+        backend,
+        vectorIndexBackend: cap.vectorIndexBackend,
+        value: await read({ candidates, client, namespace, match, values }),
+      };
     }));
   }
   private async rank(snapshot: CandidateSnapshot, query: number[], limit: number): Promise<ScoredCandidate[]> {
@@ -952,18 +1017,28 @@ export class SemanticSearch {
     if (input.from && configuration.type !== documentChunkType) throw new Conflict('Search from an object requires a document chunk index');
     const query = await this.embed(access, model, configuration, input.text);
     let backend: Backend;
+    let vectorIndexBackend: VectorIndexBackend;
     let items: { object: ObjectData; citation?: ReturnType<typeof chunkCitation>; score: number }[];
     if (this.canPushSql(model, configuration, input.from)) {
       const outcome = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async (client) => {
         await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
         await access.refresh(client, [model.document.id]);
         const scenarioOwner = await checkSemanticScenario(this.db, model, access, client);
-        const namespace = await pgvectorNamespace(this.db, client);
+        const cap = await probePgvectorHnswCapability(this.db, client, {
+          dimensions: configuration.dimensions,
+          ontology: model.document.id,
+          indexName: configuration.name,
+          efSearch: this.hnswEfSearch,
+        });
+        const namespace = cap.namespace ?? undefined;
         const resolvedBackend: Backend = namespace ? 'pgvector' : 'jsonb';
         const graph = new Objects(this.db, model, access, client);
         const scope = this.buildSqlScope(access, model, configuration, graph, scenarioOwner);
-        if (!scope) return { backend: resolvedBackend, items: [] };
+        if (!scope) return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: [] };
         if (namespace) {
+          if (cap.vectorIndexBackend === 'pgvector_hnsw') {
+            await applyPgvectorHnswEfSearch(this.db, client, this.hnswEfSearch);
+          }
           const queryParam = scope.bind(JSON.stringify(query));
           const limitParam = scope.bind(input.limit);
           const result = await this.db.readQuery<Record<string, unknown> & { score: number }>(
@@ -982,7 +1057,7 @@ export class SemanticSearch {
             const citation = object.ref.type === documentChunkType ? chunkCitation(object) : undefined;
             return { object, ...(citation ? { citation } : {}), score: Number(allowedRows[index]!.score) };
           });
-          return { backend: resolvedBackend, items: mapped };
+          return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: mapped };
         }
         const vectorRows = await this.db.readQuery<{ owner: string; type: string; id: string; vector: unknown }>(
           `${scope.prefix}SELECT o.owner,o.type,o.id,v.vector ${scope.fromWhere}`,
@@ -996,7 +1071,7 @@ export class SemanticSearch {
           }
         }
         const top = topHeap.sort(compareKeyedScore);
-        if (!top.length) return { backend: resolvedBackend, items: [] };
+        if (!top.length) return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: [] };
         const hydrateValues: unknown[] = [
           model.projection, scope.readScopes,
           JSON.stringify(top.map((item, ordinal) => ({ owner: item.owner, type: item.type, id: item.id, ordinal }))),
@@ -1020,9 +1095,10 @@ export class SemanticSearch {
           const ordinal = Number(allowedRows[index]!.ordinal);
           return { object, ...(citation ? { citation } : {}), score: top[ordinal]!.score };
         });
-        return { backend: resolvedBackend, items: mapped };
+        return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: mapped };
       }));
       backend = outcome.backend;
+      vectorIndexBackend = outcome.vectorIndexBackend;
       items = outcome.items;
     } else {
       const outcome = await this.withCandidates(access, model, configuration, async snapshot =>
@@ -1031,6 +1107,7 @@ export class SemanticSearch {
           return { object, ...(citation ? { citation } : {}), score };
         }), input.from);
       backend = outcome.backend;
+      vectorIndexBackend = outcome.vectorIndexBackend;
       items = outcome.value;
     }
     if (!(await access.canReturn(access.dataRequirements())))
@@ -1043,29 +1120,38 @@ export class SemanticSearch {
       modelVersion: configuration.modelVersion,
       search: 'exact_cosine',
       backend,
+      vectorIndexBackend,
     };
   }
   async status(access: Access, model: PublishedOntology, name: string) {
     const configuration = await this.configuration(access, model, name);
     let backend: Backend;
+    let vectorIndexBackend: VectorIndexBackend;
     let currentAuthorizedObjects: number;
     if (this.canPushSql(model, configuration)) {
       const outcome = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async (client) => {
         await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
         await access.refresh(client, [model.document.id]);
         const scenarioOwner = await checkSemanticScenario(this.db, model, access, client);
-        const namespace = await pgvectorNamespace(this.db, client);
+        const cap = await probePgvectorHnswCapability(this.db, client, {
+          dimensions: configuration.dimensions,
+          ontology: model.document.id,
+          indexName: configuration.name,
+          efSearch: this.hnswEfSearch,
+        });
+        const namespace = cap.namespace ?? undefined;
         const resolvedBackend: Backend = namespace ? 'pgvector' : 'jsonb';
         const graph = new Objects(this.db, model, access, client);
         const scope = this.buildSqlScope(access, model, configuration, graph, scenarioOwner);
-        if (!scope) return { backend: resolvedBackend, count: 0 };
+        if (!scope) return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, count: 0 };
         const result = await this.db.readQuery(
           `${scope.prefix}SELECT count(*) AS count ${scope.fromWhere}`,
           scope.values, client,
         );
-        return { backend: resolvedBackend, count: Number(result.rows[0]?.count ?? 0) };
+        return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, count: Number(result.rows[0]?.count ?? 0) };
       }));
       backend = outcome.backend;
+      vectorIndexBackend = outcome.vectorIndexBackend;
       currentAuthorizedObjects = outcome.count;
     } else {
       const outcome = await this.withCandidates(access, model, configuration,
@@ -1073,10 +1159,11 @@ export class SemanticSearch {
           ? Number((await this.db.query(`SELECT count(*) AS count ${match}`, values, client)).rows[0]?.count ?? 0)
           : 0);
       backend = outcome.backend;
+      vectorIndexBackend = outcome.vectorIndexBackend;
       currentAuthorizedObjects = outcome.value;
     }
     if (!(await access.canReturn(access.dataRequirements())))
       throw new Conflict('Semantic status permissions changed');
-    return { ...configuration, currentAuthorizedObjects, search: 'exact_cosine', backend };
+    return { ...configuration, currentAuthorizedObjects, search: 'exact_cosine', backend, vectorIndexBackend };
   }
 }

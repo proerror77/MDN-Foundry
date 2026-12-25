@@ -751,6 +751,7 @@ type RuleIdleCheck = {
   checkedMonoMs: number;
   notifiedAt: string | null;
   securityEpoch: string | null;
+  lastScanUs: string | null;
 };
 type RuleScanCas = {
   revision: number;
@@ -2495,12 +2496,24 @@ export class Automation {
       }
 
       const activeRelease = rule.active_release === null || rule.active_release === undefined ? null : String(rule.active_release);
+      const lastScanUs = rule.last_scan_us === null || rule.last_scan_us === undefined ? null : String(rule.last_scan_us);
       const verifiedEffectRelease = rule.match_release === null || rule.match_release === undefined
         ? (rule.effect_release === null || rule.effect_release === undefined ? null : String(rule.effect_release))
         : String(rule.match_release);
-      // An unrelated owner commit must not trigger a full clock scan on every worker tick.
-      if (bodyObj?.dueAt && !force && !rule.retry_due && !securityEpochChanged && rule.match_release === activeRelease)
-        continue;
+      // An unrelated owner commit must not trigger a full clock scan on every worker tick;
+      // also pace idle dueAt rules in-memory so zero-change ticks issue 0 UPDATE object_rules.
+      if (bodyObj?.dueAt && !force && !hasFailures && rule.last_scan !== null && !rule.heartbeat_due && rule.match_release === activeRelease) {
+        if (!rule.retry_due && !securityEpochChanged) continue;
+        if (
+          cached
+          && cached.revision === revision
+          && cached.lastScanUs === lastScanUs
+          && cached.securityEpoch === securityEpoch
+          && performance.now() - cached.checkedMonoMs < intervalMs
+        ) {
+          continue;
+        }
+      }
       const mustRun = rule.last_scan === null
         || hasFailures
         || Boolean(rule.heartbeat_due)
@@ -2539,14 +2552,14 @@ export class Automation {
         }
         const cursor = process ? String(rule.process_commit) : String(rule.match_commit);
         if (BigInt(latest) <= BigInt(cursor)) {
-          idleMap.set(ruleId, { revision, checkedMonoMs: nowMono, notifiedAt, securityEpoch });
+          idleMap.set(ruleId, { revision, checkedMonoMs: nowMono, notifiedAt, securityEpoch, lastScanUs });
           continue;
         }
       }
 
       const cas: RuleScanCas = {
         revision,
-        lastScanUs: rule.last_scan_us === null || rule.last_scan_us === undefined ? null : String(rule.last_scan_us),
+        lastScanUs,
         process,
         processCommit: String(rule.process_commit),
         processCursor: rule.process_cursor === null || rule.process_cursor === undefined ? null : String(rule.process_cursor),
@@ -2627,7 +2640,7 @@ export class Automation {
           idleMap.delete(ruleId);
           continue;
         }
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch, lastScanUs });
         return true;
       }
 
@@ -2646,7 +2659,7 @@ export class Automation {
         || plan.processCursor !== undefined
         || hasFailures;
       if (!hasPlannedMutations) {
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch, lastScanUs });
         continue;
       }
 
@@ -2990,7 +3003,7 @@ export class Automation {
           idleMap.delete(ruleId);
           continue;
         }
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch, lastScanUs });
         return true;
       }
 
@@ -3003,13 +3016,13 @@ export class Automation {
         return true;
       }
       if (!commitResult.mutated) {
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch, lastScanUs });
         continue;
       }
       if (plan.setLastScan === 'null' || plan.moreBacklog) {
         idleMap.delete(ruleId);
       } else {
-        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch });
+        idleMap.set(ruleId, { revision, checkedMonoMs: performance.now(), notifiedAt, securityEpoch, lastScanUs });
       }
       return true;
     }
@@ -3035,6 +3048,28 @@ export class Automation {
     const latest = await latestCommitForScopes(this.db, scopes, client), visibility = access.visibilityDigest;
     const full = async (): Promise<RuleScanMutations> => {
       const evaluated = await this.planEvaluateMatches(graph, ruleId, revision, input, body);
+      const hasWork =
+        evaluated.matchesToUpsert.length > 0
+        || evaluated.matchesToUnmatch.length > 0
+        || evaluated.runsToInsert.length > 0
+        || evaluated.notificationsToInsert.length > 0;
+      const metadataUnchanged =
+        rule.last_scan !== null
+        && rule.match_commit !== null
+        && String(rule.match_commit) === latest
+        && rule.match_release === model.release
+        && rule.match_visibility === visibility
+        && !rule.reconcile_due
+        && !rule.heartbeat_due
+        && Number(rule.consecutive_failures ?? 0) === 0
+        && rule.error === null;
+      // Avoid empty UPDATE object_rules churn on idle dueAt clock scans when nothing became due.
+      if (input.dueAt && !hasWork && metadataUnchanged) {
+        return {
+          ...evaluated,
+          setLastScan: 'keep',
+        };
+      }
       return {
         ...evaluated,
         setLastScan: 'now',

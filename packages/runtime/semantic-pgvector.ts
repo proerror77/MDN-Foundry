@@ -1,10 +1,38 @@
 import { createHash } from 'node:crypto';
+import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput } from '../core/identity.js';
 import type { Database, Sql } from './database.js';
 
 const column = 'pg_embedding';
 const MAX_HNSW_DIMENSIONS = 2000;
 const PG_MAX_IDENT_LEN = 63;
+export const DEFAULT_HNSW_EF_SEARCH = 64;
+export const MIN_HNSW_EF_SEARCH = 1;
+export const MAX_HNSW_EF_SEARCH = 1000;
+
+export type VectorIndexBackend = 'pgvector_hnsw' | 'fallback';
+
+export interface PgvectorHnswCapability {
+  vectorIndexBackend: VectorIndexBackend;
+  pgvectorInstalled: boolean;
+  pgEmbeddingColumn: boolean;
+  hnswAccessMethod: boolean;
+  hnswIndexActive: boolean;
+  namespace: string | null;
+  efSearch: number;
+}
+
+export function normalizeHnswEfSearch(raw?: number | string | null): number {
+  const value = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_HNSW_EF_SEARCH;
+  const rounded = Math.trunc(value);
+  if (rounded < MIN_HNSW_EF_SEARCH) return MIN_HNSW_EF_SEARCH;
+  return Math.min(MAX_HNSW_EF_SEARCH, rounded);
+}
+
+export function configuredHnswEfSearch(env: NodeJS.ProcessEnv = process.env): number {
+  return normalizeHnswEfSearch(foundryEnv('SEMANTIC_HNSW_EF_SEARCH', env));
+}
 
 export interface PgvectorHnswOptions {
   /** Fixed embedding vector dimension for the partial HNSW expression index (1..2000). */
@@ -164,6 +192,192 @@ export async function enablePgvectorHnswIndex(
     });
   }
   return { created: true, backend: 'pgvector', indexName: pgIndexName, dimensions: dims };
+}
+
+/**
+ * Probes whether PostgreSQL `pgvector` + `pg_embedding` + `hnsw` access method (and a valid
+ * HNSW index) are available in the connected database. Never throws on standard PG instances
+ * without `pgvector`; gracefully reports `vectorIndexBackend: 'fallback'`.
+ */
+export async function probePgvectorHnswCapability(
+  db: Database,
+  client: Sql = db.pool,
+  options?: {
+    dimensions?: number;
+    ontology?: string;
+    indexName?: string;
+    efSearch?: number;
+  },
+): Promise<PgvectorHnswCapability> {
+  const efSearch = normalizeHnswEfSearch(options?.efSearch ?? configuredHnswEfSearch());
+  const namespace = await pgvectorNamespace(db, client).catch(() => undefined);
+  const { rows: [meta] } = await db.query<{
+    pgvector_installed: boolean;
+    hnsw_am: boolean;
+    any_hnsw_index: boolean;
+  }>(
+    `SELECT
+       EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector') AS pgvector_installed,
+       EXISTS(SELECT 1 FROM pg_am WHERE amname = 'hnsw') AS hnsw_am,
+       EXISTS(
+         SELECT 1
+         FROM pg_index i
+         JOIN pg_class idx ON idx.oid = i.indexrelid
+         JOIN pg_am am ON am.oid = idx.relam
+         WHERE i.indrelid = to_regclass($1)
+           AND i.indisvalid
+           AND am.amname = 'hnsw'
+       ) AS any_hnsw_index`,
+    [`${db.schema}.semantic_vectors`],
+    client,
+  );
+  const pgvectorInstalled = Boolean(meta?.pgvector_installed);
+  const pgEmbeddingColumn = Boolean(namespace);
+  const hnswAccessMethod = Boolean(meta?.hnsw_am);
+
+  let hnswIndexActive = false;
+  if (pgvectorInstalled && pgEmbeddingColumn && hnswAccessMethod) {
+    if (options?.dimensions !== undefined && Number.isInteger(options.dimensions) && options.dimensions >= 1 && options.dimensions <= MAX_HNSW_DIMENSIONS) {
+      hnswIndexActive = await hasPgvectorHnswIndex(db, client, {
+        dimensions: options.dimensions,
+        ontology: options.ontology,
+        indexName: options.indexName,
+      });
+      if (!hnswIndexActive && (options.ontology || options.indexName)) {
+        // Also check global dimension-scoped HNSW index if a narrow index isn't present.
+        hnswIndexActive = await hasPgvectorHnswIndex(db, client, { dimensions: options.dimensions });
+      }
+    } else {
+      hnswIndexActive = Boolean(meta?.any_hnsw_index);
+    }
+  }
+
+  return {
+    vectorIndexBackend: pgvectorInstalled && pgEmbeddingColumn && hnswAccessMethod && hnswIndexActive
+      ? 'pgvector_hnsw'
+      : 'fallback',
+    pgvectorInstalled,
+    pgEmbeddingColumn,
+    hnswAccessMethod,
+    hnswIndexActive,
+    namespace: namespace ?? null,
+    efSearch,
+  };
+}
+
+/**
+ * Applies `SET LOCAL hnsw.ef_search = <N>` inside an active transaction when `pgvector` HNSW
+ * is available. Never throws or aborts the surrounding transaction when `hnsw` is absent.
+ */
+export async function applyPgvectorHnswEfSearch(
+  db: Database,
+  client: Sql,
+  efSearch?: number,
+): Promise<boolean> {
+  const clamped = normalizeHnswEfSearch(efSearch ?? configuredHnswEfSearch());
+  const { rows: [row] } = await db.query<{ ok: boolean }>(
+    `SELECT EXISTS(SELECT 1 FROM pg_am WHERE amname = 'hnsw') AS ok`,
+    [],
+    client,
+  );
+  if (!row?.ok) return false;
+  await db.query('SAVEPOINT eigos_hnsw_ef_search', [], client);
+  try {
+    await db.query(`SET LOCAL hnsw.ef_search = ${clamped}`, [], client);
+    await db.query('RELEASE SAVEPOINT eigos_hnsw_ef_search', [], client);
+    return true;
+  } catch {
+    await db.query('ROLLBACK TO SAVEPOINT eigos_hnsw_ef_search', [], client);
+    await db.query('RELEASE SAVEPOINT eigos_hnsw_ef_search', [], client);
+    return false;
+  }
+}
+
+/**
+ * Online-safe HNSW index provisioning helper for storage setup / online upgrades.
+ * Probes whether `pgvector` + `pg_embedding` + `hnsw` AM are available in the connected PG
+ * instance; degrades gracefully with ZERO errors (`vectorIndexBackend: 'fallback'`) on standard
+ * PostgreSQL instances without `pgvector` installed.
+ */
+export async function ensurePgvectorHnswIndexesOnline(
+  db: Database,
+  options?: {
+    m?: number;
+    efConstruction?: number;
+    concurrent?: boolean;
+  },
+): Promise<{
+  vectorIndexBackend: VectorIndexBackend;
+  created: string[];
+  skipped: boolean;
+  reason?: string;
+}> {
+  const tablePresent = Boolean(
+    (
+      await db.query<{ reg: string | null }>(
+        `SELECT to_regclass($1)::text AS reg`,
+        [`${db.schema}.semantic_vectors`],
+      )
+    ).rows[0]?.reg,
+  );
+  if (!tablePresent) {
+    return { vectorIndexBackend: 'fallback', created: [], skipped: true, reason: 'semantic_vectors_missing' };
+  }
+
+  const rls = (await db.query<{ restricted: boolean }>(
+    `SELECT coalesce(row_security_active(to_regclass($1)), false) AS restricted`,
+    [`${db.schema}.semantic_vectors`],
+  )).rows[0];
+  if (rls?.restricted) {
+    const cap = await probePgvectorHnswCapability(db);
+    return {
+      vectorIndexBackend: cap.vectorIndexBackend,
+      created: [],
+      skipped: true,
+      reason: 'rls_restricted_role',
+    };
+  }
+
+  const namespace = await pgvectorNamespace(db, db.pool);
+  if (!namespace) {
+    return { vectorIndexBackend: 'fallback', created: [], skipped: true, reason: 'pgvector_unavailable' };
+  }
+  const hasHnswAm = Boolean(
+    (await db.query<{ ok: boolean }>(`SELECT EXISTS(SELECT 1 FROM pg_am WHERE amname = 'hnsw') AS ok`)).rows[0]?.ok,
+  );
+  if (!hasHnswAm) {
+    return { vectorIndexBackend: 'fallback', created: [], skipped: true, reason: 'hnsw_unavailable' };
+  }
+
+  const { rows: indexes } = await db.query<{ ontology: string; name: string; dimensions: number }>(
+    `SELECT DISTINCT ontology, name, dimensions
+     FROM ${db.schema}.semantic_indexes
+     WHERE dimensions >= 1 AND dimensions <= $1
+     ORDER BY ontology, name, dimensions`,
+    [MAX_HNSW_DIMENSIONS],
+  );
+  const created: string[] = [];
+  for (const idx of indexes) {
+    try {
+      const res = await enablePgvectorHnswIndex(db, {
+        ontology: idx.ontology,
+        indexName: idx.name,
+        dimensions: Number(idx.dimensions),
+        m: options?.m ?? 16,
+        efConstruction: options?.efConstruction ?? 64,
+        concurrent: options?.concurrent ?? true,
+      });
+      if (res.created && res.indexName) created.push(res.indexName);
+    } catch {
+      // Non-fatal: keep fallback / existing indexes intact if a specific index name fails validation.
+    }
+  }
+  const cap = await probePgvectorHnswCapability(db);
+  return {
+    vectorIndexBackend: cap.vectorIndexBackend,
+    created,
+    skipped: false,
+  };
 }
 
 /** An administrative opt-in. PostgreSQL generates the new column for old and future JSONB rows. */
