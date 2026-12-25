@@ -25,7 +25,7 @@ export interface AssertOwnerIsolationOptions {
 // strictly isolated private rows (`owner = current_owner`) plus verified shared
 // Organization (`org:<id>`) and Shared Catalog (`shared:public`) partitions.
 const protectedTables = [
-  'objects', 'links', 'source_values', 'object_edits', 'edit_history', 'link_history', 'change_commits',
+  'objects', 'object_unique_keys', 'links', 'source_values', 'object_edits', 'edit_history', 'link_history', 'change_commits',
   'scenario_objects', 'scenario_links', 'scenario_actions', 'scenario_approvals',
   'actions', 'action_changes', 'action_undo_requests', 'execution_trace',
   'materializations', 'semantic_vectors', 'geometry_blobs', 'object_views', 'object_sets', 'entity_bindings', 'entity_binding_history',
@@ -45,7 +45,7 @@ const protectedTables = [
 const capturedTables = ['materialized_objects', 'materialized_links'] as const;
 const strictPrivateTables = new Set<string>([]);
 const projectionScopedTables = new Set<string>([
-  'objects', 'links', 'source_values', 'object_edits', 'edit_history', 'link_history', 'execution_trace', 'time_series_points',
+  'objects', 'object_unique_keys', 'links', 'source_values', 'object_edits', 'edit_history', 'link_history', 'execution_trace', 'time_series_points',
   'object_search_index',
 ]);
 const releaseScopedTables = new Set<string>(['actions', 'action_changes', 'materializations']);

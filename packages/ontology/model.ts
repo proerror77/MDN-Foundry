@@ -12,7 +12,7 @@ import { fieldSchema, propertyPathSchema } from './property-path.js';
 import { compileMachineryExecution, processLogTarget, validateMachineryModel } from './process-definition.js';
 import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from './decision-definition.js';
 import { digest, InvalidInput, NotFound } from '../core/identity.js';
-import { ontologySchema, type OntologyDocument, type ObjectRef } from './schema.js';
+import { ontologySchema, type NormalizedUniqueKey, type OntologyDocument, type ObjectRef, type UniqueKeyDefinition } from './schema.js';
 import { parseOntologySql, type ParsedOntologySql, type SqlParamValue } from './sql.js';
 
 export { parseOntologySql, type ParsedOntologySql, type SqlParamValue };
@@ -50,12 +50,54 @@ const acceptedVersion = <T extends { apiName: string; version?: string }>(action
   return fn;
 };
 
+export function normalizeObjectTypeUniqueKeys(
+  apiName: string,
+  properties: Record<string, { derived?: unknown }>,
+  rawKeys: readonly UniqueKeyDefinition[] | undefined,
+): NormalizedUniqueKey[] {
+  if (!rawKeys || rawKeys.length === 0) return [];
+  const normalized: NormalizedUniqueKey[] = [];
+  const seenNames = new Set<string>();
+  const seenFieldSets = new Set<string>();
+  for (const entry of rawKeys) {
+    const fields = Array.isArray(entry) ? entry : entry.fields;
+    const keyName = Array.isArray(entry) ? fields.join('_') : entry.name;
+    if (fields.length === 0) {
+      throw new Error(`Unique key ${apiName}.${keyName} must declare at least one field`);
+    }
+    if (new Set(fields).size !== fields.length) {
+      throw new Error(`Unique key ${apiName}.${keyName} contains duplicate fields`);
+    }
+    for (const field of fields) {
+      const prop = Object.hasOwn(properties, field) ? properties[field] : undefined;
+      if (!prop) {
+        throw new Error(`Unique key ${apiName}.${keyName} references unknown property ${field}`);
+      }
+      if (prop.derived) {
+        throw new Error(`Unique key ${apiName}.${keyName} cannot include derived property ${field}`);
+      }
+    }
+    if (seenNames.has(keyName)) {
+      throw new Error(`Duplicate unique key name ${apiName}.${keyName}`);
+    }
+    const fieldSetSig = [...fields].sort().join('\0');
+    if (seenFieldSets.has(fieldSetSig)) {
+      throw new Error(`Duplicate unique key field set on ${apiName} (${fields.join(', ')})`);
+    }
+    seenNames.add(keyName);
+    seenFieldSets.add(fieldSetSig);
+    normalized.push({ name: keyName, fields: [...fields] });
+  }
+  return normalized;
+}
+
 export class Ontology {
   readonly document: OntologyDocument;
   readonly resourceDocument: OntologyDocument;
   readonly resolvedDocument: OntologyDocument;
   readonly digest: string;
   readonly objects: ReadonlyMap<string, OntologyDocument['objectTypes'][number]>;
+  readonly uniqueKeys: ReadonlyMap<string, readonly NormalizedUniqueKey[]>;
   readonly interfaces: ReadonlyMap<string, OntologyDocument['interfaceTypes'][number]>;
   readonly links: ReadonlyMap<string, OntologyDocument['linkTypes'][number]>;
   readonly functions: ReadonlyMap<string, OntologyDocument['functionTypes'][number]>;
@@ -112,6 +154,7 @@ export class Ontology {
     // basic-type contract accepted by earlier runtimes without rewriting their identity.
     const compatible = (supplied: Record<string, unknown>, accepted: Record<string, unknown>) =>
       schemaSubset(supplied, accepted) || options.published === true && digest(supplied.type ?? null) === digest(accepted.type ?? null);
+    const uniqueKeysMap = new Map<string, readonly NormalizedUniqueKey[]>();
     for (const type of this.objects.values()) {
       if (this.interfaces.has(type.apiName)) throw new Error('Object and interface names must be distinct');
       const pk = type.properties[type.primaryKey];
@@ -122,9 +165,11 @@ export class Ontology {
         throw new Error(`Missing required string key on ${type.apiName}`);
       if (type.classificationProperty && (!type.properties[type.classificationProperty]
           || type.properties[type.classificationProperty]?.derived)) throw new Error(`Missing stored classification property on ${type.apiName}`);
+      uniqueKeysMap.set(type.apiName, normalizeObjectTypeUniqueKeys(type.apiName, type.properties, type.uniqueKeys));
       this.objectValidators.set(type.apiName, z.strictObject(Object.fromEntries(Object.entries(type.properties).filter(([,property])=>!property.derived)
         .map(([name, property]) => [name, property.required ? validator(property.schema) : validator(property.schema).optional()]))));
     }
+    this.uniqueKeys = uniqueKeysMap;
     for (const link of this.links.values()) {
       this.object(link.from.type); this.object(link.to.type);
       for (const side of [link.from, link.to]) {
@@ -464,6 +509,10 @@ export class Ontology {
     const object = this.objects.get(name);
     if (!object) throw new NotFound(`Unknown ontology resource ${name}`);
     return object;
+  }
+  objectUniqueKeys(name: string): readonly NormalizedUniqueKey[] {
+    this.object(name);
+    return this.uniqueKeys.get(name) ?? [];
   }
   action(name: string) {
     const action = this.actions.get(name);

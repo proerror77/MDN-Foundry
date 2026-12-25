@@ -34,6 +34,7 @@ import { Database, type Sql } from './database.js';
 import { defaultKernels } from './kernel/registry.js';
 import { resolveRuntimeId } from './runtime-id.js';
 import { Access } from './access.js';
+import { syncObjectUniqueKeys } from './unique-keys.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { processTriggerSchema } from './process-automation.js';
 import { machineryStateContract } from './machinery-state.js';
@@ -239,6 +240,7 @@ export function canReuseProjectionInPlace(
     const nextObj = candidate.objects.get(typeName);
     if (!nextObj) return false;
     if (oldObj.primaryKey !== nextObj.primaryKey) return false;
+    if (digest(baseline.objectUniqueKeys(typeName)) !== digest(candidate.objectUniqueKeys(typeName))) return false;
     for (const [propName, oldProp] of Object.entries(oldObj.properties)) {
       if (oldProp.derived) continue;
       const nextProp = nextObj.properties[propName];
@@ -1137,6 +1139,18 @@ export class Metadata {
             [projection, current.projection, untouchedTypes],
             client,
           );
+          const untouchedWithKeys = untouchedTypes.filter(type => model.objectUniqueKeys(type).length > 0);
+          if (untouchedWithKeys.length) {
+            await targetDb.query(
+              `INSERT INTO ${targetDb.schema}.object_unique_keys(projection,owner,type,key_name,key_digest,object_id,key_values)
+               SELECT $1,owner,type,key_name,key_digest,object_id,key_values
+               FROM ${targetDb.schema}.object_unique_keys
+               WHERE projection=$2 AND type=ANY($3::text[])
+               ON CONFLICT(projection,owner,type,key_name,key_digest) DO NOTHING`,
+              [projection, current.projection, untouchedWithKeys],
+              client,
+            );
+          }
         }
 
         if (transformedTypes.length) {
@@ -1192,6 +1206,16 @@ export class Metadata {
               [projection, JSON.stringify(projected)],
               client,
             );
+            const projectedByOwner = new Map<string, { ref: ObjectRef; properties: Record<string, unknown> }[]>();
+            for (const row of projected) {
+              if (!model.objectUniqueKeys(row.type).length) continue;
+              const list = projectedByOwner.get(row.owner) ?? [];
+              list.push({ ref: { type: row.type, id: row.id }, properties: row.properties });
+              projectedByOwner.set(row.owner, list);
+            }
+            for (const [rowOwner, ownerItems] of projectedByOwner) {
+              await syncObjectUniqueKeys(targetDb, model, projection, rowOwner, ownerItems, client);
+            }
             if (batch.length < pageSize) break;
             const last = batch.at(-1)!;
             objectCursor = [last.owner, last.type, last.id];
@@ -2117,6 +2141,16 @@ export class Metadata {
                 [candidate.projection, JSON.stringify(projected)],
                 client,
               );
+              const projectedByOwner = new Map<string, { ref: ObjectRef; properties: Record<string, unknown> }[]>();
+              for (const row of projected) {
+                if (!candidate.objectUniqueKeys(row.type).length) continue;
+                const list = projectedByOwner.get(row.owner) ?? [];
+                list.push({ ref: { type: row.type, id: row.id }, properties: row.properties });
+                projectedByOwner.set(row.owner, list);
+              }
+              for (const [rowOwner, ownerItems] of projectedByOwner) {
+                await syncObjectUniqueKeys(targetDb, candidate, candidate.projection, rowOwner, ownerItems, client);
+              }
               updated = projected.length;
             }
 
@@ -2313,6 +2347,19 @@ export class Metadata {
           [candidate.projection, JSON.stringify(projected)],
           client,
         );
+        const projectedByOwner = new Map<string, { ref: ObjectRef; properties: Record<string, unknown> }[]>();
+        for (const row of projected) {
+          const rowType = String((row as Record<string, unknown>).type);
+          const rowOwner = String((row as Record<string, unknown>).owner);
+          const rowId = String((row as Record<string, unknown>).id);
+          if (!candidate.objectUniqueKeys(rowType).length) continue;
+          const list = projectedByOwner.get(rowOwner) ?? [];
+          list.push({ ref: { type: rowType, id: rowId }, properties: row.properties });
+          projectedByOwner.set(rowOwner, list);
+        }
+        for (const [rowOwner, ownerItems] of projectedByOwner) {
+          await syncObjectUniqueKeys(targetDb, candidate, candidate.projection, rowOwner, ownerItems, client);
+        }
         updated += rows.length;
         const last = rows.at(-1)!;
         cursor = [last.owner, last.type, last.id];

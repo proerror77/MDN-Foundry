@@ -188,6 +188,21 @@ export const decisionPolicyRefSchema = z.strictObject({
   sandboxOnly: z.boolean().default(false),
 });
 
+export const uniqueKeyName = z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]*$/).max(80);
+export const uniqueKeyObjectSchema = z.strictObject({
+  name: uniqueKeyName,
+  fields: z.array(name).min(1).max(16),
+});
+export const uniqueKeySchema = z.union([
+  uniqueKeyObjectSchema,
+  z.array(name).min(1).max(16),
+]);
+export type UniqueKeyDefinition = z.infer<typeof uniqueKeySchema>;
+export interface NormalizedUniqueKey {
+  readonly name: string;
+  readonly fields: readonly string[];
+}
+
 export const ontologySchema = z.strictObject({
   id: name, version: z.string().min(1), classification: classificationSchema.optional(),
   sharedProperties:z.array(property.extend({apiName:name})).optional(),
@@ -199,7 +214,7 @@ export const ontologySchema = z.strictObject({
   imports:z.array(z.strictObject({ontology:name,version:z.string().min(1),digest:z.string().regex(/^[a-f0-9]{64}$/),namespace:name,document:z.unknown()})).optional(),
   objectTypes: z.array(z.strictObject({
     apiName: name, displayName: z.string().min(1), description: z.string().min(1),
-    primaryKey: name, titleProperty: name, scope: objectScopeSchema.optional(), properties, machinery: machineryModelSchema.optional(), classificationProperty: name.optional(), bitemporal: z.boolean().optional(),...metadata,groups:z.array(name).optional(),
+    primaryKey: name, titleProperty: name, scope: objectScopeSchema.optional(), properties, uniqueKeys: z.array(uniqueKeySchema).max(16).optional(), machinery: machineryModelSchema.optional(), classificationProperty: name.optional(), bitemporal: z.boolean().optional(),...metadata,groups:z.array(name).optional(),
     interfaces: z.record(name, z.strictObject({
       properties: z.record(name, name), links: z.record(name, name),
       actions: z.record(name, z.strictObject({ action: name, parameters: z.record(name, name) })),

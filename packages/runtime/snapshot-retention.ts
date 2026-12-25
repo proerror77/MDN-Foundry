@@ -137,7 +137,7 @@ export class SnapshotPayloadRetention {
          WHERE b.state = 'running'
            OR EXISTS (SELECT 1 FROM ${s}.quarantined_rows q WHERE q.build_id = b.id AND q.state = 'open')
          UNION
-         SELECT input_snapshot_id FROM ${s}.quarantined_rows WHERE state = 'open'
+         SELECT input_snapshot_id FROM ${s}.quarantined_rows WHERE state = 'open' AND input_snapshot_id IS NOT NULL
        )
        SELECT s.storage_uri, array_agg(s.id::text ORDER BY s.id) AS ids
        FROM ${s}.input_snapshots s

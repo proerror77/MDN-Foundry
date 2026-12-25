@@ -222,6 +222,10 @@ export const quarantineTargetSchema = z.discriminatedUnion('kind', [
     datasource: connectionOrDatasourceNameSchema,
   }),
   z.strictObject({
+    kind: z.literal('object_type'),
+    objectType: ontologyName,
+  }),
+  z.strictObject({
     kind: z.literal('ontology'),
   }),
 ]);
@@ -279,6 +283,7 @@ export const quarantineConfigSchema = z
     criticalThreshold: z.number().int().min(0).max(10_000_000),
     windowSeconds: z.number().int().min(1).max(365 * 86_400).optional(),
     openOnly: z.boolean().optional(),
+    sourceKind: z.enum(['pipeline', 'ingest', 'indexer', 'upsert']).optional(),
   })
   .superRefine((cfg, ctx) => {
     if (cfg.warningThreshold !== undefined && cfg.warningThreshold >= cfg.criticalThreshold) {
@@ -2251,6 +2256,25 @@ export class DataHealthEngine {
         }
         return;
       }
+      if (target.kind === 'object_type') {
+        if (!model.objects.has(target.objectType)) return;
+        access.readMetadata(model, target.objectType);
+        const clsRows = (
+          await this.db.query<{ q_cls: unknown; b_cls: unknown }>(
+            `SELECT DISTINCT q.classification AS q_cls, b.output_classification AS b_cls
+             FROM ${s}.quarantined_rows q
+             LEFT JOIN ${s}.pipeline_builds b ON b.id = q.build_id AND b.owner = q.owner AND b.ontology = q.ontology
+             WHERE q.owner=$1 AND q.ontology=$2 AND q.object_type=$3`,
+            [scopeOwner, model.document.id, target.objectType],
+            client,
+          )
+        ).rows;
+        for (const r of clsRows) {
+          this.checkClassificationRow(access, r.q_cls);
+          this.checkClassificationRow(access, r.b_cls);
+        }
+        return;
+      }
       if (target.kind === 'ontology') {
         for (const ds of model.sources.keys()) {
           authorizeDatasourceAccess(access, model, ds, false);
@@ -2266,7 +2290,7 @@ export class DataHealthEngine {
           )
         ).rows;
         for (const r of clsRows) {
-          if (model.sources.has(r.datasource)) {
+          if (r.datasource && model.sources.has(r.datasource)) {
             authorizeDatasourceAccess(access, model, r.datasource, false);
           }
           this.checkClassificationRow(access, r.q_cls);
@@ -4896,6 +4920,44 @@ export class DataHealthEngine {
       const clauses = ['owner=$1', 'ontology=$2', 'datasource=$3'];
       const values: unknown[] = [scopeOwner, model.document.id, target.datasource];
       if (openOnly) clauses.push(`state = 'open'`);
+      if (config.sourceKind) {
+        values.push(config.sourceKind);
+        clauses.push(`source_kind = $${values.length}`);
+      }
+      if (since) {
+        values.push(since.toISOString());
+        clauses.push(`created_at >= $${values.length}::timestamptz`);
+      }
+      const row = (
+        await this.db.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM ${s}.quarantined_rows WHERE ${clauses.join(' AND ')}`,
+          values,
+          client,
+        )
+      ).rows[0];
+      count = Number(row?.cnt ?? 0);
+    } else if (target.kind === 'object_type') {
+      if (!model.objects.has(target.objectType)) {
+        return {
+          status: 'error',
+          reasonCode: 'CHECK_EVALUATION_ERROR',
+          measuredValue: null,
+          threshold: config.criticalThreshold,
+          unit: 'rows',
+          message: `Target object type "${target.objectType}" does not exist in active ontology "${model.document.id}"`,
+          details: { targetKind: 'object_type', objectType: target.objectType, missingTarget: true },
+          extraMetrics: [],
+        };
+      }
+      access.readMetadata(model, target.objectType);
+      scopeLabel = `object type ${target.objectType}`;
+      const clauses = ['owner=$1', 'ontology=$2', 'object_type=$3'];
+      const values: unknown[] = [scopeOwner, model.document.id, target.objectType];
+      if (openOnly) clauses.push(`state = 'open'`);
+      if (config.sourceKind) {
+        values.push(config.sourceKind);
+        clauses.push(`source_kind = $${values.length}`);
+      }
       if (since) {
         values.push(since.toISOString());
         clauses.push(`created_at >= $${values.length}::timestamptz`);
@@ -4912,6 +4974,10 @@ export class DataHealthEngine {
       const clauses = ['owner=$1', 'ontology=$2'];
       const values: unknown[] = [scopeOwner, model.document.id];
       if (openOnly) clauses.push(`state = 'open'`);
+      if (config.sourceKind) {
+        values.push(config.sourceKind);
+        clauses.push(`source_kind = $${values.length}`);
+      }
       if (since) {
         values.push(since.toISOString());
         clauses.push(`created_at >= $${values.length}::timestamptz`);

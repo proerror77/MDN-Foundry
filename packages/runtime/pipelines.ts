@@ -19,6 +19,7 @@ import { DataConnections, InputSnapshots, type DataConnectionOptions, type Input
 import { Datasets, datasetBranchNameSchema, type DatasetBranchView } from './datasets.js';
 import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
 import type { Functions } from './functions.js';
+import { initializeQuarantineExtensions } from './quarantine.js';
 import { Indexing, resolveSourcePath } from './indexing.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
@@ -353,6 +354,8 @@ export type PipelineInputSpec = z.output<typeof pipelineInputSchema>;
 
 export const pipelineDefinitionBodySchema = z.strictObject({
   fullSyncBehavior: z.enum(['upsert', 'replace_datasource']).optional(),
+  upsertUniqueKey: z.string().min(1).max(80).optional(),
+  onUnchanged: z.enum(['noop', 'touch']).optional(),
   primaryInput: aliasSchema.optional(),
   inputs: z.array(pipelineInputSchema).min(1).max(16),
   steps: z.array(pipelineStepSchema).max(64).default([]),
@@ -616,6 +619,7 @@ export async function initializePipelines(db: Database): Promise<void> {
     CREATE INDEX IF NOT EXISTS lineage_edges_build
       ON ${s}.lineage_edges (build_id);
   `);
+  await initializeQuarantineExtensions(db);
 }
 
 function getNestedField(row: Record<string, unknown>, path: string): unknown {
@@ -5372,6 +5376,13 @@ export class Pipelines {
                   observedAt: params.observedAt,
                   rows: slice.map(item => item.emittedData!),
                   deleted: [],
+                  ...(pipeline.definition.upsertUniqueKey
+                    ? {
+                        upsertByUniqueKey: true,
+                        uniqueKeyName: pipeline.definition.upsertUniqueKey,
+                        onUnchanged: pipeline.definition.onUnchanged ?? 'noop',
+                      }
+                    : {}),
                 },
                 { client, provenance: `pipeline_build:${buildId}` },
               );
@@ -5451,16 +5462,22 @@ export class Pipelines {
           let quarantinedRowId: string | null = null;
           if (item.outcome === 'quarantined') {
             quarantinedRowId = randomUUID();
+            const targetDs = item.targetDatasource ?? (pipeline.targetDatasource || 'dataset');
+            const targetObjType = item.objectType ?? (model.sources.get(targetDs)?.objectType ?? null);
             await this.db.query(
               `INSERT INTO ${this.db.schema}.quarantined_rows
-                (id, build_id, owner, ontology, datasource, input_snapshot_id, row_locator, raw_row, reason_code, reason_detail, classification, state)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'open')`,
+                (id, build_id, owner, tenant_id, ontology, source_kind, source_id, datasource, object_type, row_key, input_snapshot_id, row_locator, raw_row, reason_code, reason_detail, classification, state, attempt_count, first_seen_at, last_seen_at)
+               VALUES ($1,$2,$3,$4,$5,'pipeline',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'open',1,now(),now())`,
               [
                 quarantinedRowId,
                 buildId,
                 scopeOwner,
+                scopeOwner,
                 model.document.id,
-                item.targetDatasource ?? (pipeline.targetDatasource || 'dataset'),
+                buildId,
+                targetDs,
+                targetObjType,
+                item.objectId ?? item.rowLocator,
                 item.inputSnapshotId,
                 item.rowLocator,
                 JSON.stringify(item.rawRow),
@@ -5501,17 +5518,17 @@ export class Pipelines {
             if (item.outcome === 'emitted' || item.outcome === 'merged') {
               await this.db.query(
                 `UPDATE ${this.db.schema}.quarantined_rows
-                 SET state='replayed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
+                 SET state='replayed', replayed_build_id=$2, resolution_note=$3, resolved_at=now(), resolved_by=$5, last_seen_at=now()
                  WHERE id=$1 AND owner=$4 AND state='open'`,
-                [item.sourceQuarantinedRowId, buildId, params.resolutionNote ?? null, scopeOwner],
+                [item.sourceQuarantinedRowId, buildId, params.resolutionNote ?? null, scopeOwner, access.actorOwner],
                 client,
               );
             } else if (item.outcome === 'quarantined' && quarantinedRowId) {
               await this.db.query(
                 `UPDATE ${this.db.schema}.quarantined_rows
-                 SET state='dismissed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
+                 SET state='dismissed', replayed_build_id=$2, resolution_note=$3, resolved_at=now(), resolved_by=$5, last_seen_at=now()
                  WHERE id=$1 AND owner=$4 AND state='open'`,
-                [item.sourceQuarantinedRowId, buildId, `superseded_by:${quarantinedRowId}`, scopeOwner],
+                [item.sourceQuarantinedRowId, buildId, `superseded_by:${quarantinedRowId}`, scopeOwner, access.actorOwner],
                 client,
               );
             } else if (item.outcome === 'dropped') {
@@ -5520,9 +5537,9 @@ export class Pipelines {
                 : `dropped_during_replay:${item.detail ?? 'filtered'}`;
               await this.db.query(
                 `UPDATE ${this.db.schema}.quarantined_rows
-                 SET state='dismissed', replayed_build_id=$2, resolution_note=$3, resolved_at=now()
+                 SET state='dismissed', replayed_build_id=$2, resolution_note=$3, resolved_at=now(), resolved_by=$5, last_seen_at=now()
                  WHERE id=$1 AND owner=$4 AND state='open'`,
-                [item.sourceQuarantinedRowId, buildId, note, scopeOwner],
+                [item.sourceQuarantinedRowId, buildId, note, scopeOwner, access.actorOwner],
                 client,
               );
             }

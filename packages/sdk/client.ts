@@ -1027,8 +1027,81 @@ export class OntologyClient {
   listPipelineBuilds<T = Record<string, unknown>>(input: { pipelineId?: string; limit?: number } = {}, options?: ServiceCallOptions) {
     return this.service<{ items: T[] }>('list_pipeline_builds', input, options);
   }
-  listQuarantinedRows<T = Record<string, unknown>>(buildId: string, options?: ServiceCallOptions) {
-    return this.service<{ items: T[] }>('list_quarantined_rows', { buildId }, options);
+  upsertObject<T = Record<string, unknown>>(
+    input: {
+      type: string;
+      id?: string;
+      uniqueKeyName?: string;
+      uniqueKeyFields?: string[];
+      properties: Record<string, unknown>;
+      onUnchanged?: 'noop' | 'touch';
+      mode?: 'replace' | 'merge';
+      scope?: string;
+    },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('upsert_object', input, options);
+  }
+  upsertObjects<T = Record<string, unknown>>(
+    input: {
+      items: Array<{
+        type: string;
+        id?: string;
+        uniqueKeyName?: string;
+        uniqueKeyFields?: string[];
+        properties: Record<string, unknown>;
+        onUnchanged?: 'noop' | 'touch';
+        mode?: 'replace' | 'merge';
+        scope?: string;
+      }>;
+      quarantineInvalidRows?: boolean;
+      sourceKind?: 'pipeline' | 'ingest' | 'indexer' | 'upsert';
+      sourceId?: string;
+      datasource?: string;
+    },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('upsert_objects', input, options);
+  }
+  listQuarantinedRows<T = Record<string, unknown>>(
+    buildIdOrFilter: string | {
+      buildId?: string;
+      sourceKind?: 'pipeline' | 'ingest' | 'indexer' | 'upsert';
+      sourceId?: string;
+      objectType?: string;
+      datasource?: string;
+      status?: 'quarantined' | 'open' | 'replayed' | 'dismissed';
+      state?: 'open' | 'replayed' | 'dismissed';
+      rowKey?: string;
+      limit?: number;
+    } = {},
+    options?: ServiceCallOptions,
+  ) {
+    const payload = typeof buildIdOrFilter === 'string' ? { buildId: buildIdOrFilter } : buildIdOrFilter;
+    return this.service<{ items: T[] }>('list_quarantined_rows', payload, options);
+  }
+  getQuarantinedRow<T = Record<string, unknown>>(id: string, options?: ServiceCallOptions) {
+    return this.service<T>('get_quarantined_row', { id }, options);
+  }
+  replayQuarantinedRow<T = Record<string, unknown>>(
+    input: {
+      id: string;
+      patch?: Record<string, unknown>;
+      properties?: Record<string, unknown>;
+      uniqueKeyName?: string;
+      uniqueKeyFields?: string[];
+      onUnchanged?: 'noop' | 'touch';
+      resolutionNote?: string;
+    },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('replay_quarantined_row', input, options);
+  }
+  dismissQuarantinedRow<T = Record<string, unknown>>(
+    input: { id: string; resolutionNote?: string },
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<T>('dismiss_quarantined_row', input, options);
   }
   replayQuarantinedRows<T = Record<string, unknown>>(
     input: { quarantinedRowIds: string[]; patches?: Record<string, Record<string, unknown>>; pipelineId?: string; observedAt?: string; resolutionNote?: string },

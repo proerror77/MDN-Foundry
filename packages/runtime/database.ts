@@ -44,6 +44,7 @@ import { initializeDataHealth } from './data-health.js';
 import { initializeFullTextSearch } from './full-text-search.js';
 import { initializeMediaSets } from './media-sets.js';
 import { initializeDatasets } from './datasets.js';
+import { initializeObjectUniqueKeys } from './unique-keys.js';
 import { initializeQueryUsage } from './query-usage.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -85,7 +86,7 @@ interface ObjectScope { held: Map<string, 'shared' | 'exclusive'>; escalated?: s
  */
 export const objectLockBudget = 128;
 /** Tables whose rows object locks protect; statements on them must come from code that took those locks. */
-const ontologyData = /\.(?:objects|links|source_values|object_edits|edit_history|scenario_objects|scenario_links)\b/;
+const ontologyData = /\.(?:objects|object_unique_keys|links|source_values|object_edits|edit_history|scenario_objects|scenario_links)\b/;
 
 /** Connections a process keeps to PostgreSQL. A Worker needs about one per slot and two more. */
 const poolSize = () => Math.min(100, Math.max(2, Number(foundryEnv('DB_POOL_MAX') ?? 8) || 8));
@@ -1249,5 +1250,6 @@ export class Database {
     await initializeFullTextSearch(this);
     await initializeMediaSets(this);
     await initializeDatasets(this);
+    await initializeObjectUniqueKeys(this);
   }
 }

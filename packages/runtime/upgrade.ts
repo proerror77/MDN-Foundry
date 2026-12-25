@@ -30,6 +30,13 @@ import {
 } from './full-text-search.js';
 import { MEDIA_SET_INDEXES, MEDIA_SET_TABLES, mediaSetTableDdl } from './media-sets.js';
 import { DATASET_INDEXES, DATASET_TABLES, datasetTableDdl } from './datasets.js';
+import { OBJECT_UNIQUE_KEYS_INDEXES, OBJECT_UNIQUE_KEYS_TABLE, objectUniqueKeysTableDdl } from './unique-keys.js';
+import { INDEX_PARTITION_INDEXES, INDEX_PARTITION_LEASES_TABLE, indexPartitionLeasesTableDdl } from './indexing.js';
+import {
+  QUARANTINED_ROWS_EXPAND_COLUMNS,
+  QUARANTINED_ROWS_EXPAND_INDEXES,
+  QUARANTINED_ROWS_SOURCE_KIND_CHECK,
+} from './quarantine.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
 import { ownerIsolationPolicyForTable } from './owner-isolation.js';
@@ -1808,6 +1815,81 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }
     },
   },
+  {
+    id: '0.20.2-wave2-f4-unique-keys-partitioned-indexing-quarantine',
+    phase: 'expand',
+    description: 'Add object_unique_keys with FORCE RLS, partitioned indexing columns and leases, and per-row quarantined_rows expansion',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const hasTable = async (name: string) =>
+        Boolean((await db.query<{ r: string | null }>('SELECT to_regclass($1) AS r', [`${s}.${name}`])).rows[0]?.r);
+
+      // 1. Natural-key uniqueness enforcement table (projection + owner RLS)
+      await runLockSafeDdl(db, objectUniqueKeysTableDdl(s), opts);
+      for (const idx of OBJECT_UNIQUE_KEYS_INDEXES) {
+        await createIndexConcurrently(db, idx, opts);
+      }
+      await propagateOwnerRlsOnline(db, OBJECT_UNIQUE_KEYS_TABLE, ['objects'], opts);
+      await propagateTableGrantsOnline(db, OBJECT_UNIQUE_KEYS_TABLE, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+
+      // 2. Partitioned concurrent indexing metadata + lease fencing
+      if (await hasTable('index_transactions')) {
+        await ensureColumnOnline(db, { table: 'index_transactions', column: 'partition_key', definition: 'text' }, opts);
+        await ensureColumnOnline(db, { table: 'index_transactions', column: 'partition_hash', definition: 'integer' }, opts);
+        for (const idx of INDEX_PARTITION_INDEXES) {
+          await createIndexConcurrently(db, idx, opts);
+        }
+      }
+      await runLockSafeDdl(db, indexPartitionLeasesTableDdl(s), opts);
+      await propagateTableGrantsOnline(
+        db,
+        INDEX_PARTITION_LEASES_TABLE,
+        ['index_streams', 'index_transactions', 'releases'],
+        ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+        opts,
+      );
+
+      // 3. Per-row quarantined_rows expansion (nullable build_id/input_snapshot_id + unified operator columns)
+      if (await hasTable('quarantined_rows')) {
+        for (const nullableCol of ['build_id', 'input_snapshot_id'] as const) {
+          const notNull = (
+            await db.query<{ attnotnull: boolean }>(
+              `SELECT a.attnotnull
+                 FROM pg_attribute a
+                WHERE a.attrelid = to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped`,
+              [`${s}.quarantined_rows`, nullableCol],
+            )
+          ).rows[0]?.attnotnull;
+          if (notNull) {
+            await runLockSafeDdl(
+              db,
+              `ALTER TABLE ${s}.quarantined_rows ALTER COLUMN ${nullableCol} DROP NOT NULL`,
+              opts,
+            );
+          }
+        }
+        for (const col of QUARANTINED_ROWS_EXPAND_COLUMNS) {
+          await ensureColumnOnline(db, { table: 'quarantined_rows', column: col.column, definition: col.definition }, opts);
+        }
+        await ensureCheckConstraintOnline(
+          db,
+          {
+            table: 'quarantined_rows',
+            constraint: 'quarantined_rows_source_kind_check',
+            checkExpression: QUARANTINED_ROWS_SOURCE_KIND_CHECK,
+            matchSubstring: 'upsert',
+          },
+          opts,
+        );
+        for (const idx of QUARANTINED_ROWS_EXPAND_INDEXES) {
+          await createIndexConcurrently(db, idx, opts);
+        }
+        await propagateOwnerRlsOnline(db, 'quarantined_rows', ['objects', 'pipeline_builds'], opts);
+        await propagateTableGrantsOnline(db, 'quarantined_rows', ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
+      }
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {
@@ -2062,10 +2144,17 @@ export async function upgradePublicationStorage(
   await configureWorkflowMonitorAccess(db, maintenanceOpts);
   await configureGraphTrialAccess(db, maintenanceOpts);
   await ensureFullTextSearchTriggerAndGrantsOnline(db, maintenanceOpts);
-  for (const table of [...FULL_TEXT_SEARCH_TABLES, ...MEDIA_SET_TABLES, ...DATASET_TABLES]) {
+  for (const table of [...FULL_TEXT_SEARCH_TABLES, ...MEDIA_SET_TABLES, ...DATASET_TABLES, OBJECT_UNIQUE_KEYS_TABLE, 'quarantined_rows']) {
     await propagateOwnerRlsOnline(db, table, ['objects'], maintenanceOpts);
     await propagateTableGrantsOnline(db, table, ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], maintenanceOpts);
   }
+  await propagateTableGrantsOnline(
+    db,
+    INDEX_PARTITION_LEASES_TABLE,
+    ['index_streams', 'index_transactions', 'releases'],
+    ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+    maintenanceOpts,
+  );
   await initializeSchemaMigrations(db);
   for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
   const releases = (await db.query(`SELECT digest,body FROM ${db.schema}.releases WHERE projection IS NULL ORDER BY created_at`)).rows;

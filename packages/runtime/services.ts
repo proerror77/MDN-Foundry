@@ -102,7 +102,14 @@ import { evaluationEvidenceIds, evaluationSuiteRef, solutionEvaluationGuard } fr
 import { getWorkflowGraphReceipt, graphReceiptSchema, trialWorkflowGraph, trialWorkflowGraphSchema } from './workflow-graph-trial.js';
 import { ScenarioEvaluations, compareScenariosSchema, trialScenariosSchema, saveEvaluationSuiteSchema, runEvaluationSuiteSchema, promoteEvaluationSchema, evaluationCasesFromSetSchema } from './scenario-evaluation.js';
 import { Scenarios, continueScenarioSchema, type ScenarioDecisionSupport } from './scenarios.js';
-import { Objects } from './objects.js';
+import { Objects, upsertBatchInputSchema, upsertObjectInputSchema } from './objects.js';
+import {
+  QuarantineService,
+  dismissQuarantinedRowSchema,
+  getQuarantinedRowSchema,
+  listQuarantinedRowsSchema,
+  replayQuarantinedRowSchema,
+} from './quarantine.js';
 import {
   ObjectSets,
   evaluateSetViewSchema,
@@ -2063,12 +2070,96 @@ export function ontologyServices(
     false,
     async (a, input) => requirePipelines().getBuild(a, await active(), input.buildId),
   );
+  const quarantine = new QuarantineService(db);
+  register(
+    'upsert_object',
+    'Atomically create or update an Ontology object by declared natural uniqueKeys with onUnchanged noop semantics under owner/tenant RLS.',
+    upsertObjectInputSchema,
+    true,
+    async (a, input) => {
+      const model = await active();
+      return db.withOwner(
+        a.actorOwner,
+        () => new Objects(db, model, a).upsertObject(input),
+        { memberAccess: Boolean(a.principal.memberAccess), ontology: model.document.id },
+      );
+    },
+  );
+  register(
+    'upsert_objects',
+    'Atomically upsert a batch of Ontology objects by natural uniqueKeys with optional per-row quarantine of malformed rows.',
+    upsertBatchInputSchema,
+    true,
+    async (a, input) => {
+      const model = await active();
+      return db.withOwner(
+        a.actorOwner,
+        () =>
+          new Objects(db, model, a).upsertBatch(input.items, {
+            quarantineInvalidRows: input.quarantineInvalidRows,
+            sourceKind: input.sourceKind,
+            sourceId: input.sourceId,
+            datasource: input.datasource,
+          }),
+        { memberAccess: Boolean(a.principal.memberAccess), ontology: model.document.id },
+      );
+    },
+  );
   register(
     'list_quarantined_rows',
-    'List quarantined rows for a pipeline build under classification and datasource permissions.',
-    buildIdSchema,
+    'List quarantined rows across pipeline builds, upserts, ingestion, or indexing under RBAC, classification, and RLS.',
+    listQuarantinedRowsSchema,
     false,
-    async (a, input) => ({ items: await requirePipelines().listQuarantined(a, await active(), input.buildId) }),
+    async (a, input) => {
+      const model = await active();
+      const pipelineOnly =
+        Boolean(input.buildId)
+        && !input.sourceKind
+        && !input.sourceId
+        && !input.objectType
+        && !input.datasource
+        && !input.status
+        && !input.rowKey
+        && Boolean(pipelines);
+      if (pipelineOnly) {
+        return { items: await requirePipelines().listQuarantined(a, model, input.buildId!, input.state) };
+      }
+      return { items: await quarantine.list(a, model, input) };
+    },
+  );
+  register(
+    'get_quarantined_row',
+    'Read a single quarantined row by ID under strict owner/tenant RLS and RBAC/classification enforcement.',
+    getQuarantinedRowSchema,
+    false,
+    async (a, input) => quarantine.get(a, await active(), input.id),
+  );
+  register(
+    'replay_quarantined_row',
+    'Repair and replay a single quarantined row atomically under strict owner/tenant RLS.',
+    replayQuarantinedRowSchema,
+    true,
+    async (a, input) => {
+      const model = await active();
+      return quarantine.replay(a, model, input, {
+        createObjects: client => new Objects(db, model, a, client),
+        replayPipelineRow: pipelines
+          ? (row, patch, resolutionNote) =>
+              requirePipelines().replayQuarantined(a, model, {
+                quarantinedRowIds: [row.id],
+                patches: { [row.id]: patch },
+                ...(resolutionNote ? { resolutionNote } : {}),
+              })
+          : undefined,
+      });
+    },
+  );
+  register(
+    'dismiss_quarantined_row',
+    'Dismiss an open quarantined row with an optional resolution note under strict owner/tenant RLS.',
+    dismissQuarantinedRowSchema,
+    true,
+    async (a, input) => quarantine.dismiss(a, await active(), input),
   );
   register(
     'replay_quarantined_rows',
