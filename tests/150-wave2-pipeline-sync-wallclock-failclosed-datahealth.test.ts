@@ -11,12 +11,13 @@ import { pathToFileURL } from 'node:url';
 import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { readConfig } from '../packages/core/config.js';
-import type { Principal } from '../packages/core/identity.js';
+import { Conflict, InvalidInput, type Principal } from '../packages/core/identity.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import {
   DataConnections,
+  HttpJsonUpstreamError,
   InputSnapshots,
   configuredAllowLocalHttp,
   configuredDataConnectionOptions,
@@ -1833,4 +1834,604 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
   assert.equal(agentHits, hitsBeforeCompiledMerged + 1, 'Compiled worker with explicit dataConnections omitting allowLocalHttp must reach loopback when FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP=1');
   const schedAfterCompiledMerged = await sdk.listPipelineSyncSchedules<{ id: string; lastError: string | null }>();
   assert.equal(schedAfterCompiledMerged.items[0]!.lastError, null);
+
+  // 6. Compiled dist/engine Gateway + Worker P1-2 parity: empty primary + EIGOS=false + MDN_COMPUTE=1 MUST disable loopback on BOTH!
+  const compiledDenyEnv = {
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: snapshotDir,
+    FOUNDRY_PIPELINE_INPUT_ROOTS: inputDir,
+    FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '',
+    EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'false',
+    MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+  };
+  const compiledDenyCfg = cfgMod.readConfig({
+    DATABASE_URL: roleUrl.toString(),
+    EIGOS_AUTH_MODE: 'development',
+    EIGOS_DEV_TOKEN: devToken,
+    ...compiledDenyEnv,
+  });
+  const compiledDenyHost = hostMod.createHostApp(
+    compiledDenyCfg,
+    rlsDb,
+    capabilities,
+    xhsLeadOntology.id,
+    async (token: string) => {
+      if (token === devToken) return principal;
+      throw new Error('Unauthorized');
+    },
+    undefined,
+    { licenseGate: false },
+  );
+  const denySrv = compiledDenyHost.app.listen(0, '127.0.0.1');
+  await once(denySrv, 'listening');
+  t.after(() => new Promise<void>(r => denySrv.close(() => r())));
+  const denySdk = new OntologyClient({
+    baseUrl: `http://127.0.0.1:${(denySrv.address() as AddressInfo).port}`,
+    token: devToken,
+    ontology: xhsLeadOntology.id,
+  });
+  await assert.rejects(
+    () =>
+      denySdk.registerDataConnection({
+        name: 'compiled-deny-loopback',
+        kind: 'http_json',
+        datasource: 'SocialLeadRawSource',
+        config: { url: agentUrl, itemsPath: 'items' },
+      }),
+    { status: 400 },
+    'Compiled Gateway must disable loopback when FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP="" and EIGOS=false even if MDN_COMPUTE=1',
+  );
+  await adminDb.query(
+    `UPDATE ${adminDb.schema}.pipeline_sync_schedules SET enabled = true, next_run_at = now() - interval '1 second', last_error = NULL WHERE id = $1`,
+    [sched.id],
+  );
+  const hitsBeforeCompiledDeny = agentHits;
+  const compiledWorkerDeny = workerMod.createWorker(
+    rlsDb,
+    new metaMod.Metadata(rlsDb, xhsLeadOntology.id),
+    capabilities,
+    { model: 'noop', async run() {} },
+    compiledDenyEnv,
+  );
+  assert.equal(await compiledWorkerDeny.runOne('pipeline-sync'), true);
+  assert.equal(agentHits, hitsBeforeCompiledDeny, 'Compiled Worker must NOT hit loopback when FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP="" and EIGOS=false');
+  const denySchedRow = (await adminDb.query(
+    `SELECT last_error FROM ${adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+    [sched.id],
+  )).rows[0] as { last_error: string | null };
+  assert.match(denySchedRow.last_error ?? '', /must use https/i);
+});
+
+test('Gate-2 P1-1: application/x-ndjson single-object single-line import (with/without newline), multi-line NDJSON, failClosed NDJSON, and JSON array parity', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    if (pathname === '/ndjson-single-no-nl') {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      res.end('{"leadId":"n1","title":"Single without newline"}');
+      return;
+    }
+    if (pathname === '/ndjson-single-with-nl') {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8' });
+      res.end('{"leadId":"n2","title":"Single with newline"}\n');
+      return;
+    }
+    if (pathname === '/ndjson-multi') {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      res.end('{"leadId":"m1","title":"Line 1"}\n{"leadId":"m2","title":"Line 2"}\n');
+      return;
+    }
+    if (pathname === '/ndjson-multi-no-nl') {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      res.end('{"leadId":"m3","title":"Line 3"}\n{"leadId":"m4","title":"Line 4"}');
+      return;
+    }
+    if (pathname === '/ndjson-fail-closed') {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      res.end('{"failClosed":true,"code":"captcha_required","message":"blocked"}\n');
+      return;
+    }
+    if (pathname === '/json-array') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ leadId: 'a1', title: 'Array 1' }, { leadId: 'a2', title: 'Array 2' }]));
+      return;
+    }
+    if (pathname === '/json-single-object') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ leadId: 'bad', title: 'Not an array' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const connOpts = {
+    allowedInputRoots: [f.inputDir],
+    snapshotStorageRoot: f.snapshotDir,
+    allowLocalHttp: true,
+  };
+  const conns = new DataConnections(f.rlsDb, connOpts);
+  const snaps = new InputSnapshots(f.rlsDb, connOpts);
+
+  const registerAndCapture = async (name: string, path: string) => {
+    await conns.register(f.accessA, f.model, {
+      name,
+      kind: 'http_json',
+      datasource: 'SocialLeadRawSource',
+      config: { url: `${baseUrl}${path}` },
+    });
+    const probe = await conns.probeSchema(f.accessA, f.model, name);
+    const snap = await snaps.capture(f.accessA, f.model, { connectionName: name });
+    const preview = await snaps.previewRows(f.accessA, f.model, { snapshotId: snap.id, limit: 10 });
+    return { probe, snap, preview };
+  };
+
+  // 1a. Single-object NDJSON without trailing newline
+  const singleNoNl = await registerAndCapture('ndjson-single-no-nl', '/ndjson-single-no-nl');
+  assert.equal(singleNoNl.probe.rowCount, 1);
+  assert.equal(singleNoNl.snap.rowCount, 1);
+  assert.deepEqual(singleNoNl.preview.rows[0], { leadId: 'n1', title: 'Single without newline' });
+
+  // 1b. Single-object NDJSON with trailing newline
+  const singleWithNl = await registerAndCapture('ndjson-single-with-nl', '/ndjson-single-with-nl');
+  assert.equal(singleWithNl.probe.rowCount, 1);
+  assert.equal(singleWithNl.snap.rowCount, 1);
+  assert.deepEqual(singleWithNl.preview.rows[0], { leadId: 'n2', title: 'Single with newline' });
+
+  // 1c. Multi-line NDJSON with & without trailing newline
+  const multiWithNl = await registerAndCapture('ndjson-multi', '/ndjson-multi');
+  assert.equal(multiWithNl.snap.rowCount, 2);
+  assert.deepEqual(multiWithNl.preview.rows.map(r => r.leadId), ['m1', 'm2']);
+
+  const multiNoNl = await registerAndCapture('ndjson-multi-no-nl', '/ndjson-multi-no-nl');
+  assert.equal(multiNoNl.snap.rowCount, 2);
+  assert.deepEqual(multiNoNl.preview.rows.map(r => r.leadId), ['m3', 'm4']);
+
+  // 1d. Fail-closed single-object NDJSON envelope still triggers HttpJsonUpstreamError (zero rows ingested)
+  await conns.register(f.accessA, f.model, {
+    name: 'ndjson-fail-closed',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    config: { url: `${baseUrl}/ndjson-fail-closed` },
+  });
+  await assert.rejects(
+    () => snaps.capture(f.accessA, f.model, { connectionName: 'ndjson-fail-closed' }),
+    (err: unknown) => err instanceof HttpJsonUpstreamError && err.failClosedBody === true && err.upstreamCode === 'captcha_required',
+  );
+
+  // 1e. Original JSON array behavior preserved
+  const jsonArr = await registerAndCapture('json-array', '/json-array');
+  assert.equal(jsonArr.snap.rowCount, 2);
+  assert.deepEqual(jsonArr.preview.rows.map(r => r.leadId), ['a1', 'a2']);
+
+  // 1f. Non-NDJSON single JSON object without itemsPath still rejected
+  await conns.register(f.accessA, f.model, {
+    name: 'json-single-object',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    config: { url: `${baseUrl}/json-single-object` },
+  });
+  await assert.rejects(
+    () => snaps.capture(f.accessA, f.model, { connectionName: 'json-single-object' }),
+    (err: unknown) => err instanceof Conflict && /must be a JSON array/i.test(err.message),
+  );
+});
+
+test('Gate-2 P1-2: unified Gateway & Worker allowLocalHttp alias precedence (empty primary + EIGOS=false + MDN_COMPUTE=1, defaults, explicit enable)', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let hits = 0;
+  const upstream = createServer((_req, res) => {
+    hits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ items: [{ leadId: `p1-2-${hits}`, title: 'Alias precedence probe' }] }));
+  });
+  await new Promise<void>(resolveListen => upstream.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => new Promise<void>(resolveClose => upstream.close(() => resolveClose())));
+  const loopbackUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1/leads`;
+
+  // Pre-register a loopback connection + pipeline + schedule via direct allowLocalHttp=true fixture so Worker ticks can test each env combination cleanly
+  const seedOpts = { allowedInputRoots: [f.inputDir], snapshotStorageRoot: f.snapshotDir, allowLocalHttp: true };
+  const seedConns = new DataConnections(f.rlsDb, seedOpts);
+  const seedPipes = new Pipelines(f.rlsDb, { ...seedOpts, functions: f.capabilities.functions });
+  const seedSched = new PipelineSyncScheduler(f.rlsDb, { ...seedOpts, functions: f.capabilities.functions });
+  await seedConns.register(f.accessA, f.model, {
+    name: 'p1-2-loopback-conn',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    config: { url: loopbackUrl, itemsPath: 'items' },
+  });
+  const pipe = await seedPipes.register(f.accessA, f.model, {
+    name: 'p1-2-alias-pipe',
+    version: '1.0.0',
+    targetDatasource: 'SocialLeadRawSource',
+    definition: {
+      primaryInput: 'src',
+      inputs: [{ alias: 'src', connectionName: 'p1-2-loopback-conn' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+  await seedSched.configure(f.accessA, f.model, {
+    pipelineId: pipe.id,
+    intervalSeconds: 60,
+    mode: 'full',
+    enabled: true,
+    startImmediately: true,
+  });
+
+  const devToken = 'foundry-w2-p1-2-token-'.repeat(2);
+  const verifyGatewayAndWorker = async (
+    label: string,
+    extraEnv: Record<string, string>,
+    expectAllowed: boolean,
+    alsoTestProcessEnvFallback = false,
+  ) => {
+    assert.equal(configuredAllowLocalHttp(extraEnv), expectAllowed, `[configuredAllowLocalHttp] ${label}`);
+
+    // 1. Gateway via readConfig(extraEnv) -> createHostApp
+    const cfg = readConfig({
+      DATABASE_URL: f.roleUrl,
+      EIGOS_AUTH_MODE: 'development',
+      EIGOS_DEV_TOKEN: devToken,
+      FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+      FOUNDRY_PIPELINE_INPUT_ROOTS: f.inputDir,
+      ...extraEnv,
+    });
+    const host = createHostApp(
+      cfg,
+      f.rlsDb,
+      f.capabilities,
+      xhsLeadOntology.id,
+      async token => {
+        if (token === devToken) return f.principalA;
+        throw new Error('Unauthorized');
+      },
+      undefined,
+      { licenseGate: false },
+    );
+    const srv = host.app.listen(0, '127.0.0.1');
+    await once(srv, 'listening');
+    const gwUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    try {
+      const sdk = new OntologyClient({ baseUrl: gwUrl, token: devToken, ontology: xhsLeadOntology.id });
+      const connName = `gw-${randomUUID().slice(0, 8)}`;
+      if (expectAllowed) {
+        await sdk.registerDataConnection({
+          name: connName,
+          kind: 'http_json',
+          datasource: 'SocialLeadRawSource',
+          config: { url: loopbackUrl, itemsPath: 'items' },
+        });
+      } else {
+        await assert.rejects(
+          () =>
+            sdk.registerDataConnection({
+              name: connName,
+              kind: 'http_json',
+              datasource: 'SocialLeadRawSource',
+              config: { url: loopbackUrl, itemsPath: 'items' },
+            }),
+          { status: 400 },
+          `[Gateway readConfig] ${label} must reject loopback`,
+        );
+      }
+    } finally {
+      await new Promise<void>(r => srv.close(() => r()));
+    }
+
+    // 2. Optional Gateway process.env fallback check (minimal config omitting allowLocalHttp fields while process.env carries extraEnv)
+    if (alsoTestProcessEnvFallback) {
+      const envKeys = [
+        'FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP',
+        'MDN_FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP',
+        'EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP',
+        'MDN_COMPUTE_ALLOW_LOCAL_HTTP',
+      ] as const;
+      const saved = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+      try {
+        for (const k of envKeys) delete process.env[k];
+        for (const [k, v] of Object.entries(extraEnv)) process.env[k] = v;
+        const minimalCfg = readConfig({
+          DATABASE_URL: f.roleUrl,
+          EIGOS_AUTH_MODE: 'development',
+          EIGOS_DEV_TOKEN: devToken,
+          FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+          FOUNDRY_PIPELINE_INPUT_ROOTS: f.inputDir,
+        });
+        const hostEnv = createHostApp(
+          minimalCfg,
+          f.rlsDb,
+          f.capabilities,
+          xhsLeadOntology.id,
+          async token => {
+            if (token === devToken) return f.principalA;
+            throw new Error('Unauthorized');
+          },
+          undefined,
+          { licenseGate: false },
+        );
+        const srvEnv = hostEnv.app.listen(0, '127.0.0.1');
+        await once(srvEnv, 'listening');
+        try {
+          const sdkEnv = new OntologyClient({
+            baseUrl: `http://127.0.0.1:${(srvEnv.address() as AddressInfo).port}`,
+            token: devToken,
+            ontology: xhsLeadOntology.id,
+          });
+          const connName = `gw-env-${randomUUID().slice(0, 8)}`;
+          if (expectAllowed) {
+            await sdkEnv.registerDataConnection({
+              name: connName,
+              kind: 'http_json',
+              datasource: 'SocialLeadRawSource',
+              config: { url: loopbackUrl, itemsPath: 'items' },
+            });
+          } else {
+            await assert.rejects(
+              () =>
+                sdkEnv.registerDataConnection({
+                  name: connName,
+                  kind: 'http_json',
+                  datasource: 'SocialLeadRawSource',
+                  config: { url: loopbackUrl, itemsPath: 'items' },
+                }),
+              { status: 400 },
+              `[Gateway process.env fallback] ${label} must reject loopback`,
+            );
+          }
+        } finally {
+          await new Promise<void>(r => srvEnv.close(() => r()));
+        }
+      } finally {
+        for (const k of envKeys) {
+          if (saved[k] === undefined) delete process.env[k];
+          else process.env[k] = saved[k];
+        }
+      }
+    }
+
+    // 3. Worker parity with the exact same extraEnv
+    await f.adminDb.query(
+      `UPDATE ${f.adminDb.schema}.pipeline_sync_schedules SET enabled = true, next_run_at = now() - interval '1 second', last_error = NULL WHERE pipeline_id = $1`,
+      [pipe.id],
+    );
+    const hitsBefore = hits;
+    const worker = createWorker(
+      f.rlsDb,
+      f.metadata,
+      f.capabilities,
+      { model: 'noop', async run() {} },
+      {
+        FOUNDRY_PIPELINE_SNAPSHOT_DIR: f.snapshotDir,
+        FOUNDRY_PIPELINE_INPUT_ROOTS: f.inputDir,
+        ...extraEnv,
+      },
+    );
+    assert.equal(await worker.runOne('pipeline-sync'), true);
+    const row = (await f.adminDb.query<{ last_error: string | null }>(
+      `SELECT last_error FROM ${f.adminDb.schema}.pipeline_sync_schedules WHERE pipeline_id = $1`,
+      [pipe.id],
+    )).rows[0]!;
+    if (expectAllowed) {
+      assert.equal(hits, hitsBefore + 1, `[Worker] ${label} must hit loopback`);
+      assert.equal(row.last_error, null, `[Worker] ${label} must succeed cleanly`);
+    } else {
+      assert.equal(hits, hitsBefore, `[Worker] ${label} must NOT hit loopback`);
+      assert.match(row.last_error ?? '', /must use https/i, `[Worker] ${label} must reject loopback`);
+    }
+  };
+
+  // Primary empty + EIGOS=false + MDN_COMPUTE=1 -> MUST disable loopback on BOTH Gateway & Worker!
+  await verifyGatewayAndWorker(
+    'empty FOUNDRY + EIGOS=false + MDN_COMPUTE=1',
+    {
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '',
+      EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'false',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    },
+    false,
+    true,
+  );
+
+  // Whitespace primary + MDN_FOUNDRY=false + EIGOS=1 + MDN_COMPUTE=1 -> MUST disable loopback on BOTH!
+  await verifyGatewayAndWorker(
+    'whitespace FOUNDRY + MDN_FOUNDRY=false + EIGOS=1 + MDN_COMPUTE=1',
+    {
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '   ',
+      MDN_FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'false',
+      EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    },
+    false,
+    true,
+  );
+
+  // Default (all unset) and all empty -> MUST disable loopback on BOTH!
+  await verifyGatewayAndWorker('default unset', {}, false, false);
+  await verifyGatewayAndWorker(
+    'all empty strings',
+    {
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '',
+      EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '',
+    },
+    false,
+    false,
+  );
+
+  // Explicit enable via canonical FOUNDRY=true (overriding EIGOS=false), via EIGOS=1 (with empty FOUNDRY & MDN_COMPUTE=0), and via MDN_COMPUTE=1 (with empty primary)
+  await verifyGatewayAndWorker(
+    'explicit FOUNDRY=true overriding EIGOS=false',
+    {
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'true',
+      EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: 'false',
+    },
+    true,
+    false,
+  );
+  await verifyGatewayAndWorker(
+    'empty FOUNDRY + EIGOS=1 overriding MDN_COMPUTE=0',
+    {
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '',
+      EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '1',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '0',
+    },
+    true,
+    true,
+  );
+  await verifyGatewayAndWorker(
+    'empty FOUNDRY + MDN_COMPUTE=1 fallback',
+    {
+      FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: '',
+      MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1',
+    },
+    true,
+    true,
+  );
+});
+
+test('Gate-2 P1-3: allowLocalHttp must NOT exempt non-loopback PostgreSQL TLS (config ssl=false and secret sslmode=disable rejected for remote, loopback & TLS preserved)', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const localPgUrl = new URL(f.url);
+  const localPort = Number(localPgUrl.port || 5432);
+  const localDbName = localPgUrl.pathname.replace(/^\/+/, '');
+  const localUser = decodeURIComponent(localPgUrl.username);
+  const localPassword = decodeURIComponent(localPgUrl.password);
+
+  // Create a synthetic table in our isolated test schema on the ephemeral PG17 container for legitimate local PG reads
+  await f.adminDb.query(`CREATE TABLE ${f.adminDb.schema}.p1_3_local_src (id integer PRIMARY KEY, label text NOT NULL)`);
+  await f.adminDb.query(`INSERT INTO ${f.adminDb.schema}.p1_3_local_src VALUES (1, 'ok')`);
+  const schemaIdent = f.schema;
+
+  const secretMap = new Map<string, string>([
+    ['pg-remote-disable', 'postgres://u:p@db.example.com:5432/prod_db?sslmode=disable'],
+    ['pg-remote-require', 'postgres://u:p@db.example.com:5432/prod_db?sslmode=require'],
+    ['pg-remote-json', JSON.stringify({ user: 'u', password: 'p' })],
+    ['pg-local-disable', `postgres://${encodeURIComponent(localUser)}:${encodeURIComponent(localPassword)}@127.0.0.1:${localPort}/${encodeURIComponent(localDbName)}?sslmode=disable`],
+    ['pg-local-require', `postgres://${encodeURIComponent(localUser)}:${encodeURIComponent(localPassword)}@127.0.0.1:${localPort}/${encodeURIComponent(localDbName)}?sslmode=require`],
+    ['pg-local-json', JSON.stringify({ user: localUser, password: localPassword })],
+  ]);
+
+  const conns = new DataConnections(f.rlsDb, {
+    allowedInputRoots: [f.inputDir],
+    snapshotStorageRoot: f.snapshotDir,
+    allowLocalHttp: true,
+    secrets: {
+      async get(ref: string) {
+        const v = secretMap.get(ref);
+        if (!v) throw new Error(`Unknown secret: ${ref}`);
+        return v;
+      },
+    },
+    allowedSecretRefs: [...secretMap.keys()],
+    dnsLookup: async host => {
+      if (host === 'db.example.com') return [{ address: '198.51.100.1', family: 4 }];
+      if (host === 'localhost') return [{ address: '127.0.0.1', family: 4 }];
+      return [{ address: '198.51.100.1', family: 4 }];
+    },
+  });
+
+  // 3a. Remote PG with config ssl=false MUST be rejected at register even when allowLocalHttp=true!
+  await assert.rejects(
+    () =>
+      conns.register(f.accessA, f.model, {
+        name: 'pg-remote-ssl-false',
+        kind: 'postgres_readonly',
+        secretRef: 'pg-remote-json',
+        config: { host: 'db.example.com', port: 5432, database: 'prod_db', table: 'orders', ssl: false },
+      }),
+    (err: unknown) => err instanceof InvalidInput && /require SSL/i.test(err.message),
+    'Remote PG with ssl=false must be rejected even when allowLocalHttp=true',
+  );
+
+  // 3b. Remote PG with secret URL sslmode=disable MUST be rejected at connect/probe time (no plaintext downgrade!)
+  await conns.register(f.accessA, f.model, {
+    name: 'pg-remote-secret-disable',
+    kind: 'postgres_readonly',
+    secretRef: 'pg-remote-disable',
+    config: { host: 'db.example.com', port: 5432, database: 'prod_db', table: 'orders' },
+  });
+  await assert.rejects(
+    () => conns.probeSchema(f.accessA, f.model, 'pg-remote-secret-disable'),
+    (err: unknown) => err instanceof InvalidInput && /require SSL/i.test(err.message) && /sslmode=disable/i.test(err.message),
+    'Remote PG with secret sslmode=disable must fail closed with InvalidInput',
+  );
+
+  // 3c. Remote PG whose stored config already has ssl=false (e.g. legacy row / DNS change) MUST also fail closed in withReadOnlyPostgres
+  const remoteJsonConn = await conns.register(f.accessA, f.model, {
+    name: 'pg-remote-tls-default',
+    kind: 'postgres_readonly',
+    secretRef: 'pg-remote-json',
+    config: { host: 'db.example.com', port: 5432, database: 'prod_db', table: 'orders' },
+  });
+  assert.equal(remoteJsonConn.kind, 'postgres_readonly');
+  await f.adminDb.query(
+    `UPDATE ${f.adminDb.schema}.data_connections SET config = jsonb_set(config, '{ssl}', 'false'::jsonb) WHERE id = $1`,
+    [remoteJsonConn.id],
+  );
+  await assert.rejects(
+    () => conns.probeSchema(f.accessA, f.model, 'pg-remote-tls-default'),
+    (err: unknown) => err instanceof InvalidInput && /require SSL/i.test(err.message),
+    'withReadOnlyPostgres must reject config ssl=false for remote hosts even when allowLocalHttp=true',
+  );
+
+  // 3d. Remote PG with valid TLS config (ssl: true + sslmode=require) is still permitted to register
+  const remoteTls = await conns.register(f.accessA, f.model, {
+    name: 'pg-remote-tls-valid',
+    kind: 'postgres_readonly',
+    secretRef: 'pg-remote-require',
+    config: { host: 'db.example.com', port: 5432, database: 'prod_db', table: 'orders', ssl: true },
+  });
+  assert.equal(remoteTls.config.ssl, true);
+
+  // 3e. Legitimate loopback PG (127.0.0.1) with allowLocalHttp=true STILL allows ssl=false and secret sslmode=disable
+  await conns.register(f.accessA, f.model, {
+    name: 'pg-local-ssl-false',
+    kind: 'postgres_readonly',
+    secretRef: 'pg-local-json',
+    config: { host: '127.0.0.1', port: localPort, database: localDbName, schema: schemaIdent, table: 'p1_3_local_src', ssl: false },
+  });
+  const probedLocalFalse = await conns.probeSchema(f.accessA, f.model, 'pg-local-ssl-false');
+  assert.equal(probedLocalFalse.rowCount, 1);
+
+  await conns.register(f.accessA, f.model, {
+    name: 'pg-local-secret-disable',
+    kind: 'postgres_readonly',
+    secretRef: 'pg-local-disable',
+    config: { host: '127.0.0.1', port: localPort, database: localDbName, schema: schemaIdent, table: 'p1_3_local_src' },
+  });
+  const probedLocalDisable = await conns.probeSchema(f.accessA, f.model, 'pg-local-secret-disable');
+  assert.equal(probedLocalDisable.rowCount, 1);
+
+  // 3f. Legitimate loopback PG with explicit TLS (ssl: true or secret sslmode=require) still enforces TLS (never downgraded to plaintext)
+  await conns.register(f.accessA, f.model, {
+    name: 'pg-local-ssl-true',
+    kind: 'postgres_readonly',
+    secretRef: 'pg-local-json',
+    config: { host: '127.0.0.1', port: localPort, database: localDbName, schema: schemaIdent, table: 'p1_3_local_src', ssl: true },
+  });
+  await assert.rejects(
+    () => conns.probeSchema(f.accessA, f.model, 'pg-local-ssl-true'),
+    /does not support SSL/i,
+    'Explicit ssl=true on loopback PG must request TLS rather than downgrading',
+  );
+
+  await conns.register(f.accessA, f.model, {
+    name: 'pg-local-secret-require',
+    kind: 'postgres_readonly',
+    secretRef: 'pg-local-require',
+    config: { host: '127.0.0.1', port: localPort, database: localDbName, schema: schemaIdent, table: 'p1_3_local_src' },
+  });
+  await assert.rejects(
+    () => conns.probeSchema(f.accessA, f.model, 'pg-local-secret-require'),
+    /does not support SSL/i,
+    'Secret sslmode=require on loopback PG must request TLS rather than downgrading',
+  );
 });

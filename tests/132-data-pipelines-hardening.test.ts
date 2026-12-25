@@ -223,9 +223,12 @@ test('1. data-connections P0: secretRef ACL, PG secret URL pinning & TLS downgra
   const pgUrl = new URL(lab.url);
   const pgPort = Number(pgUrl.port || 5432);
   const pgDb = pgUrl.pathname.slice(1) || 'postgres';
+  const pgLocalRequireUrl = new URL(lab.url);
+  pgLocalRequireUrl.searchParams.set('sslmode', 'require');
   const secretMap = new Map<string, string>([
     ['pg-prod-url', `postgres://u:p@db.example.com:5432/prod_db?sslmode=require`],
     ['pg-local', lab.url],
+    ['pg-local-ssl-require', pgLocalRequireUrl.toString()],
     ['http-tok', 'top-secret-token'],
   ]);
   const secrets = {
@@ -299,7 +302,11 @@ test('1. data-connections P0: secretRef ACL, PG secret URL pinning & TLS downgra
     snapshotStorageRoot: lab.snapshotDir,
     secrets,
     allowLocalHttp: true,
-    allowedSecretRefs: [`${lab.model.document.id}:pg-local`, `${lab.model.document.id}:pg-prod-url`],
+    allowedSecretRefs: [
+      `${lab.model.document.id}:pg-local`,
+      `${lab.model.document.id}:pg-local-ssl-require`,
+      `${lab.model.document.id}:pg-prod-url`,
+    ],
   });
   assert.equal((await allowlistedConns.probeSchema(accessRevokedSecret, lab.model, 'auth-pg')).rowCount, 1);
 
@@ -341,14 +348,26 @@ test('1. data-connections P0: secretRef ACL, PG secret URL pinning & TLS downgra
     () => prodConns.probeSchema(accessRevokedSecret, lab.model, 'pg-db-mismatch'),
     /config database must match secret URL database/i,
   );
-  await prodConns.register(accessRevokedSecret, lab.model, {
+  // Remote PG ssl=false is rejected even when allowLocalHttp=true (loopback-only exemption)
+  await assert.rejects(
+    () =>
+      prodConns.register(accessRevokedSecret, lab.model, {
+        name: 'pg-remote-ssl-false-disallowed',
+        kind: 'postgres_readonly',
+        secretRef: 'pg-prod-url',
+        config: { host: 'db.example.com', port: 5432, database: 'prod_db', table: 'orders', ssl: false },
+      }),
+    /require SSL/i,
+  );
+  // Loopback PG with ssl=false passes registration under allowLocalHttp=true, but still rejects TLS downgrade when secret URL specifies sslmode=require
+  await allowlistedConns.register(accessRevokedSecret, lab.model, {
     name: 'pg-ssl-downgrade',
     kind: 'postgres_readonly',
-    secretRef: 'pg-prod-url',
-    config: { host: 'db.example.com', port: 5432, database: 'prod_db', table: 'orders', ssl: false },
+    secretRef: 'pg-local-ssl-require',
+    config: { host: pgUrl.hostname, port: pgPort, database: pgDb, schema: lab.schema, table: 'orders', ssl: false },
   });
   await assert.rejects(
-    () => prodConns.probeSchema(accessRevokedSecret, lab.model, 'pg-ssl-downgrade'),
+    () => allowlistedConns.probeSchema(accessRevokedSecret, lab.model, 'pg-ssl-downgrade'),
     /secret URL requires SSL/i,
   );
 

@@ -20,7 +20,7 @@ import {
 import pg from 'pg';
 import { z } from 'zod';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
-import { foundryEnv } from '../core/env-compat.js';
+import { foundryEnv, foundryEnvNonEmpty } from '../core/env-compat.js';
 import {
   classificationSchema,
   combineClassification,
@@ -286,11 +286,7 @@ function firstNonEmptyEnv(...values: (string | undefined)[]): string | undefined
  * An explicit falsy primary (`0`, `false`, `no`, or invalid non-empty value) overrides `MDN_COMPUTE_ALLOW_LOCAL_HTTP=1`.
  */
 export function configuredAllowLocalHttp(env: NodeJS.ProcessEnv = process.env): boolean {
-  const primary = firstNonEmptyEnv(
-    env.FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP,
-    env.MDN_FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP,
-    env.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP,
-  );
+  const primary = foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', env);
   if (primary !== undefined) {
     return parseBooleanEnvValue(primary) ?? false;
   }
@@ -359,12 +355,9 @@ export function configuredDataConnectionOptions(
     : [];
   const allowedSecretRefs = configuredDataConnectionSecretAllowlist(env);
   const secrets = configuredComponentSourceSecrets(env);
-  const hasAllowLocalHttpEnv = firstNonEmptyEnv(
-    env.FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP,
-    env.MDN_FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP,
-    env.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP,
-    env.MDN_COMPUTE_ALLOW_LOCAL_HTTP,
-  ) !== undefined;
+  const hasAllowLocalHttpEnv =
+    foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', env) !== undefined
+    || firstNonEmptyEnv(env.MDN_COMPUTE_ALLOW_LOCAL_HTTP) !== undefined;
   const allowLocalHttp = configuredAllowLocalHttp(env);
   return {
     snapshotStorageRoot,
@@ -1328,7 +1321,8 @@ async function withReadOnlyPostgres<T>(
   const cleanHost = config.host.trim().replace(/^\[|\]$/g, '');
   const addresses = await validatePostgresHost(cleanHost, options.allowLocalHttp, dnsLookup);
   const pinnedHost = addresses[0]!.address;
-  const isLocalTarget = addresses.every(a => isPrivateOrLoopbackIp(a.address));
+  const isLoopbackTarget = addresses.every(a => isLoopbackIp(a.address));
+  const allowPlaintextLoopback = options.allowLocalHttp && isLoopbackTarget;
 
   const rawSecret = await secrets.get(secretRef);
   let parsedJson: unknown;
@@ -1374,8 +1368,15 @@ async function withReadOnlyPostgres<T>(
   if (secretRequiresSsl && config.ssl === false) {
     throw new InvalidInput('postgres_readonly secret URL requires SSL; ssl: false is forbidden');
   }
-  if (!options.allowLocalHttp && config.ssl === false) {
-    throw new InvalidInput('postgres_readonly connections require SSL (ssl: false is only permitted when allowLocalHttp is enabled)');
+  if (config.ssl === false && !allowPlaintextLoopback) {
+    throw new InvalidInput(
+      'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
+    );
+  }
+  if (secretSslMode === 'disable' && !allowPlaintextLoopback) {
+    throw new InvalidInput(
+      'postgres_readonly connections require SSL (secret URL sslmode=disable is only permitted for loopback targets when allowLocalHttp is enabled)',
+    );
   }
   const useSsl = config.ssl === true
     ? true
@@ -1383,7 +1384,7 @@ async function withReadOnlyPostgres<T>(
       ? false
       : secretRequiresSsl
         ? true
-        : !(options.allowLocalHttp && (isLocalTarget || secretSslMode === 'disable'));
+        : !allowPlaintextLoopback;
 
   const clientConfig: pg.ClientConfig = {
     host: pinnedHost,
@@ -2247,9 +2248,13 @@ async function fetchHttpJsonRows(
     }
     if (parsedAsSingleJson) {
       checkEnvelopeFailClosed(parsedSingle);
-      rows = extractItemsAtPath(parsedSingle, config.itemsPath);
+      if (contentType.includes('ndjson') && parsedSingle && typeof parsedSingle === 'object' && !Array.isArray(parsedSingle)) {
+        rows = [parsedSingle as Record<string, unknown>];
+      } else {
+        rows = extractItemsAtPath(parsedSingle, config.itemsPath);
+      }
     } else {
-      rows = rawText.split(/\r?\n/).filter(Boolean).map(line => {
+      rows = rawText.split(/\r?\n/).filter(line => line.trim().length > 0).map(line => {
         const item = JSON.parse(line);
         if (!item || typeof item !== 'object' || Array.isArray(item)) {
           throw new Conflict('http_json NDJSON lines must be JSON objects');
@@ -2706,9 +2711,17 @@ export class DataConnections {
         validateReadOnlySelectQuery(input.config.query);
       }
       if (!this.allowLocalHttp && input.config.ssl === false) {
-        throw new InvalidInput('postgres_readonly connections require SSL (ssl: false is only permitted when allowLocalHttp is enabled)');
+        throw new InvalidInput(
+          'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
+        );
       }
-      await validatePostgresHost(input.config.host, this.allowLocalHttp, this.dnsLookup ?? defaultDnsLookup);
+      const addresses = await validatePostgresHost(input.config.host, this.allowLocalHttp, this.dnsLookup ?? defaultDnsLookup);
+      const isLoopbackTarget = addresses.every(a => isLoopbackIp(a.address));
+      if (input.config.ssl === false && !isLoopbackTarget) {
+        throw new InvalidInput(
+          'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
+        );
+      }
     }
     if (input.kind === 'file_csv' || input.kind === 'file_parquet') {
       await resolveContainedFile(input.config.path, this.allowedInputRoots, this.fileScope(access, model));
