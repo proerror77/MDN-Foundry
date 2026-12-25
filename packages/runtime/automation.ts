@@ -728,6 +728,7 @@ export async function initializeAutomation(db: Database) {
   for (const stmt of automateGuardrailsTableStatements(db.schema)) {
     await db.query(stmt);
   }
+  await db.query(`ALTER TABLE ${db.schema}.automation_rule_trigger_events ADD COLUMN IF NOT EXISTS admitted boolean NOT NULL DEFAULT true`);
   for (const idx of AUTOMATE_GUARDRAILS_INDEXES) {
     await db.query(`CREATE INDEX IF NOT EXISTS ${idx.name} ON ${db.schema}.${idx.table} ${idx.definition}`);
   }
@@ -3558,59 +3559,109 @@ export class Automation {
           ontology: dead.ontology, reason: 'max_attempts_exceeded_after_lease_expiration',
         }));
       }
-      const found = (
-        await this.db.query(
-          `SELECT r.* FROM ${this.db.schema}.workflow_runs r
-            WHERE (
-              (r.state='pending' AND r.available_at<=now())
-              OR (r.state='working' AND r.lease_until<now() AND r.attempts<r.max_attempts)
-              OR (r.state='waiting-proposal' AND EXISTS (
-                SELECT 1 FROM ${this.db.schema}.tasks task WHERE task.id=r.proposal_task
-                AND task.state IN ('completed','failed','canceled')))
-              OR (r.state IN ('waiting-proposal','waiting-approval') AND r.proposal_deadline<=now())
-            )
-            AND (
-              r.rule_id IS NULL
-              OR (
-                NOT EXISTS (
-                  SELECT 1 FROM ${this.db.schema}.object_rules orule
-                  WHERE orule.id = r.rule_id
-                    AND orule.status = 'paused'
-                    AND orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}'
-                )
-                AND (
-                  SELECT count(*)
-                  FROM ${this.db.schema}.workflow_runs active_rule
-                  WHERE active_rule.rule_id = r.rule_id
-                    AND active_rule.state = 'working'
-                    AND active_rule.lease_until >= now()
-                ) < COALESCE(
-                  (SELECT LEAST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max}, GREATEST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.min}, COALESCE((orule.body->>'maxInFlightRuns')::int, ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns})))
-                   FROM ${this.db.schema}.object_rules orule WHERE orule.id = r.rule_id),
-                  ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns}
+
+      // Serialize per-rule admission via a transaction-scoped advisory lock on (schema, rule_id)
+      // so concurrent workers can never race past `maxInFlightRuns` on the same rule.
+      const excludedRuleIds: string[] = [];
+      for (let probe = 0; probe < 16; probe++) {
+        await this.db.query('SAVEPOINT wf_claim_probe', [], client);
+        const candidate = (
+          await this.db.query(
+            `SELECT r.* FROM ${this.db.schema}.workflow_runs r
+              WHERE (
+                (r.state='pending' AND r.available_at<=now())
+                OR (r.state='working' AND r.lease_until<now() AND r.attempts<r.max_attempts)
+                OR (r.state='waiting-proposal' AND EXISTS (
+                  SELECT 1 FROM ${this.db.schema}.tasks task WHERE task.id=r.proposal_task
+                  AND task.state IN ('completed','failed','canceled')))
+                OR (r.state IN ('waiting-proposal','waiting-approval') AND r.proposal_deadline<=now())
+              )
+              AND (r.rule_id IS NULL OR NOT (r.rule_id = ANY($1::uuid[])))
+              AND (
+                r.rule_id IS NULL
+                OR (
+                  NOT EXISTS (
+                    SELECT 1 FROM ${this.db.schema}.object_rules orule
+                    WHERE orule.id = r.rule_id
+                      AND orule.status = 'paused'
+                      AND orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}'
+                  )
+                  AND (
+                    SELECT count(*)
+                    FROM ${this.db.schema}.workflow_runs active_rule
+                    WHERE active_rule.rule_id = r.rule_id
+                      AND active_rule.state = 'working'
+                      AND active_rule.lease_until >= now()
+                  ) < COALESCE(
+                    (SELECT LEAST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max}, GREATEST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.min}, COALESCE((orule.body->>'maxInFlightRuns')::int, ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns})))
+                     FROM ${this.db.schema}.object_rules orule WHERE orule.id = r.rule_id),
+                    ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns}
+                  )
                 )
               )
-            )
-            ORDER BY
-              (SELECT count(*) FROM ${this.db.schema}.workflow_runs active WHERE active.owner=r.owner AND active.state='working' AND active.lease_until>=now()),
-              COALESCE((SELECT max(recent.updated_at) FROM ${this.db.schema}.workflow_runs recent WHERE recent.owner=r.owner AND recent.attempts>0), '-infinity'::timestamptz),
-              r.created_at,r.id
-            FOR UPDATE OF r SKIP LOCKED LIMIT 1`,
-          [],
+              ORDER BY
+                (SELECT count(*) FROM ${this.db.schema}.workflow_runs active WHERE active.owner=r.owner AND active.state='working' AND active.lease_until>=now()),
+                COALESCE((SELECT max(recent.updated_at) FROM ${this.db.schema}.workflow_runs recent WHERE recent.owner=r.owner AND recent.attempts>0), '-infinity'::timestamptz),
+                r.created_at,r.id
+              FOR UPDATE OF r SKIP LOCKED LIMIT 1`,
+            [excludedRuleIds],
+            client,
+          )
+        ).rows[0];
+        if (!candidate) {
+          await this.db.query('RELEASE SAVEPOINT wf_claim_probe', [], client);
+          return undefined;
+        }
+
+        if (candidate.rule_id) {
+          const ruleId = String(candidate.rule_id);
+          const lockKey = `wf_rule_admit:${this.db.schema}:${ruleId}`;
+          await this.db.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [lockKey], client);
+          // Re-check storm-breaker pause and live working count under the serialized per-rule lock.
+          const { rows: [capCheck] } = await this.db.query<{ allowed: boolean }>(
+            `SELECT (
+              NOT EXISTS (
+                SELECT 1 FROM ${this.db.schema}.object_rules orule
+                WHERE orule.id = $1
+                  AND orule.status = 'paused'
+                  AND orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}'
+              )
+              AND (
+                SELECT count(*)
+                FROM ${this.db.schema}.workflow_runs active_rule
+                WHERE active_rule.rule_id = $1
+                  AND active_rule.id <> $2
+                  AND active_rule.state = 'working'
+                  AND active_rule.lease_until >= now()
+              ) < COALESCE(
+                (SELECT LEAST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max}, GREATEST(${AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.min}, COALESCE((orule.body->>'maxInFlightRuns')::int, ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns})))
+                 FROM ${this.db.schema}.object_rules orule WHERE orule.id = $1),
+                ${AUTOMATE_PLATFORM_DEFAULTS.maxInFlightRuns}
+              )
+            ) AS allowed`,
+            [ruleId, candidate.id],
+            client,
+          );
+          if (!capCheck?.allowed) {
+            await this.db.query('ROLLBACK TO SAVEPOINT wf_claim_probe', [], client);
+            excludedRuleIds.push(ruleId);
+            continue;
+          }
+        }
+
+        await this.db.query('RELEASE SAVEPOINT wf_claim_probe', [], client);
+        const claimed = (await this.db.query<{ updated_at: Date; attempts: number; max_attempts: number }>(
+          `UPDATE ${this.db.schema}.workflow_runs
+            SET state='working',token=$2,lease_until=now()+interval '150 seconds',
+                attempts=CASE WHEN state IN ('pending','working') THEN attempts+1 ELSE attempts END,
+                updated_at=clock_timestamp()
+            WHERE id=$1 RETURNING updated_at,attempts,max_attempts`,
+          [candidate.id, token],
           client,
-        )
-      ).rows[0];
-      if (!found) return undefined;
-      const claimed = (await this.db.query<{ updated_at: Date; attempts: number; max_attempts: number }>(
-        `UPDATE ${this.db.schema}.workflow_runs
-          SET state='working',token=$2,lease_until=now()+interval '150 seconds',
-              attempts=CASE WHEN state IN ('pending','working') THEN attempts+1 ELSE attempts END,
-              updated_at=clock_timestamp()
-          WHERE id=$1 RETURNING updated_at,attempts,max_attempts`,
-        [found.id, token],
-        client,
-      )).rows[0]!;
-      return { row: { ...found, attempts: claimed.attempts, max_attempts: claimed.max_attempts } as QueryResultRow, claimedAt: claimed.updated_at };
+        )).rows[0]!;
+        return { row: { ...candidate, attempts: claimed.attempts, max_attempts: claimed.max_attempts } as QueryResultRow, claimedAt: claimed.updated_at };
+      }
+      return undefined;
     });
     if (!claim) return false;
     const { row, claimedAt } = claim, correlation = { workflowRunId: String(row.id), attemptId: token };

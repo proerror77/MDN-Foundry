@@ -12,6 +12,7 @@ import { MCP_AGENT_CORE_TOOLS } from '../apps/gateway/mcp-profiles.js';
 import { createWorker } from '../apps/worker/start.js';
 import { Conflict, InvalidInput, type Principal } from '../packages/core/identity.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import {
@@ -135,7 +136,7 @@ function spyModelEgressDecide() {
   };
 }
 
-async function createRlsFixture() {
+async function createRlsFixture(doc: OntologyDocument = testOntology) {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   assert.ok(url, 'EIGOS_TEST_DATABASE_URL must be set');
   assert.equal(new URL(url).hostname, '127.0.0.1');
@@ -181,19 +182,19 @@ async function createRlsFixture() {
     rlsDb = new Database(roleConnectionString, schema, undefined, undefined, true);
     await assertOwnerIsolation(rlsDb);
 
-    const adminMetadata = new Metadata(adminDb, testOntology.id);
+    const adminMetadata = new Metadata(adminDb, doc.id);
     const adminRuntime = assembleRuntime(adminDb, [], new Map(), new Map());
     const publisherPrincipal: Principal = { owner: 'f3-publisher', scopes: ['ontology:read', 'ontology:write'] };
     await setGrants(adminDb, publisherPrincipal.owner, [
-      { resource: testOntology.id, permission: 'view_definition' },
-      { resource: testOntology.id, permission: 'manage_definition' },
+      { resource: doc.id, permission: 'view_definition' },
+      { resource: doc.id, permission: 'manage_definition' },
     ]);
     const publisherAccess = await Access.load(adminDb, publisherPrincipal);
-    const model = await adminMetadata.publish(testOntology, adminRuntime, publisherAccess);
+    const model = await adminMetadata.publish(doc, adminRuntime, publisherAccess);
     await setGrants(adminDb, ownerA.owner, businessGrants(model));
     await setGrants(adminDb, ownerB.owner, businessGrants(model));
 
-    const metadata = new Metadata(rlsDb, testOntology.id);
+    const metadata = new Metadata(rlsDb, doc.id);
     const runtime = assembleRuntime(rlsDb, [], new Map(), new Map());
     const accessA = await Access.load(rlsDb, ownerA);
     const accessB = await Access.load(rlsDb, ownerB);
@@ -1032,7 +1033,9 @@ test('9. Online Upgrade Parity: upgrading pre-F3 RLS schema via upgradePublicati
       DROP COLUMN IF EXISTS delivery_receipt_id,
       DROP COLUMN IF EXISTS external_delivered_at,
       DROP COLUMN IF EXISTS reconciled_at,
-      DROP COLUMN IF EXISTS actor_owner;
+      DROP COLUMN IF EXISTS actor_owner,
+      DROP COLUMN IF EXISTS delivery_claim_token,
+      DROP COLUMN IF EXISTS delivery_claim_expires_at;
     DELETE FROM ${s}.schema_migrations WHERE id = '0.20.2-wave1-f3-automate-storm-egress';
   `);
 
@@ -1062,4 +1065,521 @@ test('9. Online Upgrade Parity: upgrading pre-F3 RLS schema via upgradePublicati
   assert.equal(res1.collapsed, false);
   assert.equal(res2.collapsed, true);
   assert.equal(res2.notification.occurrenceCount, 2);
+});
+
+function buildProcessAlertOntology(): OntologyDocument {
+  const doc: OntologyDocument = structuredClone(testOntology);
+  addProcessLogs(doc, [{ type: 'AlertTicket', property: 'status' }]);
+  return doc;
+}
+
+test('10. [P1 PRRT_kwDOV-qiR87I3uzb] Process-rule notifications require inbox authorization & dwell validation before external delivery', async t => {
+  const procOntology = buildProcessAlertOntology();
+  const f = await createRlsFixture(procOntology);
+  t.after(f.close);
+
+  let webhookHits = 0;
+  const deliveredMessages: string[] = [];
+  const server = await startMockServer((_req, body, res) => {
+    webhookHits++;
+    const parsed = JSON.parse(body) as { message?: string };
+    deliveredMessages.push(String(parsed.message ?? ''));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  t.after(server.close);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'proc-alert-hook',
+    egressType: 'webhook',
+    url: server.url,
+  });
+
+  // Process notification rule with dwellSeconds=1 targeting external egress.
+  await automation.rule(f.accessA, f.model, {
+    name: 'Dwell Alert Rule',
+    enabled: true,
+    cooldownSeconds: 0,
+    process: { type: 'AlertTicketStatusLog', to: 'acked', dwellSeconds: 1 },
+    notify: {
+      message: 'Ticket stayed acked past dwell',
+      egressTarget: 'proc-alert-hook',
+      egressType: 'webhook',
+    },
+  });
+
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  // Create two tickets and transition both to `acked` -> queues 2 pending process notifications.
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'dwell-left' }, { id: 'dwell-left', title: 'Left Early', status: 'open' });
+    await objectsA.edit({ type: 'AlertTicket', id: 'dwell-left' }, 1, { status: 'acked' });
+    await objectsA.create({ type: 'AlertTicket', id: 'dwell-valid' }, { id: 'dwell-valid', title: 'Stayed Acked', status: 'open' });
+    await objectsA.edit({ type: 'AlertTicket', id: 'dwell-valid' }, 1, { status: 'acked' });
+  });
+  assert.equal(await automation.scanProcessRules(true), true);
+
+  // Move `available_at` to the past so both rows are due, and transition `dwell-left` to `closed` (invalidating dwell!).
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notifications SET available_at = now() - interval '5 seconds'`);
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notification_dispatch SET available_at = now() - interval '5 seconds'`);
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.edit({ type: 'AlertTicket', id: 'dwell-left' }, 2, { status: 'closed' });
+  });
+
+  // BEFORE ProcessNotifications.deliverOne() validates them, NEITHER scoped sweep, worker sweep, NOR direct deliver may send externally!
+  const preSweep = await dispatcher.sweepPendingDeliveries(f.accessA, f.model, {});
+  assert.equal(preSweep.swept, 0);
+  const preWorkerSweep = await dispatcher.sweepPendingDeliveriesForWorker(f.metadata);
+  assert.equal(preWorkerSweep.swept, 0);
+  assert.equal(webhookHits, 0, 'External egress must never deliver unvalidated pending process-rule notifications');
+
+  const pendingIds = (await f.adminDb.query<{ id: string }>(`SELECT id FROM ${f.schema}.process_notifications`)).rows.map(r => r.id);
+  assert.equal(pendingIds.length, 2);
+  await assert.rejects(
+    () => dispatcher.deliverNotification(f.accessA, f.model, { notificationId: pendingIds[0]! }),
+    (err: unknown) => err instanceof Conflict && /validation/i.test(err.message),
+  );
+  assert.equal(webhookHits, 0);
+
+  // Run ProcessNotifications.deliverOne() twice:
+  // - `dwell-left` fails dwell-state check -> dropped (`state='dropped'`, `delivery_state='rejected'`)
+  // - `dwell-valid` passes authorization + dwell-state check -> `state='delivered'`, `delivery_state='pending'`
+  assert.equal(await notifications.deliverOne(), true);
+  assert.equal(await notifications.deliverOne(), true);
+  assert.equal(await notifications.deliverOne(), false);
+
+  // Now worker sweep delivers ONLY the validated `dwell-valid` notification (1 HTTP request, 0 leak for `dwell-left`)!
+  const postWorkerSweep = await dispatcher.sweepPendingDeliveriesForWorker(f.metadata);
+  assert.equal(postWorkerSweep.swept, 1);
+  assert.equal(postWorkerSweep.delivered, 1);
+  assert.equal(webhookHits, 1);
+  assert.equal(deliveredMessages.length, 1);
+});
+
+test('11. [P1 PRRT_kwDOV-qiR87I3uze] Pre-F3 online upgrade backfills process_notification_dispatch under owner isolation so pre-existing pending notifications are never stranded', async t => {
+  const procOntology = buildProcessAlertOntology();
+  const f = await createRlsFixture(procOntology);
+  t.after(f.close);
+  const s = f.adminDb.schema;
+
+  // Create a valid process transition and rule so ProcessNotifications.deliverOne() can validate it after upgrade.
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const procRule = await automation.rule(f.accessA, f.model, {
+    name: 'Pre-Upgrade Process Notify Rule',
+    enabled: true,
+    cooldownSeconds: 0,
+    process: { type: 'AlertTicketStatusLog', to: 'acked' },
+    notify: { message: 'Pre-upgrade pending alert' },
+  });
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'pre-upg-1' }, { id: 'pre-upg-1', title: 'Pre Upgrade', status: 'open' });
+    await objectsA.edit({ type: 'AlertTicket', id: 'pre-upg-1' }, 1, { status: 'acked' });
+  });
+  assert.equal(await automation.scanProcessRules(true), true);
+
+  // Simulate pre-F3 schema state WITH that pending notification already in `process_notifications`
+  // (no `process_notification_dispatch`, no `process_notifications` RLS, no F3 columns).
+  await f.adminDb.query(`
+    DROP TABLE IF EXISTS ${s}.process_notification_dispatch CASCADE;
+    DROP TABLE IF EXISTS ${s}.process_notification_delivery_attempts CASCADE;
+    DROP TABLE IF EXISTS ${s}.notification_egress_targets CASCADE;
+    DROP TABLE IF EXISTS ${s}.notification_egress_daily_counters CASCADE;
+    ALTER TABLE ${s}.process_notifications DISABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS eigos_owner_isolation ON ${s}.process_notifications;
+    DROP POLICY IF EXISTS eigos_owner_isolation_write ON ${s}.process_notifications;
+    DROP POLICY IF EXISTS eigos_owner_isolation_delete ON ${s}.process_notifications;
+    DROP POLICY IF EXISTS eigos_owner_isolation_access ON ${s}.process_notifications;
+    ALTER TABLE ${s}.process_notifications
+      DROP CONSTRAINT IF EXISTS process_notifications_delivery_state_check,
+      DROP COLUMN IF EXISTS tenant_id,
+      DROP COLUMN IF EXISTS dedup_key,
+      DROP COLUMN IF EXISTS collapse_window_seconds,
+      DROP COLUMN IF EXISTS collapse_window_until,
+      DROP COLUMN IF EXISTS occurrence_count,
+      DROP COLUMN IF EXISTS first_seen_at,
+      DROP COLUMN IF EXISTS last_seen_at,
+      DROP COLUMN IF EXISTS delivery_id,
+      DROP COLUMN IF EXISTS delivery_state,
+      DROP COLUMN IF EXISTS attempt_count,
+      DROP COLUMN IF EXISTS egress_target,
+      DROP COLUMN IF EXISTS egress_type,
+      DROP COLUMN IF EXISTS last_http_status,
+      DROP COLUMN IF EXISTS last_business_code,
+      DROP COLUMN IF EXISTS last_error,
+      DROP COLUMN IF EXISTS delivery_semantics,
+      DROP COLUMN IF EXISTS delivery_receipt_id,
+      DROP COLUMN IF EXISTS external_delivered_at,
+      DROP COLUMN IF EXISTS reconciled_at,
+      DROP COLUMN IF EXISTS actor_owner,
+      DROP COLUMN IF EXISTS delivery_claim_token,
+      DROP COLUMN IF EXISTS delivery_claim_expires_at;
+    DELETE FROM ${s}.schema_migrations WHERE id = '0.20.2-wave1-f3-automate-storm-egress';
+  `);
+
+  // Confirm 1 pre-existing pending notification exists before online upgrade.
+  const preCount = (await f.adminDb.query<{ c: string }>(`SELECT count(*)::text AS c FROM ${s}.process_notifications WHERE state = 'pending' AND rule_id = $1`, [procRule.id])).rows[0]!;
+  assert.equal(Number(preCount.c), 1);
+
+  // Run online upgrade -> must create & backfill process_notification_dispatch BEFORE enabling RLS!
+  const upgraded = await upgradePublicationStorage(f.adminDb, { mode: 'online' });
+  assert.equal(upgraded.mode, 'online');
+  assert.ok(upgraded.applied.includes('0.20.2-wave1-f3-automate-storm-egress'));
+  await assertOwnerIsolation(f.rlsDb);
+
+  const backfilled = (await f.adminDb.query<{ actor_owner: string; inbox_state: string }>(`SELECT actor_owner, inbox_state FROM ${s}.process_notification_dispatch`)).rows;
+  assert.equal(backfilled.length, 1);
+  assert.equal(backfilled[0]!.actor_owner, ownerA.owner);
+  assert.equal(backfilled[0]!.inbox_state, 'pending');
+
+  // Under owner-isolated NOSUPERUSER NOBYPASSRLS role, ProcessNotifications.deliverOne() discovers and delivers the backfilled notification!
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  assert.equal(await notifications.deliverOne(), true);
+  const inbox = await notifications.list(f.accessA, {});
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.items[0]!.message, 'Pre-upgrade pending alert');
+});
+
+test('12. [P1 PRRT_kwDOV-qiR87I3uzh] Exclusive in-flight delivery claim blocks concurrent duplicate sends and fences stale slow failures from overwriting delivered state', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  // Part A: Concurrent callers cannot double-send while an attempt is in flight.
+  let partAHits = 0;
+  let releaseFirst!: () => void;
+  const firstArrived = new Promise<void>(resolveArrived => {
+    releaseFirst = resolveArrived;
+  });
+  let unblockFirst!: () => void;
+  const firstGate = new Promise<void>(resolveGate => {
+    unblockFirst = resolveGate;
+  });
+
+  const serverA = await startMockServer(async (_req, _body, res) => {
+    partAHits++;
+    releaseFirst();
+    await firstGate;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: 'rcpt-exclusive-1' }));
+  });
+  t.after(serverA.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'exclusive-hook',
+    egressType: 'webhook',
+    url: serverA.url,
+  });
+
+  const nA = await notifications.emit(f.accessA, f.model, {
+    message: 'Concurrent send guard',
+    egressTarget: 'exclusive-hook',
+    egressType: 'webhook',
+  });
+
+  const p1 = dispatcher.deliverNotification(f.accessA, f.model, { notificationId: nA.notification.id });
+  await firstArrived;
+
+  // While p1 is actively in flight over the network:
+  // 1) A concurrent direct deliverNotification MUST be rejected with Conflict (already in flight).
+  await assert.rejects(
+    () => dispatcher.deliverNotification(f.accessA, f.model, { notificationId: nA.notification.id }),
+    (err: unknown) => err instanceof Conflict && /in flight/i.test(err.message),
+  );
+  // 2) A concurrent scoped sweep MUST skip the in-flight notification cleanly.
+  const concurrentSweep = await dispatcher.sweepPendingDeliveries(f.accessA, f.model, {});
+  assert.equal(concurrentSweep.swept, 0);
+
+  unblockFirst();
+  const r1 = await p1;
+  assert.equal(r1.deliveryState, 'delivered');
+  assert.equal(partAHits, 1, 'Exactly 1 outbound HTTP send must occur despite concurrent callers');
+
+  // Part B: Stale slow failing attempt whose claim lease expired is fenced out and CANNOT overwrite terminal delivered!
+  let attemptCall = 0;
+  let slowArrived!: () => void;
+  const slowArrivedP = new Promise<void>(r => { slowArrived = r; });
+  let releaseSlowFail!: () => void;
+  const slowGateP = new Promise<void>(r => { releaseSlowFail = r; });
+
+  const serverB = await startMockServer(async (_req, _body, res) => {
+    attemptCall++;
+    if (attemptCall === 1) {
+      slowArrived();
+      await slowGateP;
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'slow stale 500' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: 'rcpt-fast-winner' }));
+  });
+  t.after(serverB.close);
+
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'fenced-hook',
+    egressType: 'webhook',
+    url: serverB.url,
+  });
+  const nB = await notifications.emit(f.accessA, f.model, {
+    message: 'Stale completion fencing test',
+    egressTarget: 'fenced-hook',
+    egressType: 'webhook',
+  });
+
+  const slowAttemptP = dispatcher.deliverNotification(f.accessA, f.model, { notificationId: nB.notification.id });
+  await slowArrivedP;
+
+  // Simulate claim lease expiration while attempt #1 is still stalled in network I/O.
+  await f.adminDb.query(
+    `UPDATE ${f.schema}.process_notifications SET delivery_claim_expires_at = now() - interval '5 seconds' WHERE id = $1`,
+    [nB.notification.id],
+  );
+
+  // Attempt #2 takes over the expired claim and succeeds (`delivered`, receipt `'rcpt-fast-winner'`).
+  const fastResult = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: nB.notification.id });
+  assert.equal(fastResult.deliveryState, 'delivered');
+  assert.equal(fastResult.receiptId, 'rcpt-fast-winner');
+
+  // Now release slow attempt #1 with HTTP 500 -> MUST be fenced out and NEVER overwrite `delivered`!
+  releaseSlowFail();
+  await assert.rejects(
+    () => slowAttemptP,
+    (err: unknown) => err instanceof Conflict && /fenced/i.test(err.message),
+  );
+
+  const finalState = (await notifications.list(f.accessA, { deliveryState: 'delivered' })).items.find(i => i.id === nB.notification.id);
+  assert.ok(finalState, 'Delivered notification must remain terminal delivered after stale slow failure');
+  assert.equal(finalState!.deliveryState, 'delivered');
+  assert.equal(finalState!.deliveryReceiptId, 'rcpt-fast-winner');
+});
+
+test('13. [P2 PRRT_kwDOV-qiR87I3uzl] Concurrent multi-worker Automation.runOne() strictly serializes maxInFlightRuns=1 per rule', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const setupAuto = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const wf = await setupAuto.workflow(f.accessA, f.model, {
+    name: 'Concurrent Cap WF',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  const rule = await setupAuto.rule(f.accessA, f.model, {
+    name: 'Strict Single In-Flight Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    maxInFlightRuns: 1,
+    cooldownSeconds: 0,
+  });
+
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    for (let i = 1; i <= 3; i++) {
+      await objectsA.create({ type: 'AlertTicket', id: `conc-${i}` }, { id: `conc-${i}`, title: `Conc ${i}`, status: 'open' });
+    }
+  });
+  assert.equal(await setupAuto.scanObjectRules(true), true);
+
+  // Instrument actions.apply on 3 independent Automation workers with a 150ms sleep so any race
+  // past maxInFlightRuns=1 would overlap simultaneously.
+  let activeExecutions = 0;
+  let maxSimultaneous = 0;
+  const db2 = f.openFreshRlsDb();
+  const db3 = f.openFreshRlsDb();
+  t.after(() => Promise.all([db2.close(), db3.close()]));
+
+  const makeWorkerAuto = (db: Database) => {
+    const rt = assembleRuntime(db, [], new Map(), new Map());
+    const origApply = rt.actions.apply.bind(rt.actions);
+    rt.actions.apply = async (...args: Parameters<typeof origApply>) => {
+      activeExecutions++;
+      maxSimultaneous = Math.max(maxSimultaneous, activeExecutions);
+      await new Promise(resolveWait => setTimeout(resolveWait, 150));
+      try {
+        return await origApply(...args);
+      } finally {
+        activeExecutions--;
+      }
+    };
+    return new Automation(db, new Metadata(db, testOntology.id), rt.actions);
+  };
+
+  const w1 = makeWorkerAuto(f.rlsDb);
+  const w2 = makeWorkerAuto(db2);
+  const w3 = makeWorkerAuto(db3);
+
+  const results = await Promise.all([w1.runOne(), w2.runOne(), w3.runOne()]);
+  assert.equal(results.filter(Boolean).length, 1, 'Exactly 1 of 3 concurrent workers may admit a run when maxInFlightRuns=1');
+  assert.equal(maxSimultaneous, 1, 'Concurrent execution overlap must never exceed maxInFlightRuns=1');
+
+  // Remaining 2 runs complete cleanly when claimed sequentially afterward.
+  assert.equal(await w1.runOne(), true);
+  assert.equal(await w1.runOne(), true);
+  assert.equal(await w1.runOne(), false);
+  const completedCount = (await f.rlsDb.query<{ c: string }>(
+    `SELECT count(*)::text AS c FROM ${f.schema}.workflow_runs WHERE rule_id = $1 AND state = 'completed'`,
+    [rule.id],
+  )).rows[0]!;
+  assert.equal(Number(completedCount.c), 3);
+});
+
+test('14. [P2 PRRT_kwDOV-qiR87I3uzq] Multi-batch triggers suppressed by rateLimit still count toward stormBreaker and trip STORM_BREAKER_TRIPPED', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Multi-Batch Surge WF',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  // rateLimit = 2/60s, stormBreaker = 5/60s: 3 batches of 2 triggers = 6 attempted triggers (> 5) MUST trip storm breaker!
+  const rule = await automation.rule(f.accessA, f.model, {
+    name: 'Suppressed Surge Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    cooldownSeconds: 0,
+    rateLimit: { maxTriggers: 2, windowSeconds: 60 },
+    stormBreaker: { enabled: true, windowSeconds: 60, maxTriggersInWindow: 5 },
+  });
+
+  // Batch 1: 2 tickets -> admitted (window total = 2)
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'mb-1' }, { id: 'mb-1', title: 'B1-1', status: 'open' });
+    await objectsA.create({ type: 'AlertTicket', id: 'mb-2' }, { id: 'mb-2', title: 'B1-2', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  // Batch 2: 2 more tickets -> rate-limited (0 admitted, but 2 recorded as admitted=false -> window total = 4)
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'mb-3' }, { id: 'mb-3', title: 'B2-1', status: 'open' });
+    await objectsA.create({ type: 'AlertTicket', id: 'mb-4' }, { id: 'mb-4', title: 'B2-2', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  const runsAfterBatch2 = (await f.rlsDb.query(`SELECT id FROM ${f.schema}.workflow_runs WHERE rule_id = $1`, [rule.id])).rows;
+  assert.equal(runsAfterBatch2.length, 2, 'Rate limit must cap admitted runs at 2');
+
+  // Batch 3: 2 more tickets -> 4 existing (2 admitted + 2 suppressed) + 2 incoming = 6 > 5 -> TRIPS STORM BREAKER!
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'mb-5' }, { id: 'mb-5', title: 'B3-1', status: 'open' });
+    await objectsA.create({ type: 'AlertTicket', id: 'mb-6' }, { id: 'mb-6', title: 'B3-2', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  const listed = await automation.list(f.accessA, f.model, 'object_rules');
+  const tripped = listed.items.find((r: Record<string, unknown>) => r.id === rule.id) as Record<string, unknown>;
+  assert.equal(tripped.enabled, false);
+  assert.equal(tripped.status, 'paused');
+  assert.equal(tripped.pauseReason, STORM_BREAKER_PAUSE_REASON);
+  assert.equal((tripped.stormMetrics as { observedTriggers: number }).observedTriggers, 6);
+});
+
+test('15. [P2 PRRT_kwDOV-qiR87I3uzv] Transient secret-store failure does NOT consume daily delivery quota or attempt_count before send', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let seenAuthHeader = '';
+  const server = await startMockServer((req, _body, res) => {
+    seenAuthHeader = String(req.headers.authorization ?? '');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: 'rcpt-secret-ok' }));
+  });
+  t.after(server.close);
+
+  let secretCalls = 0;
+  const flakySecrets = {
+    async get(name: string): Promise<string> {
+      secretCalls++;
+      if (secretCalls === 1) {
+        throw new Error(`Transient secret-store outage for ${name}`);
+      }
+      return 'recovered-bearer-token';
+    },
+  };
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true,
+    secrets: flakySecrets,
+  });
+
+  // Strict dailyDeliveryLimit = 1: a single burned slot would permanently block recovery!
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'secret-cap-hook',
+    egressType: 'webhook',
+    url: server.url,
+    bearerTokenSecretRef: 'ops_bearer_token',
+    dailyDeliveryLimit: 1,
+  });
+
+  const emitted = await notifications.emit(f.accessA, f.model, {
+    message: 'Secret recovery check',
+    egressTarget: 'secret-cap-hook',
+    egressType: 'webhook',
+  });
+
+  // Attempt #1 fails during secret lookup -> MUST release claim and NOT consume daily cap or attempt_count!
+  await assert.rejects(
+    () => dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id }),
+    /Transient secret-store outage/,
+  );
+
+  const afterFail = (await notifications.list(f.accessA, { deliveryState: 'pending' })).items.find(i => i.id === emitted.notification.id);
+  assert.ok(afterFail);
+  assert.equal(afterFail!.attemptCount, 0, 'Pre-send secret failure must not increment attempt_count');
+
+  // Attempt #2 succeeds once secret store recovers (dailyDeliveryLimit=1 still intact)!
+  const recovered = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id });
+  assert.equal(recovered.deliveryState, 'delivered');
+  assert.equal(recovered.attemptCount, 1);
+  assert.equal(recovered.receiptId, 'rcpt-secret-ok');
+  assert.equal(seenAuthHeader, 'Bearer recovered-bearer-token');
+});
+
+test('16. [P2 PRRT_kwDOV-qiR87I3uzz] Explicitly disabled registered target fails closed and NEVER falls through to static same-name, *, or default targets', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let staticFallbackHits = 0;
+  const fallbackServer = await startMockServer((_req, _body, res) => {
+    staticFallbackHits++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  t.after(fallbackServer.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true,
+    staticTargets: {
+      'ops-disabled': { url: fallbackServer.url, egressType: 'webhook', enabled: true },
+      '*': { url: fallbackServer.url, egressType: 'webhook', enabled: true },
+      default: { url: fallbackServer.url, egressType: 'webhook', enabled: true },
+    },
+  });
+
+  // Explicitly register 'ops-disabled' with enabled: false.
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'ops-disabled',
+    egressType: 'webhook',
+    url: fallbackServer.url,
+    enabled: false,
+  });
+
+  const emitted = await notifications.emit(f.accessA, f.model, {
+    message: 'Must fail closed on disabled registered target',
+    egressTarget: 'ops-disabled',
+    egressType: 'webhook',
+  });
+
+  const res = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id });
+  assert.equal(res.outcome, 'transport_rejected');
+  assert.equal(res.deliveryState, 'rejected');
+  assert.match(res.error ?? '', /disabled/i);
+  assert.equal(staticFallbackHits, 0, 'Disabled registered target must NEVER fall through to static same-name, *, or default targets');
 });

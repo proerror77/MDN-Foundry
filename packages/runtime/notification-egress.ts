@@ -890,7 +890,11 @@ export class NotificationEgressDispatcher {
     ontology: string,
     targetName: string,
     client?: Sql,
-  ): Promise<NotificationEgressTargetConfig | undefined> {
+  ): Promise<
+    | { status: 'found'; config: NotificationEgressTargetConfig }
+    | { status: 'disabled'; name: string }
+    | { status: 'missing' }
+  > {
     const reg = (
       await this.db.query<{ present: string | null }>(
         `SELECT to_regclass($1)::text AS present`,
@@ -899,10 +903,12 @@ export class NotificationEgressDispatcher {
       )
     ).rows[0]?.present;
     if (reg) {
+      // Query WITHOUT filtering `enabled = true` so an explicitly disabled registered target
+      // ALWAYS fails closed and NEVER falls through to a same-name, `*`, or `default` static target.
       const row = (
         await this.db.query<Record<string, unknown>>(
           `SELECT * FROM ${this.db.schema}.notification_egress_targets
-            WHERE owner = $1 AND ontology = $2 AND name = $3 AND enabled = true
+            WHERE owner = $1 AND ontology = $2 AND name = $3
             LIMIT 1`,
           [owner, ontology, targetName],
           client,
@@ -910,23 +916,30 @@ export class NotificationEgressDispatcher {
       ).rows[0];
       if (row) {
         const mapped = mapTargetRow(row);
+        if (!mapped.enabled) {
+          return { status: 'disabled', name: mapped.name };
+        }
         return {
-          name: mapped.name,
-          egressType: mapped.egressType,
-          url: mapped.url,
-          headers: mapped.headers,
-          bearerTokenSecretRef: mapped.bearerTokenSecretRef ?? undefined,
-          signingSecretRef: mapped.signingSecretRef ?? undefined,
-          dailyDeliveryLimit: mapped.dailyDeliveryLimit,
-          timeoutMs: mapped.timeoutMs,
-          requireBusinessCodeZero: mapped.requireBusinessCodeZero,
-          idempotentReceiver: mapped.idempotentReceiver,
-          enabled: mapped.enabled,
+          status: 'found',
+          config: {
+            name: mapped.name,
+            egressType: mapped.egressType,
+            url: mapped.url,
+            headers: mapped.headers,
+            bearerTokenSecretRef: mapped.bearerTokenSecretRef ?? undefined,
+            signingSecretRef: mapped.signingSecretRef ?? undefined,
+            dailyDeliveryLimit: mapped.dailyDeliveryLimit,
+            timeoutMs: mapped.timeoutMs,
+            requireBusinessCodeZero: mapped.requireBusinessCodeZero,
+            idempotentReceiver: mapped.idempotentReceiver,
+            enabled: mapped.enabled,
+          },
         };
       }
     }
     const staticCfg = this.staticTargets.get(targetName) ?? this.staticTargets.get('*') ?? this.staticTargets.get('default');
-    return staticCfg?.enabled ? staticCfg : undefined;
+    if (!staticCfg) return { status: 'missing' };
+    return staticCfg.enabled ? { status: 'found', config: staticCfg } : { status: 'disabled', name: staticCfg.name };
   }
 
   /**
@@ -1044,6 +1057,20 @@ export class NotificationEgressDispatcher {
     );
   }
 
+  private async releaseDeliveryClaim(actorOwner: string, notificationId: string, claimToken: string): Promise<void> {
+    await this.db
+      .withOwner(actorOwner, () =>
+        this.db.query(
+          `UPDATE ${this.db.schema}.process_notifications
+              SET delivery_claim_token = NULL,
+                  delivery_claim_expires_at = NULL
+            WHERE id = $1 AND delivery_claim_token = $2`,
+          [notificationId, claimToken],
+        ),
+      )
+      .catch(() => {});
+  }
+
   private async deliverNotificationScoped(
     owner: string,
     actorOwner: string,
@@ -1053,9 +1080,14 @@ export class NotificationEgressDispatcher {
   ): Promise<NotificationDeliveryResult> {
     const s = this.db.schema;
     const now = options.now ?? this.clock();
+    const nowIso = now.toISOString();
+    const claimToken = randomUUID();
 
-    // Phase 1: Lock row under RLS, validate state & target, reserve daily cap, and allocate next attempt_number.
-    const prepared = await this.db.withOwner(actorOwner, () =>
+    // Phase 1a: Lock row under RLS, enforce inbox validation (`state === 'delivered'`), reject
+    // concurrent in-flight claims, resolve target & SSRF URL, and persist an exclusive
+    // `delivery_claim_token` BEFORE releasing the row lock (and BEFORE consuming any daily cap
+    // or incrementing `attempt_count`).
+    const claimed = await this.db.withOwner(actorOwner, () =>
       this.db.transaction(async tx => {
         const row = (
           await this.db.query<Record<string, unknown>>(
@@ -1068,6 +1100,12 @@ export class NotificationEgressDispatcher {
         ).rows[0];
         if (!row) throw new NotFound('Notification is unavailable');
         const notification = mapProcessNotificationRow(row as Parameters<typeof mapProcessNotificationRow>[0]);
+        if (notification.state === 'dropped') {
+          throw new Conflict('Notification was dropped during inbox validation and cannot be delivered externally');
+        }
+        if (notification.state !== 'delivered') {
+          throw new Conflict('Notification must pass inbox authorization and dwell validation before external delivery');
+        }
         if (!notification.egressTarget) {
           throw new Conflict('Notification has no external egressTarget configured');
         }
@@ -1077,16 +1115,26 @@ export class NotificationEgressDispatcher {
         if (notification.deliveryState === 'rejected' && !options.allowRetryRejected) {
           throw new Conflict('Notification delivery is in rejected state; pass allowRetryRejected=true to retry');
         }
+        const existingClaim = row.delivery_claim_token == null ? null : String(row.delivery_claim_token);
+        const existingClaimExpiresMs = row.delivery_claim_expires_at == null
+          ? 0
+          : Date.parse(String(row.delivery_claim_expires_at));
+        if (existingClaim && existingClaimExpiresMs > now.getTime()) {
+          throw new Conflict('Notification delivery is already in flight');
+        }
 
         const deliveryId = notification.deliveryId
           ?? notificationDeliveryId(notification.owner, notification.tenantId, notification.id, notification.dedupKey);
-        const target = await this.resolveTargetConfig(owner, ontology, notification.egressTarget, tx);
-        const egressType = target?.egressType
+        const resolved = await this.resolveTargetConfig(owner, ontology, notification.egressTarget, tx);
+        const egressType = (resolved.status === 'found' ? resolved.config.egressType : null)
           ?? notification.egressType
           ?? (notification.egressTarget.toLowerCase().startsWith('feishu') ? 'feishu_webhook' : 'webhook');
-        const nextAttempt = notification.attemptCount + 1;
 
-        if (!target) {
+        if (resolved.status !== 'found') {
+          const nextAttempt = notification.attemptCount + 1;
+          const reason = resolved.status === 'disabled'
+            ? `Egress target "${resolved.name}" is disabled`
+            : `Egress target "${notification.egressTarget}" is not registered`;
           const attemptRow = await this.recordAttemptTx(tx, {
             notification,
             actorOwner,
@@ -1099,7 +1147,7 @@ export class NotificationEgressDispatcher {
             httpStatus: null,
             businessCode: null,
             receiptId: null,
-            error: `Egress target "${notification.egressTarget}" is not registered or disabled`,
+            error: reason,
             now,
           });
           return {
@@ -1127,11 +1175,14 @@ export class NotificationEgressDispatcher {
           };
         }
 
+        const target = resolved.config;
+
         // Check SSRF URL validity before reserving cap or sending.
         let parsedUrl: URL;
         try {
           parsedUrl = validateHttpJsonUrlBase(target.url, this.allowLocalHttp);
         } catch (err) {
+          const nextAttempt = notification.attemptCount + 1;
           const errMsg = truncateError(err instanceof Error ? err.message : 'SSRF_BLOCKED');
           const attemptRow = await this.recordAttemptTx(tx, {
             notification,
@@ -1173,18 +1224,85 @@ export class NotificationEgressDispatcher {
           };
         }
 
-        // Enforce persisted daily delivery cap BEFORE network I/O.
+        const claimLeaseMs = Math.max(target.timeoutMs + 15_000, 30_000);
+        const claimExpiresIso = new Date(now.getTime() + claimLeaseMs).toISOString();
+        await this.db.query(
+          `UPDATE ${s}.process_notifications
+              SET delivery_id = COALESCE(delivery_id, $2),
+                  egress_type = $3,
+                  delivery_claim_token = $4,
+                  delivery_claim_expires_at = $5::timestamptz
+            WHERE id = $1`,
+          [notification.id, deliveryId, egressType, claimToken, claimExpiresIso],
+          tx,
+        );
+
+        return {
+          notification,
+          deliveryId,
+          target,
+          egressType,
+          parsedUrl,
+          wasUnknown: notification.deliveryState === 'delivery_unknown',
+        };
+      }),
+    );
+
+    if ('shortCircuit' in claimed && claimed.shortCircuit) {
+      return claimed.shortCircuit;
+    }
+
+    const { notification, deliveryId, target, egressType, parsedUrl, wasUnknown } = claimed;
+
+    // Phase 1b: Resolve optional credentials/secrets BEFORE reserving any daily delivery slot
+    // or incrementing `attempt_count`. On failure, release the exclusive claim so transient
+    // secret-store errors NEVER burn daily delivery quota or leave stale locks.
+    let bearerToken = target.bearerToken;
+    let signingSecret = target.signingSecret;
+    try {
+      if (!bearerToken && target.bearerTokenSecretRef) {
+        if (!this.secrets) throw new PermissionDenied('Notification egress secret store is unavailable');
+        bearerToken = await this.secrets.get(target.bearerTokenSecretRef);
+      }
+      if (!signingSecret && target.signingSecretRef) {
+        if (!this.secrets) throw new PermissionDenied('Notification egress signing secret store is unavailable');
+        signingSecret = await this.secrets.get(target.signingSecretRef);
+      }
+    } catch (err) {
+      await this.releaseDeliveryClaim(actorOwner, notification.id, claimToken);
+      throw err;
+    }
+
+    // Phase 1c: Re-verify exclusive claim token, reserve daily delivery cap, and allocate
+    // monotonic `attempt_count` right before network send.
+    const reserved = await this.db.withOwner(actorOwner, () =>
+      this.db.transaction(async tx => {
+        const row = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${s}.process_notifications
+              WHERE id = $1 AND owner = $2 AND ontology = $3
+              FOR UPDATE`,
+            [notification.id, owner, ontology],
+            tx,
+          )
+        ).rows[0];
+        if (!row) throw new NotFound('Notification is unavailable');
+        const current = mapProcessNotificationRow(row as Parameters<typeof mapProcessNotificationRow>[0]);
+        if (current.deliveryState === 'delivered' || String(row.delivery_claim_token ?? '') !== claimToken) {
+          throw new Conflict('Notification delivery claim was superseded before outbound send');
+        }
+        const nextAttempt = current.attemptCount + 1;
         const cap = await this.checkAndReserveDailyDeliveryCapTx(tx, {
           owner,
           ontology,
-          ruleId: notification.rule,
+          ruleId: current.rule,
           targetName: target.name,
           targetDailyLimit: target.dailyDeliveryLimit,
           now,
         });
         if (!cap.allowed) {
           const attemptRow = await this.recordAttemptTx(tx, {
-            notification,
+            notification: current,
             actorOwner,
             deliveryId,
             attemptNumber: nextAttempt,
@@ -1196,14 +1314,15 @@ export class NotificationEgressDispatcher {
             businessCode: null,
             receiptId: null,
             error: cap.reason ?? 'DAILY_DELIVERY_LIMIT_EXCEEDED',
+            claimToken,
             now,
           });
           return {
             shortCircuit: {
-              notificationId: notification.id,
-              owner: notification.owner,
-              tenantId: notification.tenantId,
-              ontology: notification.ontology,
+              notificationId: current.id,
+              owner: current.owner,
+              tenantId: current.tenantId,
+              ontology: current.ontology,
               deliveryId,
               egressTarget: target.name,
               egressType,
@@ -1223,47 +1342,23 @@ export class NotificationEgressDispatcher {
           };
         }
 
-        // Persist delivery_id if legacy row lacked one, and bump attempt_count optimistically.
         await this.db.query(
           `UPDATE ${s}.process_notifications
-              SET delivery_id = COALESCE(delivery_id, $2),
-                  attempt_count = $3,
-                  egress_type = $4
-            WHERE id = $1`,
-          [notification.id, deliveryId, nextAttempt, egressType],
+              SET attempt_count = $2
+            WHERE id = $1 AND delivery_claim_token = $3`,
+          [current.id, nextAttempt, claimToken],
           tx,
         );
-
-        return {
-          notification,
-          deliveryId,
-          target,
-          egressType,
-          parsedUrl,
-          attemptNumber: nextAttempt,
-          wasUnknown: notification.deliveryState === 'delivery_unknown',
-        };
+        return { attemptNumber: nextAttempt };
       }),
     );
 
-    if ('shortCircuit' in prepared && prepared.shortCircuit) {
-      return prepared.shortCircuit;
+    if ('shortCircuit' in reserved && reserved.shortCircuit) {
+      return reserved.shortCircuit;
     }
 
-    const { notification, deliveryId, target, egressType, parsedUrl, attemptNumber, wasUnknown } = prepared;
+    const attemptNumber = reserved.attemptNumber;
     const attemptId = `pn_att_${randomUUID().replaceAll('-', '')}`;
-
-    // Resolve optional secrets outside the DB transaction.
-    let bearerToken = target.bearerToken;
-    if (!bearerToken && target.bearerTokenSecretRef) {
-      if (!this.secrets) throw new PermissionDenied('Notification egress secret store is unavailable');
-      bearerToken = await this.secrets.get(target.bearerTokenSecretRef);
-    }
-    let signingSecret = target.signingSecret;
-    if (!signingSecret && target.signingSecretRef) {
-      if (!this.secrets) throw new PermissionDenied('Notification egress signing secret store is unavailable');
-      signingSecret = await this.secrets.get(target.signingSecretRef);
-    }
 
     const bodyBytes = buildEgressPayload(notification, target, attemptNumber, signingSecret);
     const headers: Record<string, string> = {
@@ -1277,7 +1372,8 @@ export class NotificationEgressDispatcher {
       ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
     };
 
-    // Phase 2: Perform SSRF-pinned network delivery outside any PG transaction.
+    // Phase 2: Perform SSRF-pinned network delivery outside any PG transaction while exclusive
+    // `delivery_claim_token` prevents concurrent duplicate sends.
     let outcome: NotificationDeliveryAttemptOutcome;
     let resultingState: Exclude<NotificationDeliveryState, 'local_only'>;
     let httpStatus: number | null = null;
@@ -1311,7 +1407,8 @@ export class NotificationEgressDispatcher {
 
     const finishedAt = options.now ?? this.clock();
 
-    // Phase 3: Atomically persist delivery outcome & append-only audit row under RLS.
+    // Phase 3: Fenced completion — update `process_notifications` ONLY if our exact
+    // `delivery_claim_token` still holds the claim AND state is not already terminal `delivered`.
     const attempt = await this.db.withOwner(actorOwner, () =>
       this.db.transaction(tx =>
         this.recordAttemptTx(tx, {
@@ -1328,10 +1425,13 @@ export class NotificationEgressDispatcher {
           receiptId,
           error: errorMsg,
           reconciled: wasUnknown && (resultingState === 'delivered' || resultingState === 'rejected'),
+          claimToken,
           now: finishedAt,
         }),
       ),
     );
+
+    void nowIso;
 
     return {
       notificationId: notification.id,
@@ -1372,11 +1472,84 @@ export class NotificationEgressDispatcher {
       receiptId: string | null;
       error: string | null;
       reconciled?: boolean;
+      claimToken?: string;
       now: Date;
     },
   ): Promise<ProcessNotificationDeliveryAttemptRecord> {
     const s = this.db.schema;
     const nowIso = params.now.toISOString();
+
+    // Fence state transition against stale/superseded claims and terminal `delivered` rows.
+    const updateRes = params.claimToken
+      ? await this.db.query(
+          `UPDATE ${s}.process_notifications
+              SET delivery_id = $2,
+                  delivery_state = $3,
+                  attempt_count = GREATEST(attempt_count, $4),
+                  egress_type = $5,
+                  last_http_status = $6,
+                  last_business_code = $7,
+                  last_error = $8,
+                  delivery_receipt_id = COALESCE($9, delivery_receipt_id),
+                  external_delivered_at = CASE WHEN $3 = 'delivered' THEN $10::timestamptz ELSE external_delivered_at END,
+                  reconciled_at = CASE WHEN $11::boolean THEN $10::timestamptz ELSE reconciled_at END,
+                  delivery_claim_token = NULL,
+                  delivery_claim_expires_at = NULL
+            WHERE id = $1
+              AND delivery_claim_token = $12
+              AND delivery_state <> 'delivered'`,
+          [
+            params.notification.id,
+            params.deliveryId,
+            params.resultingState,
+            params.attemptNumber,
+            params.egressType,
+            params.httpStatus,
+            params.businessCode,
+            params.error,
+            params.receiptId,
+            nowIso,
+            Boolean(params.reconciled),
+            params.claimToken,
+          ],
+          tx,
+        )
+      : await this.db.query(
+          `UPDATE ${s}.process_notifications
+              SET delivery_id = $2,
+                  delivery_state = $3,
+                  attempt_count = GREATEST(attempt_count, $4),
+                  egress_type = $5,
+                  last_http_status = $6,
+                  last_business_code = $7,
+                  last_error = $8,
+                  delivery_receipt_id = COALESCE($9, delivery_receipt_id),
+                  external_delivered_at = CASE WHEN $3 = 'delivered' THEN $10::timestamptz ELSE external_delivered_at END,
+                  reconciled_at = CASE WHEN $11::boolean THEN $10::timestamptz ELSE reconciled_at END,
+                  delivery_claim_token = NULL,
+                  delivery_claim_expires_at = NULL
+            WHERE id = $1
+              AND delivery_state <> 'delivered'`,
+          [
+            params.notification.id,
+            params.deliveryId,
+            params.resultingState,
+            params.attemptNumber,
+            params.egressType,
+            params.httpStatus,
+            params.businessCode,
+            params.error,
+            params.receiptId,
+            nowIso,
+            Boolean(params.reconciled),
+          ],
+          tx,
+        );
+
+    if (!updateRes.rowCount) {
+      throw new Conflict('Stale delivery attempt fenced out by a newer claim or terminal delivered state');
+    }
+
     const { rows: [attemptRow] } = await this.db.query<Record<string, unknown>>(
       `INSERT INTO ${s}.process_notification_delivery_attempts (
          id, notification_id, owner, tenant_id, ontology, delivery_id,
@@ -1404,35 +1577,6 @@ export class NotificationEgressDispatcher {
         params.error,
         NOTIFICATION_DELIVERY_SEMANTICS,
         nowIso,
-      ],
-      tx,
-    );
-
-    await this.db.query(
-      `UPDATE ${s}.process_notifications
-          SET delivery_id = $2,
-              delivery_state = $3,
-              attempt_count = GREATEST(attempt_count, $4),
-              egress_type = $5,
-              last_http_status = $6,
-              last_business_code = $7,
-              last_error = $8,
-              delivery_receipt_id = COALESCE($9, delivery_receipt_id),
-              external_delivered_at = CASE WHEN $3 = 'delivered' THEN $10::timestamptz ELSE external_delivered_at END,
-              reconciled_at = CASE WHEN $11::boolean THEN $10::timestamptz ELSE reconciled_at END
-        WHERE id = $1`,
-      [
-        params.notification.id,
-        params.deliveryId,
-        params.resultingState,
-        params.attemptNumber,
-        params.egressType,
-        params.httpStatus,
-        params.businessCode,
-        params.error,
-        params.receiptId,
-        nowIso,
-        Boolean(params.reconciled),
       ],
       tx,
     );
@@ -1486,6 +1630,13 @@ export class NotificationEgressDispatcher {
         const notification = mapProcessNotificationRow(row as Parameters<typeof mapProcessNotificationRow>[0]);
         if (notification.deliveryState !== 'delivery_unknown') {
           throw new Conflict(`Only delivery_unknown notifications can be reconciled (current state: ${notification.deliveryState})`);
+        }
+        const existingClaim = row.delivery_claim_token == null ? null : String(row.delivery_claim_token);
+        const existingClaimExpiresMs = row.delivery_claim_expires_at == null
+          ? 0
+          : Date.parse(String(row.delivery_claim_expires_at));
+        if (existingClaim && existingClaimExpiresMs > now.getTime()) {
+          throw new Conflict('Notification delivery is currently in flight');
         }
         const deliveryId = notification.deliveryId
           ?? notificationDeliveryId(notification.owner, notification.tenantId, notification.id, notification.dedupKey);
@@ -1547,7 +1698,8 @@ export class NotificationEgressDispatcher {
         'egress_target IS NOT NULL',
         'delivery_state = ANY($3::text[])',
         'available_at <= $4::timestamptz',
-        `state <> 'dropped'`,
+        `state = 'delivered'`,
+        `(delivery_claim_token IS NULL OR delivery_claim_expires_at <= $4::timestamptz)`,
       ];
       const values: unknown[] = [access.principal.owner, model.document.id, states, nowIso];
       if (input.tenantId) {
@@ -1658,7 +1810,8 @@ export class NotificationEgressDispatcher {
           `WITH candidates AS (
              SELECT notification_id
                FROM ${s}.process_notification_dispatch
-              WHERE delivery_state = ANY($1::text[])
+              WHERE inbox_state = 'delivered'
+                AND delivery_state = ANY($1::text[])
                 AND available_at <= $2::timestamptz
                 AND (lease_until IS NULL OR lease_until <= $2::timestamptz)
               ORDER BY available_at ASC, notification_id ASC
@@ -1695,7 +1848,8 @@ export class NotificationEgressDispatcher {
           WHERE delivery_state = ANY($1::text[])
             AND egress_target IS NOT NULL
             AND available_at <= $2::timestamptz
-            AND state <> 'dropped'
+            AND state = 'delivered'
+            AND (delivery_claim_token IS NULL OR delivery_claim_expires_at <= $2::timestamptz)
           ORDER BY available_at ASC, created_at ASC, id ASC
           LIMIT $3`,
         [states, nowIso, limit],
@@ -1745,9 +1899,9 @@ export class NotificationEgressDispatcher {
         } else summary.rejected++;
       } catch (err) {
         if (item.fromDispatch) {
-          if (err instanceof Conflict || err instanceof NotFound) {
+          if (err instanceof NotFound) {
             await this.db.query(
-              `DELETE FROM ${s}.process_notification_dispatch WHERE notification_id = $1 AND claim_token = $2 AND inbox_state <> 'pending'`,
+              `DELETE FROM ${s}.process_notification_dispatch WHERE notification_id = $1 AND claim_token = $2`,
               [item.notificationId, claimToken],
             ).catch(() => {});
           } else {

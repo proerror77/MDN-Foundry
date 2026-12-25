@@ -158,6 +158,8 @@ export function processNotificationExpandColumns(): Array<{ column: string; defi
     { column: 'external_delivered_at', definition: 'timestamptz' },
     { column: 'reconciled_at', definition: 'timestamptz' },
     { column: 'actor_owner', definition: 'text' },
+    { column: 'delivery_claim_token', definition: 'uuid' },
+    { column: 'delivery_claim_expires_at', definition: 'timestamptz' },
   ];
 }
 
@@ -673,7 +675,10 @@ export async function emitCollapsedNotificationTx(
   });
 
   // Sensitive-free opaque PG NOTIFY wake signal (zero tenant PII / metadata).
-  if (item.emitWake !== false && (egressTarget !== null || inboxState === 'pending')) {
+  // Only wake external egress immediately once inbox validation is already satisfied (`inboxState === 'delivered'`);
+  // pending process-rule notifications wake external egress from `ProcessNotifications.deliverOne()` AFTER passing
+  // object-read authorization and dwell-state validation.
+  if (item.emitWake !== false && egressTarget !== null && inboxState === 'delivered') {
     await db.query(
       `SELECT pg_notify($1, $2)`,
       [PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD],
@@ -894,6 +899,13 @@ export class ProcessNotifications {
           inboxState: state,
           deliveryState: nextDeliveryState,
         });
+        if (state === 'delivered' && nextDeliveryState === 'pending') {
+          await this.db.query(
+            `SELECT pg_notify($1, $2)`,
+            [PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD],
+            client,
+          );
+        }
       };
 
       await this.db.query('SAVEPOINT notification', [], client);

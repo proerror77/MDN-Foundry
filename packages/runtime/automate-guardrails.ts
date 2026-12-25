@@ -230,6 +230,7 @@ export function automateGuardrailsTableStatements(schema: string): string[] {
       owner text NOT NULL,
       ontology text NOT NULL,
       target_key text NOT NULL,
+      admitted boolean NOT NULL DEFAULT true,
       triggered_at timestamptz NOT NULL DEFAULT clock_timestamp()
     )`,
     `CREATE TABLE IF NOT EXISTS ${schema}.automation_rule_daily_counters (
@@ -364,62 +365,65 @@ export async function evaluateRuleGuardrailsTx(
     afterCooldownIndices = candidates.map((_, idx) => idx);
   }
 
-  if (afterCooldownIndices.length === 0) {
-    return {
-      stormTripped: false,
-      admittedIndices: [],
-      suppressedByCooldown,
-      suppressedByRateLimit: 0,
-      suppressedByDailyLimit: 0,
-      dailyExecutionCount: 0,
-    };
-  }
+  let admittedIndices: number[] = [];
+  let suppressedByRateLimit = 0;
+  let suppressedByDailyLimit = 0;
+  let currentDailyCount = 0;
 
-  // 3. Sliding-window rate limit check.
-  const rateSinceIso = new Date(now.getTime() - guardrails.rateLimit.windowSeconds * 1000).toISOString();
-  const { rows: [rateRow] } = await db.query<{ count: string }>(
-    `SELECT count(*)::text AS count
-       FROM ${s}.automation_rule_trigger_events
-      WHERE rule_id = $1 AND triggered_at >= $2::timestamptz AND triggered_at <= $3::timestamptz`,
-    [ruleId, rateSinceIso, nowIso],
-    tx,
-  );
-  const existingRateCount = Number(rateRow?.count ?? 0);
-  const rateAllowance = Math.max(0, guardrails.rateLimit.maxTriggers - existingRateCount);
-  const afterRateIndices = afterCooldownIndices.slice(0, rateAllowance);
-  const suppressedByRateLimit = afterCooldownIndices.length - afterRateIndices.length;
-
-  // 4. Persisted per-rule daily execution cap (cannot be bypassed by worker/gateway restarts).
-  const { rows: [dailyRow] } = await db.query<{ execution_count: number }>(
-    `INSERT INTO ${s}.automation_rule_daily_counters (rule_id, utc_day, owner, ontology, execution_count, delivery_count, updated_at)
-     VALUES ($1, $2::date, $3, $4, 0, 0, $5::timestamptz)
-     ON CONFLICT (rule_id, utc_day) DO UPDATE SET updated_at = excluded.updated_at
-     RETURNING execution_count`,
-    [ruleId, utcDay, owner, ontology, nowIso],
-    tx,
-  );
-  const currentDailyCount = Number(dailyRow?.execution_count ?? 0);
-  const dailyAllowance = Math.max(0, guardrails.dailyRunLimit - currentDailyCount);
-  const admittedIndices = afterRateIndices.slice(0, dailyAllowance);
-  const suppressedByDailyLimit = afterRateIndices.length - admittedIndices.length;
-
-  // 5. Atomically persist admitted trigger events, cooldowns, and daily execution counter.
-  if (admittedIndices.length > 0) {
-    const admittedTargets = admittedIndices.map(idx => candidates[idx]!.targetKey);
-    await db.query(
-      `INSERT INTO ${s}.automation_rule_trigger_events (id, rule_id, owner, ontology, target_key, triggered_at)
-       SELECT u.id, $2, $3, $4, u.target_key, $5::timestamptz
-         FROM unnest($1::uuid[], $6::text[]) AS u(id, target_key)`,
-      [
-        admittedIndices.map(() => randomUUID()),
-        ruleId,
-        owner,
-        ontology,
-        nowIso,
-        admittedTargets,
-      ],
+  if (afterCooldownIndices.length > 0) {
+    // 3. Sliding-window rate limit check (counts admitted triggers only so suppressed attempts
+    //    do not prevent recovery once admitted triggers age out, while still feeding storm breaker).
+    const rateSinceIso = new Date(now.getTime() - guardrails.rateLimit.windowSeconds * 1000).toISOString();
+    const { rows: [rateRow] } = await db.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+         FROM ${s}.automation_rule_trigger_events
+        WHERE rule_id = $1 AND admitted = true AND triggered_at >= $2::timestamptz AND triggered_at <= $3::timestamptz`,
+      [ruleId, rateSinceIso, nowIso],
       tx,
     );
+    const existingRateCount = Number(rateRow?.count ?? 0);
+    const rateAllowance = Math.max(0, guardrails.rateLimit.maxTriggers - existingRateCount);
+    const afterRateIndices = afterCooldownIndices.slice(0, rateAllowance);
+    suppressedByRateLimit = afterCooldownIndices.length - afterRateIndices.length;
+
+    // 4. Persisted per-rule daily execution cap (cannot be bypassed by worker/gateway restarts).
+    const { rows: [dailyRow] } = await db.query<{ execution_count: number }>(
+      `INSERT INTO ${s}.automation_rule_daily_counters (rule_id, utc_day, owner, ontology, execution_count, delivery_count, updated_at)
+       VALUES ($1, $2::date, $3, $4, 0, 0, $5::timestamptz)
+       ON CONFLICT (rule_id, utc_day) DO UPDATE SET updated_at = excluded.updated_at
+       RETURNING execution_count`,
+      [ruleId, utcDay, owner, ontology, nowIso],
+      tx,
+    );
+    currentDailyCount = Number(dailyRow?.execution_count ?? 0);
+    const dailyAllowance = Math.max(0, guardrails.dailyRunLimit - currentDailyCount);
+    admittedIndices = afterRateIndices.slice(0, dailyAllowance);
+    suppressedByDailyLimit = afterRateIndices.length - admittedIndices.length;
+  }
+
+  // 5. Persist ALL attempted trigger events (admitted = true for admitted, admitted = false for
+  //    suppressed) so multi-batch surges suppressed by cooldown/rate/daily limits still accumulate
+  //    in the storm-breaker sliding window and accurately trip the breaker.
+  const admittedIndexSet = new Set(admittedIndices);
+  await db.query(
+    `INSERT INTO ${s}.automation_rule_trigger_events (id, rule_id, owner, ontology, target_key, admitted, triggered_at)
+     SELECT u.id, $2, $3, $4, u.target_key, u.admitted, $5::timestamptz
+       FROM unnest($1::uuid[], $6::text[], $7::boolean[]) AS u(id, target_key, admitted)`,
+    [
+      candidates.map(() => randomUUID()),
+      ruleId,
+      owner,
+      ontology,
+      nowIso,
+      candidates.map(c => c.targetKey),
+      candidates.map((_, idx) => admittedIndexSet.has(idx)),
+    ],
+    tx,
+  );
+
+  // 6. Atomically update daily execution counter & per-target cooldowns for admitted triggers only.
+  if (admittedIndices.length > 0) {
+    const admittedTargets = admittedIndices.map(idx => candidates[idx]!.targetKey);
 
     await db.query(
       `UPDATE ${s}.automation_rule_daily_counters
@@ -444,17 +448,17 @@ export async function evaluateRuleGuardrailsTx(
         tx,
       );
     }
-
-    // Prune stale trigger events beyond 2x max window (only on active trigger writes, never on idle scans).
-    const retentionSeconds = Math.max(guardrails.rateLimit.windowSeconds, guardrails.stormBreaker.windowSeconds) * 2;
-    const pruneBeforeIso = new Date(now.getTime() - retentionSeconds * 1000).toISOString();
-    await db.query(
-      `DELETE FROM ${s}.automation_rule_trigger_events
-        WHERE rule_id = $1 AND triggered_at < $2::timestamptz`,
-      [ruleId, pruneBeforeIso],
-      tx,
-    );
   }
+
+  // Prune stale trigger events beyond 2x max window (only on active trigger writes, never on idle scans).
+  const retentionSeconds = Math.max(guardrails.rateLimit.windowSeconds, guardrails.stormBreaker.windowSeconds) * 2;
+  const pruneBeforeIso = new Date(now.getTime() - retentionSeconds * 1000).toISOString();
+  await db.query(
+    `DELETE FROM ${s}.automation_rule_trigger_events
+      WHERE rule_id = $1 AND triggered_at < $2::timestamptz`,
+    [ruleId, pruneBeforeIso],
+    tx,
+  );
 
   return {
     stormTripped: false,
