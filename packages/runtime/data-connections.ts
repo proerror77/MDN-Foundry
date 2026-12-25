@@ -1761,6 +1761,29 @@ function parseFailClosedBodyText(rawText: string): {
   }
 }
 
+/**
+ * Unified non-2xx signal classification shared by native `pinnedHttpGet` and custom `fetchWithCustomClient`.
+ * Redirects (3xx) are never followed; when neither `X-Foundry-Fail-Closed` nor a strict JSON
+ * `{"failClosed": true}` body is present, 3xx rejects as a plain `Conflict` without mis-pausing schedules.
+ */
+function buildNon2xxUpstreamError(
+  statusCode: number,
+  failClosedHeader: boolean,
+  bodyText: string,
+): Conflict {
+  const parsed = parseFailClosedBodyText(bodyText);
+  if (statusCode >= 300 && statusCode < 400 && !failClosedHeader && !parsed.failClosedBody) {
+    return new Conflict('http_json upstream redirects are forbidden');
+  }
+  return new HttpJsonUpstreamError(`http_json upstream returned HTTP ${statusCode}`, {
+    httpStatus: statusCode,
+    failClosedHeader,
+    failClosedBody: parsed.failClosedBody,
+    upstreamCode: parsed.upstreamCode,
+    upstreamMessage: parsed.upstreamMessage,
+  });
+}
+
 type HttpJsonRawResponse = {
   statusCode: number;
   body: Buffer;
@@ -1833,17 +1856,11 @@ async function pinnedHttpGet(
         : {}),
     };
 
-    let activeUpstreamError: (() => HttpJsonUpstreamError) | undefined;
+    let activeUpstreamError: (() => Conflict) | undefined;
 
     const req = transport.request(reqOptions, res => {
       const statusCode = res.statusCode ?? 0;
       const failClosedHeader = isFailClosedHeaderValue(res.headers['x-foundry-fail-closed']);
-      if (statusCode >= 300 && statusCode < 400 && !failClosedHeader) {
-        finish(new Conflict('http_json upstream redirects are forbidden'));
-        res.destroy();
-        req.destroy();
-        return;
-      }
       if (statusCode < 200 || statusCode >= 300) {
         const errByteLimit = Math.min(options.maxBytes, MAX_ERROR_BODY_BYTES);
         const errChunks: Buffer[] = [];
@@ -1865,18 +1882,13 @@ async function pinnedHttpGet(
               rawBuf = Buffer.alloc(0);
             }
           }
-          const parsed = parseFailClosedBodyText(rawBuf.toString('utf8'));
-          return new HttpJsonUpstreamError(`http_json upstream returned HTTP ${statusCode}`, {
-            httpStatus: statusCode,
-            failClosedHeader,
-            failClosedBody: parsed.failClosedBody,
-            upstreamCode: parsed.upstreamCode,
-            upstreamMessage: parsed.upstreamMessage,
-          });
+          return buildNon2xxUpstreamError(statusCode, failClosedHeader, rawBuf.toString('utf8'));
         };
         activeUpstreamError = buildUpstreamError;
         const rejectUpstream = () => {
           finish(buildUpstreamError());
+          if (!res.destroyed) res.destroy();
+          if (!req.destroyed) req.destroy();
         };
         res.on('data', (chunk: Buffer | string) => {
           if (settled) return;
@@ -1888,8 +1900,6 @@ async function pinnedHttpGet(
           }
           if (errTotal >= errByteLimit) {
             rejectUpstream();
-            if (!res.destroyed) res.destroy();
-            if (!req.destroyed) req.destroy();
           }
         });
         res.on('end', () => {
@@ -2058,18 +2068,11 @@ async function fetchWithCustomClient(
       redirect: 'manual',
       signal: controller.signal,
     });
-    if (response.redirected) {
+    if (response.redirected || response.type === 'opaqueredirect') {
       await response.body?.cancel().catch(() => {});
       throw new Conflict('http_json upstream redirects are forbidden');
     }
     const failClosedHeader = isFailClosedHeaderValue(response.headers.get('x-foundry-fail-closed'));
-    if (
-      response.type === 'opaqueredirect'
-      || (response.status >= 300 && response.status < 400 && !failClosedHeader)
-    ) {
-      await response.body?.cancel().catch(() => {});
-      throw new Conflict('http_json upstream redirects are forbidden');
-    }
     if (!response.ok) {
       const errByteLimit = Math.min(config.maxBytes, MAX_ERROR_BODY_BYTES);
       const errChunks: Buffer[] = [];
@@ -2091,16 +2094,9 @@ async function fetchWithCustomClient(
           errChunks.push(buf.byteLength <= errByteLimit ? buf : buf.subarray(0, errByteLimit));
         }
       } catch {
-        // Ignore error-body read failures; we still throw HttpJsonUpstreamError with status & headers.
+        // Ignore error-body read failures; buildNon2xxUpstreamError still honors status & headers.
       }
-      const parsed = parseFailClosedBodyText(Buffer.concat(errChunks).toString('utf8'));
-      throw new HttpJsonUpstreamError(`http_json upstream returned HTTP ${response.status}`, {
-        httpStatus: response.status,
-        failClosedHeader,
-        failClosedBody: parsed.failClosedBody,
-        upstreamCode: parsed.upstreamCode,
-        upstreamMessage: parsed.upstreamMessage,
-      });
+      throw buildNon2xxUpstreamError(response.status, failClosedHeader, Buffer.concat(errChunks).toString('utf8'));
     }
     reader = response.body?.getReader();
     const chunks: Buffer[] = [];

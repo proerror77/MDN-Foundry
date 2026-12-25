@@ -1631,9 +1631,13 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
     { resource: accessMod.resource(xhsLeadOntology.id, 'source', 'SocialLeadApi'), permission: 'read_source' },
   ]);
 
-  // Simulated Forge PR #59 loopback /v1/xhs/leads server
+  // Simulated Forge PR #59 loopback /v1/xhs/leads server + 302 body-only fail-closed endpoint
   let failClosedMode = false;
+  let body302FailClosedMode = false;
   let agentHits = 0;
+  let body302Hits = 0;
+  let redirectTargetHits = 0;
+  let agentBaseUrl = '';
   const agentServer = createServer((req, res) => {
     if (req.url?.startsWith('/v1/xhs/leads')) {
       agentHits++;
@@ -1675,6 +1679,41 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
       );
       return;
     }
+    if (req.url?.startsWith('/v1/xhs/body-302')) {
+      body302Hits++;
+      if (body302FailClosedMode) {
+        res.writeHead(302, {
+          location: `${agentBaseUrl}/v1/xhs/redirect-target`,
+          'content-type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify({ failClosed: true, code: 'denied' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          complete: true,
+          totalRows: 1,
+          items: [
+            {
+              leadKey: 'xhs:e2e-302-1',
+              noteId: 'e2e-302-1',
+              sourceUrl: 'https://www.xiaohongshu.com/explore/e2e-302-1',
+              sourceChannel: 'xiaohongshu',
+              followUpChannel: 'email',
+              capturedAt: '2026-12-17T08:00:00Z',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith('/v1/xhs/redirect-target')) {
+      redirectTargetHits++;
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ items: [{ leadKey: 'forbidden-target' }] }));
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -1682,7 +1721,9 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
   await once(agentServer, 'listening');
   t.after(() => new Promise<void>(r => agentServer.close(() => r())));
   const agentPort = (agentServer.address() as AddressInfo).port;
-  const agentUrl = `http://127.0.0.1:${agentPort}/v1/xhs/leads`;
+  agentBaseUrl = `http://127.0.0.1:${agentPort}`;
+  const agentUrl = `${agentBaseUrl}/v1/xhs/leads`;
+  const body302Url = `${agentBaseUrl}/v1/xhs/body-302`;
 
   // Boot compiled Gateway & compiled Worker using identical FOUNDRY_* env vars!
   const devToken = 'compiled-dist-engine-e2e-token-'.repeat(2);
@@ -1924,6 +1965,101 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
     [sched.id],
   )).rows[0] as { last_error: string | null };
   assert.match(denySchedRow.last_error ?? '', /must use https/i);
+
+  // Disable original schedule so Section 7 tests the compiled 302 body-only schedule deterministically
+  await sdk.setPipelineSyncScheduleEnabled({ pipelineId: pipe.id, enabled: false });
+
+  // 7. Compiled dist/engine Gateway + Worker + PG17 FORCE RLS E2E for 302 WITHOUT X-Foundry-Fail-Closed header
+  //    but WITH JSON body {"failClosed":true,"code":"denied"} + Location header:
+  //    proves source hit once, redirect target 0 hits, persistent enabled=false, 0 retries, checkpoints unchanged, and SCHEDULE_PAUSED!
+  await sdk.registerDataConnection({
+    name: 'mdn-xhs-302-body-http',
+    kind: 'http_json',
+    datasource: 'SocialLeadRawSource',
+    syncMode: 'incremental',
+    watermarkColumn: 'capturedAt',
+    config: {
+      url: body302Url,
+      itemsPath: 'items',
+      watermarkParam: 'since',
+      timeoutMs: 60_000,
+    },
+  });
+  const pipe302 = await sdk.registerPipeline<{ id: string }>({
+    name: 'mdn-xhs-302-body-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'SocialLeadRawSource',
+    definition: {
+      primaryInput: 'xhs302',
+      inputs: [{ alias: 'xhs302', connectionName: 'mdn-xhs-302-body-http' }],
+      steps: [],
+      expectations: [],
+    },
+  });
+  const sched302 = await sdk.configurePipelineSyncSchedule<{ id: string }>({
+    pipelineId: pipe302.id,
+    dailyAt: '09:20',
+    timezone: 'Asia/Shanghai',
+    mode: 'incremental',
+    enabled: true,
+    startImmediately: true,
+    pauseOnFailClosedHeader: true,
+  });
+  const health302 = await sdk.service<{ id: string }>('register_data_health_check', {
+    name: 'mdn-xhs-302-body-freshness',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipe302.id },
+    cooldownSeconds: 3600,
+    enabled: true,
+    config: {
+      maxStalenessSeconds: 129600,
+      maxConsecutiveFailures: 1,
+      alertOnSchedulePaused: true,
+    },
+  });
+
+  // Tick 1 (healthy 200): establishes real incremental checkpoint '2026-12-17T08:00:00Z'
+  assert.equal(await compiledWorker.runOne('pipeline-sync'), true);
+  assert.equal(body302Hits, 1);
+  assert.equal(redirectTargetHits, 0);
+  const cpBefore = (await adminDb.query(
+    `SELECT checkpoints FROM ${adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+    [sched302.id],
+  )).rows[0] as { checkpoints: Record<string, string> };
+  assert.deepEqual(cpBefore.checkpoints, { 'mdn-xhs-302-body-http': '2026-12-17T08:00:00Z' });
+
+  // Tick 2 (302 + Location + NO fail-closed header + body {"failClosed":true,"code":"denied"}):
+  body302FailClosedMode = true;
+  await adminDb.query(
+    `UPDATE ${adminDb.schema}.pipeline_sync_schedules SET next_run_at = now() - interval '1 second' WHERE id = $1`,
+    [sched302.id],
+  );
+  const hitsBefore302Body = body302Hits;
+  assert.equal(await compiledWorker.runOne('pipeline-sync'), true);
+  assert.equal(body302Hits, hitsBefore302Body + 1, 'Compiled 302 body-only source must be hit exactly once');
+  assert.equal(redirectTargetHits, 0, 'Compiled 302 body-only redirect Location target must receive 0 requests');
+
+  // Tick 3: ZERO automatic retries on subsequent compiled Worker run!
+  assert.equal(await compiledWorker.runOne('pipeline-sync'), false);
+  assert.equal(body302Hits, hitsBefore302Body + 1);
+  assert.equal(redirectTargetHits, 0);
+
+  const row302 = (await adminDb.query(
+    `SELECT enabled, last_error, checkpoints FROM ${adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+    [sched302.id],
+  )).rows[0] as { enabled: boolean; last_error: string | null; checkpoints: Record<string, string> };
+  assert.equal(row302.enabled, false, 'Compiled 302 body-only failClosed must persistently disable schedule');
+  assert.equal(row302.last_error, 'FAIL_CLOSED(302:denied): http_json upstream returned HTTP 302');
+  assert.deepEqual(row302.checkpoints, { 'mdn-xhs-302-body-http': '2026-12-17T08:00:00Z' }, 'Checkpoints must remain 100% unchanged after 302 fail-closed pause');
+
+  const alerts302 = await sdk.service<{
+    items: { status: string; reasonCode: string; details: { failClosed?: boolean; scheduleLastError?: string } }[];
+  }>('list_data_health_alerts', { checkId: health302.id });
+  assert.equal(alerts302.items.length, 1, 'Compiled 302 body-only pause must immediately fire SCHEDULE_PAUSED alert');
+  assert.equal(alerts302.items[0]!.status, 'critical');
+  assert.equal(alerts302.items[0]!.reasonCode, 'SCHEDULE_PAUSED');
+  assert.equal(alerts302.items[0]!.details.failClosed, true);
+  assert.equal(alerts302.items[0]!.details.scheduleLastError, 'FAIL_CLOSED(302:denied): http_json upstream returned HTTP 302');
 });
 
 test('Gate-2 P1-1: application/x-ndjson single-object single-line import (with/without newline), multi-line NDJSON, failClosed NDJSON, and JSON array parity', async t => {
@@ -2461,13 +2597,16 @@ test('Gate-2 P1-3: allowLocalHttp must NOT exempt non-loopback PostgreSQL TLS (c
   );
 });
 
-test('Gate-2 P1-4 (ctx_362ac0dbc769): 302 redirect with X-Foundry-Fail-Closed=true pauses fail-closed without following Location across both native pinnedHttpGet and custom httpFetch, while plain 302 forbids redirects without mis-pausing', async t => {
+test('Gate-2 P1-4 (ctx_362ac0dbc769 + ctx_3cb97616ba62): 302 redirect fail-closed via header OR body-only {"failClosed":true} pauses without following Location across both native pinnedHttpGet and custom httpFetch, while plain / failClosed:false / invalid-body 302 forbids redirects without mis-pausing', async t => {
   const f = await createRlsFixture();
   t.after(f.close);
 
   let sourceFailClosedHits = 0;
+  let sourceFailClosedBodyOnlyHits = 0;
   let sourceFailClosedEmptyHits = 0;
   let sourcePlainHits = 0;
+  let sourceFalseBodyHits = 0;
+  let sourceInvalidBodyHits = 0;
   let targetHits = 0;
 
   let baseUrl = '';
@@ -2487,6 +2626,15 @@ test('Gate-2 P1-4 (ctx_362ac0dbc769): 302 redirect with X-Foundry-Fail-Closed=tr
       }));
       return;
     }
+    if (pathname === '/source-302-body-only') {
+      sourceFailClosedBodyOnlyHits += 1;
+      res.writeHead(302, {
+        location: `${baseUrl}/redirect-target`,
+        'content-type': 'application/json',
+      });
+      res.end(JSON.stringify({ failClosed: true, code: 'denied' }));
+      return;
+    }
     if (pathname === '/source-302-fail-closed-empty') {
       sourceFailClosedEmptyHits += 1;
       res.writeHead(302, {
@@ -2503,6 +2651,24 @@ test('Gate-2 P1-4 (ctx_362ac0dbc769): 302 redirect with X-Foundry-Fail-Closed=tr
         'content-type': 'text/plain',
       });
       res.end('Redirecting to login');
+      return;
+    }
+    if (pathname === '/source-302-false-body') {
+      sourceFalseBodyHits += 1;
+      res.writeHead(302, {
+        location: `${baseUrl}/redirect-target`,
+        'content-type': 'application/json',
+      });
+      res.end(JSON.stringify({ failClosed: false, code: 'denied' }));
+      return;
+    }
+    if (pathname === '/source-302-invalid-body') {
+      sourceInvalidBodyHits += 1;
+      res.writeHead(302, {
+        location: `${baseUrl}/redirect-target`,
+        'content-type': 'application/json',
+      });
+      res.end('{not-valid-json');
       return;
     }
     if (pathname === '/redirect-target') {
@@ -2597,6 +2763,68 @@ test('Gate-2 P1-4 (ctx_362ac0dbc769): 302 redirect with X-Foundry-Fail-Closed=tr
     assert.equal(fcAlerts[0]!.status, 'critical');
     assert.equal(fcAlerts[0]!.reasonCode, 'SCHEDULE_PAUSED');
     assert.equal(fcAlerts[0]!.details.failClosed, true);
+
+    // 1b. 302 + Location + NO header + JSON body {"failClosed":true,"code":"denied"} -> MUST auto-pause fail-closed, 0 target hits, 0 retries, SCHEDULE_PAUSED!
+    const bodyOnlyConnName = `redir-body-only-${pathLabel}`;
+    await conns.register(f.accessA, f.model, {
+      name: bodyOnlyConnName,
+      kind: 'http_json',
+      datasource: 'SocialLeadRawSource',
+      config: { url: `${baseUrl}/source-302-body-only`, itemsPath: 'items' },
+    });
+    const bodyOnlyPipe = await pipes.register(f.accessA, f.model, {
+      name: `redir-body-only-pipe-${pathLabel}`,
+      version: '1.0.0',
+      targetDatasource: 'SocialLeadRawSource',
+      definition: {
+        primaryInput: 'src',
+        inputs: [{ alias: 'src', connectionName: bodyOnlyConnName }],
+        steps: [],
+        expectations: [],
+      },
+    });
+    const bodyOnlySched = await scheduler.configure(f.accessA, f.model, {
+      pipelineId: bodyOnlyPipe.id,
+      dailyAt: '09:20',
+      timezone: 'Asia/Shanghai',
+      mode: 'incremental',
+      enabled: true,
+      startImmediately: true,
+      pauseOnFailClosedHeader: true,
+    });
+    const bodyOnlyHealth = await health.registerCheck(f.accessA, f.model, {
+      name: `redir-body-only-health-${pathLabel}`,
+      kind: 'freshness',
+      target: { kind: 'pipeline', pipelineId: bodyOnlyPipe.id },
+      cooldownSeconds: 3600,
+      enabled: true,
+      config: { maxStalenessSeconds: 86_400, maxConsecutiveFailures: 1, alertOnSchedulePaused: true },
+    });
+    const bodyOnlyHitsBefore = sourceFailClosedBodyOnlyHits;
+    const bodyOnlyTickNow = new Date(Date.now() + 5_000);
+    const bodyOnlyTick1 = await scheduler.tickOne(f.metadata, bodyOnlyTickNow);
+    assert.ok(bodyOnlyTick1, `[${pathLabel}] expected claimed body-only 302 schedule`);
+    assert.equal(bodyOnlyTick1.pipelineId, bodyOnlyPipe.id);
+    assert.equal(bodyOnlyTick1.ok, false);
+    assert.equal(bodyOnlyTick1.paused, true, `[${pathLabel}] 302 without header but with body failClosed=true must auto-pause`);
+    assert.equal(bodyOnlyTick1.failClosed, true, `[${pathLabel}] 302 body-only failClosed=true must flag failClosed`);
+    assert.equal(sourceFailClosedBodyOnlyHits, bodyOnlyHitsBefore + 1, `[${pathLabel}] body-only 302 source hit once`);
+    assert.equal(targetHits, 0, `[${pathLabel}] body-only 302 must NOT follow Location`);
+    const bodyOnlyTick2 = await scheduler.tickOne(f.metadata, new Date(bodyOnlyTickNow.getTime() + 48 * 3_600_000));
+    assert.equal(bodyOnlyTick2, null, `[${pathLabel}] paused body-only 302 schedule must perform 0 retries`);
+    assert.equal(sourceFailClosedBodyOnlyHits, bodyOnlyHitsBefore + 1);
+    const bodyOnlyRow = (await f.adminDb.query<{ enabled: boolean; last_error: string | null; checkpoints: Record<string, string> }>(
+      `SELECT enabled, last_error, checkpoints FROM ${f.adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+      [bodyOnlySched.id],
+    )).rows[0]!;
+    assert.equal(bodyOnlyRow.enabled, false, `[${pathLabel}] body-only 302 schedule must persist enabled=false`);
+    assert.equal(bodyOnlyRow.last_error, 'FAIL_CLOSED(302:denied): http_json upstream returned HTTP 302');
+    assert.deepEqual(bodyOnlyRow.checkpoints, {});
+    const bodyOnlyAlerts = await health.listAlerts(f.accessA, f.model, { checkId: bodyOnlyHealth.id });
+    assert.equal(bodyOnlyAlerts.length, 1, `[${pathLabel}] body-only 302 must immediately emit SCHEDULE_PAUSED`);
+    assert.equal(bodyOnlyAlerts[0]!.status, 'critical');
+    assert.equal(bodyOnlyAlerts[0]!.reasonCode, 'SCHEDULE_PAUSED');
+    assert.equal(bodyOnlyAlerts[0]!.details.failClosed, true);
 
     // 2. 302 + Location + X-Foundry-Fail-Closed: true with EMPTY body -> still pauses fail-closed with HTTP 302!
     const emptyConnName = `redir-fc-empty-${pathLabel}`;
@@ -2698,6 +2926,70 @@ test('Gate-2 P1-4 (ctx_362ac0dbc769): 302 redirect with X-Foundry-Fail-Closed=tr
 
     // Disable plain schedule so subsequent path checks don't claim it
     await scheduler.setEnabled(f.accessA, f.model, { pipelineId: plainPipe.id, enabled: false });
+
+    // 4. Controls: 302 + Location + NO header + {"failClosed":false} OR invalid JSON -> redirect forbidden, NO mis-pause, NO SCHEDULE_PAUSED!
+    const assertNonFailClosedControl = async (
+      controlKey: string,
+      routePath: string,
+      getHits: () => number,
+    ) => {
+      const ctrlConnName = `redir-${controlKey}-${pathLabel}`;
+      await conns.register(f.accessA, f.model, {
+        name: ctrlConnName,
+        kind: 'http_json',
+        datasource: 'SocialLeadRawSource',
+        config: { url: `${baseUrl}${routePath}`, itemsPath: 'items' },
+      });
+      const ctrlPipe = await pipes.register(f.accessA, f.model, {
+        name: `redir-${controlKey}-pipe-${pathLabel}`,
+        version: '1.0.0',
+        targetDatasource: 'SocialLeadRawSource',
+        definition: {
+          primaryInput: 'src',
+          inputs: [{ alias: 'src', connectionName: ctrlConnName }],
+          steps: [],
+          expectations: [],
+        },
+      });
+      const ctrlSched = await scheduler.configure(f.accessA, f.model, {
+        pipelineId: ctrlPipe.id,
+        intervalSeconds: 300,
+        mode: 'full',
+        enabled: true,
+        startImmediately: true,
+        pauseOnFailClosedHeader: true,
+      });
+      const ctrlHealth = await health.registerCheck(f.accessA, f.model, {
+        name: `redir-${controlKey}-health-${pathLabel}`,
+        kind: 'freshness',
+        target: { kind: 'pipeline', pipelineId: ctrlPipe.id },
+        cooldownSeconds: 3600,
+        enabled: true,
+        config: { maxStalenessSeconds: 86_400, maxConsecutiveFailures: 1, alertOnSchedulePaused: true },
+      });
+      const before = getHits();
+      const ctrlTick = await scheduler.tickOne(f.metadata, new Date(Date.now() + 5_000));
+      assert.ok(ctrlTick, `[${pathLabel}:${controlKey}] expected claimed control schedule`);
+      assert.equal(ctrlTick.pipelineId, ctrlPipe.id);
+      assert.equal(ctrlTick.ok, false);
+      assert.notEqual(ctrlTick.paused, true, `[${pathLabel}:${controlKey}] must NOT auto-pause`);
+      assert.notEqual(ctrlTick.failClosed, true);
+      assert.equal(getHits(), before + 1);
+      assert.equal(targetHits, 0);
+      assert.match(ctrlTick.error ?? '', /redirects are forbidden/i);
+      const ctrlRow = (await f.adminDb.query<{ enabled: boolean; last_error: string | null }>(
+        `SELECT enabled, last_error FROM ${f.adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+        [ctrlSched.id],
+      )).rows[0]!;
+      assert.equal(ctrlRow.enabled, true, `[${pathLabel}:${controlKey}] schedule must stay enabled`);
+      assert.match(ctrlRow.last_error ?? '', /redirects are forbidden/i);
+      const ctrlEval = await health.evaluateCheck(f.accessA, f.model, { checkId: ctrlHealth.id });
+      assert.notEqual(ctrlEval.reasonCode, 'SCHEDULE_PAUSED', `[${pathLabel}:${controlKey}] must NOT emit SCHEDULE_PAUSED`);
+      await scheduler.setEnabled(f.accessA, f.model, { pipelineId: ctrlPipe.id, enabled: false });
+    };
+
+    await assertNonFailClosedControl('false-body', '/source-302-false-body', () => sourceFalseBodyHits);
+    await assertNonFailClosedControl('invalid-body', '/source-302-invalid-body', () => sourceInvalidBodyHits);
   };
 
   await runRedirectPair('native');
