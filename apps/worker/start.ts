@@ -17,7 +17,10 @@ import {
   DataHealthEngine,
   type DataHealthAlertDeliverer,
 } from '../../packages/runtime/data-health.js';
-import { NotificationEgressDispatcher } from '../../packages/runtime/notification-egress.js';
+import {
+  NotificationEgressDispatcher,
+  configuredNotificationEgressSecretAllowlist,
+} from '../../packages/runtime/notification-egress.js';
 import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
 import type { Database } from '../../packages/runtime/database.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
@@ -77,6 +80,7 @@ export function createWorker(
     ? (options?.notificationEgressDispatcher ?? new NotificationEgressDispatcher(db, {
         allowLocalHttp: resolvedAllowLocalHttp,
         secrets: computeSecrets,
+        allowedSecretRefs: configuredNotificationEgressSecretAllowlist(env),
         dnsLookup: connOpts?.dnsLookup,
         env,
       }))

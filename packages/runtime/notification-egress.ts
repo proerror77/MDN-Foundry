@@ -5,7 +5,8 @@ import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { z } from 'zod';
 import { foundryEnv } from '../core/env-compat.js';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
+import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
 import { configuredComponentSourceSecrets } from './component-source-secrets.js';
 import {
@@ -16,6 +17,9 @@ import {
 } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
+import { Objects } from './objects.js';
+import { processTriggerSchema } from './process-automation.js';
+import { readProcessTransitions } from './process-logs.js';
 import {
   NOTIFICATION_DELIVERY_SEMANTICS,
   mapDeliveryAttemptRow,
@@ -71,10 +75,74 @@ export const MAX_EGRESS_TIMEOUT_MS = 60_000;
 const FORBIDDEN_EGRESS_HEADERS = new Set([
   'host',
   'content-length',
+  'content-type',
   'transfer-encoding',
   'connection',
   'proxy-authorization',
+  'idempotency-key',
+  'x-mdn-delivery-id',
+  'x-mdn-attempt-number',
+  'x-mdn-delivery-semantics',
 ]);
+
+/**
+ * Deterministic resource identifier for authorizing notification egress secretRef bindings
+ * (mirrors `connectionSecretResource` in `data-connections.ts`).
+ */
+export function notificationEgressSecretResource(
+  ontology: string,
+  owner: string,
+  targetName: string,
+  secretRef: string,
+): string {
+  const binding = digest([owner, 'notification_egress', targetName, secretRef]);
+  return `${ontology}/notification-egress-secret/${binding}`;
+}
+
+/**
+ * Reads the optional operator allowlist of notification egress `secretRef` entries from
+ * `FOUNDRY_NOTIFICATION_EGRESS_SECRET_ALLOWLIST` (and `MDN_FOUNDRY_*` / `EIGOS_*` aliases).
+ */
+export function configuredNotificationEgressSecretAllowlist(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] | undefined {
+  const raw = foundryEnv('NOTIFICATION_EGRESS_SECRET_ALLOWLIST', env);
+  const parsed = raw ? raw.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+  return parsed?.length ? parsed : undefined;
+}
+
+function authorizeNotificationEgressSecretRef(
+  access: Access,
+  ontology: string,
+  targetName: string,
+  secretRef: string | null | undefined,
+  allowedSecretRefs?: readonly string[],
+): void {
+  if (!secretRef) return;
+  const owner = access.principal.owner;
+  if (allowedSecretRefs?.length) {
+    const allowed = new Set(allowedSecretRefs.map(entry => entry.trim()).filter(Boolean));
+    if (
+      allowed.has(secretRef) ||
+      allowed.has(`${ontology}:${secretRef}`) ||
+      allowed.has(`${ontology}:${targetName}:${secretRef}`) ||
+      allowed.has(`${owner}:${ontology}:${secretRef}`) ||
+      allowed.has(`${owner}:${ontology}:${targetName}:${secretRef}`)
+    ) {
+      return;
+    }
+  }
+  const secretTarget = notificationEgressSecretResource(ontology, owner, targetName, secretRef);
+  if (
+    access.allows({ ontology, permission: 'manage_definition', resource: ontology }) ||
+    access.allows({ ontology, permission: 'dispatch_source', resource: secretTarget })
+  ) {
+    return;
+  }
+  throw new PermissionDenied(
+    `Permission required to access notification egress secretRef "${secretRef}" on target "${targetName}"`,
+  );
+}
 
 export const registerNotificationEgressTargetSchema = z.strictObject({
   name: notificationEgressTargetNameSchema,
@@ -190,6 +258,9 @@ export interface NotificationEgressSecretResolver {
 export interface NotificationEgressDispatcherOptions {
   allowLocalHttp?: boolean;
   secrets?: NotificationEgressSecretResolver;
+  allowedSecretRefs?: readonly string[];
+  /** Optional delivery claim lease duration override in milliseconds (clamped 500..300000). */
+  claimLeaseMs?: number;
   dnsLookup?: typeof defaultDnsLookup;
   staticTargets?: Readonly<Record<string, Partial<NotificationEgressTargetConfig> & { url: string; egressType?: NotificationEgressType }>>;
   now?: () => Date;
@@ -253,6 +324,16 @@ function assertCleanHeaders(headers?: Record<string, string>): Record<string, st
     if (FORBIDDEN_EGRESS_HEADERS.has(k.toLowerCase())) {
       throw new InvalidInput(`Header "${k}" is forbidden on notification egress target`);
     }
+    out[k] = v;
+  }
+  return out;
+}
+
+/** Case-insensitively strips any reserved delivery headers before applying authoritative wire headers. */
+function sanitizeOutboundCustomHeaders(headers?: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    if (FORBIDDEN_EGRESS_HEADERS.has(k.toLowerCase())) continue;
     out[k] = v;
   }
   return out;
@@ -758,6 +839,8 @@ function buildEgressPayload(
 export class NotificationEgressDispatcher {
   private readonly allowLocalHttp: boolean;
   private readonly secrets?: NotificationEgressSecretResolver;
+  private readonly allowedSecretRefs?: readonly string[];
+  private readonly configuredClaimLeaseMs?: number;
   private readonly dnsLookup: typeof defaultDnsLookup;
   private readonly staticTargets: Map<string, NotificationEgressTargetConfig>;
   private readonly clock: () => Date;
@@ -766,6 +849,10 @@ export class NotificationEgressDispatcher {
     const env = options.env ?? process.env;
     this.allowLocalHttp = options.allowLocalHttp ?? configuredAllowLocalHttp(env);
     this.secrets = options.secrets ?? configuredComponentSourceSecrets(env);
+    this.allowedSecretRefs = options.allowedSecretRefs ?? configuredNotificationEgressSecretAllowlist(env);
+    this.configuredClaimLeaseMs = options.claimLeaseMs !== undefined
+      ? Math.min(300_000, Math.max(500, Math.floor(options.claimLeaseMs)))
+      : undefined;
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
     this.clock = options.now ?? (() => new Date());
     this.staticTargets = parseStaticTargetsFromEnv(env, this.allowLocalHttp);
@@ -802,12 +889,27 @@ export class NotificationEgressDispatcher {
     raw: unknown,
   ): Promise<NotificationEgressTargetRecord> {
     requireScope(access.principal, 'ontology:write');
+    await access.refresh();
     access.require(model.document.id, 'view_definition', model.document.id);
     access.requireWriteScope(access.principal.owner);
     const input = registerNotificationEgressTargetSchema.parse(raw);
     const egressType = normalizeNotificationEgressType(input.egressType) ?? 'webhook';
     validateHttpJsonUrlBase(input.url, this.allowLocalHttp);
     const cleanHeaders = assertCleanHeaders(input.headers);
+    authorizeNotificationEgressSecretRef(
+      access,
+      model.document.id,
+      input.name,
+      input.bearerTokenSecretRef,
+      this.allowedSecretRefs,
+    );
+    authorizeNotificationEgressSecretRef(
+      access,
+      model.document.id,
+      input.name,
+      input.signingSecretRef,
+      this.allowedSecretRefs,
+    );
 
     return this.db.withOwner(access.actorOwner, async () => {
       const { rows: [row] } = await this.db.query<Record<string, unknown>>(
@@ -1047,9 +1149,10 @@ export class NotificationEgressDispatcher {
     return this.deliverNotificationScoped(
       access.principal.owner,
       access.actorOwner,
-      model.document.id,
+      model,
       input.notificationId,
       {
+        callerAccess: access,
         allowRetryRejected: input.allowRetryRejected,
         signal: options?.signal,
         now: options?.now,
@@ -1071,16 +1174,63 @@ export class NotificationEgressDispatcher {
       .catch(() => {});
   }
 
+  /**
+   * Re-validates live object-read authorization and current dwell state for process-rule
+   * notifications immediately prior to external HTTP dispatch so grants revoked or dwell states
+   * exited AFTER inbox delivery NEVER trigger an outbound POST or leak notification data.
+   */
+  private async validateProcessNotificationForEgressTx(
+    tx: Sql,
+    model: PublishedOntology,
+    owner: string,
+    actorOwner: string,
+    row: Record<string, unknown>,
+    notification: ProcessNotificationRecord,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const trigger = processTriggerSchema.parse(row.trigger);
+    const isProcessRule =
+      String(row.request_id ?? '').startsWith('process-rule:')
+      || Boolean(processLogTarget(model, trigger.process.type));
+    if (!isProcessRule) return { ok: true };
+
+    await this.db.query('SAVEPOINT egress_process_validate', [], tx);
+    try {
+      const storedScopes = z.array(z.string()).parse(row.scopes);
+      const liveAccess = await Access.load(
+        this.db,
+        { owner, ...(actorOwner !== owner ? { actorOwner } : {}), scopes: storedScopes },
+        tx,
+      );
+      const target = processLogTarget(model, trigger.process.type);
+      if (!target) throw new NotFound('The process of this rule is unavailable');
+      const current = await new Objects(this.db, model, liveAccess, tx).read(notification.object);
+      if (trigger.process.dwellSeconds) {
+        const [latest] = await readProcessTransitions(this.db, model, owner, target, tx, { latestFor: notification.object.id });
+        if (latest?.sequence !== trigger.sequence || current.properties[target.property] !== trigger.process.to) {
+          throw new Conflict('The instance left the state before external delivery');
+        }
+      }
+      await this.db.query('RELEASE SAVEPOINT egress_process_validate', [], tx);
+      return { ok: true };
+    } catch (error) {
+      if (!(error instanceof NotFound || error instanceof PermissionDenied || error instanceof Conflict)) {
+        throw error;
+      }
+      await this.db.query('ROLLBACK TO SAVEPOINT egress_process_validate', [], tx);
+      return { ok: false, reason: error.message };
+    }
+  }
+
   private async deliverNotificationScoped(
     owner: string,
     actorOwner: string,
-    ontology: string,
+    model: PublishedOntology,
     notificationId: string,
-    options: { allowRetryRejected?: boolean; signal?: AbortSignal; now?: Date },
+    options: { callerAccess?: Access; allowRetryRejected?: boolean; signal?: AbortSignal; now?: Date },
   ): Promise<NotificationDeliveryResult> {
     const s = this.db.schema;
-    const now = options.now ?? this.clock();
-    const nowIso = now.toISOString();
+    const ontology = model.document.id;
+    const claimStartNow = options.now ?? this.clock();
     const claimToken = randomUUID();
 
     // Phase 1a: Lock row under RLS, enforce inbox validation (`state === 'delivered'`), reject
@@ -1119,7 +1269,7 @@ export class NotificationEgressDispatcher {
         const existingClaimExpiresMs = row.delivery_claim_expires_at == null
           ? 0
           : Date.parse(String(row.delivery_claim_expires_at));
-        if (existingClaim && existingClaimExpiresMs > now.getTime()) {
+        if (existingClaim && existingClaimExpiresMs > claimStartNow.getTime()) {
           throw new Conflict('Notification delivery is already in flight');
         }
 
@@ -1148,7 +1298,7 @@ export class NotificationEgressDispatcher {
             businessCode: null,
             receiptId: null,
             error: reason,
-            now,
+            now: claimStartNow,
           });
           return {
             shortCircuit: {
@@ -1197,7 +1347,7 @@ export class NotificationEgressDispatcher {
             businessCode: null,
             receiptId: null,
             error: errMsg,
-            now,
+            now: claimStartNow,
           });
           return {
             shortCircuit: {
@@ -1224,8 +1374,42 @@ export class NotificationEgressDispatcher {
           };
         }
 
-        const claimLeaseMs = Math.max(target.timeoutMs + 15_000, 30_000);
-        const claimExpiresIso = new Date(now.getTime() + claimLeaseMs).toISOString();
+        // Enforce secret authorization BEFORE claiming/resolving secrets (deny-before-lookup -> 0 secret reads).
+        const usesSecretRef = Boolean(
+          (!target.bearerToken && target.bearerTokenSecretRef)
+          || (!target.signingSecret && target.signingSecretRef),
+        );
+        if (usesSecretRef) {
+          const storedScopes = z.array(z.string()).parse(row.scopes);
+          const secretAccess = options.callerAccess
+            ? (await options.callerAccess.refresh(tx), options.callerAccess)
+            : await Access.load(
+                this.db,
+                { owner, ...(actorOwner !== owner ? { actorOwner } : {}), scopes: storedScopes },
+                tx,
+              );
+          if (!target.bearerToken && target.bearerTokenSecretRef) {
+            authorizeNotificationEgressSecretRef(
+              secretAccess,
+              ontology,
+              target.name,
+              target.bearerTokenSecretRef,
+              this.allowedSecretRefs,
+            );
+          }
+          if (!target.signingSecret && target.signingSecretRef) {
+            authorizeNotificationEgressSecretRef(
+              secretAccess,
+              ontology,
+              target.name,
+              target.signingSecretRef,
+              this.allowedSecretRefs,
+            );
+          }
+        }
+
+        const claimLeaseMs = this.configuredClaimLeaseMs ?? Math.max(target.timeoutMs + 15_000, 30_000);
+        const claimExpiresIso = new Date(claimStartNow.getTime() + claimLeaseMs).toISOString();
         await this.db.query(
           `UPDATE ${s}.process_notifications
               SET delivery_id = COALESCE(delivery_id, $2),
@@ -1243,6 +1427,7 @@ export class NotificationEgressDispatcher {
           target,
           egressType,
           parsedUrl,
+          claimLeaseMs,
           wasUnknown: notification.deliveryState === 'delivery_unknown',
         };
       }),
@@ -1252,7 +1437,7 @@ export class NotificationEgressDispatcher {
       return claimed.shortCircuit;
     }
 
-    const { notification, deliveryId, target, egressType, parsedUrl, wasUnknown } = claimed;
+    const { notification, deliveryId, target, egressType, parsedUrl, claimLeaseMs, wasUnknown } = claimed;
 
     // Phase 1b: Resolve optional credentials/secrets BEFORE reserving any daily delivery slot
     // or incrementing `attempt_count`. On failure, release the exclusive claim so transient
@@ -1273,8 +1458,14 @@ export class NotificationEgressDispatcher {
       throw err;
     }
 
-    // Phase 1c: Re-verify exclusive claim token, reserve daily delivery cap, and allocate
-    // monotonic `attempt_count` right before network send.
+    // Phase 1c: Immediately before network I/O, verify our exclusive claim lease is STILL live
+    // (abort with 0 POSTs if a slow pre-send delay let the lease expire or another caller took over),
+    // re-validate live process-rule object-read grants & current dwell state, reserve daily cap,
+    // renew the claim lease atomically via CAS, and allocate monotonic `attempt_count`.
+    const preSendNow = options.now ?? this.clock();
+    const preSendNowIso = preSendNow.toISOString();
+    const renewedClaimExpiresIso = new Date(preSendNow.getTime() + claimLeaseMs).toISOString();
+
     const reserved = await this.db.withOwner(actorOwner, () =>
       this.db.transaction(async tx => {
         const row = (
@@ -1288,9 +1479,79 @@ export class NotificationEgressDispatcher {
         ).rows[0];
         if (!row) throw new NotFound('Notification is unavailable');
         const current = mapProcessNotificationRow(row as Parameters<typeof mapProcessNotificationRow>[0]);
-        if (current.deliveryState === 'delivered' || String(row.delivery_claim_token ?? '') !== claimToken) {
-          throw new Conflict('Notification delivery claim was superseded before outbound send');
+        const liveClaimToken = String(row.delivery_claim_token ?? '');
+        const liveClaimExpiresMs = row.delivery_claim_expires_at == null
+          ? 0
+          : Date.parse(String(row.delivery_claim_expires_at));
+        if (
+          current.deliveryState === 'delivered'
+          || liveClaimToken !== claimToken
+          || liveClaimExpiresMs <= preSendNow.getTime()
+        ) {
+          throw new Conflict('Notification delivery claim expired or was superseded before outbound send');
         }
+
+        // Re-validate object-read authorization & current dwell state right before HTTP send.
+        const validation = await this.validateProcessNotificationForEgressTx(
+          tx,
+          model,
+          owner,
+          actorOwner,
+          row,
+          current,
+        );
+        if (!validation.ok) {
+          const nextAttempt = current.attemptCount + 1;
+          await this.db.query(
+            `UPDATE ${s}.process_notifications
+                SET state = 'dropped',
+                    reason = $2
+              WHERE id = $1 AND delivery_claim_token = $3`,
+            [current.id, validation.reason, claimToken],
+            tx,
+          );
+          const droppedNotif: ProcessNotificationRecord = { ...current, state: 'dropped' };
+          const attemptRow = await this.recordAttemptTx(tx, {
+            notification: droppedNotif,
+            actorOwner,
+            deliveryId,
+            attemptNumber: nextAttempt,
+            egressTarget: target.name,
+            egressType,
+            outcome: 'transport_rejected',
+            resultingState: 'rejected',
+            httpStatus: null,
+            businessCode: null,
+            receiptId: null,
+            error: validation.reason,
+            claimToken,
+            now: preSendNow,
+          });
+          return {
+            shortCircuit: {
+              notificationId: current.id,
+              owner: current.owner,
+              tenantId: current.tenantId,
+              ontology: current.ontology,
+              deliveryId,
+              egressTarget: target.name,
+              egressType,
+              outcome: 'transport_rejected' as const,
+              deliveryState: 'rejected' as const,
+              attemptCount: nextAttempt,
+              httpStatus: null,
+              businessCode: null,
+              receiptId: null,
+              error: attemptRow.error,
+              deliverySemantics: NOTIFICATION_DELIVERY_SEMANTICS,
+              duplicateRiskOnRetry: !target.idempotentReceiver,
+              deliveredAt: null,
+              reconciledAt: null,
+              attempt: attemptRow,
+            },
+          };
+        }
+
         const nextAttempt = current.attemptCount + 1;
         const cap = await this.checkAndReserveDailyDeliveryCapTx(tx, {
           owner,
@@ -1298,7 +1559,7 @@ export class NotificationEgressDispatcher {
           ruleId: current.rule,
           targetName: target.name,
           targetDailyLimit: target.dailyDeliveryLimit,
-          now,
+          now: preSendNow,
         });
         if (!cap.allowed) {
           const attemptRow = await this.recordAttemptTx(tx, {
@@ -1315,7 +1576,7 @@ export class NotificationEgressDispatcher {
             receiptId: null,
             error: cap.reason ?? 'DAILY_DELIVERY_LIMIT_EXCEEDED',
             claimToken,
-            now,
+            now: preSendNow,
           });
           return {
             shortCircuit: {
@@ -1342,13 +1603,20 @@ export class NotificationEgressDispatcher {
           };
         }
 
-        await this.db.query(
+        const casRenew = await this.db.query(
           `UPDATE ${s}.process_notifications
-              SET attempt_count = $2
-            WHERE id = $1 AND delivery_claim_token = $3`,
-          [current.id, nextAttempt, claimToken],
+              SET attempt_count = $2,
+                  delivery_claim_expires_at = $4::timestamptz
+            WHERE id = $1
+              AND delivery_claim_token = $3
+              AND delivery_claim_expires_at > $5::timestamptz
+              AND delivery_state <> 'delivered'`,
+          [current.id, nextAttempt, claimToken, renewedClaimExpiresIso, preSendNowIso],
           tx,
         );
+        if (!casRenew.rowCount) {
+          throw new Conflict('Notification delivery claim expired or was superseded before outbound send');
+        }
         return { attemptNumber: nextAttempt };
       }),
     );
@@ -1361,25 +1629,51 @@ export class NotificationEgressDispatcher {
     const attemptId = `pn_att_${randomUUID().replaceAll('-', '')}`;
 
     const bodyBytes = buildEgressPayload(notification, target, attemptNumber, signingSecret);
+    // Strip any reserved delivery headers case-insensitively BEFORE applying authoritative wire headers.
     const headers: Record<string, string> = {
-      'content-type': 'application/json',
+      ...sanitizeOutboundCustomHeaders(target.headers),
       accept: 'application/json',
+      'content-type': 'application/json',
       'x-mdn-delivery-id': deliveryId,
       'x-mdn-attempt-number': String(attemptNumber),
       'x-mdn-delivery-semantics': NOTIFICATION_DELIVERY_SEMANTICS,
       'idempotency-key': deliveryId,
-      ...(target.headers ?? {}),
       ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
     };
 
-    // Phase 2: Perform SSRF-pinned network delivery outside any PG transaction while exclusive
-    // `delivery_claim_token` prevents concurrent duplicate sends.
+    // Phase 2: Perform SSRF-pinned network delivery outside any PG transaction while maintaining
+    // a periodic lease heartbeat so slow active HTTP I/O cannot expire and allow duplicate sends.
     let outcome: NotificationDeliveryAttemptOutcome;
     let resultingState: Exclude<NotificationDeliveryState, 'local_only'>;
     let httpStatus: number | null = null;
     let businessCode: string | null = null;
     let receiptId: string | null = null;
     let errorMsg: string | null = null;
+
+    const heartbeatIntervalMs = Math.max(150, Math.floor(claimLeaseMs / 3));
+    let renewingLease: Promise<void> | undefined;
+    const leaseHeartbeat = setInterval(() => {
+      if (renewingLease) return;
+      const renewNow = options.now ?? this.clock();
+      const nextExpiresIso = new Date(renewNow.getTime() + claimLeaseMs).toISOString();
+      renewingLease = this.db
+        .withOwner(actorOwner, () =>
+          this.db.query(
+            `UPDATE ${s}.process_notifications
+                SET delivery_claim_expires_at = $3::timestamptz
+              WHERE id = $1
+                AND delivery_claim_token = $2
+                AND delivery_state <> 'delivered'`,
+            [notification.id, claimToken, nextExpiresIso],
+          ),
+        )
+        .then(() => {})
+        .catch(() => {})
+        .finally(() => {
+          renewingLease = undefined;
+        });
+    }, heartbeatIntervalMs);
+    leaseHeartbeat.unref();
 
     try {
       const response = await pinnedEgressPost(parsedUrl, bodyBytes, headers, {
@@ -1403,6 +1697,9 @@ export class NotificationEgressDispatcher {
       outcome = afterSend ? 'delivery_unknown' : 'transport_rejected';
       resultingState = afterSend ? 'delivery_unknown' : 'rejected';
       errorMsg = truncateError(err instanceof Error ? err.message : 'EGRESS_DELIVERY_ERROR');
+    } finally {
+      clearInterval(leaseHeartbeat);
+      await renewingLease;
     }
 
     const finishedAt = options.now ?? this.clock();
@@ -1430,8 +1727,6 @@ export class NotificationEgressDispatcher {
         }),
       ),
     );
-
-    void nowIso;
 
     return {
       notificationId: notification.id,
@@ -1737,9 +2032,9 @@ export class NotificationEgressDispatcher {
         const res = await this.deliverNotificationScoped(
           access.principal.owner,
           access.actorOwner,
-          model.document.id,
+          model,
           id,
-          { signal: options?.signal, now: options?.now },
+          { callerAccess: access, signal: options?.signal, now: options?.now },
         );
         summary.swept++;
         summary.results.push(res);
@@ -1882,11 +2177,11 @@ export class NotificationEgressDispatcher {
         continue;
       }
       try {
-        await metadata.active(item.ontology);
+        const model = await metadata.active(item.ontology);
         const res = await this.deliverNotificationScoped(
           item.owner,
           item.actorOwner,
-          item.ontology,
+          model,
           item.notificationId,
           { signal: options?.signal, now: options?.now },
         );

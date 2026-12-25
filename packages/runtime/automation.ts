@@ -968,8 +968,13 @@ export class Automation {
           [id, access.principal.owner, input.revision, model.document.id], client);
         if (!lockRes.rowCount) throw new OptimisticLockConflict('Rule changed or is unavailable');
         existingRow = lockRes.rows[0];
-        if (existingRow?.status === 'paused' && existingRow?.pause_reason === STORM_BREAKER_PAUSE_REASON && input.enabled) {
-          throw new Conflict('Rule is paused by storm breaker; call resume_rule explicitly before enabling it');
+        if (
+          (existingRow?.status === 'paused' && existingRow?.pause_reason === STORM_BREAKER_PAUSE_REASON)
+          || existingRow?.pause_reason === STORM_BREAKER_PAUSE_REASON
+        ) {
+          if (input.enabled) {
+            throw new Conflict('Rule is paused by storm breaker; call resume_rule explicitly before enabling it');
+          }
         }
       }
       await this.active(model, client);
@@ -1003,10 +1008,11 @@ export class Automation {
           validateFieldWatch(graph, type, input.onModified?.watch);
         }
       }
+      const wasStormPaused = existingRow?.pause_reason === STORM_BREAKER_PAUSE_REASON;
       const nextStatus = input.enabled
         ? 'active'
-        : (existingRow?.status === 'paused' && existingRow?.pause_reason === STORM_BREAKER_PAUSE_REASON ? 'paused' : 'disabled');
-      const keepStormPause = nextStatus === 'paused';
+        : (wasStormPaused ? 'paused' : 'disabled');
+      const keepStormPause = wasStormPaused;
       const result = input.id
         ? await this.db.query(
             `UPDATE ${this.db.schema}.object_rules SET name=$3,body=$4,enabled=$5,status=$10,
@@ -1065,7 +1071,7 @@ export class Automation {
     requireScope(graph.access.principal, 'ontology:write');
     await this.active(graph.model, graph.client);
     await this.db.query(`UPDATE ${this.db.schema}.object_rules SET enabled=false,status='disabled',revision=revision+1
-      WHERE id=$1 AND owner=$2 AND ontology=$3 AND enabled AND body ? 'query'`,
+      WHERE id=$1 AND owner=$2 AND ontology=$3 AND enabled AND COALESCE(status,'active')<>'paused' AND body ? 'query'`,
     [id, graph.owner, graph.model.document.id], graph.client);
   }
   async pauseRule(access: Access, model: PublishedOntology, raw: unknown) {
@@ -1077,12 +1083,20 @@ export class Automation {
     return this.db.transaction(async client => {
       await this.active(model, client);
       const reason = input.reason ?? 'MANUAL_PAUSE';
+      // Keep STORM_BREAKER_TRIPPED sticky: manual pauseRule must NEVER overwrite or downgrade a
+      // storm-breaker pause reason/timestamp so save_rule/runOne protections can never be bypassed.
       const { rows: [row] } = await this.db.query<{ id: string; revision: number; status: string; pause_reason: string; paused_at: Date }>(
         `UPDATE ${this.db.schema}.object_rules
             SET enabled = false,
                 status = 'paused',
-                pause_reason = $4,
-                paused_at = now(),
+                pause_reason = CASE
+                  WHEN pause_reason = '${STORM_BREAKER_PAUSE_REASON}' THEN pause_reason
+                  ELSE $4
+                END,
+                paused_at = CASE
+                  WHEN pause_reason = '${STORM_BREAKER_PAUSE_REASON}' THEN COALESCE(paused_at, now())
+                  ELSE now()
+                END,
                 revision = revision + 1
           WHERE id = $1 AND owner = $2 AND ontology = $3 AND NOT (body ? 'machineryReview')
           RETURNING id, revision, status, pause_reason, paused_at`,
@@ -3583,8 +3597,7 @@ export class Automation {
                   NOT EXISTS (
                     SELECT 1 FROM ${this.db.schema}.object_rules orule
                     WHERE orule.id = r.rule_id
-                      AND orule.status = 'paused'
-                      AND orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}'
+                      AND (orule.status = 'paused' OR orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}')
                   )
                   AND (
                     SELECT count(*)
@@ -3623,8 +3636,7 @@ export class Automation {
               NOT EXISTS (
                 SELECT 1 FROM ${this.db.schema}.object_rules orule
                 WHERE orule.id = $1
-                  AND orule.status = 'paused'
-                  AND orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}'
+                  AND (orule.status = 'paused' OR orule.pause_reason = '${STORM_BREAKER_PAUSE_REASON}')
               )
               AND (
                 SELECT count(*)

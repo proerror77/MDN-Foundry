@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { MCP_AGENT_CORE_TOOLS } from '../apps/gateway/mcp-profiles.js';
 import { createWorker } from '../apps/worker/start.js';
-import { Conflict, InvalidInput, type Principal } from '../packages/core/identity.js';
+import { Conflict, InvalidInput, PermissionDenied, type Principal } from '../packages/core/identity.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
@@ -25,7 +25,10 @@ import { Automation } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ModelEgress } from '../packages/runtime/model-egress.js';
-import { NotificationEgressDispatcher } from '../packages/runtime/notification-egress.js';
+import {
+  NotificationEgressDispatcher,
+  notificationEgressSecretResource,
+} from '../packages/runtime/notification-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import {
@@ -1508,6 +1511,15 @@ test('15. [P2 PRRT_kwDOV-qiR87I3uzv] Transient secret-store failure does NOT con
     secrets: flakySecrets,
   });
 
+  // Grant ownerA explicit secret-dispatch permission for `ops_bearer_token` on `secret-cap-hook`.
+  await setGrants(f.adminDb, ownerA.owner, [
+    ...businessGrants(f.model),
+    {
+      resource: notificationEgressSecretResource(f.model.document.id, ownerA.owner, 'secret-cap-hook', 'ops_bearer_token'),
+      permission: 'dispatch_source',
+    },
+  ]);
+
   // Strict dailyDeliveryLimit = 1: a single burned slot would permanently block recovery!
   await dispatcher.registerTarget(f.accessA, f.model, {
     name: 'secret-cap-hook',
@@ -1582,4 +1594,447 @@ test('16. [P2 PRRT_kwDOV-qiR87I3uzz] Explicitly disabled registered target fails
   assert.equal(res.deliveryState, 'rejected');
   assert.match(res.error ?? '', /disabled/i);
   assert.equal(staticFallbackHits, 0, 'Disabled registered target must NEVER fall through to static same-name, *, or default targets');
+});
+
+test('17. [Round 2 P1 #1] External egress re-validates live object-read grants & current dwell state right before HTTP send (post-deliverOne revocation & state exit -> 0 POSTs)', async t => {
+  const procOntology = buildProcessAlertOntology();
+  const f = await createRlsFixture(procOntology);
+  t.after(f.close);
+
+  let webhookHits = 0;
+  const server = await startMockServer((_req, _body, res) => {
+    webhookHits++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  t.after(server.close);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+  await dispatcher.registerTarget(f.accessA, f.model, {
+    name: 'reval-hook',
+    egressType: 'webhook',
+    url: server.url,
+  });
+
+  await automation.rule(f.accessA, f.model, {
+    name: 'Post-DeliverOne Revalidation Rule',
+    enabled: true,
+    cooldownSeconds: 0,
+    process: { type: 'AlertTicketStatusLog', to: 'acked', dwellSeconds: 1 },
+    notify: {
+      message: 'Confidential dwell alert',
+      egressTarget: 'reval-hook',
+      egressType: 'webhook',
+    },
+  });
+
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'rv-exit' }, { id: 'rv-exit', title: 'Exit After Inbox', status: 'open' });
+    await objectsA.edit({ type: 'AlertTicket', id: 'rv-exit' }, 1, { status: 'acked' });
+    await objectsA.create({ type: 'AlertTicket', id: 'rv-revoke' }, { id: 'rv-revoke', title: 'Revoke After Inbox', status: 'open' });
+    await objectsA.edit({ type: 'AlertTicket', id: 'rv-revoke' }, 1, { status: 'acked' });
+  });
+  assert.equal(await automation.scanProcessRules(true), true);
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notifications SET available_at = now() - interval '5 seconds'`);
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notification_dispatch SET available_at = now() - interval '5 seconds'`);
+
+  // Step 1: Both notifications PASS inbox deliverOne() while grants are active and dwell state holds!
+  assert.equal(await notifications.deliverOne(), true);
+  assert.equal(await notifications.deliverOne(), true);
+  assert.equal(await notifications.deliverOne(), false);
+
+  // Step 2: AFTER inbox validation succeeded (and BEFORE external egress runs):
+  //   a) `rv-exit` leaves the required `acked` dwell state -> `closed`
+  //   b) Owner A's `view_objects` grant on AlertTicket is revoked!
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.edit({ type: 'AlertTicket', id: 'rv-exit' }, 2, { status: 'closed' });
+  });
+
+  // Deliver rv-exit first while grants still exist -> MUST fail dwell re-check right before HTTP send (0 POSTs!).
+  const rvRows = (
+    await f.adminDb.query<{ id: string; object_ref: { id: string } }>(
+      `SELECT id, object_ref FROM ${f.schema}.process_notifications`,
+    )
+  ).rows;
+  const rvExitId = rvRows.find(r => r.object_ref.id === 'rv-exit')!.id;
+  const rvRevokeId = rvRows.find(r => r.object_ref.id === 'rv-revoke')!.id;
+
+  const exitRes = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: rvExitId });
+  assert.equal(exitRes.deliveryState, 'rejected');
+  assert.match(exitRes.error ?? '', /left the state/i);
+  assert.equal(webhookHits, 0, 'Dwell state exit after deliverOne must produce 0 outbound POSTs');
+
+  // Now revoke ownerA object-read grants on AlertTicket (keep only view_definition) -> worker sweep MUST produce 0 POSTs!
+  await setGrants(f.adminDb, ownerA.owner, [
+    { resource: procOntology.id, permission: 'view_definition' },
+  ]);
+  const workerRes = await dispatcher.sweepPendingDeliveriesForWorker(f.metadata);
+  assert.equal(workerRes.swept, 1);
+  assert.equal(workerRes.rejected, 1);
+  assert.equal(workerRes.delivered, 0);
+  assert.equal(webhookHits, 0, 'Revoked object-read grant after deliverOne must produce 0 outbound POSTs');
+
+  const finalRevoked = (await f.adminDb.query<{ state: string; delivery_state: string }>(
+    `SELECT state, delivery_state FROM ${f.schema}.process_notifications WHERE id = $1`,
+    [rvRevokeId],
+  )).rows[0]!;
+  assert.equal(finalRevoked.state, 'dropped');
+  assert.equal(finalRevoked.delivery_state, 'rejected');
+});
+
+test('18. [Round 2 P1 #2] Ungranted ontology:write + view_definition caller is denied secretRef binding AND worker secret lookup (0 secret reads)', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  // Narrow principal with ONLY ontology:write + view_definition (no manage_definition, no dispatch_source secret grant).
+  const ungrantedPrincipal: Principal = { owner: 'f3-ungranted-user', scopes: ['ontology:read', 'ontology:write'] };
+  await setGrants(f.adminDb, ungrantedPrincipal.owner, [
+    { resource: testOntology.id, permission: 'view_definition' },
+  ]);
+  const ungrantedAccess = await Access.load(f.rlsDb, ungrantedPrincipal);
+
+  let secretReadCount = 0;
+  const spySecrets = {
+    async get(_name: string): Promise<string> {
+      secretReadCount++;
+      return 'SHARED_PRODUCTION_BEARER_SECRET';
+    },
+  };
+  let webhookHits = 0;
+  const server = await startMockServer((_req, _body, res) => {
+    webhookHits++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  t.after(server.close);
+
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true,
+    secrets: spySecrets,
+  });
+
+  // 1) Registration MUST fail closed with PermissionDenied (0 secret reads).
+  await assert.rejects(
+    () =>
+      dispatcher.registerTarget(ungrantedAccess, f.model, {
+        name: 'shared-secret-probe',
+        egressType: 'webhook',
+        url: server.url,
+        bearerTokenSecretRef: 'shared_prod_token',
+      }),
+    (err: unknown) => err instanceof PermissionDenied,
+  );
+  assert.equal(secretReadCount, 0);
+
+  // 2) Even if a target referencing a shared secret already existed in PG (e.g. grant later revoked),
+  //    BOTH direct deliverNotification AND createWorker's background egress lane MUST deny BEFORE reading secrets!
+  await f.adminDb.query(
+    `INSERT INTO ${f.schema}.notification_egress_targets (
+       id, owner, ontology, name, egress_type, url, headers, bearer_token_secret_ref, enabled
+     ) VALUES ($1,$2,$3,'revoked-secret-target','webhook',$4,'{}'::jsonb,'shared_prod_token',true)`,
+    [randomUUID(), ungrantedPrincipal.owner, testOntology.id, server.url],
+  );
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const emitted = await notifications.emit(ungrantedAccess, f.model, {
+    message: 'Attempt secret probe via worker',
+    egressTarget: 'revoked-secret-target',
+    egressType: 'webhook',
+  });
+
+  await assert.rejects(
+    () => dispatcher.deliverNotification(ungrantedAccess, f.model, { notificationId: emitted.notification.id }),
+    (err: unknown) => err instanceof PermissionDenied,
+  );
+  assert.equal(secretReadCount, 0, 'Direct delivery must deny before touching secret store');
+  assert.equal(webhookHits, 0);
+
+  // Worker lane (via createWorker wiring) must ALSO produce 0 secret reads and 0 HTTP POSTs!
+  const workerCapabilities = {
+    ...assembleRuntime(f.rlsDb, [], new Map(), new Map()),
+    projectTaskResult: (value: unknown) => value,
+  };
+  const worker = createWorker(
+    f.rlsDb,
+    f.metadata,
+    workerCapabilities,
+    { model: 'f3-noop-worker', async run() { return {}; } },
+    process.env,
+    {
+      dataHealth: false,
+      notificationEgress: true,
+      notificationEgressDispatcher: dispatcher,
+    },
+  );
+  t.after(() => worker.stop());
+
+  await worker.runOne('notification-egress');
+  assert.equal(secretReadCount, 0, 'Worker background egress must deny ungranted secretRef before reading secret store');
+  assert.equal(webhookHits, 0);
+});
+
+test('19. [Round 2 P1 #3] Pre-HTTP lease CAS aborts expired slow pre-send prep (35s simulated delay + concurrent retry -> max 1 POST) and heartbeat protects slow active HTTP I/O', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  // Part A: Simulated 35s pre-HTTP delay during secret resolution + concurrent retry -> strictly 1 POST total!
+  let fakeNowMs = Date.parse('2026-12-25T12:00:00.000Z');
+  let secretCall = 0;
+  let releaseSlowSecret!: () => void;
+  const slowSecretEntered = new Promise<void>(r => { releaseSlowSecret = r; });
+  let unblockSlowSecret!: () => void;
+  const slowSecretGate = new Promise<void>(r => { unblockSlowSecret = r; });
+
+  const slowSecrets = {
+    async get(_name: string): Promise<string> {
+      secretCall++;
+      if (secretCall === 1) {
+        // Simulate 35-second delay exceeding the 30s claim lease!
+        fakeNowMs += 35_000;
+        releaseSlowSecret();
+        await slowSecretGate;
+      }
+      return 'valid-token';
+    },
+  };
+
+  let partAPosts = 0;
+  const serverA = await startMockServer((_req, _body, res) => {
+    partAPosts++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: `rcpt-a-${partAPosts}` }));
+  });
+  t.after(serverA.close);
+
+  await setGrants(f.adminDb, ownerA.owner, [
+    ...businessGrants(f.model),
+    {
+      resource: notificationEgressSecretResource(f.model.document.id, ownerA.owner, 'slow-secret-hook', 'slow_tok'),
+      permission: 'dispatch_source',
+    },
+  ]);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcherA = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true,
+    secrets: slowSecrets,
+    now: () => new Date(fakeNowMs),
+  });
+  await dispatcherA.registerTarget(f.accessA, f.model, {
+    name: 'slow-secret-hook',
+    egressType: 'webhook',
+    url: serverA.url,
+    bearerTokenSecretRef: 'slow_tok',
+  });
+  const nA = await notifications.emit(f.accessA, f.model, {
+    message: '35s pre-HTTP delay test',
+    egressTarget: 'slow-secret-hook',
+    egressType: 'webhook',
+  });
+
+  // Caller #1 starts and stalls in secret resolution while clock advances +35s (beyond 30s lease).
+  const caller1 = dispatcherA.deliverNotification(f.accessA, f.model, { notificationId: nA.notification.id });
+  await slowSecretEntered;
+
+  // Caller #2 retries after lease expired -> takes over claim and sends the ONLY HTTP POST!
+  const caller2Res = await dispatcherA.deliverNotification(f.accessA, f.model, { notificationId: nA.notification.id });
+  assert.equal(caller2Res.deliveryState, 'delivered');
+  assert.equal(partAPosts, 1);
+
+  // Caller #1 now finishes secret resolution -> Phase 1c lease CAS MUST abort with 0 additional POSTs!
+  unblockSlowSecret();
+  await assert.rejects(
+    () => caller1,
+    (err: unknown) => err instanceof Conflict && /expired|superseded/i.test(err.message),
+  );
+  assert.equal(partAPosts, 1, 'Slow pre-HTTP delay + concurrent retry must emit at most 1 POST total');
+
+  // Part B: Active HTTP I/O lasting longer than initial claimLeaseMs (2000ms lease, 2600ms receiver)
+  //         is protected by lease heartbeat so concurrent retry is blocked (1 POST total)!
+  let partBPosts = 0;
+  let httpEntered!: () => void;
+  const httpEnteredP = new Promise<void>(r => { httpEntered = r; });
+  const serverB = await startMockServer(async (_req, _body, res) => {
+    partBPosts++;
+    httpEntered();
+    await new Promise(resolveWait => setTimeout(resolveWait, 2600));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, receiptId: 'rcpt-heartbeat-1' }));
+  });
+  t.after(serverB.close);
+
+  const dispatcherB = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true,
+    claimLeaseMs: 2000,
+  });
+  await dispatcherB.registerTarget(f.accessA, f.model, {
+    name: 'slow-receiver-hook',
+    egressType: 'webhook',
+    url: serverB.url,
+    timeoutMs: 10000,
+  });
+  const nB = await notifications.emit(f.accessA, f.model, {
+    message: 'Heartbeat renewal during slow HTTP I/O',
+    egressTarget: 'slow-receiver-hook',
+    egressType: 'webhook',
+  });
+
+  const activeCall = dispatcherB.deliverNotification(f.accessA, f.model, { notificationId: nB.notification.id });
+  await httpEnteredP;
+  // Wait 2200ms (> 2000ms initial claimLeaseMs!) -> heartbeat must have renewed the lease!
+  await new Promise(resolveWait => setTimeout(resolveWait, 2200));
+  await assert.rejects(
+    () => dispatcherB.deliverNotification(f.accessA, f.model, { notificationId: nB.notification.id }),
+    (err: unknown) => err instanceof Conflict && /in flight/i.test(err.message),
+  );
+  const activeRes = await activeCall;
+  assert.equal(activeRes.deliveryState, 'delivered');
+  assert.equal(partBPosts, 1, 'Lease heartbeat during slow HTTP I/O must prevent concurrent duplicate POST');
+});
+
+test('20. [Round 2 P2 #4] Case-insensitive reservation blocks mixed-case Idempotency-Key, X-MDN-Delivery-Id, and Content-Type overrides', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let receivedIdempotencyKey = '';
+  let receivedDeliveryId = '';
+  let receivedContentType = '';
+  let receivedCustomHeader = '';
+  const server = await startMockServer((req, _body, res) => {
+    receivedIdempotencyKey = String(req.headers['idempotency-key'] ?? '');
+    receivedDeliveryId = String(req.headers['x-mdn-delivery-id'] ?? '');
+    receivedContentType = String(req.headers['content-type'] ?? '');
+    receivedCustomHeader = String(req.headers['x-ops-channel'] ?? '');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  t.after(server.close);
+
+  const notifications = new ProcessNotifications(f.rlsDb, f.metadata);
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+
+  // 1) registerTarget MUST reject mixed-case reserved headers with InvalidInput.
+  for (const badHeaders of [
+    { 'Idempotency-Key': 'constant-override' },
+    { 'X-MDN-Delivery-Id': 'spoofed-id' },
+    { 'Content-Type': 'text/plain' },
+  ]) {
+    await assert.rejects(
+      () =>
+        dispatcher.registerTarget(f.accessA, f.model, {
+          name: 'bad-header-hook',
+          egressType: 'webhook',
+          url: server.url,
+          headers: badHeaders,
+        }),
+      (err: unknown) => err instanceof InvalidInput && /forbidden/i.test(err.message),
+    );
+  }
+
+  // 2) Defense in depth: even if a legacy DB row contains mixed-case reserved headers in JSONB,
+  //    outbound HTTP dispatch strips them case-insensitively and sends exact `pn_del_*`!
+  await f.adminDb.query(
+    `INSERT INTO ${f.schema}.notification_egress_targets (
+       id, owner, ontology, name, egress_type, url, headers, enabled
+     ) VALUES ($1,$2,$3,'legacy-mixed-headers','webhook',$4,$5::jsonb,true)`,
+    [
+      randomUUID(),
+      ownerA.owner,
+      testOntology.id,
+      server.url,
+      JSON.stringify({
+        'Idempotency-Key': 'EVIL-CONSTANT',
+        'X-MDN-Delivery-Id': 'EVIL-DELIVERY-ID',
+        'Content-Type': 'text/plain',
+        'X-Ops-Channel': 'sre-alerts',
+      }),
+    ],
+  );
+
+  const emitted = await notifications.emit(f.accessA, f.model, {
+    message: 'Header integrity check',
+    egressTarget: 'legacy-mixed-headers',
+    egressType: 'webhook',
+  });
+  const res = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: emitted.notification.id });
+  assert.equal(res.deliveryState, 'delivered');
+  assert.equal(receivedDeliveryId, emitted.notification.deliveryId);
+  assert.equal(receivedIdempotencyKey, emitted.notification.deliveryId);
+  assert.equal(receivedContentType, 'application/json');
+  assert.equal(receivedCustomHeader, 'sre-alerts');
+});
+
+test('21. [Round 2 P1 #5] Sticky storm-breaker pause cannot be downgraded by pauseRule, bypassed by save_rule, or executed by runOne', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Sticky Storm Ack WF',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  const rule = await automation.rule(f.accessA, f.model, {
+    name: 'Sticky Storm Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    cooldownSeconds: 0,
+    stormBreaker: { enabled: true, windowSeconds: 60, maxTriggersInWindow: 3 },
+  });
+
+  // Enqueue 2 legitimate pending runs first (2 <= 3).
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'sb-1' }, { id: 'sb-1', title: 'S1', status: 'open' });
+    await objectsA.create({ type: 'AlertTicket', id: 'sb-2' }, { id: 'sb-2', title: 'S2', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+  assert.equal((await f.rlsDb.query(`SELECT id FROM ${f.schema}.workflow_runs WHERE rule_id = $1 AND state = 'pending'`, [rule.id])).rows.length, 2);
+
+  // Trigger a surge of 2 more tickets (2 + 2 = 4 > 3) -> trips STORM_BREAKER_TRIPPED!
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'sb-3' }, { id: 'sb-3', title: 'S3', status: 'open' });
+    await objectsA.create({ type: 'AlertTicket', id: 'sb-4' }, { id: 'sb-4', title: 'S4', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  // 1) Calling pauseRule on a storm-paused rule MUST keep STORM_BREAKER_TRIPPED sticky!
+  const paused = await automation.pauseRule(f.accessA, f.model, { id: rule.id, reason: 'MANUAL_OVERRIDE_ATTEMPT' });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.pauseReason, STORM_BREAKER_PAUSE_REASON, 'pauseRule must never downgrade STORM_BREAKER_TRIPPED');
+
+  // 2) runOne() MUST refuse to claim/execute ANY queued runs for the paused rule (0 executed)!
+  assert.equal(await automation.runOne(), false, 'runOne must not execute queued runs for a storm-paused rule');
+
+  // 3) save_rule(enabled: true) MUST still be rejected with Conflict (409) even after pauseRule!
+  await assert.rejects(
+    () => automation.rule(f.accessA, f.model, { ...rule, revision: paused.revision, enabled: true }),
+    (err: unknown) => err instanceof Conflict && /storm breaker/i.test(err.message),
+  );
+
+  // 4) Even save_rule(enabled: false) followed by save_rule(enabled: true) MUST NOT clear STORM_BREAKER_TRIPPED!
+  const editedDisabled = await automation.rule(f.accessA, f.model, { ...rule, revision: paused.revision, enabled: false });
+  await assert.rejects(
+    () => automation.rule(f.accessA, f.model, { ...editedDisabled, enabled: true }),
+    (err: unknown) => err instanceof Conflict && /storm breaker/i.test(err.message),
+  );
+  assert.equal(await automation.runOne(), false);
+
+  // 5) Also verify a manually paused rule (never storm-tripped) halts queued runs in runOne() too!
+  const manualRule = await automation.rule(f.accessA, f.model, {
+    name: 'Manually Paused Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { id: 'sb-1' } },
+    enabled: true,
+    cooldownSeconds: 0,
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+  await automation.pauseRule(f.accessA, f.model, { id: manualRule.id, reason: 'OPERATOR_MAINTENANCE' });
+  assert.equal(await automation.runOne(), false, 'runOne must not execute queued runs for any manually paused rule either');
+
+  // 6) Explicit resumeRule clears storm pause and allows queued runs to drain cleanly!
+  await automation.resumeRule(f.accessA, f.model, { id: rule.id });
+  assert.equal(await automation.runOne(), true);
 });

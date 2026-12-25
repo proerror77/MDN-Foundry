@@ -23,6 +23,7 @@ import {
 } from './process-notifications.js';
 import {
   NotificationEgressDispatcher,
+  configuredNotificationEgressSecretAllowlist,
   deleteNotificationEgressTargetSchema,
   deliverNotificationSchema,
   reconcileNotificationSchema,
@@ -667,6 +668,7 @@ export function ontologyServices(
   const notificationEgress = new NotificationEgressDispatcher(db, {
     allowLocalHttp: resolvedAllowLocalHttp,
     secrets: serviceOptions?.listenerSecrets ?? connOpts?.secrets,
+    allowedSecretRefs: configuredNotificationEgressSecretAllowlist(),
     dnsLookup: connOpts?.dnsLookup,
   });
   const inputSnapshots = connOpts ? new InputSnapshots(db, connOpts) : undefined;
