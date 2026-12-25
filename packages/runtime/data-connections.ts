@@ -1837,13 +1837,13 @@ async function pinnedHttpGet(
 
     const req = transport.request(reqOptions, res => {
       const statusCode = res.statusCode ?? 0;
-      if (statusCode >= 300 && statusCode < 400) {
+      const failClosedHeader = isFailClosedHeaderValue(res.headers['x-foundry-fail-closed']);
+      if (statusCode >= 300 && statusCode < 400 && !failClosedHeader) {
         finish(new Conflict('http_json upstream redirects are forbidden'));
         res.destroy();
         req.destroy();
         return;
       }
-      const failClosedHeader = isFailClosedHeaderValue(res.headers['x-foundry-fail-closed']);
       if (statusCode < 200 || statusCode >= 300) {
         const errByteLimit = Math.min(options.maxBytes, MAX_ERROR_BODY_BYTES);
         const errChunks: Buffer[] = [];
@@ -2055,10 +2055,21 @@ async function fetchWithCustomClient(
     const response = await httpFetch(url.toString(), {
       method: 'GET',
       headers,
-      redirect: 'error',
+      redirect: 'manual',
       signal: controller.signal,
     });
+    if (response.redirected) {
+      await response.body?.cancel().catch(() => {});
+      throw new Conflict('http_json upstream redirects are forbidden');
+    }
     const failClosedHeader = isFailClosedHeaderValue(response.headers.get('x-foundry-fail-closed'));
+    if (
+      response.type === 'opaqueredirect'
+      || (response.status >= 300 && response.status < 400 && !failClosedHeader)
+    ) {
+      await response.body?.cancel().catch(() => {});
+      throw new Conflict('http_json upstream redirects are forbidden');
+    }
     if (!response.ok) {
       const errByteLimit = Math.min(config.maxBytes, MAX_ERROR_BODY_BYTES);
       const errChunks: Buffer[] = [];

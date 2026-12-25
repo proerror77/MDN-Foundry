@@ -1020,8 +1020,33 @@ test('Gap C1: wall-clock dailyAt+timezone math (DST, restart stability), validat
     }),
   });
   assert.equal(mcpRes.status, 200);
-  const mcpBody = (await mcpRes.json()) as { result?: { isError?: boolean; structuredContent?: { dailyAt?: string } } };
-  assert.notEqual(mcpBody.result?.isError, true);
+  const mcpBody = (await mcpRes.json()) as {
+    error?: { code?: number; message?: string };
+    result?: {
+      isError?: boolean;
+      structuredContent?: {
+        pipelineId?: string;
+        intervalSeconds?: number | null;
+        dailyAt?: string | null;
+        timezone?: string | null;
+        pauseOnFatalHttpStatuses?: number[];
+        pauseOnFailClosedHeader?: boolean;
+      };
+      content?: { type: string; text?: string }[];
+    };
+  };
+  assert.equal(mcpBody.error, undefined, `MCP JSON-RPC must not return error: ${JSON.stringify(mcpBody.error)}`);
+  assert.ok(mcpBody.result, `MCP JSON-RPC must return result: ${JSON.stringify(mcpBody)}`);
+  assert.notEqual(mcpBody.result.isError, true, `MCP tool call must succeed: ${JSON.stringify(mcpBody.result)}`);
+  const mcpSchedule =
+    mcpBody.result.structuredContent
+    ?? (mcpBody.result.content?.[0]?.text ? JSON.parse(mcpBody.result.content[0].text) : undefined);
+  assert.equal(mcpSchedule?.pipelineId, pipe.id);
+  assert.equal(mcpSchedule?.intervalSeconds, null);
+  assert.equal(mcpSchedule?.dailyAt, '09:20');
+  assert.equal(mcpSchedule?.timezone, 'Asia/Shanghai');
+  assert.deepEqual(mcpSchedule?.pauseOnFatalHttpStatuses, [423, 451]);
+  assert.equal(mcpSchedule?.pauseOnFailClosedHeader, true);
 
   // Online upgrade step `0.20.2-pipeline-sync-wallclock-failclosed` parity from pre-step DB state!
   await f.adminDb.query(`DELETE FROM ${f.adminDb.schema}.pipeline_sync_schedules`);
@@ -2434,4 +2459,248 @@ test('Gate-2 P1-3: allowLocalHttp must NOT exempt non-loopback PostgreSQL TLS (c
     /does not support SSL/i,
     'Secret sslmode=require on loopback PG must request TLS rather than downgrading',
   );
+});
+
+test('Gate-2 P1-4 (ctx_362ac0dbc769): 302 redirect with X-Foundry-Fail-Closed=true pauses fail-closed without following Location across both native pinnedHttpGet and custom httpFetch, while plain 302 forbids redirects without mis-pausing', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  let sourceFailClosedHits = 0;
+  let sourceFailClosedEmptyHits = 0;
+  let sourcePlainHits = 0;
+  let targetHits = 0;
+
+  let baseUrl = '';
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    if (pathname === '/source-302-fail-closed') {
+      sourceFailClosedHits += 1;
+      res.writeHead(302, {
+        location: `${baseUrl}/redirect-target`,
+        'x-foundry-fail-closed': 'true',
+        'content-type': 'application/json',
+      });
+      res.end(JSON.stringify({
+        failClosed: true,
+        code: 'captcha_redirect',
+        message: 'Redirected to security verification',
+      }));
+      return;
+    }
+    if (pathname === '/source-302-fail-closed-empty') {
+      sourceFailClosedEmptyHits += 1;
+      res.writeHead(302, {
+        location: `${baseUrl}/redirect-target`,
+        'x-foundry-fail-closed': 'true',
+      });
+      res.end();
+      return;
+    }
+    if (pathname === '/source-302-plain') {
+      sourcePlainHits += 1;
+      res.writeHead(302, {
+        location: `${baseUrl}/redirect-target`,
+        'content-type': 'text/plain',
+      });
+      res.end('Redirecting to login');
+      return;
+    }
+    if (pathname === '/redirect-target') {
+      targetHits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ items: [{ leadId: 'must-never-fetch', title: 'Forbidden redirect target' }] }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const health = new DataHealthEngine(f.rlsDb);
+
+  const runRedirectPair = async (pathLabel: 'native' | 'custom-fetch', httpFetch?: typeof fetch) => {
+    const connOpts = {
+      allowedInputRoots: [f.inputDir],
+      snapshotStorageRoot: f.snapshotDir,
+      allowLocalHttp: true,
+      ...(httpFetch ? { httpFetch } : {}),
+    };
+    const conns = new DataConnections(f.rlsDb, connOpts);
+    const pipes = new Pipelines(f.rlsDb, { ...connOpts, functions: f.capabilities.functions });
+    const scheduler = new PipelineSyncScheduler(f.rlsDb, { ...connOpts, functions: f.capabilities.functions });
+
+    // 1. 302 + Location + X-Foundry-Fail-Closed: true -> source hit once, target 0 hits, zero retries, persistent pause + SCHEDULE_PAUSED!
+    const fcConnName = `redir-fc-${pathLabel}`;
+    await conns.register(f.accessA, f.model, {
+      name: fcConnName,
+      kind: 'http_json',
+      datasource: 'SocialLeadRawSource',
+      config: { url: `${baseUrl}/source-302-fail-closed`, itemsPath: 'items' },
+    });
+    const fcPipe = await pipes.register(f.accessA, f.model, {
+      name: `redir-fc-pipe-${pathLabel}`,
+      version: '1.0.0',
+      targetDatasource: 'SocialLeadRawSource',
+      definition: {
+        primaryInput: 'src',
+        inputs: [{ alias: 'src', connectionName: fcConnName }],
+        steps: [],
+        expectations: [],
+      },
+    });
+    const fcSched = await scheduler.configure(f.accessA, f.model, {
+      pipelineId: fcPipe.id,
+      dailyAt: '09:20',
+      timezone: 'Asia/Shanghai',
+      mode: 'incremental',
+      enabled: true,
+      startImmediately: true,
+      pauseOnFailClosedHeader: true,
+    });
+    const fcHealth = await health.registerCheck(f.accessA, f.model, {
+      name: `redir-fc-health-${pathLabel}`,
+      kind: 'freshness',
+      target: { kind: 'pipeline', pipelineId: fcPipe.id },
+      cooldownSeconds: 3600,
+      enabled: true,
+      config: { maxStalenessSeconds: 86_400, maxConsecutiveFailures: 1, alertOnSchedulePaused: true },
+    });
+
+    const fcHitsBefore = sourceFailClosedHits;
+    const tickNow = new Date(Date.now() + 5_000);
+    const tick1 = await scheduler.tickOne(f.metadata, tickNow);
+    assert.ok(tick1, `[${pathLabel}] expected claimed fail-closed 302 schedule`);
+    assert.equal(tick1.pipelineId, fcPipe.id);
+    assert.equal(tick1.ok, false);
+    assert.equal(tick1.paused, true, `[${pathLabel}] 302 with X-Foundry-Fail-Closed=true must auto-pause`);
+    assert.equal(tick1.failClosed, true, `[${pathLabel}] 302 with X-Foundry-Fail-Closed=true must flag failClosed`);
+    assert.equal(sourceFailClosedHits, fcHitsBefore + 1, `[${pathLabel}] source must be hit exactly once`);
+    assert.equal(targetHits, 0, `[${pathLabel}] redirect Location target must receive 0 requests`);
+
+    // Subsequent ticks (even far in the future) MUST perform 0 retries and keep schedule persistently paused!
+    const tick2 = await scheduler.tickOne(f.metadata, new Date(tickNow.getTime() + 48 * 3_600_000));
+    assert.equal(tick2, null, `[${pathLabel}] paused schedule must perform 0 automatic retries`);
+    assert.equal(sourceFailClosedHits, fcHitsBefore + 1, `[${pathLabel}] zero retries means source hit count stays 1`);
+    assert.equal(targetHits, 0, `[${pathLabel}] redirect target remains at 0 hits`);
+
+    const fcRow = (await f.adminDb.query<{ enabled: boolean; last_error: string | null; checkpoints: Record<string, string> }>(
+      `SELECT enabled, last_error, checkpoints FROM ${f.adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+      [fcSched.id],
+    )).rows[0]!;
+    assert.equal(fcRow.enabled, false, `[${pathLabel}] schedule must persist enabled=false`);
+    assert.equal(fcRow.last_error, 'FAIL_CLOSED(302:captcha_redirect): Redirected to security verification');
+    assert.deepEqual(fcRow.checkpoints, {});
+
+    const fcAlerts = await health.listAlerts(f.accessA, f.model, { checkId: fcHealth.id });
+    assert.equal(fcAlerts.length, 1, `[${pathLabel}] DataHealth must immediately emit SCHEDULE_PAUSED alert`);
+    assert.equal(fcAlerts[0]!.status, 'critical');
+    assert.equal(fcAlerts[0]!.reasonCode, 'SCHEDULE_PAUSED');
+    assert.equal(fcAlerts[0]!.details.failClosed, true);
+
+    // 2. 302 + Location + X-Foundry-Fail-Closed: true with EMPTY body -> still pauses fail-closed with HTTP 302!
+    const emptyConnName = `redir-fc-empty-${pathLabel}`;
+    await conns.register(f.accessA, f.model, {
+      name: emptyConnName,
+      kind: 'http_json',
+      datasource: 'SocialLeadRawSource',
+      config: { url: `${baseUrl}/source-302-fail-closed-empty`, itemsPath: 'items' },
+    });
+    const emptyPipe = await pipes.register(f.accessA, f.model, {
+      name: `redir-fc-empty-pipe-${pathLabel}`,
+      version: '1.0.0',
+      targetDatasource: 'SocialLeadRawSource',
+      definition: {
+        primaryInput: 'src',
+        inputs: [{ alias: 'src', connectionName: emptyConnName }],
+        steps: [],
+        expectations: [],
+      },
+    });
+    const emptySched = await scheduler.configure(f.accessA, f.model, {
+      pipelineId: emptyPipe.id,
+      intervalSeconds: 300,
+      mode: 'full',
+      enabled: true,
+      startImmediately: true,
+      pauseOnFailClosedHeader: true,
+    });
+    const emptyHitsBefore = sourceFailClosedEmptyHits;
+    const emptyTick = await scheduler.tickOne(f.metadata, new Date(Date.now() + 5_000));
+    assert.ok(emptyTick);
+    assert.equal(emptyTick.paused, true, `[${pathLabel}] empty-body 302 with X-Foundry-Fail-Closed=true must auto-pause`);
+    assert.equal(emptyTick.failClosed, true);
+    assert.equal(sourceFailClosedEmptyHits, emptyHitsBefore + 1);
+    assert.equal(targetHits, 0);
+    const emptyRow = (await f.adminDb.query<{ enabled: boolean; last_error: string | null }>(
+      `SELECT enabled, last_error FROM ${f.adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+      [emptySched.id],
+    )).rows[0]!;
+    assert.equal(emptyRow.enabled, false);
+    assert.equal(emptyRow.last_error, 'FAIL_CLOSED(302): http_json upstream returned HTTP 302');
+
+    // 3. Control: plain 302 + Location WITHOUT X-Foundry-Fail-Closed -> redirect forbidden (0 target hits) AND MUST NOT mis-pause!
+    const plainConnName = `redir-plain-${pathLabel}`;
+    await conns.register(f.accessA, f.model, {
+      name: plainConnName,
+      kind: 'http_json',
+      datasource: 'SocialLeadRawSource',
+      config: { url: `${baseUrl}/source-302-plain`, itemsPath: 'items' },
+    });
+    const plainPipe = await pipes.register(f.accessA, f.model, {
+      name: `redir-plain-pipe-${pathLabel}`,
+      version: '1.0.0',
+      targetDatasource: 'SocialLeadRawSource',
+      definition: {
+        primaryInput: 'src',
+        inputs: [{ alias: 'src', connectionName: plainConnName }],
+        steps: [],
+        expectations: [],
+      },
+    });
+    const plainSched = await scheduler.configure(f.accessA, f.model, {
+      pipelineId: plainPipe.id,
+      intervalSeconds: 300,
+      mode: 'full',
+      enabled: true,
+      startImmediately: true,
+      pauseOnFailClosedHeader: true,
+    });
+    const plainHealth = await health.registerCheck(f.accessA, f.model, {
+      name: `redir-plain-health-${pathLabel}`,
+      kind: 'freshness',
+      target: { kind: 'pipeline', pipelineId: plainPipe.id },
+      cooldownSeconds: 3600,
+      enabled: true,
+      config: { maxStalenessSeconds: 86_400, maxConsecutiveFailures: 1, alertOnSchedulePaused: true },
+    });
+
+    const plainHitsBefore = sourcePlainHits;
+    const plainTick = await scheduler.tickOne(f.metadata, new Date(Date.now() + 5_000));
+    assert.ok(plainTick);
+    assert.equal(plainTick.pipelineId, plainPipe.id);
+    assert.equal(plainTick.ok, false);
+    assert.notEqual(plainTick.paused, true, `[${pathLabel}] plain 302 without fail-closed header must NOT auto-pause`);
+    assert.notEqual(plainTick.failClosed, true);
+    assert.equal(sourcePlainHits, plainHitsBefore + 1, `[${pathLabel}] plain 302 source hit once`);
+    assert.equal(targetHits, 0, `[${pathLabel}] plain 302 must NOT follow redirect Location`);
+    assert.match(plainTick.error ?? '', /redirects are forbidden/i);
+
+    const plainRow = (await f.adminDb.query<{ enabled: boolean; last_error: string | null }>(
+      `SELECT enabled, last_error FROM ${f.adminDb.schema}.pipeline_sync_schedules WHERE id = $1`,
+      [plainSched.id],
+    )).rows[0]!;
+    assert.equal(plainRow.enabled, true, `[${pathLabel}] plain 302 must leave schedule enabled`);
+    assert.match(plainRow.last_error ?? '', /redirects are forbidden/i);
+
+    const plainEval = await health.evaluateCheck(f.accessA, f.model, { checkId: plainHealth.id });
+    assert.notEqual(plainEval.reasonCode, 'SCHEDULE_PAUSED', `[${pathLabel}] plain 302 must NOT trigger SCHEDULE_PAUSED`);
+
+    // Disable plain schedule so subsequent path checks don't claim it
+    await scheduler.setEnabled(f.accessA, f.model, { pipelineId: plainPipe.id, enabled: false });
+  };
+
+  await runRedirectPair('native');
+  await runRedirectPair('custom-fetch', globalThis.fetch);
+  assert.equal(targetHits, 0, 'Redirect target must NEVER be contacted across either native or custom fetch path');
 });
