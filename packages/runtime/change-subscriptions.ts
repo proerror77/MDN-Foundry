@@ -216,8 +216,10 @@ export class ChangeSubscriptions {
             message }, { ontologyId: row.ontology, expectedRelease: watch.release, transaction: client, maxAttempts: this.resolveWakeMaxAttempts() });
         }
       }
-      await this.db.query(`UPDATE ${s}.change_subscriptions SET position=$2,plan_digest=coalesce($3,plan_digest) WHERE id=$1`,
-        [row.id, change.end, change.signature ?? null], client);
+      if (change.end !== row.position || (change.signature !== undefined && change.signature !== row.plan_digest)) {
+        await this.db.query(`UPDATE ${s}.change_subscriptions SET position=$2,plan_digest=coalesce($3,plan_digest) WHERE id=$1`,
+          [row.id, change.end, change.signature ?? null], client);
+      }
     });
   }
 
@@ -307,8 +309,33 @@ export class ChangeSubscriptions {
     if (!candidates.length) return false;
     let target: Row | undefined;
     const latestByOwner = new Map<string, string>();
+    const activeReleaseByOntology = new Map<string, string | null>();
     for (const row of candidates) {
-      if (force || row.last_scan === null || row.footprint.machinery) {
+      if (row.footprint.machinery) {
+        let through = latestByOwner.get(row.owner);
+        if (through === undefined) {
+          through = await this.db.withOwner(row.owner, () => latestCommit(this.db, row.owner, this.db.pool));
+          latestByOwner.set(row.owner, through);
+        }
+        let activeRelease = activeReleaseByOntology.get(row.ontology);
+        if (activeRelease === undefined) {
+          try {
+            activeRelease = (await this.metadata.active(row.ontology)).release;
+          } catch (error) {
+            if (error instanceof NotFound) activeRelease = null;
+            else throw error;
+          }
+          activeReleaseByOntology.set(row.ontology, activeRelease);
+        }
+        const releaseChanged = activeRelease !== row.footprint.machinery.release;
+        const hasNewCommits = BigInt(through) > BigInt(row.position);
+        if (releaseChanged || hasNewCommits) {
+          target = row;
+          break;
+        }
+        continue;
+      }
+      if (force || row.last_scan === null) {
         target = row;
         break;
       }

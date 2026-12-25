@@ -55,7 +55,10 @@ const ownerB: Principal = {
   scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
 };
 
-function buildTestOntology(extraFunctions: OntologyDocument['functionTypes'] = []): OntologyDocument {
+function buildTestOntology(
+  extraFunctions: OntologyDocument['functionTypes'] = [],
+  options?: { withMachinery?: boolean },
+): OntologyDocument {
   const doc: OntologyDocument = {
     id: 'Wave2F5Closeout',
     version: '1',
@@ -127,6 +130,20 @@ function buildTestOntology(extraFunctions: OntologyDocument['functionTypes'] = [
     ],
   };
   addProcessLogs(doc, [{ type: 'OperationalNote', property: 'status' }]);
+  if (options?.withMachinery) {
+    const logType = doc.objectTypes.find(item => item.apiName === 'OperationalNoteStatusLog')!;
+    logType.machinery = {
+      states: [{ name: 'open' }, { name: 'triaged' }, { name: 'closed' }],
+      transitions: [
+        {
+          from: 'open',
+          to: 'triaged',
+          action: 'MarkTriaged',
+          execution: { subject: 'note' },
+        },
+      ],
+    };
+  }
   return doc;
 }
 
@@ -169,7 +186,7 @@ function spyModelEgressDecide() {
   };
 }
 
-async function createRlsFixture(options?: { functions?: VersionedFunction[] }) {
+async function createRlsFixture(options?: { functions?: VersionedFunction[]; withMachinery?: boolean }) {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   assert.ok(url, 'EIGOS_TEST_DATABASE_URL must be set');
   assert.equal(new URL(url).hostname, '127.0.0.1');
@@ -204,7 +221,10 @@ async function createRlsFixture(options?: { functions?: VersionedFunction[] }) {
     await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
     await adminDb.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
 
-    const doc = buildTestOntology((options?.functions ?? []).map(f => f.definition));
+    const doc = buildTestOntology(
+      (options?.functions ?? []).map(f => f.definition),
+      { withMachinery: options?.withMachinery },
+    );
     const adminMeta = new Metadata(adminDb, doc.id);
     const fnMap = new Map([['ReadOpsNotes', async () => ({})]]);
     const srcMap = new Map([['OpsNotesFeed', { async assertCurrent() {}, async apply(): Promise<never> { throw new Error('Unexpected Source projection'); } }]]);
@@ -311,10 +331,20 @@ test('1. PG-Leased DataHealthScheduler: concurrent workers never double-evaluate
     }
 
     // 1c. Simulated crash / lease expiry recovery + fenced eval_lease_token rejection!
-    // Force checkA due again, have Worker 1 stall past its 500ms lease while Worker 2 reclaims and completes.
+    // Force checkA due again (both dispatch and authoritative check schedule past its 60s interval),
+    // then have Worker 1 stall past its 500ms lease while Worker 2 reclaims and completes.
     await f.adminDb.query(
       `UPDATE ${f.adminDb.schema}.data_health_check_dispatch SET next_run_at = clock_timestamp() - interval '1 second' WHERE check_id = $1`,
       [checkA.id],
+    );
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.rlsDb.query(
+        `UPDATE ${f.rlsDb.schema}.data_health_checks
+            SET last_evaluated_at = clock_timestamp() - interval '61 seconds',
+                next_eval_at = clock_timestamp() - interval '1 second'
+          WHERE id = $1`,
+        [checkA.id],
+      ),
     );
     let worker1EnteredHook!: () => void;
     const worker1HookEntered = new Promise<void>(resolveHook => { worker1EnteredHook = resolveHook; });
@@ -1481,6 +1511,363 @@ test('9. [PR #157 P1 Fix] Rejected ordinary F3 retry of delivery_unknown Data He
     assert.equal(deleted.deleted, true);
   } finally {
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+    await f.close();
+  }
+});
+
+test('10. [PR #157 Round 2 P1 Fix] DataHealthScheduler prevents duplicate evaluation within eval_interval_seconds when dispatch completion pauses past lease TTL', async () => {
+  const compiledDhMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/data-health.js')).href) as {
+    DataHealthEngine: typeof DataHealthEngine;
+    DataHealthScheduler: typeof DataHealthScheduler;
+  };
+
+  const f = await createRlsFixture();
+  try {
+    const engine = new compiledDhMod.DataHealthEngine(f.rlsDb);
+    const check = await engine.registerCheck(f.accessA, f.model, {
+      name: 'pause-after-commit-no-dup',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      evalIntervalSeconds: 60,
+    });
+
+    const schedA = new compiledDhMod.DataHealthScheduler(f.rlsDb, { engine, leaseMs: 500 });
+    const schedB = new compiledDhMod.DataHealthScheduler(f.rlsDb, { engine, leaseMs: 500 });
+
+    let evalCommittedResolve!: () => void;
+    const evalCommitted = new Promise<void>(r => {
+      evalCommittedResolve = r;
+    });
+
+    // Worker A evaluates and commits, then pauses 1550ms BEFORE updating `data_health_check_dispatch`
+    // (exceeding the 500ms lease TTL by >3x!).
+    const workerAPromise = schedA.tickOne(f.metadata, {
+      leaseMs: 500,
+      onAfterEvaluate: async () => {
+        evalCommittedResolve();
+        await delay(1550);
+      },
+    });
+
+    await evalCommitted;
+    // Wait 700ms so Worker A's 500ms dispatch lease expires while Worker A is still paused.
+    await delay(700);
+
+    // Worker B polls TWICE while Worker A is paused: MUST see 0 due evaluations and repair dispatch!
+    const workerBFirst = await schedB.tickOne(f.metadata, { leaseMs: 500 });
+    assert.equal(
+      workerBFirst,
+      undefined,
+      'Worker B must NOT duplicate-evaluate within 60s interval after Worker A committed evaluation',
+    );
+    const workerBSecond = await schedB.tickOne(f.metadata, { leaseMs: 500 });
+    assert.equal(
+      workerBSecond,
+      undefined,
+      'Subsequent Worker B poll must also see 0 due evaluations once dispatch next_run_at is repaired',
+    );
+
+    const workerAResult = await workerAPromise;
+    assert.ok(workerAResult);
+    assert.equal(workerAResult.checkId, check.id);
+
+    // Confirm exactly 1 evaluation was recorded across the entire window.
+    const evalRows = await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.rlsDb.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM ${f.schema}.data_health_evaluations WHERE check_id = $1`,
+        [check.id],
+      ),
+    );
+    assert.equal(evalRows.rows[0]?.cnt, 1, 'Exactly 1 evaluation must exist despite post-commit dispatch pause');
+
+    // Confirm dispatch row was cleanly advanced past now + 50s and lease cleared.
+    const dispatchRow = (
+      await f.rlsDb.query<{ next_run_at: Date; claim_token: string | null }>(
+        `SELECT next_run_at, claim_token FROM ${f.schema}.data_health_check_dispatch WHERE check_id = $1`,
+        [check.id],
+      )
+    ).rows[0]!;
+    assert.equal(dispatchRow.claim_token, null);
+    assert.ok(
+      new Date(dispatchRow.next_run_at).getTime() > Date.now() + 50_000,
+      'Dispatch next_run_at must be advanced by the full 60s interval',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('11. [PR #157 Round 2 P1 Fix] Slow legacy dataHealthAlertDeliverer renews shared delivery claim lease via heartbeat so concurrent F3 never double-sends, and fences completion', async () => {
+  const compiledDhMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/data-health.js')).href) as {
+    DataHealthEngine: typeof DataHealthEngine;
+  };
+  const compiledEgressMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/notification-egress.js')).href) as {
+    NotificationEgressDispatcher: typeof NotificationEgressDispatcher;
+  };
+  const compiledIdentityMod = await import(pathToFileURL(resolve('dist/engine/packages/core/identity.js')).href) as {
+    Conflict: new (...args: unknown[]) => Error;
+  };
+
+  const f = await createRlsFixture();
+  let f3HttpPosts = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      f3HttpPosts++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, id: `f3-rcpt-${f3HttpPosts}` }));
+    });
+  });
+  await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    const dispatcher = new compiledEgressMod.NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+    await dispatcher.registerTarget(f.accessA, f.model, {
+      name: 'webhook:slow-legacy-heartbeat',
+      egressType: 'webhook',
+      url: `http://127.0.0.1:${port}/webhook`,
+    });
+
+    const engine = new compiledDhMod.DataHealthEngine(f.rlsDb);
+    const check = await engine.registerCheck(f.accessA, f.model, {
+      name: 'slow-legacy-heartbeat-check',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      egressTarget: 'webhook:slow-legacy-heartbeat',
+    });
+    const ev = await engine.evaluateCheck(f.accessA, f.model, { checkId: check.id });
+    assert.equal(ev.alert.action, 'emitted');
+    const alertId = ev.alert.alertId!;
+    const notificationId = ev.alert.notificationId!;
+
+    let legacySends = 0;
+    let legacyStartedResolve!: () => void;
+    const legacyStarted = new Promise<void>(r => {
+      legacyStartedResolve = r;
+    });
+
+    // Legacy deliverer holds its response for 1200ms on a 500ms claim lease (2.4x initial TTL).
+    const slowLegacyDeliverer = {
+      async deliver(alert: { deliveryId: string }) {
+        legacySends++;
+        legacyStartedResolve();
+        await delay(1200);
+        return {
+          attemptId: `slow-legacy-attempt-${alert.deliveryId}`,
+          outcome: 'delivered' as const,
+          httpStatus: 200,
+          receiptId: 'slow-legacy-rcpt-1',
+        };
+      },
+    };
+
+    const legacySweepPromise = engine.sweepPendingAlertsForWorker(f.metadata, slowLegacyDeliverer, {
+      claimLeaseMs: 500,
+    });
+
+    await legacyStarted;
+
+    // While legacy deliverer is in flight past the initial 500ms lease, poll F3 concurrently 5 times!
+    const f3Results: Array<{ swept: number; delivered: number }> = [];
+    for (let i = 0; i < 5; i++) {
+      await delay(200);
+      f3Results.push(await dispatcher.sweepPendingDeliveriesForWorker(f.metadata));
+    }
+
+    const legacyResult = await legacySweepPromise;
+    const f3After = await dispatcher.sweepPendingDeliveriesForWorker(f.metadata);
+
+    assert.equal(legacyResult.delivered, 1);
+    assert.equal(legacyResult.errors, 0);
+    assert.equal(legacySends, 1, 'Legacy deliverer must send exactly once');
+    assert.equal(f3HttpPosts, 0, 'Heartbeat must keep shared claim alive so F3 sends 0 duplicate POSTs');
+    assert.equal(legacySends + f3HttpPosts, 1, 'Total external deliveries across legacy + F3 must be strictly 1');
+    assert.equal(f3Results.reduce((acc, r) => acc + r.delivered, 0), 0);
+    assert.equal(f3After.delivered, 0);
+
+    // Verify linked process_notifications row is cleanly delivered with claim token cleared.
+    const pnRow = await f.rlsDb.withOwner(ownerA.owner, async () =>
+      (
+        await f.rlsDb.query<{ delivery_state: string; delivery_claim_token: string | null; attempt_count: number }>(
+          `SELECT delivery_state, delivery_claim_token, attempt_count
+             FROM ${f.schema}.process_notifications
+            WHERE id = $1`,
+          [notificationId],
+        )
+      ).rows[0]!,
+    );
+    assert.equal(pnRow.delivery_state, 'delivered');
+    assert.equal(pnRow.delivery_claim_token, null);
+    assert.equal(pnRow.attempt_count, 1);
+
+    // Also verify fenced completion rejects stale `expectedDeliveryClaimToken` without mutating state.
+    const check2 = await engine.registerCheck(f.accessA, f.model, {
+      name: 'fenced-completion-check',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      egressTarget: 'webhook:slow-legacy-heartbeat',
+    });
+    const ev2 = await engine.evaluateCheck(f.accessA, f.model, { checkId: check2.id });
+    assert.equal(ev2.alert.action, 'emitted');
+    const liveToken = randomUUID();
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.rlsDb.query(
+        `UPDATE ${f.schema}.process_notifications
+            SET delivery_claim_token = $2,
+                delivery_claim_expires_at = clock_timestamp() + interval '30 seconds'
+          WHERE id = $1`,
+        [ev2.alert.notificationId!, liveToken],
+      ),
+    );
+    const deliveryAccessA = await Access.load(f.rlsDb, {
+      owner: ownerA.owner,
+      scopes: [...ownerA.scopes, 'data_health:delivery:write'],
+    });
+    await assert.rejects(
+      engine.recordAlertDeliveryOutcome(
+        deliveryAccessA,
+        f.model,
+        {
+          alertId: ev2.alert.alertId!,
+          deliveryId: ev2.alert.deliveryId!,
+          attemptId: 'stale-fenced-attempt',
+          outcome: 'delivered',
+          httpStatus: 200,
+          receiptId: 'stale-rcpt',
+        },
+        { expectedDeliveryClaimToken: randomUUID() },
+      ),
+      compiledIdentityMod.Conflict,
+      'recordAlertDeliveryOutcome must fail closed when expectedDeliveryClaimToken does not match live claim',
+    );
+    assert.equal((await engine.listAlerts(f.accessA, f.model, { checkId: check2.id }))[0]!.deliveryState, 'pending');
+    assert.equal((await engine.listAlerts(f.accessA, f.model, { checkId: check.id }))[0]!.id, alertId);
+  } finally {
+    await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+    await f.close();
+  }
+});
+
+test('12. [PR #157 Round 2 P2 Fix] Idle watchMachinery ticks skip change_subscriptions row rewrites (xmin unchanged) while preserving release-change & commit wakes', async () => {
+  const compiledSubsMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/change-subscriptions.js')).href) as {
+    ChangeSubscriptions: typeof ChangeSubscriptions;
+  };
+  const compiledMachWatchMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/machinery-watch.js')).href) as {
+    MachineryWatchPlanner: new (...args: unknown[]) => unknown;
+  };
+  const compiledMachExecMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/machinery-execution.js')).href) as {
+    MachineryExecution: new (...args: unknown[]) => unknown;
+  };
+  const compiledTasksMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/tasks.js')).href) as {
+    Tasks: typeof Tasks;
+  };
+  const compiledObjectsMod = await import(pathToFileURL(resolve('dist/engine/packages/runtime/objects.js')).href) as {
+    Objects: typeof Objects;
+  };
+
+  const f = await createRlsFixture({ withMachinery: true });
+  try {
+    const graph = new compiledObjectsMod.Objects(f.rlsDb, f.model, f.accessA);
+    const tasks = new compiledTasksMod.Tasks(f.rlsDb, f.metadata);
+    const machExec = new compiledMachExecMod.MachineryExecution(f.rlsDb, f.capabilities.actions);
+    const planner = new compiledMachWatchMod.MachineryWatchPlanner(f.rlsDb, f.metadata, machExec);
+    const subs = new compiledSubsMod.ChangeSubscriptions(
+      f.rlsDb,
+      tasks,
+      planner as never,
+      f.metadata,
+    );
+
+    const noteRef = { type: 'OperationalNote', id: 'mach-idle-note-1' };
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      graph.create(noteRef, {
+        id: noteRef.id,
+        title: 'Machinery Idle Check',
+        body: 'Body text',
+        status: 'open',
+      }),
+    );
+
+    const sub = await f.rlsDb.withOwner(ownerA.owner, () =>
+      subs.watchMachinery(f.accessA, f.model, {
+        requestId: 'watch-machinery-idle-1',
+        conversationId: 'conv-machinery-idle',
+        object: noteRef,
+      }),
+    );
+
+    const readSubState = () =>
+      f.rlsDb.withOwner(ownerA.owner, async () =>
+        (
+          await f.rlsDb.query<{ xmin: string; position: string; cancelled_at: Date | null }>(
+            `SELECT xmin::text AS xmin, position::text AS position, cancelled_at
+               FROM ${f.schema}.change_subscriptions
+              WHERE id = $1`,
+            [sub.id],
+          )
+        ).rows[0]!,
+      );
+
+    const initial = await readSubState();
+
+    // Idle tick #1: position & release unchanged -> returns false AND xmin must NOT change!
+    assert.equal(await subs.scanOne(), false, 'Idle watchMachinery tick #1 must return false');
+    const afterTick1 = await readSubState();
+    assert.equal(afterTick1.xmin, initial.xmin, 'Idle watchMachinery tick #1 must NOT rewrite subscription row (xmin stable)');
+    assert.equal(afterTick1.position, initial.position);
+
+    // Wait 1100ms past the 1-second scan interval and run idle tick #2 -> xmin STILL identical!
+    await delay(1100);
+    assert.equal(await subs.scanOne(), false, 'Idle watchMachinery tick #2 after 1100ms must return false');
+    const afterTick2 = await readSubState();
+    assert.equal(afterTick2.xmin, initial.xmin, 'Idle watchMachinery tick #2 after 1100ms must NOT rewrite subscription row (xmin stable)');
+    assert.equal(afterTick2.position, initial.position);
+    assert.equal(afterTick2.cancelled_at, null);
+
+    // Positive check 1: committing a relevant state transition MUST wake & advance position!
+    await f.rlsDb.withOwner(ownerA.owner, async () => {
+      const currentNote = await graph.read(noteRef);
+      await graph.edit(noteRef, currentNote.revision, { status: 'triaged' });
+    });
+    assert.equal(await subs.scanOne(), true, 'watchMachinery must scan and wake when watched object changes');
+    const afterChange = await readSubState();
+    assert.ok(BigInt(afterChange.position) > BigInt(initial.position), 'watchMachinery position must advance after commit');
+    const wakeCount = await f.rlsDb.withOwner(ownerA.owner, async () =>
+      (
+        await f.rlsDb.query<{ cnt: number }>(
+          `SELECT count(*)::int AS cnt FROM ${f.schema}.tasks WHERE conversation_id = $1`,
+          ['conv-machinery-idle'],
+        )
+      ).rows[0]!.cnt,
+    );
+    assert.equal(wakeCount, 1, 'watchMachinery must submit 1 machinery_replanned wake task');
+
+    // Positive check 2: publishing a new Ontology release with 0 new object commits MUST still detect
+    // release change and cancel the stale-release machinery subscription!
+    // Mark the wake task from Positive check 1 completed so publication activation is allowed.
+    await f.adminDb.query(
+      `UPDATE ${f.adminDb.schema}.tasks SET state = 'completed' WHERE conversation_id = $1`,
+      ['conv-machinery-idle'],
+    );
+    const v2Doc = buildTestOntology([], { withMachinery: true });
+    v2Doc.version = '2';
+    const adminMeta = new Metadata(f.adminDb, v2Doc.id);
+    const publisher = await Access.load(f.adminDb, { owner: 'f5-publisher', scopes: ['ontology:write'] });
+    const fnMap = new Map([['ReadOpsNotes', async () => ({})]]);
+    const srcMap = new Map([['OpsNotesFeed', { async assertCurrent() {}, async apply(): Promise<never> { throw new Error('Unexpected'); } }]]);
+    const v2Cap = assembleRuntime(f.adminDb, v2Doc.functionTypes, fnMap, srcMap);
+    await adminMeta.publish(v2Doc, v2Cap, publisher);
+
+    await delay(1100);
+    assert.equal(await subs.scanOne(), true, 'watchMachinery must still detect release change even with 0 new object commits');
+    const afterReleaseChange = await readSubState();
+    assert.ok(afterReleaseChange.cancelled_at !== null, 'Stale-release machinery subscription must be cancelled');
+  } finally {
     await f.close();
   }
 });

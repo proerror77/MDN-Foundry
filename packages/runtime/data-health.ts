@@ -870,6 +870,12 @@ export interface EvaluateDataHealthOptions {
   expectedLeaseToken?: string;
   /** Periodic schedule interval (seconds) used when advancing `next_eval_at` on fenced completion. */
   scheduledIntervalSeconds?: number;
+  /**
+   * Optional fenced delivery claim token held by `sweepPendingAlertsForWorker` on the linked
+   * `process_notifications` row. When provided, `recordAlertDeliveryOutcome` verifies and fences
+   * completion against `delivery_claim_token = expectedDeliveryClaimToken`.
+   */
+  expectedDeliveryClaimToken?: string;
 }
 
 export interface DataHealthScheduledAlertEvent {
@@ -908,6 +914,8 @@ export interface DataHealthSchedulerTickOptions {
     ontology: string;
     leaseToken: string;
   }) => Promise<void> | void;
+  /** Optional test hook invoked after evaluation commits and before updating the dispatch row. */
+  onAfterEvaluate?: (evaluation: DataHealthEvaluationRecord) => Promise<void> | void;
 }
 
 // --- Deterministic Helpers ---
@@ -3502,6 +3510,32 @@ export class DataHealthEngine {
           );
         }
 
+        // Verify fenced delivery claim token on linked F3 process_notifications row before persisting.
+        const existingNotificationId = existing.notification_id == null ? null : String(existing.notification_id);
+        if (options?.expectedDeliveryClaimToken && existingNotificationId) {
+          const pnLock = (
+            await this.db.query<{ delivery_state: string; delivery_claim_token: string | null }>(
+              `SELECT delivery_state, delivery_claim_token
+                 FROM ${this.db.schema}.process_notifications
+                WHERE id = $1 AND owner = $2 AND ontology = $3
+                FOR UPDATE`,
+              [existingNotificationId, scopeOwner, model.document.id],
+              client,
+            )
+          ).rows[0];
+          if (pnLock) {
+            if (pnLock.delivery_state === 'delivered') {
+              throw new DataHealthDeliveryConflictError(
+                'alert_already_delivered',
+                'Data health alert delivery is already finalized as delivered',
+              );
+            }
+            if (pnLock.delivery_claim_token !== options.expectedDeliveryClaimToken) {
+              throw new Conflict('Data health delivery claim lease was lost before completion');
+            }
+          }
+        }
+
         const egressTarget = String(existing.egress_target);
         const classification = classifyExternalDeliveryOutcome(payloadInput, egressTarget);
 
@@ -3603,6 +3637,20 @@ export class DataHealthEngine {
         const linkedNotificationId = updated.notification_id == null ? null : String(updated.notification_id);
         if (linkedNotificationId) {
           const pnDeliveryState: NotificationDeliveryState = nextAlertDeliveryState;
+          const fencedClaim = options?.expectedDeliveryClaimToken;
+          const pnParams: unknown[] = [
+            linkedNotificationId,
+            scopeOwner,
+            model.document.id,
+            pnDeliveryState,
+            nextAttemptCount,
+            input.httpStatus ?? null,
+            classification.businessCode,
+            classification.reason,
+            classification.receiptId,
+            attemptedAtIso,
+          ];
+          if (fencedClaim) pnParams.push(fencedClaim);
           const pnUpdated = (
             await this.db.query<{ available_at: Date; state: string; tenant_id: string | null; actor_owner: string | null }>(
               `UPDATE ${this.db.schema}.process_notifications
@@ -3617,20 +3665,9 @@ export class DataHealthEngine {
                    delivery_claim_expires_at = NULL
                WHERE id = $1 AND owner = $2 AND ontology = $3
                  AND egress_target IS NOT NULL
-                 AND delivery_state <> 'delivered'
+                 AND delivery_state <> 'delivered'${fencedClaim ? ' AND delivery_claim_token = $11' : ''}
                RETURNING available_at, state, tenant_id, actor_owner`,
-              [
-                linkedNotificationId,
-                scopeOwner,
-                model.document.id,
-                pnDeliveryState,
-                nextAttemptCount,
-                input.httpStatus ?? null,
-                classification.businessCode,
-                classification.reason,
-                classification.receiptId,
-                attemptedAtIso,
-              ],
+              pnParams,
               client,
             )
           ).rows[0];
@@ -3685,6 +3722,7 @@ export class DataHealthEngine {
       limit?: number;
       states?: ('pending' | 'delivery_unknown')[];
       signal?: AbortSignal;
+      claimLeaseMs?: number;
     },
   ): Promise<DataHealthAlertSweepResult> {
     const s = this.db.schema;
@@ -3692,9 +3730,12 @@ export class DataHealthEngine {
     const states: ('pending' | 'delivery_unknown')[] = options?.states?.length
       ? options.states
       : ['pending', 'delivery_unknown'];
+    const claimLeaseMs = options?.claimLeaseMs !== undefined
+      ? Math.min(300_000, Math.max(500, Math.floor(options.claimLeaseMs)))
+      : 30_000;
     const now = this.clock();
     const nowIso = now.toISOString();
-    const leaseUntilIso = new Date(now.getTime() + 30_000).toISOString();
+    const leaseUntilIso = new Date(now.getTime() + claimLeaseMs).toISOString();
     const claimToken = randomUUID();
 
     interface ClaimedAlert {
@@ -3710,31 +3751,57 @@ export class DataHealthEngine {
 
     if (useDispatch) {
       claimed = await this.db.transaction(async client => {
-        const { rows } = await this.db.query<{
-          alert_id: string;
-          owner: string;
-          actor_owner: string;
-          ontology: string;
-        }>(
-          `WITH candidates AS (
-             SELECT alert_id
-             FROM ${s}.data_health_alert_dispatch
-             WHERE delivery_state = ANY($1::text[])
-               AND (lease_until IS NULL OR lease_until <= $2::timestamptz)
-             ORDER BY emitted_at ASC, alert_id ASC
-             LIMIT $3
-             FOR UPDATE SKIP LOCKED
-           )
-           UPDATE ${s}.data_health_alert_dispatch d
-           SET claim_token = $4,
-               lease_until = $5::timestamptz,
-               updated_at = now()
-           FROM candidates
-           WHERE d.alert_id = candidates.alert_id
-           RETURNING d.alert_id, d.owner, d.actor_owner, d.ontology`,
-          [states, nowIso, limit, claimToken, leaseUntilIso],
-          client,
-        );
+        const { rows } = this.hasCustomClock
+          ? await this.db.query<{
+              alert_id: string;
+              owner: string;
+              actor_owner: string;
+              ontology: string;
+            }>(
+              `WITH candidates AS (
+                 SELECT alert_id
+                 FROM ${s}.data_health_alert_dispatch
+                 WHERE delivery_state = ANY($1::text[])
+                   AND (lease_until IS NULL OR lease_until <= $2::timestamptz)
+                 ORDER BY emitted_at ASC, alert_id ASC
+                 LIMIT $3
+                 FOR UPDATE SKIP LOCKED
+               )
+               UPDATE ${s}.data_health_alert_dispatch d
+               SET claim_token = $4,
+                   lease_until = $5::timestamptz,
+                   updated_at = $2::timestamptz
+               FROM candidates
+               WHERE d.alert_id = candidates.alert_id
+               RETURNING d.alert_id, d.owner, d.actor_owner, d.ontology`,
+              [states, nowIso, limit, claimToken, leaseUntilIso],
+              client,
+            )
+          : await this.db.query<{
+              alert_id: string;
+              owner: string;
+              actor_owner: string;
+              ontology: string;
+            }>(
+              `WITH candidates AS (
+                 SELECT alert_id
+                 FROM ${s}.data_health_alert_dispatch
+                 WHERE delivery_state = ANY($1::text[])
+                   AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+                 ORDER BY emitted_at ASC, alert_id ASC
+                 LIMIT $2
+                 FOR UPDATE SKIP LOCKED
+               )
+               UPDATE ${s}.data_health_alert_dispatch d
+               SET claim_token = $3,
+                   lease_until = clock_timestamp() + ($4 * interval '1 millisecond'),
+                   updated_at = clock_timestamp()
+               FROM candidates
+               WHERE d.alert_id = candidates.alert_id
+               RETURNING d.alert_id, d.owner, d.actor_owner, d.ontology`,
+              [states, limit, claimToken, claimLeaseMs],
+              client,
+            );
         return rows.map(row => ({
           alertId: String(row.alert_id),
           owner: String(row.owner),
@@ -3868,9 +3935,9 @@ export class DataHealthEngine {
               await this.db.query(
                 `UPDATE ${s}.process_notifications
                     SET delivery_claim_token = $4,
-                        delivery_claim_expires_at = clock_timestamp() + interval '30 seconds'
+                        delivery_claim_expires_at = clock_timestamp() + ($5 * interval '1 millisecond')
                   WHERE id = $1 AND owner = $2 AND ontology = $3`,
-                [alert.notificationId, item.owner, item.ontology, pnClaimToken],
+                [alert.notificationId, item.owner, item.ontology, pnClaimToken, claimLeaseMs],
                 tx,
               );
               return 'claimed' as const;
@@ -3889,10 +3956,52 @@ export class DataHealthEngine {
           }
         }
 
+        // Renew active delivery leases periodically while slow legacy `deliverer.deliver` is in
+        // flight so F3 `NotificationEgressDispatcher` or another worker cannot reclaim and send a
+        // duplicate POST before this delivery completes.
+        const heartbeatIntervalMs = Math.max(100, Math.floor(claimLeaseMs / 3));
+        let renewingLease: Promise<void> | undefined;
+        const leaseHeartbeat = setInterval(() => {
+          if (renewingLease) return;
+          renewingLease = (async () => {
+            if (sharedClaimToken && alert.notificationId) {
+              await this.db.withOwner(access.actorOwner, () =>
+                this.db.query(
+                  `UPDATE ${s}.process_notifications
+                      SET delivery_claim_expires_at = clock_timestamp() + ($3 * interval '1 millisecond')
+                    WHERE id = $1
+                      AND delivery_claim_token = $2
+                      AND delivery_claim_expires_at > clock_timestamp()
+                      AND delivery_state <> 'delivered'`,
+                  [alert.notificationId, sharedClaimToken, claimLeaseMs],
+                ),
+              );
+            }
+            if (item.fromDispatch) {
+              await this.db.query(
+                `UPDATE ${s}.data_health_alert_dispatch
+                    SET lease_until = clock_timestamp() + ($3 * interval '1 millisecond'),
+                        updated_at = clock_timestamp()
+                  WHERE alert_id = $1
+                    AND claim_token = $2
+                    AND (lease_until IS NULL OR lease_until > clock_timestamp())`,
+                [item.alertId, claimToken, claimLeaseMs],
+              );
+            }
+          })()
+            .catch(() => {})
+            .finally(() => {
+              renewingLease = undefined;
+            });
+        }, heartbeatIntervalMs);
+        leaseHeartbeat.unref();
+
         let attempt: DataHealthAlertDeliveryAttemptResult;
         try {
           attempt = await deliverer.deliver(alert, options?.signal);
         } catch (deliverErr) {
+          clearInterval(leaseHeartbeat);
+          await renewingLease;
           if (sharedClaimToken && alert.notificationId) {
             await this.db
               .withOwner(access.actorOwner, () =>
@@ -3907,6 +4016,9 @@ export class DataHealthEngine {
               .catch(() => {});
           }
           throw deliverErr;
+        } finally {
+          clearInterval(leaseHeartbeat);
+          await renewingLease;
         }
         const recorded = await this.recordAlertDeliveryOutcome(
           access,
@@ -3922,7 +4034,10 @@ export class DataHealthEngine {
             ...(attempt.providerMessageId !== undefined ? { providerMessageId: attempt.providerMessageId } : {}),
             ...(attempt.errorCode !== undefined ? { error: attempt.errorCode } : {}),
           },
-          attempt.recordedAt ? { now: new Date(attempt.recordedAt) } : undefined,
+          {
+            ...(attempt.recordedAt ? { now: new Date(attempt.recordedAt) } : {}),
+            ...(sharedClaimToken ? { expectedDeliveryClaimToken: sharedClaimToken } : {}),
+          },
         );
         result.swept++;
         if (recorded.deliveryState === 'delivered') result.delivered++;
@@ -3934,6 +4049,10 @@ export class DataHealthEngine {
           (error.reason === 'alert_already_delivered' || error.reason === 'check_deleted_alert_closed')
         ) {
           await releaseClaim(item, true);
+          continue;
+        }
+        if (error instanceof Conflict && /delivery claim lease was lost/i.test(error.message)) {
+          await releaseClaim(item, false);
           continue;
         }
         result.swept++;
@@ -4366,54 +4485,99 @@ export class DataHealthEngine {
     const scheduledInterval = options?.scheduledIntervalSeconds !== undefined
       ? Math.max(MIN_DATA_HEALTH_EVAL_INTERVAL_SECONDS, Math.min(MAX_DATA_HEALTH_EVAL_INTERVAL_SECONDS, Math.floor(options.scheduledIntervalSeconds)))
       : Math.max(MIN_DATA_HEALTH_EVAL_INTERVAL_SECONDS, Number(checkRow.eval_interval_seconds ?? DEFAULT_DATA_HEALTH_EVAL_INTERVAL_SECONDS));
-    const nextEvalAtIso = options?.expectedLeaseToken
+    const useExplicitScheduleClock = Boolean(options?.now || this.hasCustomClock);
+    const nextEvalAtIso = options?.expectedLeaseToken && useExplicitScheduleClock
       ? new Date(evaluatedAt.getTime() + scheduledInterval * 1000).toISOString()
       : null;
 
     const checkUpdateRes = options?.expectedLeaseToken
-      ? await this.db.query(
-          `UPDATE ${this.db.schema}.data_health_checks
-           SET last_status = $4,
-               last_reason_code = $5,
-               last_measured_value = $6,
-               last_threshold = $7,
-               last_message = $8,
-               last_evaluated_at = $9::timestamptz,
-               last_alerted_status = $10,
-               last_alerted_dedup_key = $11,
-               last_alerted_at = $12::timestamptz,
-               cooldown_until = $13::timestamptz,
-               alert_sequence = $14,
-               suppressed_count = $15,
-               last_recovered_at = $16::timestamptz,
-               next_eval_at = $17::timestamptz,
-               last_scheduled_at = $9::timestamptz,
-               eval_lease_token = NULL,
-               eval_lease_expires_at = NULL,
-               updated_at = now()
-           WHERE owner=$1 AND ontology=$2 AND id=$3 AND eval_lease_token = $18`,
-          [
-            scopeOwner,
-            ontologyId,
-            checkId,
-            outcome.status,
-            outcome.reasonCode,
-            outcome.measuredValue,
-            outcome.threshold,
-            outcome.message,
-            tsIso,
-            nextAlertedStatus,
-            nextAlertedDedupKey,
-            nextAlertedAt ? nextAlertedAt.toISOString() : null,
-            nextCooldownUntil ? nextCooldownUntil.toISOString() : null,
-            nextAlertSequence,
-            nextSuppressedCount,
-            nextRecoveredAt ? nextRecoveredAt.toISOString() : null,
-            nextEvalAtIso,
-            options.expectedLeaseToken,
-          ],
-          client,
-        )
+      ? useExplicitScheduleClock
+        ? await this.db.query(
+            `UPDATE ${this.db.schema}.data_health_checks
+             SET last_status = $4,
+                 last_reason_code = $5,
+                 last_measured_value = $6,
+                 last_threshold = $7,
+                 last_message = $8,
+                 last_evaluated_at = $9::timestamptz,
+                 last_alerted_status = $10,
+                 last_alerted_dedup_key = $11,
+                 last_alerted_at = $12::timestamptz,
+                 cooldown_until = $13::timestamptz,
+                 alert_sequence = $14,
+                 suppressed_count = $15,
+                 last_recovered_at = $16::timestamptz,
+                 next_eval_at = $17::timestamptz,
+                 last_scheduled_at = $9::timestamptz,
+                 eval_lease_token = NULL,
+                 eval_lease_expires_at = NULL,
+                 updated_at = now()
+             WHERE owner=$1 AND ontology=$2 AND id=$3 AND eval_lease_token = $18`,
+            [
+              scopeOwner,
+              ontologyId,
+              checkId,
+              outcome.status,
+              outcome.reasonCode,
+              outcome.measuredValue,
+              outcome.threshold,
+              outcome.message,
+              tsIso,
+              nextAlertedStatus,
+              nextAlertedDedupKey,
+              nextAlertedAt ? nextAlertedAt.toISOString() : null,
+              nextCooldownUntil ? nextCooldownUntil.toISOString() : null,
+              nextAlertSequence,
+              nextSuppressedCount,
+              nextRecoveredAt ? nextRecoveredAt.toISOString() : null,
+              nextEvalAtIso,
+              options.expectedLeaseToken,
+            ],
+            client,
+          )
+        : await this.db.query(
+            `UPDATE ${this.db.schema}.data_health_checks
+             SET last_status = $4,
+                 last_reason_code = $5,
+                 last_measured_value = $6,
+                 last_threshold = $7,
+                 last_message = $8,
+                 last_evaluated_at = $9::timestamptz,
+                 last_alerted_status = $10,
+                 last_alerted_dedup_key = $11,
+                 last_alerted_at = $12::timestamptz,
+                 cooldown_until = $13::timestamptz,
+                 alert_sequence = $14,
+                 suppressed_count = $15,
+                 last_recovered_at = $16::timestamptz,
+                 next_eval_at = clock_timestamp() + make_interval(secs => $17),
+                 last_scheduled_at = clock_timestamp(),
+                 eval_lease_token = NULL,
+                 eval_lease_expires_at = NULL,
+                 updated_at = clock_timestamp()
+             WHERE owner=$1 AND ontology=$2 AND id=$3 AND eval_lease_token = $18`,
+            [
+              scopeOwner,
+              ontologyId,
+              checkId,
+              outcome.status,
+              outcome.reasonCode,
+              outcome.measuredValue,
+              outcome.threshold,
+              outcome.message,
+              tsIso,
+              nextAlertedStatus,
+              nextAlertedDedupKey,
+              nextAlertedAt ? nextAlertedAt.toISOString() : null,
+              nextCooldownUntil ? nextCooldownUntil.toISOString() : null,
+              nextAlertSequence,
+              nextSuppressedCount,
+              nextRecoveredAt ? nextRecoveredAt.toISOString() : null,
+              scheduledInterval,
+              options.expectedLeaseToken,
+            ],
+            client,
+          )
       : await this.db.query(
           `UPDATE ${this.db.schema}.data_health_checks
            SET last_status = $4,
@@ -6211,6 +6375,8 @@ export class DataHealthScheduler {
       });
     }
 
+    const intervalOverride = options?.defaultIntervalSeconds !== undefined ? configuredDefaultInterval : null;
+
     if (!claimed && !this.db.ownerIsolation) {
       claimed = await this.db.transaction(async client => {
         const { rows } = useExplicitNow
@@ -6226,10 +6392,8 @@ export class DataHealthScheduler {
                  SELECT id
                  FROM ${s}.data_health_checks
                  WHERE enabled = true
-                   AND (
-                     (next_eval_at IS NOT NULL AND next_eval_at <= $1::timestamptz)
-                     OR (next_eval_at IS NULL AND (last_evaluated_at IS NULL OR last_evaluated_at + (eval_interval_seconds * interval '1 second') <= $1::timestamptz))
-                   )
+                   AND (next_eval_at IS NULL OR next_eval_at <= $1::timestamptz)
+                   AND (last_evaluated_at IS NULL OR last_evaluated_at + make_interval(secs => COALESCE($4::int, eval_interval_seconds)) <= $1::timestamptz)
                    AND (eval_lease_token IS NULL OR eval_lease_expires_at IS NULL OR eval_lease_expires_at <= $1::timestamptz)
                  ORDER BY COALESCE(next_eval_at, last_evaluated_at) ASC NULLS FIRST, id ASC
                  LIMIT 1
@@ -6241,7 +6405,7 @@ export class DataHealthScheduler {
                FROM candidate
                WHERE c.id = candidate.id
                RETURNING c.id, c.owner, c.created_by, c.ontology, c.eval_interval_seconds, $1::timestamptz AS claimed_at`,
-              [explicitNowIso, claimToken, explicitLeaseIso],
+              [explicitNowIso, claimToken, explicitLeaseIso, intervalOverride],
               client,
             )
           : await this.db.query<{
@@ -6256,10 +6420,8 @@ export class DataHealthScheduler {
                  SELECT id
                  FROM ${s}.data_health_checks
                  WHERE enabled = true
-                   AND (
-                     (next_eval_at IS NOT NULL AND next_eval_at <= clock_timestamp())
-                     OR (next_eval_at IS NULL AND (last_evaluated_at IS NULL OR last_evaluated_at + (eval_interval_seconds * interval '1 second') <= clock_timestamp()))
-                   )
+                   AND (next_eval_at IS NULL OR next_eval_at <= clock_timestamp())
+                   AND (last_evaluated_at IS NULL OR last_evaluated_at + make_interval(secs => COALESCE($3::int, eval_interval_seconds)) <= clock_timestamp())
                    AND (eval_lease_token IS NULL OR eval_lease_expires_at IS NULL OR eval_lease_expires_at <= clock_timestamp())
                  ORDER BY COALESCE(next_eval_at, last_evaluated_at) ASC NULLS FIRST, id ASC
                  LIMIT 1
@@ -6271,7 +6433,7 @@ export class DataHealthScheduler {
                FROM candidate
                WHERE c.id = candidate.id
                RETURNING c.id, c.owner, c.created_by, c.ontology, c.eval_interval_seconds, clock_timestamp() AS claimed_at`,
-              [claimToken, leaseMs],
+              [claimToken, leaseMs, intervalOverride],
               client,
             );
         const row = rows[0];
@@ -6295,6 +6457,9 @@ export class DataHealthScheduler {
       : claimed.intervalSeconds;
 
     // Acquire RLS-protected `eval_lease_token` on `data_health_checks` when claimed via dispatch table.
+    // Enforce BOTH `next_eval_at` and `last_evaluated_at + eval_interval_seconds` guards so that if a
+    // prior worker committed an evaluation and paused past its dispatch lease TTL before updating
+    // `data_health_check_dispatch`, NO second worker can re-evaluate the check within the interval!
     if (claimed.fromDispatch) {
       const leased = await this.db.withOwner(claimed.actorOwner, async () => {
         const { rows } = useExplicitNow
@@ -6305,8 +6470,10 @@ export class DataHealthScheduler {
                WHERE owner = $1 AND ontology = $2 AND id = $3
                  AND enabled = true
                  AND (eval_lease_token IS NULL OR eval_lease_expires_at IS NULL OR eval_lease_expires_at <= $6::timestamptz)
+                 AND (next_eval_at IS NULL OR next_eval_at <= $6::timestamptz)
+                 AND (last_evaluated_at IS NULL OR last_evaluated_at + make_interval(secs => COALESCE($7::int, eval_interval_seconds)) <= $6::timestamptz)
                RETURNING id, eval_interval_seconds`,
-              [claimed.owner, claimed.ontology, claimed.checkId, claimToken, explicitLeaseIso, explicitNowIso],
+              [claimed.owner, claimed.ontology, claimed.checkId, claimToken, explicitLeaseIso, explicitNowIso, intervalOverride],
             )
           : await this.db.query<{ id: string; eval_interval_seconds: number }>(
               `UPDATE ${s}.data_health_checks
@@ -6315,19 +6482,72 @@ export class DataHealthScheduler {
                WHERE owner = $1 AND ontology = $2 AND id = $3
                  AND enabled = true
                  AND (eval_lease_token IS NULL OR eval_lease_expires_at IS NULL OR eval_lease_expires_at <= clock_timestamp())
+                 AND (next_eval_at IS NULL OR next_eval_at <= clock_timestamp())
+                 AND (last_evaluated_at IS NULL OR last_evaluated_at + make_interval(secs => COALESCE($6::int, eval_interval_seconds)) <= clock_timestamp())
                RETURNING id, eval_interval_seconds`,
-              [claimed.owner, claimed.ontology, claimed.checkId, claimToken, leaseMs],
+              [claimed.owner, claimed.ontology, claimed.checkId, claimToken, leaseMs, intervalOverride],
             );
         return rows[0];
       });
 
       if (!leased) {
-        // Either check was deleted/disabled or another worker holds an active RLS-level lease.
+        // Check was deleted/disabled, already evaluated within its interval, or another worker holds an active lease.
         const stillExists = await this.db.withOwner(claimed.actorOwner, async () => {
-          const { rows } = await this.db.query<{ enabled: boolean }>(
-            `SELECT enabled FROM ${s}.data_health_checks WHERE owner = $1 AND ontology = $2 AND id = $3`,
-            [claimed.owner, claimed.ontology, claimed.checkId],
-          );
+          const { rows } = useExplicitNow
+            ? await this.db.query<{
+                enabled: boolean;
+                eval_interval_seconds: number;
+                authoritative_next_eval_at: Date | null;
+                not_yet_due: boolean;
+              }>(
+                `SELECT enabled,
+                        eval_interval_seconds,
+                        NULLIF(
+                          GREATEST(
+                            COALESCE(next_eval_at, '-infinity'::timestamptz),
+                            CASE
+                              WHEN last_evaluated_at IS NOT NULL
+                              THEN last_evaluated_at + make_interval(secs => COALESCE($4::int, eval_interval_seconds))
+                              ELSE '-infinity'::timestamptz
+                            END
+                          ),
+                          '-infinity'::timestamptz
+                        ) AS authoritative_next_eval_at,
+                        (
+                          (next_eval_at IS NOT NULL AND next_eval_at > $5::timestamptz)
+                          OR (last_evaluated_at IS NOT NULL AND last_evaluated_at + make_interval(secs => COALESCE($4::int, eval_interval_seconds)) > $5::timestamptz)
+                        ) AS not_yet_due
+                 FROM ${s}.data_health_checks
+                 WHERE owner = $1 AND ontology = $2 AND id = $3`,
+                [claimed.owner, claimed.ontology, claimed.checkId, intervalOverride, explicitNowIso],
+              )
+            : await this.db.query<{
+                enabled: boolean;
+                eval_interval_seconds: number;
+                authoritative_next_eval_at: Date | null;
+                not_yet_due: boolean;
+              }>(
+                `SELECT enabled,
+                        eval_interval_seconds,
+                        NULLIF(
+                          GREATEST(
+                            COALESCE(next_eval_at, '-infinity'::timestamptz),
+                            CASE
+                              WHEN last_evaluated_at IS NOT NULL
+                              THEN last_evaluated_at + make_interval(secs => COALESCE($4::int, eval_interval_seconds))
+                              ELSE '-infinity'::timestamptz
+                            END
+                          ),
+                          '-infinity'::timestamptz
+                        ) AS authoritative_next_eval_at,
+                        (
+                          (next_eval_at IS NOT NULL AND next_eval_at > clock_timestamp())
+                          OR (last_evaluated_at IS NOT NULL AND last_evaluated_at + make_interval(secs => COALESCE($4::int, eval_interval_seconds)) > clock_timestamp())
+                        ) AS not_yet_due
+                 FROM ${s}.data_health_checks
+                 WHERE owner = $1 AND ontology = $2 AND id = $3`,
+                [claimed.owner, claimed.ontology, claimed.checkId, intervalOverride],
+              );
           return rows[0];
         });
         if (!stillExists) {
@@ -6341,6 +6561,21 @@ export class DataHealthScheduler {
              SET enabled = false, claim_token = NULL, lease_until = NULL, updated_at = clock_timestamp()
              WHERE check_id = $1 AND claim_token = $2`,
             [claimed.checkId, claimToken],
+          ).catch(() => {});
+        } else if (stillExists.not_yet_due && stillExists.authoritative_next_eval_at) {
+          const repairNextIso = toDate(stillExists.authoritative_next_eval_at).toISOString();
+          const repairInterval = options?.defaultIntervalSeconds !== undefined
+            ? configuredDefaultInterval
+            : Math.max(1, Number(stillExists.eval_interval_seconds ?? effectiveInterval));
+          await this.db.query(
+            `UPDATE ${s}.data_health_check_dispatch
+             SET next_run_at = GREATEST(next_run_at, $3::timestamptz),
+                 interval_seconds = $4,
+                 claim_token = NULL,
+                 lease_until = NULL,
+                 updated_at = clock_timestamp()
+             WHERE check_id = $1 AND claim_token = $2`,
+            [claimed.checkId, claimToken, repairNextIso, repairInterval],
           ).catch(() => {});
         } else {
           await this.db.query(
@@ -6391,11 +6626,15 @@ export class DataHealthScheduler {
         },
       );
 
+      if (options?.onAfterEvaluate) {
+        await options.onAfterEvaluate(evaluation);
+      }
+
       if (claimed.fromDispatch) {
         if (useExplicitNow) {
           await this.db.query(
             `UPDATE ${s}.data_health_check_dispatch
-             SET next_run_at = $3::timestamptz,
+             SET next_run_at = GREATEST(next_run_at, $3::timestamptz),
                  interval_seconds = $4,
                  claim_token = NULL,
                  lease_until = NULL,
@@ -6406,7 +6645,7 @@ export class DataHealthScheduler {
         } else {
           await this.db.query(
             `UPDATE ${s}.data_health_check_dispatch
-             SET next_run_at = clock_timestamp() + ($3 * interval '1 second'),
+             SET next_run_at = GREATEST(next_run_at, clock_timestamp() + ($3 * interval '1 second')),
                  interval_seconds = $3,
                  claim_token = NULL,
                  lease_until = NULL,
@@ -6515,6 +6754,7 @@ export class DataHealthScheduler {
       includeUnknown?: boolean;
       signal?: AbortSignal;
       now?: Date;
+      claimLeaseMs?: number;
     },
   ): Promise<DataHealthAlertSweepResult> {
     if (this.alertDeliverer) {
@@ -6522,6 +6762,7 @@ export class DataHealthScheduler {
         limit: options?.limit,
         states: options?.includeUnknown === false ? ['pending'] : ['pending', 'delivery_unknown'],
         signal: options?.signal,
+        claimLeaseMs: options?.claimLeaseMs,
       });
     }
     if (this.notificationEgress) {
