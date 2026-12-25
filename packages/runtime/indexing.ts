@@ -35,6 +35,166 @@ class PartitionLeaseLostError extends Error {
   }
 }
 
+interface WaitForGraphNode {
+  id: string;
+  owner: string;
+  ontology: string;
+  source: string;
+  stream: string;
+  enqueueSeq: string | null;
+  submittedAt: string;
+  isReadyHead: boolean;
+}
+
+interface WaitForGraphEdge {
+  fromId: string;
+  toId: string;
+}
+
+/**
+ * Iterative Tarjan Strongly Connected Components (O(V + E), zero recursion-stack limit,
+ * zero arbitrary depth cutoff). Returns every SCC representing a mathematically proven cycle
+ * (size >= 2 or explicit self-loop).
+ */
+function findCyclicSccs(
+  nodeIds: readonly string[],
+  adjacency: ReadonlyMap<string, readonly string[]>,
+): string[][] {
+  let nextIndex = 0;
+  const index = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const tarjanStack: string[] = [];
+  const cyclicSccs: string[][] = [];
+
+  type Frame = { node: string; neighbors: readonly string[]; cursor: number };
+
+  for (const root of nodeIds) {
+    if (index.has(root)) continue;
+    const callStack: Frame[] = [];
+    index.set(root, nextIndex);
+    lowlink.set(root, nextIndex);
+    nextIndex++;
+    tarjanStack.push(root);
+    onStack.add(root);
+    callStack.push({ node: root, neighbors: adjacency.get(root) ?? [], cursor: 0 });
+
+    while (callStack.length > 0) {
+      const frame = callStack[callStack.length - 1]!;
+      if (frame.cursor < frame.neighbors.length) {
+        const w = frame.neighbors[frame.cursor++]!;
+        if (!index.has(w)) {
+          index.set(w, nextIndex);
+          lowlink.set(w, nextIndex);
+          nextIndex++;
+          tarjanStack.push(w);
+          onStack.add(w);
+          callStack.push({ node: w, neighbors: adjacency.get(w) ?? [], cursor: 0 });
+        } else if (onStack.has(w)) {
+          const curLow = lowlink.get(frame.node)!;
+          const wIdx = index.get(w)!;
+          if (wIdx < curLow) lowlink.set(frame.node, wIdx);
+        }
+      } else {
+        callStack.pop();
+        const v = frame.node;
+        const vLow = lowlink.get(v)!;
+        if (callStack.length > 0) {
+          const parent = callStack[callStack.length - 1]!.node;
+          const pLow = lowlink.get(parent)!;
+          if (vLow < pLow) lowlink.set(parent, vLow);
+        }
+        if (vLow === index.get(v)!) {
+          const scc: string[] = [];
+          while (true) {
+            const w = tarjanStack.pop()!;
+            onStack.delete(w);
+            scc.push(w);
+            if (w === v) break;
+          }
+          const hasSelfLoop = scc.length === 1 && (adjacency.get(v)?.includes(v) ?? false);
+          if (scc.length >= 2 || hasSelfLoop) {
+            cyclicSccs.push(scc);
+          }
+        }
+      }
+    }
+  }
+  return cyclicSccs;
+}
+
+function compareCycleScores(
+  a: { seq: bigint | null; atMs: number; id: string },
+  b: { seq: bigint | null; atMs: number; id: string },
+): number {
+  if (a.seq !== b.seq) {
+    if (a.seq === null) return 1;
+    if (b.seq === null) return -1;
+    return a.seq < b.seq ? -1 : 1;
+  }
+  if (a.atMs !== b.atMs) return a.atMs < b.atMs ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * Given the unapplied wait-for graph, computes the deterministic cycle-breaker ready stream-head
+ * for every proven cyclic SCC (ordered by minimum cycle-member (enqueueSeq, submittedAt, id)).
+ */
+function selectProvenCycleBreakerHeads(
+  nodes: readonly WaitForGraphNode[],
+  edges: readonly WaitForGraphEdge[],
+): string[] {
+  if (!nodes.length || !edges.length) return [];
+  const nodeById = new Map<string, WaitForGraphNode>();
+  const adjacency = new Map<string, string[]>();
+  for (const n of nodes) {
+    nodeById.set(n.id, n);
+  }
+  for (const e of edges) {
+    if (!nodeById.has(e.fromId) || !nodeById.has(e.toId)) continue;
+    let list = adjacency.get(e.fromId);
+    if (!list) {
+      list = [];
+      adjacency.set(e.fromId, list);
+    }
+    list.push(e.toId);
+  }
+  const cyclicSccs = findCyclicSccs(
+    nodes.map(n => n.id),
+    adjacency,
+  );
+  if (!cyclicSccs.length) return [];
+
+  const winners: Array<{ seq: bigint | null; atMs: number; id: string }> = [];
+  for (const scc of cyclicSccs) {
+    const sccNodes = scc.map(id => nodeById.get(id)!).filter(Boolean);
+    const readyHeads = sccNodes.filter(n => n.isReadyHead);
+    if (!readyHeads.length) continue;
+
+    // Score each ready head by the minimum (enqueueSeq, submittedAt) across cycle-member rows in its own stream.
+    let best: { seq: bigint | null; atMs: number; id: string } | undefined;
+    for (const head of readyHeads) {
+      let minSeq: bigint | null = null;
+      let minAtMs = Number.POSITIVE_INFINITY;
+      for (const m of sccNodes) {
+        if (m.source !== head.source || m.stream !== head.stream) continue;
+        const seq = m.enqueueSeq !== null ? BigInt(m.enqueueSeq) : null;
+        if (seq !== null && (minSeq === null || seq < minSeq)) minSeq = seq;
+        const atMs = Date.parse(m.submittedAt);
+        if (Number.isFinite(atMs) && atMs < minAtMs) minAtMs = atMs;
+      }
+      const candidate = { seq: minSeq, atMs: minAtMs, id: head.id };
+      if (!best || compareCycleScores(candidate, best) < 0) {
+        best = candidate;
+      }
+    }
+    if (best) winners.push(best);
+  }
+
+  winners.sort(compareCycleScores);
+  return winners.map(w => w.id);
+}
+
 export function indexPartitionLeasesTableDdl(schema: string): string {
   return `
     CREATE TABLE IF NOT EXISTS ${schema}.index_partition_leases (
@@ -1248,102 +1408,112 @@ export class Indexing {
             AND ${entityScopedPrecedenceClause('t')}
           ORDER BY t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
 
-        // Tier-2 cycle breaker: restricted STRICTLY to mathematically proven directed wait-for cycles
-        // over currently unapplied rows (never fires on external offset gaps or backed-off streams!).
+        // Tier-2 cycle breaker: complete O(V + E) iterative Tarjan SCC over the unapplied wait-for graph
+        // (zero arbitrary depth cap; fires ONLY on mathematically proven cycles, never on offset gaps!).
         if (!row) {
-          row = (await this.db.query(`WITH RECURSIVE unapplied AS (
-              SELECT t.id, t.owner, t.ontology, t.source, t.stream, t.offset_value,
-                     t.enqueue_seq, t.submitted_at, t.entity_keys,
-                     (t.offset_value = s.applied_offset + 1 AND (t.retry_at IS NULL OR t.retry_at <= now())) AS is_ready_head
-              FROM ${this.db.schema}.index_transactions t
-              JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
-              WHERE t.state IN ('pending', 'canceled')
-                AND t.applied_at IS NULL
-                AND t.offset_value > s.applied_offset
-            ),
-            edges AS (
-              -- Edge Type 1: non-head unapplied row waits on its own stream's ready head (no edge if stream is gapped/backed-off)
-              SELECT u.id AS from_id, v.id AS to_id
-              FROM unapplied u
-              JOIN unapplied v
-                ON v.owner = u.owner
-               AND v.ontology = u.ontology
-               AND v.source = u.source
-               AND v.stream = u.stream
-               AND v.is_ready_head
-               AND v.offset_value < u.offset_value
-              UNION
-              -- Edge Type 2: ready stream-head waits on an earlier unapplied row in another stream sharing entity_keys
-              SELECT u.id AS from_id, v.id AS to_id
-              FROM unapplied u
-              JOIN unapplied v
-                ON v.owner = u.owner
-               AND v.ontology = u.ontology
-               AND (v.source <> u.source OR v.stream <> u.stream)
-               AND v.id <> u.id
-               AND u.is_ready_head
-               AND cardinality(u.entity_keys) > 0
-               AND v.entity_keys && u.entity_keys
-              CROSS JOIN LATERAL (
-                SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
-                FROM unapplied mine
-                WHERE mine.owner = u.owner
-                  AND mine.ontology = u.ontology
-                  AND mine.source = u.source
-                  AND mine.stream = u.stream
-                  AND mine.entity_keys && u.entity_keys
-                  AND mine.entity_keys && v.entity_keys
-              ) shared_min
-              WHERE v.enqueue_seq < shared_min.min_seq
-                 OR (v.enqueue_seq IS NOT DISTINCT FROM shared_min.min_seq AND v.submitted_at < shared_min.min_at)
-            ),
-            walk AS (
-              SELECT u.id AS start_id, u.owner, u.ontology, u.id AS curr_id,
-                     ARRAY[u.id] AS path, false AS closed
-              FROM unapplied u
-              WHERE u.is_ready_head
-              UNION ALL
-              SELECT w.start_id, w.owner, w.ontology, e.to_id AS curr_id,
-                     CASE WHEN e.to_id = w.start_id THEN w.path ELSE w.path || e.to_id END AS path,
-                     (e.to_id = w.start_id) AS closed
-              FROM walk w
-              JOIN edges e ON e.from_id = w.curr_id
-              WHERE NOT w.closed
-                AND cardinality(w.path) <= 32
-                AND (e.to_id = w.start_id OR NOT (e.to_id = ANY(w.path)))
-            ),
-            proven_cycle_heads AS (
-              SELECT w.start_id AS id, w.owner, w.ontology,
-                     MIN(m.enqueue_seq) AS cycle_min_seq,
-                     MIN(m.submitted_at) AS cycle_min_at
-              FROM walk w
-              JOIN unapplied start_u ON start_u.id = w.start_id
-              JOIN unapplied m
-                ON m.id = ANY(w.path)
-               AND m.source = start_u.source
-               AND m.stream = start_u.stream
-              WHERE w.closed
-              GROUP BY w.start_id, w.owner, w.ontology
+          const graphRes = (
+            await this.db.query<{ nodes: WaitForGraphNode[]; edges: WaitForGraphEdge[] }>(
+              `WITH unapplied AS (
+                 SELECT t.id, t.owner, t.ontology, t.source, t.stream, t.offset_value,
+                        t.enqueue_seq, t.submitted_at, t.entity_keys,
+                        (t.offset_value = s.applied_offset + 1 AND (t.retry_at IS NULL OR t.retry_at <= now())) AS is_ready_head
+                 FROM ${this.db.schema}.index_transactions t
+                 JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
+                 WHERE t.state IN ('pending', 'canceled')
+                   AND t.applied_at IS NULL
+                   AND t.offset_value > s.applied_offset
+               ),
+               edges AS (
+                 -- Edge Type 1: non-head unapplied row waits on its own stream's ready head (no edge if stream is gapped/backed-off)
+                 SELECT u.id AS from_id, v.id AS to_id
+                 FROM unapplied u
+                 JOIN unapplied v
+                   ON v.owner = u.owner
+                  AND v.ontology = u.ontology
+                  AND v.source = u.source
+                  AND v.stream = u.stream
+                  AND v.is_ready_head
+                  AND v.offset_value < u.offset_value
+                 UNION
+                 -- Edge Type 2: ready stream-head waits on an earlier unapplied row in another stream sharing entity_keys
+                 SELECT u.id AS from_id, v.id AS to_id
+                 FROM unapplied u
+                 JOIN unapplied v
+                   ON v.owner = u.owner
+                  AND v.ontology = u.ontology
+                  AND (v.source <> u.source OR v.stream <> u.stream)
+                  AND v.id <> u.id
+                  AND u.is_ready_head
+                  AND cardinality(u.entity_keys) > 0
+                  AND v.entity_keys && u.entity_keys
+                 CROSS JOIN LATERAL (
+                   SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
+                   FROM unapplied mine
+                   WHERE mine.owner = u.owner
+                     AND mine.ontology = u.ontology
+                     AND mine.source = u.source
+                     AND mine.stream = u.stream
+                     AND mine.entity_keys && u.entity_keys
+                     AND mine.entity_keys && v.entity_keys
+                 ) shared_min
+                 WHERE v.enqueue_seq < shared_min.min_seq
+                    OR (v.enqueue_seq IS NOT DISTINCT FROM shared_min.min_seq AND v.submitted_at < shared_min.min_at)
+               ),
+               edge_nodes AS (
+                 SELECT from_id AS id FROM edges
+                 UNION
+                 SELECT to_id AS id FROM edges
+               )
+               SELECT
+                 COALESCE((
+                   SELECT json_agg(json_build_object(
+                     'id', u.id,
+                     'owner', u.owner,
+                     'ontology', u.ontology,
+                     'source', u.source,
+                     'stream', u.stream,
+                     'enqueueSeq', u.enqueue_seq::text,
+                     'submittedAt', u.submitted_at,
+                     'isReadyHead', u.is_ready_head
+                   ))
+                   FROM unapplied u
+                   JOIN edge_nodes en ON en.id = u.id
+                 ), '[]'::json) AS nodes,
+                 COALESCE((
+                   SELECT json_agg(json_build_object('fromId', e.from_id, 'toId', e.to_id))
+                   FROM edges e
+                 ), '[]'::json) AS edges`,
+              [],
+              client,
             )
-            SELECT t.*
-            FROM ${this.db.schema}.index_transactions t
-            JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
-            JOIN proven_cycle_heads ch ON ch.id = t.id
-            WHERE ($1::uuid IS NULL OR t.id = $1)
-              ${partitionPredicate}
-              AND NOT EXISTS (
-                SELECT 1 FROM proven_cycle_heads other
-                WHERE other.owner = ch.owner
-                  AND other.ontology = ch.ontology
-                  AND other.id <> ch.id
-                  AND (
-                    other.cycle_min_seq < ch.cycle_min_seq
-                    OR (other.cycle_min_seq IS NOT DISTINCT FROM ch.cycle_min_seq AND other.cycle_min_at < ch.cycle_min_at)
-                    OR (other.cycle_min_seq IS NOT DISTINCT FROM ch.cycle_min_seq AND other.cycle_min_at IS NOT DISTINCT FROM ch.cycle_min_at AND other.id < ch.id)
-                  )
+          ).rows[0];
+          const winnerIds = graphRes
+            ? selectProvenCycleBreakerHeads(graphRes.nodes ?? [], graphRes.edges ?? [])
+            : [];
+          if (winnerIds.length > 0) {
+            const tier2Params = partitioned
+              ? [selected ?? null, partitionCount, partitionId!, winnerIds]
+              : [selected ?? null, winnerIds];
+            const winnerParam = partitioned ? '$4::uuid[]' : '$2::uuid[]';
+            row = (
+              await this.db.query(
+                `SELECT t.*
+                 FROM ${this.db.schema}.index_transactions t
+                 JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
+                 WHERE t.id = ANY(${winnerParam})
+                   AND t.state IN ('pending', 'canceled')
+                   AND t.applied_at IS NULL
+                   AND t.offset_value = s.applied_offset + 1
+                   AND (t.retry_at IS NULL OR t.retry_at <= now())
+                   AND ($1::uuid IS NULL OR t.id = $1)
+                   ${partitionPredicate}
+                 ORDER BY array_position(${winnerParam}, t.id) ASC
+                 FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`,
+                tier2Params,
+                client,
               )
-            ORDER BY ch.cycle_min_seq ASC, ch.cycle_min_at ASC, t.id ASC
-            FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+            ).rows[0];
+          }
         }
         // The existing exclusive fallback reruns this callback. It must not switch to another stream.
         if (!row) { selected = undefined; return false; }

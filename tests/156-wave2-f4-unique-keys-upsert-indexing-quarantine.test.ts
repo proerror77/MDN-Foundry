@@ -2442,3 +2442,64 @@ test('20. [P1 Codex Round 5] Tier-2 cycle fallback refuses to fire on an externa
     await f.close();
   }
 });
+
+test('21. [P1 Codex Round 6] Complete Tarjan SCC cycle detection breaks and drains a 17-stream (34-edge) cycle cleanly with zero stalls', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+    const streamCount = 17;
+    const submittedIds: string[] = [];
+
+    // Phase 1: submit S_i offset 2 on entity E_i (seq = 1..17)
+    for (let i = 0; i < streamCount; i++) {
+      const res = await indexing.submit(f.accessA, f.model, {
+        source: 'CustomerFeed',
+        stream: `ring-${i}`,
+        offset: 2,
+        mode: 'stream',
+        observedAt: `2026-12-25T18:${String(i).padStart(2, '0')}:02.000Z`,
+        rows: [{ id: `ring-E-${i}`, name: `S${i}-off2`, email: `ring-${i}@review.io`, tier: 'pro', seq: 2 }],
+      });
+      submittedIds.push(res.id);
+    }
+
+    // Phase 2: submit S_i offset 1 on entity E_((i+1) mod 17) (seq = 18..34)
+    // Forms an exact 17-stream, 34-node, 34-edge directed wait-for cycle!
+    for (let i = 0; i < streamCount; i++) {
+      const nextEntity = (i + 1) % streamCount;
+      const res = await indexing.submit(f.accessA, f.model, {
+        source: 'CustomerFeed',
+        stream: `ring-${i}`,
+        offset: 1,
+        mode: 'stream',
+        observedAt: `2026-12-25T18:${String(i).padStart(2, '0')}:01.000Z`,
+        rows: [{ id: `ring-E-${nextEntity}`, name: `S${i}-off1`, email: `ring-${nextEntity}@review.io`, tier: 'free', seq: 1 }],
+      });
+      submittedIds.push(res.id);
+    }
+
+    // Drain all 34 transactions cleanly with zero stalls!
+    let drained = 0;
+    while (await indexing.runOne()) {
+      drained++;
+      assert.ok(drained <= streamCount * 2, 'Must not exceed 34 drained transactions');
+    }
+    assert.equal(drained, streamCount * 2, 'All 34 transactions in the 17-stream cycle must drain with 0 stalls');
+
+    // Verify every single transaction reached state = 'applied'
+    for (const id of submittedIds) {
+      const inspected = await indexing.inspect(f.accessA, f.model, id);
+      assert.equal(inspected.state, 'applied', `Transaction ${id} must be applied`);
+    }
+
+    // Verify all 17 entities exist cleanly in the projection
+    for (let i = 0; i < streamCount; i++) {
+      const obj = await f.rlsDb.withOwner(ownerA.owner, () =>
+        new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: `ring-E-${i}` }),
+      );
+      assert.equal(obj.properties.email, `ring-${i}@review.io`);
+    }
+  } finally {
+    await f.close();
+  }
+});
