@@ -5,7 +5,16 @@ import { PIPELINE_SYNC_TIMING_CHECK_EXPRESSION, scheduleDeletionDdl } from './pi
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
-import { DATA_HEALTH_INDEXES, DATA_HEALTH_TABLES, dataHealthTableStatements } from './data-health.js';
+import {
+  DATA_HEALTH_DISPATCH_TABLES,
+  DATA_HEALTH_INDEXES,
+  DATA_HEALTH_SCHEDULER_INDEXES,
+  DATA_HEALTH_TABLES,
+  dataHealthDispatchTableStatements,
+  dataHealthSchedulerExpandColumns,
+  dataHealthTableStatements,
+} from './data-health.js';
+import { ensurePgvectorHnswIndexesOnline } from './semantic-pgvector.js';
 import { AUTOMATE_GUARDRAILS_INDEXES, AUTOMATE_GUARDRAILS_TABLES, automateGuardrailsTableStatements } from './automate-guardrails.js';
 import {
   PROCESS_NOTIFICATION_DELIVERY_STATE_CHECK,
@@ -679,6 +688,15 @@ async function propagateDataHealthRlsAndGrantsOnline(
       db,
       table,
       ['pipeline_definitions', 'releases'],
+      ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+      opts,
+    );
+  }
+  for (const table of DATA_HEALTH_DISPATCH_TABLES) {
+    await propagateTableGrantsOnline(
+      db,
+      table,
+      ['pipeline_definitions', 'object_rules', 'releases'],
       ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
       opts,
     );
@@ -1925,6 +1943,89 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         await propagateOwnerRlsOnline(db, 'quarantined_rows', ['objects', 'pipeline_builds'], opts);
         await propagateTableGrantsOnline(db, 'quarantined_rows', ['objects', 'releases'], ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], opts);
       }
+    },
+  },
+  {
+    id: '0.20.2-wave2-f5-scheduler-egress-semantic-hnsw',
+    phase: 'expand',
+    description: 'Add PG-leased DataHealthScheduler columns/dispatch indexes with FORCE RLS & grants parity and graceful pgvector HNSW setup',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const hasTable = async (name: string) =>
+        Boolean((await db.query<{ r: string | null }>('SELECT to_regclass($1) AS r', [`${s}.${name}`])).rows[0]?.r);
+
+      // 1. Additive PG-leased DataHealthScheduler columns on data_health_checks
+      if (await hasTable('data_health_checks')) {
+        for (const col of dataHealthSchedulerExpandColumns()) {
+          await ensureColumnOnline(db, { table: 'data_health_checks', column: col.column, definition: col.definition }, opts);
+        }
+      }
+
+      // 2. Non-RLS worker dispatch index tables (mirroring process_notification_dispatch / pipeline_sync_schedules)
+      for (const ddl of dataHealthDispatchTableStatements(s)) {
+        // Dispatch DDL includes CREATE TABLE + CREATE INDEX; apply table DDL with lock-safe wrapper
+        if (/^\s*CREATE\s+TABLE\b/i.test(ddl)) {
+          await runLockSafeDdl(db, ddl, opts);
+        }
+      }
+      for (const idx of DATA_HEALTH_SCHEDULER_INDEXES) {
+        if (await hasTable(idx.table)) {
+          await createIndexConcurrently(db, idx, opts);
+        }
+      }
+
+      // 3. Backfill dispatch rows for pre-existing checks & unresolved external alerts BEFORE RLS/worker startup
+      if ((await hasTable('data_health_checks')) && (await hasTable('data_health_check_dispatch'))) {
+        await runLockSafeDdl(
+          db,
+          `INSERT INTO ${s}.data_health_check_dispatch (
+             check_id, owner, actor_owner, ontology, enabled, interval_seconds, next_run_at, updated_at
+           )
+           SELECT
+             id,
+             owner,
+             created_by,
+             ontology,
+             enabled,
+             COALESCE(eval_interval_seconds, 60),
+             COALESCE(next_eval_at, clock_timestamp()),
+             clock_timestamp()
+           FROM ${s}.data_health_checks
+           ON CONFLICT (check_id) DO NOTHING`,
+          opts,
+        );
+      }
+      if ((await hasTable('data_health_alerts')) && (await hasTable('data_health_alert_dispatch'))) {
+        await runLockSafeDdl(
+          db,
+          `INSERT INTO ${s}.data_health_alert_dispatch (
+             alert_id, check_id, owner, actor_owner, ontology, delivery_state, emitted_at, updated_at
+           )
+           SELECT
+             a.id,
+             a.check_id,
+             a.owner,
+             COALESCE(c.created_by, a.owner),
+             a.ontology,
+             a.delivery_state,
+             a.emitted_at,
+             clock_timestamp()
+           FROM ${s}.data_health_alerts a
+           LEFT JOIN ${s}.data_health_checks c ON c.id = a.check_id
+           WHERE a.egress_target IS NOT NULL
+             AND a.check_id IS NOT NULL
+             AND a.delivery_state IN ('pending', 'delivery_unknown')
+           ON CONFLICT (alert_id) DO NOTHING`,
+          opts,
+        );
+      }
+
+      // 4. Propagate owner RLS + non-owner CRUD grants across Data Health tables and dispatch indexes
+      await propagateDataHealthRlsAndGrantsOnline(db, opts);
+
+      // 5. Opportunistically ensure pgvector HNSW indexes when available (degrades gracefully on standard PG17)
+      await ensurePgvectorHnswIndexesOnline(db, { m: 16, efConstruction: 64, concurrent: true });
     },
   },
 ];

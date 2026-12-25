@@ -79,6 +79,7 @@ type Row = {
   last_state: string | null;
   deadline: Date;
   watch_commit: string | null;
+  watch_scan: Date | null;
 };
 export async function initializeObservationInterests(db: Database) {
   await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.observation_interests(
@@ -654,16 +655,46 @@ export class ObservationInterests {
     const s = this.db.schema;
     const force = wake === true;
     const notifiedAt = typeof wake === 'string' || wake instanceof Date ? wake : null;
+    // Phase 0: read-only candidate discovery so idle watching interests with zero new commits issue 0 UPDATEs.
+    const candidates = (
+      await this.db.query<Row>(
+        `SELECT i.* FROM ${s}.observation_interests i
+         WHERE i.state='watching'
+           AND ($1 OR i.watch_scan IS NULL
+             OR i.watch_scan <= GREATEST(now() - interval '1 second', COALESCE($2::timestamptz, '-infinity'::timestamptz)))
+         ORDER BY i.watch_scan NULLS FIRST, i.id`,
+        [force, notifiedAt],
+      )
+    ).rows;
+    if (!candidates.length) return false;
+    let targetId: string | undefined;
+    const latestByOwner = new Map<string, string>();
+    for (const candidate of candidates) {
+      if (force || candidate.watch_commit === null || candidate.watch_scan === null) {
+        targetId = candidate.id;
+        break;
+      }
+      let through = latestByOwner.get(candidate.owner);
+      if (through === undefined) {
+        through = await this.db.withOwner(candidate.owner, () => latestCommit(this.db, candidate.owner, this.db.pool));
+        latestByOwner.set(candidate.owner, through);
+      }
+      if (BigInt(through) > BigInt(candidate.watch_commit)) {
+        targetId = candidate.id;
+        break;
+      }
+    }
+    if (!targetId) return false;
+
     return this.db.transaction(async (client) => {
       const row = (
         await this.db.query<Row>(
           `SELECT i.* FROM ${s}.observation_interests i
-           WHERE i.state='watching'
-             AND ($1 OR i.watch_scan IS NULL
-               OR i.watch_scan <= GREATEST(now() - interval '1 second', COALESCE($2::timestamptz, '-infinity'::timestamptz)))
-           ORDER BY i.watch_scan NULLS FIRST, i.id
-           FOR UPDATE OF i SKIP LOCKED LIMIT 1`,
-          [force, notifiedAt],
+           WHERE i.id=$1 AND i.state='watching'
+             AND ($2 OR i.watch_scan IS NULL
+               OR i.watch_scan <= GREATEST(now() - interval '1 second', COALESCE($3::timestamptz, '-infinity'::timestamptz)))
+           FOR UPDATE OF i SKIP LOCKED`,
+          [targetId, force, notifiedAt],
           client,
         )
       ).rows[0];

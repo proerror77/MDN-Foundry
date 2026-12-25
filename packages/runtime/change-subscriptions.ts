@@ -293,23 +293,41 @@ export class ChangeSubscriptions {
     const s = this.db.schema;
     const force = wake === true;
     const notifiedAt = typeof wake === 'string' || wake instanceof Date ? wake : null;
+    // Phase 0: read-only candidate discovery so idle subscriptions with zero new commits issue 0 UPDATEs.
+    const candidates = (await this.db.query<Row & { last_scan: Date | null }>(`WITH due AS (
+        SELECT id, ontology, owner, request_id, conversation_id, principal, footprint, position, plan_digest, last_scan,
+          min(last_scan) OVER (PARTITION BY owner) AS owner_last_scan
+        FROM ${s}.change_subscriptions
+        WHERE cancelled_at IS NULL AND ($1 OR NOT (footprint ? 'machinery'))
+          AND ($2 OR last_scan IS NULL OR last_scan<=GREATEST(now()-interval '1 second', COALESCE($3::timestamptz, '-infinity'::timestamptz)))
+      )
+      SELECT id, ontology, owner, request_id, conversation_id, principal, footprint, position::text, plan_digest, last_scan
+      FROM due ORDER BY owner_last_scan NULLS FIRST, last_scan NULLS FIRST, owner, id`,
+      [Boolean(this.planner), force, notifiedAt])).rows;
+    if (!candidates.length) return false;
+    let target: Row | undefined;
+    const latestByOwner = new Map<string, string>();
+    for (const row of candidates) {
+      if (force || row.last_scan === null || row.footprint.machinery) {
+        target = row;
+        break;
+      }
+      let through = latestByOwner.get(row.owner);
+      if (through === undefined) {
+        through = await this.db.withOwner(row.owner, () => latestCommit(this.db, row.owner, this.db.pool));
+        latestByOwner.set(row.owner, through);
+      }
+      if (BigInt(through) > BigInt(row.position)) {
+        target = row;
+        break;
+      }
+    }
+    if (!target) return false;
     const claimed = await this.db.transaction(async client => {
-      // Round-robin fairness across owners (scaling 09.3): rank owners by their oldest scanned due subscription first.
-      const row = (await this.db.query<Row>(`WITH due AS (
-          SELECT id, ontology, owner, request_id, conversation_id, principal, footprint, position, plan_digest, last_scan,
-            min(last_scan) OVER (PARTITION BY owner) AS owner_last_scan
-          FROM ${s}.change_subscriptions
-          WHERE cancelled_at IS NULL AND ($1 OR NOT (footprint ? 'machinery'))
-            AND ($2 OR last_scan IS NULL OR last_scan<=GREATEST(now()-interval '1 second', COALESCE($3::timestamptz, '-infinity'::timestamptz)))
-        )
-        SELECT id, ontology, owner, request_id, conversation_id, principal, footprint, position::text, plan_digest
-        FROM due ORDER BY owner_last_scan NULLS FIRST, last_scan NULLS FIRST, owner, id
-        LIMIT 1`, [Boolean(this.planner), force, notifiedAt], client)).rows[0];
-      if (!row) return undefined;
       const locked = (await this.db.query<Row>(`SELECT id, ontology, owner, request_id, conversation_id, principal, footprint, position::text, plan_digest
         FROM ${s}.change_subscriptions WHERE id=$1 AND cancelled_at IS NULL
           AND ($2 OR last_scan IS NULL OR last_scan<=GREATEST(now()-interval '1 second', COALESCE($3::timestamptz, '-infinity'::timestamptz)))
-        FOR UPDATE SKIP LOCKED`, [row.id, force, notifiedAt], client)).rows[0];
+        FOR UPDATE SKIP LOCKED`, [target.id, force, notifiedAt], client)).rows[0];
       if (locked) await this.db.query(`UPDATE ${s}.change_subscriptions SET last_scan=now() WHERE id=$1`, [locked.id], client);
       return locked;
     });

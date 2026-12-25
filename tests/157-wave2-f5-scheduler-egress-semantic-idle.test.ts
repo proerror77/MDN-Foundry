@@ -1,0 +1,1019 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { MCP_AGENT_CORE_TOOLS } from '../apps/gateway/mcp-profiles.js';
+import { createWorker } from '../apps/worker/start.js';
+import { InvalidInput, type Principal } from '../packages/core/identity.js';
+import { addProcessLogs } from '../packages/ontology/process-definition.js';
+import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { Automation } from '../packages/runtime/automation.js';
+import { ChangeSubscriptions } from '../packages/runtime/change-subscriptions.js';
+import {
+  DataHealthEngine,
+  DataHealthScheduler,
+  UnresolvedDataHealthDeliveriesError,
+  type DataHealthScheduledAlertEvent,
+} from '../packages/runtime/data-health.js';
+import { Database } from '../packages/runtime/database.js';
+import type { VersionedFunction } from '../packages/runtime/functions.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { ModelEgress } from '../packages/runtime/model-egress.js';
+import { NotificationEgressDispatcher } from '../packages/runtime/notification-egress.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { ObservationInterests } from '../packages/runtime/observation-interests.js';
+import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
+import { QuarantineService } from '../packages/runtime/quarantine.js';
+import { SemanticIndexer } from '../packages/runtime/semantic-indexer.js';
+import {
+  applyPgvectorHnswEfSearch,
+  enablePgvectorHnswIndex,
+  probePgvectorHnswCapability,
+} from '../packages/runtime/semantic-pgvector.js';
+import { SemanticSearch } from '../packages/runtime/semantic.js';
+import { Tasks } from '../packages/runtime/tasks.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
+import type { WorkflowLlmDriver } from '../packages/runtime/workflow-llm.js';
+
+const ownerA: Principal = {
+  owner: 'f5-owner-alpha',
+  scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
+};
+
+const ownerB: Principal = {
+  owner: 'f5-owner-beta',
+  scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write', 'tasks:read', 'tasks:write'],
+};
+
+function buildTestOntology(extraFunctions: OntologyDocument['functionTypes'] = []): OntologyDocument {
+  const doc: OntologyDocument = {
+    id: 'Wave2F5Closeout',
+    version: '1',
+    objectTypes: [
+      {
+        apiName: 'OperationalNote',
+        displayName: 'Operational Note',
+        description: 'Operational note for F5 scheduler, semantic batching, and idle churn testing',
+        primaryKey: 'id',
+        titleProperty: 'title',
+        properties: {
+          id: { description: 'Note ID', schema: { type: 'string' }, required: true },
+          title: { description: 'Title', schema: { type: 'string' }, required: true },
+          body: { description: 'Body text', schema: { type: 'string' }, required: true },
+          status: {
+            description: 'Lifecycle status',
+            schema: { type: 'string', enum: ['open', 'triaged', 'closed'] },
+            required: true,
+          },
+          dueAt: { description: 'Optional future deadline ISO timestamp', schema: { type: 'string', format: 'date-time' }, required: false },
+        },
+        interfaces: {},
+      },
+    ],
+    interfaceTypes: [],
+    linkTypes: [],
+    actionTypes: [
+      {
+        apiName: 'MarkTriaged',
+        description: 'Mark note triaged',
+        objectParameters: { note: 'OperationalNote' },
+        submissionCriteria: [],
+        parameters: {
+          type: 'object',
+          properties: {
+            note: { type: 'object' },
+            expectedRevision: { type: 'integer' },
+          },
+          required: ['note', 'expectedRevision'],
+          additionalProperties: false,
+        },
+        rules: [
+          {
+            op: 'editObject',
+            object: { parameter: 'note' },
+            expectedRevision: { parameter: 'expectedRevision' },
+            properties: { status: { literal: 'triaged' } },
+          },
+        ],
+        result: { type: 'OperationalNote', id: { parameter: 'note', path: ['id'] } },
+      },
+    ],
+    functionTypes: [
+      {
+        apiName: 'ReadOpsNotes',
+        description: 'Synthetic ops notes feed',
+        parameters: { type: 'object' },
+        returns: { type: 'object' },
+      },
+      ...extraFunctions,
+    ],
+    dataSources: [
+      {
+        apiName: 'OpsNotesFeed',
+        objectType: 'OperationalNote',
+        function: 'ReadOpsNotes',
+        properties: { id: 'id', title: 'title', body: 'body', status: 'status' },
+      },
+    ],
+  };
+  addProcessLogs(doc, [{ type: 'OperationalNote', property: 'status' }]);
+  return doc;
+}
+
+function createFailOnCallLlmSpy() {
+  let calls = 0;
+  const driver: WorkflowLlmDriver = {
+    model: 'f5-zero-llm-spy',
+    supportedModels: [{ provider: 'spy', name: 'f5-zero-llm-spy' }],
+    async run() {
+      calls++;
+      throw new Error('ZERO-LLM VIOLATION: WorkflowLlmDriver.run() must never be called by Data Health');
+    },
+    async runConfigured() {
+      calls++;
+      throw new Error('ZERO-LLM VIOLATION: WorkflowLlmDriver.runConfigured() must never be called by Data Health');
+    },
+  };
+  return {
+    driver,
+    get calls() {
+      return calls;
+    },
+  };
+}
+
+function spyModelEgressDecide() {
+  let calls = 0;
+  const original = ModelEgress.prototype.decide;
+  ModelEgress.prototype.decide = async function (..._args: Parameters<typeof original>) {
+    calls++;
+    throw new Error('ZERO-LLM VIOLATION: ModelEgress.decide() must never be called by Data Health');
+  };
+  return {
+    get calls() {
+      return calls;
+    },
+    restore() {
+      ModelEgress.prototype.decide = original;
+    },
+  };
+}
+
+async function createRlsFixture(options?: { functions?: VersionedFunction[] }) {
+  const url = process.env.EIGOS_TEST_DATABASE_URL!;
+  assert.ok(url, 'EIGOS_TEST_DATABASE_URL must be set');
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.equal(new URL(url).password, 'synthetic-only');
+
+  const schema = 'eigos_f5_' + randomUUID().replaceAll('-', '').slice(0, 20);
+  const roleName = 'f5_rls_' + randomUUID().replaceAll('-', '').slice(0, 12);
+  const adminDb = new Database(url, schema);
+  let rlsDb: Database | undefined;
+
+  const close = async () => {
+    try {
+      await rlsDb?.close();
+    } finally {
+      try {
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`REVOKE USAGE ON SCHEMA ${adminDb.schema} FROM "${roleName}"`).catch(() => {});
+        await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`).catch(() => {});
+        await adminDb.query(`DROP ROLE IF EXISTS "${roleName}"`).catch(() => {});
+      } finally {
+        await adminDb.close();
+      }
+    }
+  };
+
+  try {
+    await adminDb.initialize();
+    await installOwnerIsolation(adminDb);
+    await adminDb.query(`CREATE ROLE "${roleName}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
+    await adminDb.query(`GRANT USAGE ON SCHEMA ${adminDb.schema} TO "${roleName}"`);
+    await adminDb.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+    await adminDb.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${adminDb.schema} TO "${roleName}"`);
+
+    const doc = buildTestOntology((options?.functions ?? []).map(f => f.definition));
+    const adminMeta = new Metadata(adminDb, doc.id);
+    const fnMap = new Map([['ReadOpsNotes', async () => ({})]]);
+    const srcMap = new Map([['OpsNotesFeed', { async assertCurrent() {}, async apply(): Promise<never> { throw new Error('Unexpected Source projection'); } }]]);
+    const adminCap = assembleRuntime(adminDb, doc.functionTypes, fnMap, srcMap, { functions: options?.functions });
+    await setGrants(adminDb, 'f5-publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
+    const publisher = await Access.load(adminDb, { owner: 'f5-publisher', scopes: ['ontology:write'] });
+    const model = await adminMeta.publish(doc, adminCap, publisher);
+
+    const extraFnGrants = (options?.functions ?? []).map(fn => ({
+      resource: `${doc.id}/function/${fn.definition.apiName}`,
+      permission: 'execute_function' as const,
+    }));
+    const fullGrants = [
+      ...businessGrants(model, true),
+      { resource: doc.id, permission: 'manage_definition' as const },
+      { resource: resource(doc.id, 'datasource', 'OpsNotesFeed'), permission: 'ingest_source' as const },
+      ...extraFnGrants,
+    ];
+    await setGrants(adminDb, ownerA.owner, fullGrants);
+    await setGrants(adminDb, ownerB.owner, fullGrants);
+
+    const roleUrl = new URL(url);
+    roleUrl.username = roleName;
+    roleUrl.password = 'synthetic-only';
+    rlsDb = new Database(roleUrl.toString(), schema, undefined, undefined, true);
+    await assertOwnerIsolation(rlsDb);
+
+    const metadata = new Metadata(rlsDb, doc.id);
+    const capabilities = assembleRuntime(rlsDb, doc.functionTypes, fnMap, srcMap, { functions: options?.functions });
+    const accessA = await Access.load(rlsDb, ownerA);
+    const accessB = await Access.load(rlsDb, ownerB);
+
+    return {
+      url,
+      schema,
+      roleName,
+      adminDb,
+      rlsDb,
+      metadata,
+      capabilities,
+      model,
+      accessA,
+      accessB,
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+test('1. PG-Leased DataHealthScheduler: concurrent workers never double-evaluate, survive lease expiry/crash recovery, isolate multi-tenant RLS, and emit 0 idle UPDATEs', async () => {
+  const f = await createRlsFixture();
+  try {
+    const engine = new DataHealthEngine(f.rlsDb);
+    const sched1 = new DataHealthScheduler(f.rlsDb, { engine, defaultIntervalSeconds: 60, leaseMs: 5_000 });
+    const sched2 = new DataHealthScheduler(f.rlsDb, { engine, defaultIntervalSeconds: 60, leaseMs: 5_000 });
+
+    const checkA = await engine.registerCheck(f.accessA, f.model, {
+      name: 'tenant-a-freshness',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      evalIntervalSeconds: 60,
+    });
+    assert.equal(checkA.evalIntervalSeconds, 60);
+    assert.ok(checkA.nextEvalAt, 'registerCheck must populate nextEvalAt');
+
+    // 1a. Concurrent race between two worker replicas on a single due check -> evaluated at most once!
+    const [r1, r2] = await Promise.all([
+      sched1.tickOne(f.metadata),
+      sched2.tickOne(f.metadata),
+    ]);
+    const winners = [r1, r2].filter(Boolean);
+    assert.equal(winners.length, 1, 'Exactly one concurrent DataHealthScheduler worker must claim and evaluate a due check');
+    assert.equal(winners[0]!.checkId, checkA.id);
+    assert.equal(winners[0]!.status, 'critical'); // NEVER_SYNCED
+
+    const evalsAfterRace = await engine.listEvaluations(f.accessA, f.model, { checkId: checkA.id });
+    assert.equal(evalsAfterRace.length, 1, 'Check must have exactly 1 evaluation after concurrent worker race');
+    const updatedA = await engine.getCheck(f.accessA, f.model, { checkId: checkA.id });
+    assert.ok(updatedA.lastScheduledAt, 'Scheduled evaluation must populate lastScheduledAt');
+    assert.ok(
+      updatedA.nextEvalAt && Date.parse(updatedA.nextEvalAt) > Date.parse(updatedA.lastScheduledAt),
+      'nextEvalAt must advance past lastScheduledAt',
+    );
+
+    // 1b. Idle ticks when no checks are due must produce ZERO UPDATE mutations on data_health_checks & dispatch!
+    let dhUpdates = 0;
+    const origQuery = f.rlsDb.query.bind(f.rlsDb);
+    f.rlsDb.query = ((text: string, values?: unknown[], client?: Parameters<typeof origQuery>[2]) => {
+      if (/\bUPDATE\b/i.test(text) && /\bdata_health_checks\b/i.test(text)) {
+        dhUpdates++;
+      }
+      return origQuery(text, values, client);
+    }) as typeof f.rlsDb.query;
+    try {
+      for (let i = 0; i < 5; i++) {
+        assert.equal(await sched1.tickOne(f.metadata), undefined, `Idle tick ${i + 1} must return undefined`);
+      }
+      assert.equal(dhUpdates, 0, 'Idle DataHealthScheduler ticks must execute 0 UPDATEs on data_health_checks');
+    } finally {
+      f.rlsDb.query = origQuery;
+    }
+
+    // 1c. Simulated crash / lease expiry recovery + fenced eval_lease_token rejection!
+    // Force checkA due again, have Worker 1 stall past its 500ms lease while Worker 2 reclaims and completes.
+    await f.adminDb.query(
+      `UPDATE ${f.adminDb.schema}.data_health_check_dispatch SET next_run_at = clock_timestamp() - interval '1 second' WHERE check_id = $1`,
+      [checkA.id],
+    );
+    let worker1EnteredHook!: () => void;
+    const worker1HookEntered = new Promise<void>(resolveHook => { worker1EnteredHook = resolveHook; });
+    let releaseWorker1!: () => void;
+    const worker1CanResume = new Promise<void>(resolveResume => { releaseWorker1 = resolveResume; });
+
+    const slowWorkerPromise = sched1.tickOne(f.metadata, {
+      leaseMs: 500,
+      onBeforeEvaluate: async () => {
+        worker1EnteredHook();
+        await worker1CanResume;
+      },
+    });
+    await worker1HookEntered;
+
+    // Immediately while Worker 1's 500ms lease is alive, Worker 2 MUST NOT steal it!
+    assert.equal(await sched2.tickOne(f.metadata, { leaseMs: 5_000 }), undefined, 'Active lease must block sibling replica');
+
+    // Wait for Worker 1's 500ms lease to expire under PG clock_timestamp() -> Worker 2 reclaims cleanly!
+    await delay(650);
+    const recovered = await sched2.tickOne(f.metadata, { leaseMs: 5_000 });
+    assert.ok(recovered, 'Worker 2 must reclaim and evaluate check after Worker 1 lease expires');
+    assert.equal(recovered.checkId, checkA.id);
+
+    // Release stalled Worker 1 -> eval_lease_token fence MUST reject stale completion cleanly without double evaluation!
+    releaseWorker1();
+    const staleResult = await slowWorkerPromise;
+    assert.equal(staleResult, undefined, 'Stalled Worker 1 must be fenced out cleanly after lease expiry');
+
+    const evalsAfterCrashRecovery = await engine.listEvaluations(f.accessA, f.model, { checkId: checkA.id });
+    assert.equal(
+      evalsAfterCrashRecovery.length,
+      2,
+      'Must have exactly 2 evaluations (1 initial + 1 post-crash recovery; fenced stale worker must NOT write a 3rd)',
+    );
+
+    // 1d. Multi-tenant NOSUPERUSER NOBYPASSRLS isolation: Tenant B check evaluated independently with 0 cross-tenant leak!
+    const checkB = await engine.registerCheck(f.accessB, f.model, {
+      name: 'tenant-b-quarantine',
+      kind: 'quarantine_spike',
+      target: { kind: 'ontology' },
+      config: { criticalThreshold: 0 },
+      evalIntervalSeconds: 60,
+    });
+    const tickB = await sched1.tickOne(f.metadata);
+    assert.ok(tickB);
+    assert.equal(tickB.checkId, checkB.id);
+    assert.equal(tickB.owner, ownerB.owner);
+    assert.equal(tickB.status, 'healthy');
+
+    const aChecks = await engine.listChecks(f.accessA, f.model);
+    const bChecks = await engine.listChecks(f.accessB, f.model);
+    assert.deepEqual(aChecks.map(c => c.id), [checkA.id], 'Tenant A must see only Tenant A checks');
+    assert.deepEqual(bChecks.map(c => c.id), [checkB.id], 'Tenant B must see only Tenant B checks');
+    const aEvals = await engine.listEvaluations(f.accessA, f.model);
+    const bEvals = await engine.listEvaluations(f.accessB, f.model);
+    assert.ok(aEvals.every(e => e.owner === ownerA.owner), 'Zero cross-tenant evaluation leakage for A');
+    assert.ok(bEvals.every(e => e.owner === ownerB.owner), 'Zero cross-tenant evaluation leakage for B');
+  } finally {
+    await f.close();
+  }
+});
+
+test('2. End-to-End Zero-LLM Data Health -> F3 Native External Delivery (Webhook delivered, Feishu code 19024 rejected, socket drop delivery_unknown, offline missed-NOTIFY restart RLS sweep, SSRF guard & createWorker wiring)', async () => {
+  const f = await createRlsFixture();
+  const llmSpy = createFailOnCallLlmSpy();
+  const egressSpy = spyModelEgressDecide();
+
+  const received: Array<{
+    path: string;
+    deliveryId: string | undefined;
+    idempotencyKey: string | undefined;
+    body: Record<string, unknown>;
+  }> = [];
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      const urlPath = req.url ?? '/';
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      received.push({
+        path: urlPath,
+        deliveryId: typeof req.headers['x-mdn-delivery-id'] === 'string' ? req.headers['x-mdn-delivery-id'] : undefined,
+        idempotencyKey: typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : undefined,
+        body: parsed,
+      });
+
+      if (urlPath === '/webhook-ok' || urlPath === '/offline-sweep') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, receiptId: `rcpt-${urlPath.slice(1)}-${received.length}` }));
+        return;
+      }
+      if (urlPath === '/feishu-reject') {
+        // Feishu HTTP 200 with non-zero business code MUST become `rejected`, NEVER `delivered`!
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 19024, msg: 'Key Words Not Match' }));
+        return;
+      }
+      if (urlPath === '/socket-drop') {
+        // Post-receive socket destroy MUST become `delivery_unknown`, NEVER `delivered`!
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    // 2a. SSRF guard: loopback denied by default when allowLocalHttp: false
+    const strictDispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: false });
+    await assert.rejects(
+      strictDispatcher.registerTarget(f.accessA, f.model, {
+        name: 'blocked-loopback',
+        egressType: 'webhook',
+        url: `http://127.0.0.1:${port}/webhook-ok`,
+      }),
+      InvalidInput,
+      'Loopback egress URL must be rejected when allowLocalHttp is false',
+    );
+
+    const dispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+    await dispatcher.registerTarget(f.accessA, f.model, {
+      name: 'webhook:ops-ok',
+      egressType: 'webhook',
+      url: `http://127.0.0.1:${port}/webhook-ok`,
+    });
+    await dispatcher.registerTarget(f.accessA, f.model, {
+      name: 'feishu:ops-reject',
+      egressType: 'feishu_webhook',
+      url: `http://127.0.0.1:${port}/feishu-reject`,
+    });
+    await dispatcher.registerTarget(f.accessA, f.model, {
+      name: 'webhook:ops-drop',
+      egressType: 'webhook',
+      url: `http://127.0.0.1:${port}/socket-drop`,
+    });
+    await dispatcher.registerTarget(f.accessA, f.model, {
+      name: 'webhook:ops-offline',
+      egressType: 'webhook',
+      url: `http://127.0.0.1:${port}/offline-sweep`,
+    });
+
+    const engine = new DataHealthEngine(f.rlsDb);
+    const quarantine = new QuarantineService(f.rlsDb);
+
+    // Seed quarantined rows to trigger QUARANTINE_THRESHOLD_EXCEEDED
+    await quarantine.record(f.accessA, f.model, {
+      sourceKind: 'ingest',
+      datasource: 'OpsNotesFeed',
+      objectType: 'OperationalNote',
+      rawPayload: { bad: true },
+      errorMessage: 'missing required title',
+      errorCode: 'SCHEMA_VALIDATION',
+    });
+
+    // Seed a paused pipeline schedule to trigger SCHEDULE_PAUSED
+    const workDir = mkdtempSync(join(tmpdir(), 'f5-pipe-'));
+    const inputDir = join(workDir, 'inputs');
+    const snapDir = join(workDir, 'snapshots');
+    mkdirSync(inputDir, { recursive: true });
+    mkdirSync(snapDir, { recursive: true });
+    const pipelines = new Pipelines(f.rlsDb, {
+      allowedInputRoots: [inputDir],
+      snapshotStorageRoot: snapDir,
+      functions: f.capabilities.functions,
+    });
+    const pipe = await pipelines.register(f.accessA, f.model, {
+      name: 'ops-notes-sync',
+      version: '1.0.0',
+      targetDatasource: 'OpsNotesFeed',
+      definition: {
+        primaryInput: 'src',
+        inputs: [{ alias: 'src', connectionName: 'dummy-conn' }],
+        steps: [],
+      },
+    });
+    rmSync(workDir, { recursive: true, force: true });
+    await f.adminDb.query(
+      `INSERT INTO ${f.adminDb.schema}.pipeline_sync_schedules
+         (id, owner, ontology, pipeline_id, interval_seconds, mode, enabled, next_run_at, last_error, created_by)
+       VALUES ($1,$2,$3,$4,60,'incremental',false,now(),'FAIL_CLOSED(403)',$5)`,
+      [randomUUID(), ownerA.owner, f.model.document.id, pipe.id, ownerA.owner],
+    );
+
+    const hookEvents: DataHealthScheduledAlertEvent[] = [];
+    const worker = createWorker(
+      f.rlsDb,
+      f.metadata,
+      {
+        ...f.capabilities,
+        projectTaskResult: (v: unknown) => v,
+      },
+      llmSpy.driver,
+      {},
+      {
+        dataHealthIntervalSeconds: 60,
+        dataHealthOnAlert: event => {
+          hookEvents.push(event);
+        },
+        notificationEgressDispatcher: dispatcher,
+      },
+    );
+
+    // Scenario A: Clean Webhook delivery (`delivered`) via createWorker -> DataHealthScheduler -> F3 NotificationEgressDispatcher
+    const okCheck = await engine.registerCheck(f.accessA, f.model, {
+      name: 'quarantine-spike-ok',
+      kind: 'quarantine_spike',
+      target: { kind: 'ontology' },
+      config: { criticalThreshold: 0 },
+      egressTarget: 'webhook:ops-ok',
+      evalIntervalSeconds: 60,
+    });
+    assert.equal(await worker.runOne('data-health'), true);
+    assert.equal(hookEvents.length, 1, 'Zero-LLM Automate alert hook must fire on emitted red alert');
+    assert.equal(hookEvents[0]!.checkId, okCheck.id);
+    assert.equal(hookEvents[0]!.evaluation.reasonCode, 'QUARANTINE_THRESHOLD_EXCEEDED');
+
+    const alertsBeforeDeliver = await engine.listAlerts(f.accessA, f.model, { checkId: okCheck.id });
+    assert.equal(alertsBeforeDeliver.length, 1);
+    assert.equal(alertsBeforeDeliver[0]!.deliveryState, 'pending');
+
+    assert.equal(await worker.runOne('data-health-alerts'), true);
+    const alertsAfterOk = await engine.listAlerts(f.accessA, f.model, { checkId: okCheck.id });
+    assert.equal(alertsAfterOk[0]!.deliveryState, 'delivered');
+    assert.equal(alertsAfterOk[0]!.deliveryHttpStatus, 200);
+    assert.ok(alertsAfterOk[0]!.deliveryReceiptId?.startsWith('rcpt-webhook-ok-'));
+    assert.equal(received[0]!.deliveryId, alertsAfterOk[0]!.deliveryId, 'F3 must forward immutable alert delivery_id');
+    assert.equal(received[0]!.idempotencyKey, alertsAfterOk[0]!.deliveryId);
+
+    // Scenario B: Feishu HTTP 200 { code: 19024 } -> MUST transition to `rejected`, NEVER `delivered`!
+    const feishuCheck = await engine.registerCheck(f.accessA, f.model, {
+      name: 'paused-pipeline-feishu',
+      kind: 'freshness',
+      target: { kind: 'pipeline', pipelineId: pipe.id },
+      config: { maxStalenessSeconds: 60, alertOnSchedulePaused: true },
+      egressTarget: 'feishu:ops-reject',
+      evalIntervalSeconds: 60,
+    });
+    assert.equal(await worker.runOne('data-health'), true);
+    assert.equal(await worker.runOne('notification-egress'), true);
+    const feishuAlerts = await engine.listAlerts(f.accessA, f.model, { checkId: feishuCheck.id });
+    assert.equal(feishuAlerts.length, 1);
+    assert.equal(feishuAlerts[0]!.reasonCode, 'SCHEDULE_PAUSED');
+    assert.equal(feishuAlerts[0]!.deliveryState, 'rejected', 'Feishu HTTP 200 { code: 19024 } MUST be rejected, never delivered');
+    assert.equal(feishuAlerts[0]!.deliveryHttpStatus, 200);
+    assert.equal(feishuAlerts[0]!.deliveryBusinessCode, '19024');
+    assert.equal(feishuAlerts[0]!.deliveredAt, null);
+
+    // Scenario C: Post-receive socket destroy -> `delivery_unknown` (never delivered, blocks deleteCheck)
+    const dropCheck = await engine.registerCheck(f.accessA, f.model, {
+      name: 'stale-notes-drop',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      egressTarget: 'webhook:ops-drop',
+      evalIntervalSeconds: 60,
+    });
+    assert.equal(await worker.runOne('data-health'), true);
+    assert.equal(await worker.runOne('notification-egress'), true);
+    const dropAlerts = await engine.listAlerts(f.accessA, f.model, { checkId: dropCheck.id });
+    assert.equal(dropAlerts.length, 1);
+    assert.equal(dropAlerts[0]!.deliveryState, 'delivery_unknown', 'Post-receive socket drop MUST transition to delivery_unknown');
+    assert.equal(dropAlerts[0]!.deliveredAt, null);
+    await assert.rejects(
+      engine.deleteCheck(f.accessA, f.model, { checkId: dropCheck.id }),
+      UnresolvedDataHealthDeliveriesError,
+      'deleteCheck must fail closed with 409 while alert is delivery_unknown',
+    );
+
+    // Scenario D: Offline missed-NOTIFY restart RLS sweep (NO listener connected during alert emission)
+    const offlineCheck = await engine.registerCheck(f.accessA, f.model, {
+      name: 'offline-restart-sweep-check',
+      kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'OperationalNote' },
+      config: { maxStalenessSeconds: 60 },
+      egressTarget: 'webhook:ops-offline',
+      evalIntervalSeconds: 60,
+    });
+    const standaloneSched = new DataHealthScheduler(f.rlsDb, { engine });
+    const offlineTick = await standaloneSched.tickOne(f.metadata);
+    assert.ok(offlineTick);
+    assert.equal(offlineTick.checkId, offlineCheck.id);
+    assert.equal(offlineTick.alertAction, 'emitted');
+
+    // Fresh dispatcher created AFTER restart (never received NOTIFY):
+    const restartedDispatcher = new NotificationEgressDispatcher(f.rlsDb, { allowLocalHttp: true });
+    // Tenant B RLS sweep MUST see 0 of Tenant A's pending alerts!
+    const sweepB = await restartedDispatcher.sweepPendingDeliveries(f.accessB, f.model);
+    assert.equal(sweepB.swept, 0, 'Tenant B RLS sweep must NEVER see Tenant A pending alerts');
+    // Tenant A RLS sweep discovers & delivers the persisted pending alert with ZERO NOTIFY!
+    const sweepA = await restartedDispatcher.sweepPendingDeliveries(f.accessA, f.model, {
+      egressTarget: 'webhook:ops-offline',
+    });
+    assert.equal(sweepA.swept, 1);
+    assert.equal(sweepA.delivered, 1);
+    const offlineAlerts = await engine.listAlerts(f.accessA, f.model, { checkId: offlineCheck.id });
+    assert.equal(offlineAlerts[0]!.deliveryState, 'delivered');
+
+    // Verify ZERO LLM calls across the entire Data Health -> F3 delivery flow!
+    assert.equal(llmSpy.calls, 0, 'WorkflowLlmDriver must have 0 calls');
+    assert.equal(egressSpy.calls, 0, 'ModelEgress.decide must have 0 calls');
+  } finally {
+    egressSpy.restore();
+    await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+    await f.close();
+  }
+});
+
+test('3. SemanticIndexer 32-64 concurrent batch embedding (bounded concurrency, exact completeness, per-item failure isolation) & graceful HNSW capability probe on standard PG17', async () => {
+  let inFlight = 0;
+  let peakInFlight = 0;
+  let totalEmbedCalls = 0;
+  const poisonIds = new Set(['note-17', 'note-53']);
+
+  const embedFn: VersionedFunction = {
+    definition: {
+      apiName: 'EmbedOpsNote',
+      description: 'Controlled mock embedder for 32-64 concurrent batch verification',
+      version: 'v1',
+      parameters: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      returns: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 },
+    },
+    implementationId: 'embed-ops-note-v1',
+    handler: async input => {
+      const text = String(input.text);
+      totalEmbedCalls++;
+      inFlight++;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      try {
+        await delay(25);
+        for (const poison of poisonIds) {
+          if (text.includes(poison)) {
+            throw new Error(`Synthetic poison embedding failure for ${poison}`);
+          }
+        }
+        const isPriority = text.includes('priority-signal');
+        return isPriority ? [1, 0, 0, 0] : [0, 1, 0, 0];
+      } finally {
+        inFlight--;
+      }
+    },
+  };
+
+  const f = await createRlsFixture({ functions: [embedFn] });
+  try {
+    // Seed 72 notes BEFORE enabling auto-index backfill (including 2 poison items and 2 priority-signal items)
+    const totalNotes = 72;
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      f.rlsDb.transaction(async client => {
+        const graph = new Objects(f.rlsDb, f.model, f.accessA, client);
+        for (let i = 0; i < totalNotes; i++) {
+          const id = `note-${String(i).padStart(2, '0')}`;
+          const body = i === 5 || i === 66
+            ? `priority-signal incident report ${id}`
+            : `routine operational entry ${id}`;
+          await graph.create(
+            { type: 'OperationalNote', id },
+            { id, title: `Title ${id}`, body, status: 'open' },
+          );
+        }
+      }),
+    );
+
+    const semantic = new SemanticSearch(f.rlsDb, f.capabilities.functions, { embedConcurrency: 48, hnswEfSearch: 80 });
+    await semantic.configure(f.accessA, f.model, {
+      name: 'OpsNoteBody',
+      type: 'OperationalNote',
+      property: 'body',
+      embeddingFunction: 'EmbedOpsNote',
+      dimensions: 4,
+    });
+    await semantic.enableAutoIndex(f.accessA, f.model, { name: 'OpsNoteBody', backfill: true });
+
+    const configuredCap = 48;
+    const indexer = new SemanticIndexer(f.rlsDb, f.metadata, f.capabilities.functions, {
+      batchSize: 64,
+      embeddingConcurrency: configuredCap,
+      hnswEfSearch: 80,
+    });
+    assert.equal(indexer.batchSize, 64);
+    assert.equal(indexer.embeddingConcurrency, configuredCap);
+
+    // Run backfill pages until drained
+    let scans = 0;
+    while (scans < 10 && await indexer.scanOne(true)) {
+      scans++;
+    }
+    assert.equal(scans, 2, '72 objects with batchSize=64 must drain in 2 backfill pages (64 + 8)');
+    assert.equal(totalEmbedCalls, totalNotes, 'Every object must be attempted once');
+    assert.ok(
+      peakInFlight > 1 && peakInFlight <= configuredCap,
+      `Expected measured concurrency in (1..${configuredCap}], got ${peakInFlight}`,
+    );
+    assert.ok(
+      peakInFlight >= 16,
+      `Expected substantial concurrent batching (>=16 in-flight for 64-item page), got ${peakInFlight}`,
+    );
+
+    // Verify per-item failure isolation: all 70 healthy notes embedded despite 2 poison failures!
+    const status = await semantic.status(f.accessA, f.model, 'OpsNoteBody');
+    assert.equal(status.currentAuthorizedObjects, totalNotes - poisonIds.size);
+    assert.equal(status.vectorIndexBackend, 'fallback');
+
+    const search = await semantic.search(f.accessA, f.model, {
+      name: 'OpsNoteBody',
+      text: 'priority-signal',
+      limit: 5,
+    });
+    assert.equal(search.vectorIndexBackend, 'fallback');
+    assert.deepEqual(
+      search.items.slice(0, 2).map(item => item.object.ref.id),
+      ['note-05', 'note-66'],
+      'Fallback cosine search must remain 100% functional and exact',
+    );
+
+    // Verify graceful HNSW capability probing & helper degradation on standard PG17 (zero errors!)
+    const cap = await indexer.vectorIndexDiagnostics({ dimensions: 4, ontology: f.model.document.id, indexName: 'OpsNoteBody' });
+    assert.equal(cap.vectorIndexBackend, 'fallback');
+    assert.equal(cap.pgvectorInstalled, false);
+    assert.equal(cap.hnswAccessMethod, false);
+    assert.equal(cap.hnswIndexActive, false);
+
+    const ensureRes = await indexer.ensureHnswIndexes();
+    assert.equal(ensureRes.vectorIndexBackend, 'fallback');
+    assert.equal(ensureRes.skipped, true);
+
+    const adminHnsw = await enablePgvectorHnswIndex(f.adminDb, {
+      ontology: f.model.document.id,
+      indexName: 'OpsNoteBody',
+      dimensions: 4,
+    });
+    assert.equal(adminHnsw.created, false);
+    assert.equal(adminHnsw.reason, 'pgvector_unavailable');
+
+    const efApplied = await f.rlsDb.transaction(client => applyPgvectorHnswEfSearch(f.rlsDb, client, 80));
+    assert.equal(efApplied, false, 'applyPgvectorHnswEfSearch must degrade cleanly without aborting tx on standard PG17');
+
+    // Direct probe helper parity
+    const directCap = await probePgvectorHnswCapability(f.adminDb);
+    assert.equal(directCap.vectorIndexBackend, 'fallback');
+  } finally {
+    await f.close();
+  }
+});
+
+test('4. Zero residual idle polling UPDATE churn across object_rules (including dueAt clock rules), semantic_index_cursors, change_subscriptions, observation_interests, and data_health_checks', async () => {
+  const embedFn: VersionedFunction = {
+    definition: {
+      apiName: 'IdleEmbed',
+      description: 'Simple embedder for idle churn test',
+      version: 'v1',
+      parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+      returns: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+    },
+    implementationId: 'idle-embed-v1',
+    handler: async () => [1, 0, 0],
+  };
+
+  const f = await createRlsFixture({ functions: [embedFn] });
+  try {
+    const automation = new Automation(f.rlsDb, f.metadata, f.capabilities.actions);
+    const semantic = new SemanticSearch(f.rlsDb, f.capabilities.functions);
+    const semanticIndexer = new SemanticIndexer(f.rlsDb, f.metadata, f.capabilities.functions);
+    const tasks = new Tasks(f.rlsDb, f.metadata);
+    const subscriptions = new ChangeSubscriptions(f.rlsDb, tasks, undefined, f.metadata);
+    const observations = new ObservationInterests(f.rlsDb, f.metadata);
+    const dataHealth = new DataHealthEngine(f.rlsDb);
+    const dataHealthScheduler = new DataHealthScheduler(f.rlsDb, { engine: dataHealth, defaultIntervalSeconds: 300 });
+
+    // Seed an object with a future dueAt timestamp
+    const futureDue = new Date(Date.now() + 3_600_000).toISOString();
+    await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).create(
+        { type: 'OperationalNote', id: 'idle-note-1' },
+        { id: 'idle-note-1', title: 'Idle Seed', body: 'steady state text', status: 'open', dueAt: futureDue },
+      ),
+    );
+
+    const wf = await automation.workflow(f.accessA, f.model, {
+      name: 'Idle Triage WF',
+      steps: [
+        {
+          name: 'triage',
+          action: 'MarkTriaged',
+          input: { note: { object: true }, expectedRevision: { property: '$revision' } },
+        },
+      ],
+    });
+    await automation.publishWorkflow(f.accessA, f.model, { id: wf.id, revision: 1, targetType: 'OperationalNote' });
+
+    // Populate ALL rule & cursor types:
+    await automation.rule(f.accessA, f.model, {
+      name: 'Idle object-set rule',
+      workflow: wf.id,
+      query: { type: 'OperationalNote', where: { status: 'closed' } },
+      enabled: true,
+    });
+    await automation.rule(f.accessA, f.model, {
+      name: 'Idle onModified rule',
+      workflow: wf.id,
+      query: { type: 'OperationalNote', where: { status: 'open' } },
+      onModified: { watch: [{ path: [], properties: ['title'] }], includeAdded: false },
+      enabled: true,
+    });
+    const clockRule = await automation.rule(f.accessA, f.model, {
+      name: 'Idle dueAt clock rule',
+      workflow: wf.id,
+      query: { type: 'OperationalNote', where: { status: 'open' } },
+      dueAt: { property: 'dueAt', graceSeconds: 10 },
+      enabled: true,
+    });
+    await automation.rule(f.accessA, f.model, {
+      name: 'Idle process rule',
+      process: { type: 'OperationalNoteStatusLog', to: 'closed' },
+      notify: { message: 'Note closed' },
+      enabled: true,
+    });
+    await semantic.configure(f.accessA, f.model, {
+      name: 'IdleNoteIndex',
+      type: 'OperationalNote',
+      property: 'body',
+      embeddingFunction: 'IdleEmbed',
+      dimensions: 3,
+    });
+    await semantic.enableAutoIndex(f.accessA, f.model, { name: 'IdleNoteIndex', backfill: true });
+    await subscriptions.subscribe(f.accessA, f.model, {
+      requestId: 'idle-sub-1',
+      conversationId: 'idle-conv-1',
+      types: ['OperationalNote'],
+    });
+    await observations.start(f.accessA, f.model, {
+      requestId: 'idle-obs-1',
+      object: { type: 'OperationalNote', id: 'idle-note-1' },
+      deadline: futureDue,
+      phases: [{ name: 'wait-close', process: 'OperationalNoteStatusLog', wait: { maxSilenceSeconds: 600 }, complete: ['closed'] }],
+    });
+    await dataHealth.registerCheck(f.accessA, f.model, {
+      name: 'idle-health-check',
+      kind: 'quarantine_spike',
+      target: { kind: 'ontology' },
+      config: { criticalThreshold: 10 },
+      evalIntervalSeconds: 300,
+    });
+
+    // Run initial warm-up pass so all rules, cursors, subscriptions, observations, and checks reach steady state.
+    for (let i = 0; i < 10 && await automation.scanObjectRules(); i++);
+    for (let i = 0; i < 10 && await automation.scanProcessRules(); i++);
+    for (let i = 0; i < 10 && await semanticIndexer.scanOne(true); i++);
+    await subscriptions.scanOne(true);
+    await observations.scanCommittedChanges(true);
+    await dataHealthScheduler.tickOne(f.metadata);
+
+    // Even after a dueAt clock rule's 30s retry window elapses with NOTHING due, it must issue 0 UPDATEs!
+    await f.adminDb.query(
+      `UPDATE ${f.adminDb.schema}.object_rules SET last_scan = now() - interval '35 seconds' WHERE id = $1`,
+      [clockRule.id],
+    );
+
+    const auditedTables = [
+      'object_rules',
+      'semantic_index_cursors',
+      'change_subscriptions',
+      'observation_interests',
+      'data_health_checks',
+      'data_health_check_dispatch',
+    ];
+    const readPgUpdateStats = async () => {
+      await f.adminDb.query('SELECT pg_stat_force_next_flush()');
+      const { rows } = await f.adminDb.query<{ relname: string; n_tup_upd: string }>(
+        `SELECT relname, n_tup_upd::text
+         FROM pg_stat_user_tables
+         WHERE schemaname = $1 AND relname = ANY($2::text[])`,
+        [f.schema, auditedTables],
+      );
+      return new Map(rows.map(r => [r.relname, Number(r.n_tup_upd)]));
+    };
+
+    const sqlUpdatesByTable = new Map<string, number>();
+    const origQuery = f.rlsDb.query.bind(f.rlsDb);
+    f.rlsDb.query = ((text: string, values?: unknown[], client?: Parameters<typeof origQuery>[2]) => {
+      if (/\bUPDATE\b/i.test(text)) {
+        for (const tbl of auditedTables) {
+          if (new RegExp(`\\b${tbl}\\b`, 'i').test(text)) {
+            sqlUpdatesByTable.set(tbl, (sqlUpdatesByTable.get(tbl) ?? 0) + 1);
+          }
+        }
+      }
+      return origQuery(text, values, client);
+    }) as typeof f.rlsDb.query;
+
+    const beforeStats = await readPgUpdateStats();
+    try {
+      // Simulate 10 consecutive idle worker/indexer ticks (including fresh Automation instance after restart!)
+      const restartedAutomation = new Automation(f.rlsDb, f.metadata, f.capabilities.actions);
+      for (let tick = 0; tick < 10; tick++) {
+        assert.equal(await restartedAutomation.scanObjectRules(), false, `Idle object-rule tick ${tick + 1}`);
+        assert.equal(await restartedAutomation.scanProcessRules(), false, `Idle process-rule tick ${tick + 1}`);
+        assert.equal(await semanticIndexer.scanOne(), false, `Idle semantic-indexer tick ${tick + 1}`);
+        assert.equal(await subscriptions.scanOne(), false, `Idle change-subscription tick ${tick + 1}`);
+        assert.equal(await observations.scanCommittedChanges(), false, `Idle observation-interest tick ${tick + 1}`);
+        assert.equal(await dataHealthScheduler.tickOne(f.metadata), undefined, `Idle data-health tick ${tick + 1}`);
+      }
+    } finally {
+      f.rlsDb.query = origQuery;
+    }
+
+    // Verify 0 SQL UPDATE statements across all 6 tables (except CTE-with-0-rows on data_health_check_dispatch, verified via PG n_tup_upd = 0!)
+    assert.equal(sqlUpdatesByTable.get('object_rules') ?? 0, 0, '10 idle ticks must issue 0 UPDATE object_rules');
+    assert.equal(sqlUpdatesByTable.get('semantic_index_cursors') ?? 0, 0, '10 idle ticks must issue 0 UPDATE semantic_index_cursors');
+    assert.equal(sqlUpdatesByTable.get('change_subscriptions') ?? 0, 0, '10 idle ticks must issue 0 UPDATE change_subscriptions');
+    assert.equal(sqlUpdatesByTable.get('observation_interests') ?? 0, 0, '10 idle ticks must issue 0 UPDATE observation_interests');
+    assert.equal(sqlUpdatesByTable.get('data_health_checks') ?? 0, 0, '10 idle ticks must issue 0 UPDATE data_health_checks');
+
+    const afterStats = await readPgUpdateStats();
+    for (const tbl of auditedTables) {
+      const delta = (afterStats.get(tbl) ?? 0) - (beforeStats.get(tbl) ?? 0);
+      assert.equal(delta, 0, `pg_stat_user_tables.n_tup_upd delta for ${tbl} over 10 idle ticks must be 0 (got ${delta})`);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('5. Compiled dist/engine online upgrade from pre-F5-closeout schema with FORCE RLS/assertOwnerIsolation & bare /mcp agent-core budget parity', async () => {
+  const compiledUpgradePath = resolve('dist/engine/packages/runtime/upgrade.js');
+  const compiledDataHealthPath = resolve('dist/engine/packages/runtime/data-health.js');
+  const compiledSemanticIdxPath = resolve('dist/engine/packages/runtime/semantic-indexer.js');
+  assert.ok(existsSync(compiledUpgradePath), 'dist/engine must be built before running compiled upgrade test');
+  assert.ok(existsSync(compiledDataHealthPath), 'dist/engine data-health.js must exist');
+  assert.ok(existsSync(compiledSemanticIdxPath), 'dist/engine semantic-indexer.js must exist');
+
+  const compiledUpgrade = await import(pathToFileURL(compiledUpgradePath).href) as {
+    upgradePublicationStorage: typeof upgradePublicationStorage;
+  };
+  const compiledDh = await import(pathToFileURL(compiledDataHealthPath).href) as {
+    DataHealthEngine: typeof DataHealthEngine;
+    DataHealthScheduler: typeof DataHealthScheduler;
+  };
+  const compiledSemIdx = await import(pathToFileURL(compiledSemanticIdxPath).href) as {
+    SemanticIndexer: typeof SemanticIndexer;
+  };
+
+  // Bare /mcp agent-core tool budget remains strictly preserved at 17 tools.
+  assert.equal(MCP_AGENT_CORE_TOOLS.size, 17, 'Bare /mcp agent-core tool budget must remain 17');
+
+  const f = await createRlsFixture();
+  try {
+    // Seed a check BEFORE simulating pre-F5-closeout schema state
+    const preEngine = new DataHealthEngine(f.rlsDb);
+    const preCheck = await preEngine.registerCheck(f.accessA, f.model, {
+      name: 'pre-upgrade-health-check',
+      kind: 'quarantine_spike',
+      target: { kind: 'ontology' },
+      config: { criticalThreshold: 0 },
+    });
+
+    // Simulate pre-F5-closeout DB: drop new scheduler columns, drop dispatch tables, remove migration record
+    await f.adminDb.query(`
+      ALTER TABLE ${f.adminDb.schema}.data_health_checks
+        DROP COLUMN IF EXISTS eval_interval_seconds,
+        DROP COLUMN IF EXISTS next_eval_at,
+        DROP COLUMN IF EXISTS eval_lease_token,
+        DROP COLUMN IF EXISTS eval_lease_expires_at,
+        DROP COLUMN IF EXISTS last_scheduled_at;
+      DROP TABLE IF EXISTS ${f.adminDb.schema}.data_health_check_dispatch;
+      DROP TABLE IF EXISTS ${f.adminDb.schema}.data_health_alert_dispatch;
+      DELETE FROM ${f.adminDb.schema}.schema_migrations WHERE id = '0.20.2-wave2-f5-scheduler-egress-semantic-hnsw';
+    `);
+
+    // Execute compiled dist/engine online upgrade!
+    const upgraded = await compiledUpgrade.upgradePublicationStorage(f.adminDb, { mode: 'online' });
+    assert.ok(
+      upgraded.applied.includes('0.20.2-wave2-f5-scheduler-egress-semantic-hnsw'),
+      `Online upgrade must apply F5 closeout step; applied=${JSON.stringify(upgraded.applied)}`,
+    );
+
+    // Owner isolation + non-owner NOSUPERUSER NOBYPASSRLS grants must pass cleanly!
+    await assertOwnerIsolation(f.rlsDb);
+
+    // Compiled DataHealthScheduler must immediately discover & evaluate the backfilled pre-upgrade check under RLS!
+    const compiledScheduler = new compiledDh.DataHealthScheduler(f.rlsDb);
+    const ticked = await compiledScheduler.tickOne(f.metadata);
+    assert.ok(ticked, 'Compiled DataHealthScheduler must evaluate backfilled pre-upgrade check under NOSUPERUSER NOBYPASSRLS');
+    assert.equal(ticked.checkId, preCheck.id);
+    assert.equal(ticked.status, 'healthy');
+
+    // Compiled SemanticIndexer HNSW capability probe degrades gracefully on standard PG17!
+    const compiledIndexer = new compiledSemIdx.SemanticIndexer(f.rlsDb, f.metadata, f.capabilities.functions);
+    const cap = await compiledIndexer.vectorIndexDiagnostics();
+    assert.equal(cap.vectorIndexBackend, 'fallback');
+  } finally {
+    await f.close();
+  }
+});

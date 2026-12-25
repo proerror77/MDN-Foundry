@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
@@ -1901,6 +1901,7 @@ export class NotificationEgressDispatcher {
           notification,
           actorOwner,
           deliveryId,
+          attemptId,
           attemptNumber,
           egressTarget: target.name,
           egressType,
@@ -1946,6 +1947,7 @@ export class NotificationEgressDispatcher {
       notification: ProcessNotificationRecord;
       actorOwner: string;
       deliveryId: string;
+      attemptId?: string;
       attemptNumber: number;
       egressTarget: string;
       egressType: 'webhook' | 'feishu_webhook';
@@ -2076,7 +2078,223 @@ export class NotificationEgressDispatcher {
       deliveryState: params.resultingState,
     });
 
+    await this.syncLinkedDataHealthAlertTx(tx, {
+      notification: params.notification,
+      actorOwner: params.actorOwner,
+      attemptId: params.attemptId ?? `pn_att_${String(attemptRow!.id).replaceAll('-', '')}`,
+      outcome: params.outcome,
+      resultingState: params.resultingState,
+      httpStatus: params.httpStatus,
+      businessCode: params.businessCode,
+      receiptId: params.receiptId,
+      error: params.error,
+      reconciled: Boolean(params.reconciled),
+      nowIso,
+    });
+
     return mapDeliveryAttemptRow(attemptRow!);
+  }
+
+  /**
+   * Synchronizes any linked `data_health_alerts` row (and its immutable
+   * `data_health_delivery_attempts` audit ledger + `data_health_alert_dispatch` index)
+   * atomically inside the same RLS transaction when F3 delivers or reconciles a Data Health alert.
+   */
+  private async syncLinkedDataHealthAlertTx(
+    tx: Sql,
+    params: {
+      notification: ProcessNotificationRecord;
+      actorOwner: string;
+      attemptId: string;
+      outcome: NotificationDeliveryAttemptOutcome;
+      resultingState: Exclude<NotificationDeliveryState, 'local_only'>;
+      httpStatus: number | null;
+      businessCode: string | null;
+      receiptId: string | null;
+      error: string | null;
+      reconciled: boolean;
+      nowIso: string;
+    },
+  ): Promise<void> {
+    if (params.resultingState === 'pending') return;
+    const s = this.db.schema;
+    const hasDhTable = Boolean(
+      (
+        await this.db.query<{ present: string | null }>(
+          `SELECT to_regclass($1)::text AS present`,
+          [`${s}.data_health_alerts`],
+          tx,
+        )
+      ).rows[0]?.present,
+    );
+    if (!hasDhTable) return;
+
+    const alertRow = (
+      await this.db.query<{
+        id: string;
+        check_id: string | null;
+        delivery_id: string;
+        delivery_state: string;
+        egress_target: string | null;
+        emitted_at: Date | string;
+      }>(
+        `SELECT id, check_id, delivery_id, delivery_state, egress_target, emitted_at
+           FROM ${s}.data_health_alerts
+          WHERE owner = $1 AND ontology = $2 AND notification_id = $3
+          FOR UPDATE`,
+        [params.notification.owner, params.notification.ontology, params.notification.id],
+        tx,
+      )
+    ).rows[0];
+    if (!alertRow || alertRow.egress_target == null || alertRow.check_id == null) return;
+    if (alertRow.delivery_state === 'delivered') return;
+
+    const dhOutcome: 'delivered' | 'business_rejected' | 'transport_rejected' | 'disconnect_after_send' =
+      params.outcome === 'delivered'
+        ? 'delivered'
+        : params.outcome === 'business_rejected'
+          ? 'business_rejected'
+          : params.outcome === 'delivery_unknown'
+            ? 'disconnect_after_send'
+            : 'transport_rejected';
+    const dhResultingState: 'delivered' | 'delivery_unknown' | 'rejected' = params.resultingState;
+    const nextAlertState: 'delivered' | 'delivery_unknown' | 'rejected' =
+      alertRow.delivery_state === 'delivery_unknown' && dhResultingState === 'rejected' && !params.reconciled
+        ? 'delivery_unknown'
+        : dhResultingState;
+    const errorCode =
+      params.outcome === 'cap_exceeded'
+        ? 'DAILY_CAP_EXCEEDED'
+        : params.outcome === 'delivery_unknown'
+          ? 'DISCONNECT_AFTER_SEND'
+          : params.outcome === 'business_rejected'
+            ? (params.businessCode ? `BUSINESS_REJECTED:${params.businessCode}` : 'BUSINESS_REJECTED')
+            : params.outcome === 'transport_rejected'
+              ? (params.httpStatus ? `HTTP_${params.httpStatus}` : 'TRANSPORT_REJECTED')
+              : null;
+    const payloadFingerprint = createHash('sha256')
+      .update(
+        JSON.stringify({
+          outcome: dhOutcome,
+          httpStatus: params.httpStatus,
+          businessCode: params.businessCode,
+          receiptId: params.receiptId,
+          error: params.error,
+        }),
+      )
+      .digest('hex');
+
+    const seqStats = (
+      await this.db.query<{ cnt: number; max_seq: number }>(
+        `SELECT count(*)::int AS cnt, coalesce(max(attempt_sequence), 0)::int AS max_seq
+           FROM ${s}.data_health_delivery_attempts
+          WHERE owner = $1 AND alert_id = $2`,
+        [params.notification.owner, alertRow.id],
+        tx,
+      )
+    ).rows[0] ?? { cnt: 0, max_seq: 0 };
+    const nextSeq = Number(seqStats.max_seq) + 1;
+    const nextAttemptCount = Number(seqStats.cnt) + 1;
+
+    await this.db.query(
+      `INSERT INTO ${s}.data_health_delivery_attempts (
+         id, owner, ontology, alert_id, delivery_id, attempt_id, attempt_sequence,
+         outcome, resulting_delivery_state, http_status, business_code, receipt_id,
+         error_code, payload_fingerprint, recorded_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::timestamptz)
+       ON CONFLICT (owner, alert_id, delivery_id, attempt_id) DO NOTHING`,
+      [
+        randomUUID(),
+        params.notification.owner,
+        params.notification.ontology,
+        alertRow.id,
+        alertRow.delivery_id,
+        params.attemptId,
+        nextSeq,
+        dhOutcome,
+        dhResultingState,
+        params.httpStatus,
+        params.businessCode,
+        params.receiptId,
+        errorCode,
+        payloadFingerprint,
+        params.nowIso,
+      ],
+      tx,
+    );
+
+    await this.db.query(
+      `UPDATE ${s}.data_health_alerts
+          SET delivery_state = $4,
+              delivery_attempt_count = $5,
+              last_delivery_attempt_id = $6,
+              delivery_receipt_id = $7,
+              delivery_http_status = $8,
+              delivery_business_code = $9,
+              delivery_error = $10,
+              last_delivery_attempt_at = $11::timestamptz,
+              delivered_at = CASE WHEN $4 = 'delivered' THEN $11::timestamptz ELSE NULL END
+        WHERE owner = $1 AND ontology = $2 AND id = $3`,
+      [
+        params.notification.owner,
+        params.notification.ontology,
+        alertRow.id,
+        nextAlertState,
+        nextAttemptCount,
+        params.attemptId,
+        params.receiptId,
+        params.httpStatus,
+        params.businessCode,
+        params.error,
+        params.nowIso,
+      ],
+      tx,
+    );
+
+    const hasDhDispatch = Boolean(
+      (
+        await this.db.query<{ present: string | null }>(
+          `SELECT to_regclass($1)::text AS present`,
+          [`${s}.data_health_alert_dispatch`],
+          tx,
+        )
+      ).rows[0]?.present,
+    );
+    if (!hasDhDispatch) return;
+
+    if (nextAlertState === 'delivery_unknown') {
+      const emittedIso = alertRow.emitted_at instanceof Date
+        ? alertRow.emitted_at.toISOString()
+        : String(alertRow.emitted_at);
+      await this.db.query(
+        `INSERT INTO ${s}.data_health_alert_dispatch (
+           alert_id, check_id, owner, actor_owner, ontology, delivery_state, emitted_at, updated_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7::timestamptz,now())
+         ON CONFLICT (alert_id) DO UPDATE SET
+           delivery_state = excluded.delivery_state,
+           claim_token = NULL,
+           lease_until = NULL,
+           updated_at = now()`,
+        [
+          alertRow.id,
+          alertRow.check_id,
+          params.notification.owner,
+          params.actorOwner,
+          params.notification.ontology,
+          nextAlertState,
+          emittedIso,
+        ],
+        tx,
+      );
+    } else {
+      await this.db.query(
+        `DELETE FROM ${s}.data_health_alert_dispatch WHERE alert_id = $1`,
+        [alertRow.id],
+        tx,
+      );
+    }
   }
 
   /**
