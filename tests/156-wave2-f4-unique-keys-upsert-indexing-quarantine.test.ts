@@ -2245,3 +2245,118 @@ test('18. [P1 Codex Round 3] Provably-acyclic stream-head precedence drains inte
     await f.close();
   }
 });
+
+test('19. [P1 Codex Round 4] Entity-scoped stream-min preserves acyclic FIFO with unrelated stream rows (A2(Y), B1(X), A1(X)) and breaks multi-entity cycles (A2(Y), B2(X), B1(Y), A1(X)) cleanly', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+
+    // Part A: Unrelated A2(Y, seq=1) must NOT promote A1(X, seq=3) ahead of earlier B1(X, seq=2)!
+    const a2Y = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scoped-A',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:03:00.000Z',
+      rows: [{ id: 'ent-Y', name: 'A2-Y', email: 'y@scoped.io', tier: 'pro', seq: 1 }],
+    });
+    const b1X = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scoped-B',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:01:00.000Z',
+      rows: [{ id: 'ent-X', name: 'B1-X', email: 'x@scoped.io', tier: 'free', seq: 1 }],
+    });
+    const a1X = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'scoped-A',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T16:02:00.000Z',
+      rows: [{ id: 'ent-X', name: 'A1-X', email: 'x@scoped.io', tier: 'enterprise', seq: 2 }],
+    });
+
+    // Drain 1 MUST apply B1(X) first, NOT A1(X)!
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, b1X.id)).state, 'applied', 'B1(X) must run before A1(X)');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1X.id)).state, 'pending');
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2Y.id)).state, 'pending');
+
+    // Drain 2 applies A1(X), Drain 3 applies A2(Y)
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, a1X.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await indexing.inspect(f.accessA, f.model, a2Y.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), false);
+
+    const xHistory = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new EditHistory(f.rlsDb).read(new Objects(f.rlsDb, f.model, f.accessA), { type: 'Customer', id: 'ent-X' }),
+    );
+    assert.deepEqual(
+      xHistory.items.map(item => item.after?.name),
+      ['B1-X', 'A1-X'],
+      'Entity X must preserve exact acyclic FIFO [B1-X, A1-X] regardless of unrelated A2(Y)',
+    );
+    const yObj = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'ent-Y' }),
+    );
+    assert.equal(yObj.properties.name, 'A2-Y');
+
+    // Part B: Genuine 2-entity cross-stream cycle — A2(Y2, seq=1), B2(X2, seq=2), B1(Y2, seq=3), A1(X2, seq=4)
+    const cycA2 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'multi-A',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T17:01:00.000Z',
+      rows: [{ id: 'cyc-Y', name: 'A2-Y2', email: 'cycy@scoped.io', tier: 'free', seq: 1 }],
+    });
+    const cycB2 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'multi-B',
+      offset: 2,
+      mode: 'stream',
+      observedAt: '2026-12-25T17:02:00.000Z',
+      rows: [{ id: 'cyc-X', name: 'B2-X2', email: 'cycx@scoped.io', tier: 'pro', seq: 2 }],
+    });
+    const cycB1 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'multi-B',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T17:03:00.000Z',
+      rows: [{ id: 'cyc-Y', name: 'B1-Y2', email: 'cycy@scoped.io', tier: 'pro', seq: 2 }],
+    });
+    const cycA1 = await indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed',
+      stream: 'multi-A',
+      offset: 1,
+      mode: 'stream',
+      observedAt: '2026-12-25T17:01:30.000Z',
+      rows: [{ id: 'cyc-X', name: 'A1-X2', email: 'cycx@scoped.io', tier: 'free', seq: 1 }],
+    });
+
+    // All 4 rows MUST drain cleanly with zero deadlock (A1 -> A2 -> B1 -> B2)!
+    assert.equal(await indexing.runOne(), true, 'Cycle breaker must drain A1');
+    assert.equal((await indexing.inspect(f.accessA, f.model, cycA1.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true, 'Must drain A2');
+    assert.equal((await indexing.inspect(f.accessA, f.model, cycA2.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true, 'Must drain B1');
+    assert.equal((await indexing.inspect(f.accessA, f.model, cycB1.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), true, 'Must drain B2');
+    assert.equal((await indexing.inspect(f.accessA, f.model, cycB2.id)).state, 'applied');
+    assert.equal(await indexing.runOne(), false);
+
+    const cycX = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'cyc-X' }),
+    );
+    const cycY = await f.rlsDb.withOwner(ownerA.owner, () =>
+      new Objects(f.rlsDb, f.model, f.accessA).read({ type: 'Customer', id: 'cyc-Y' }),
+    );
+    assert.equal(cycX.properties.name, 'B2-X2');
+    assert.equal(cycY.properties.name, 'B1-Y2');
+  } finally {
+    await f.close();
+  }
+});

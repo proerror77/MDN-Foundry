@@ -1208,38 +1208,94 @@ export class Indexing {
           : '';
         const queryParams = partitioned ? [selected ?? null, partitionCount, partitionId!] : [selected ?? null];
 
-        const row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
-          JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
-          JOIN LATERAL (
+        // Entity-scoped cross-stream precedence: another stream `prev` sharing an entity with `alias`
+        // blocks `alias` iff `prev` precedes the minimum enqueue_seq among ALL unapplied rows in
+        // `alias`'s own stream that actually touch the SAME shared entity key(s).
+        const entityScopedPrecedenceClause = (alias: string) => `NOT EXISTS (
+          SELECT 1 FROM ${this.db.schema}.index_transactions prev
+          CROSS JOIN LATERAL (
             SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
             FROM ${this.db.schema}.index_transactions mine
-            WHERE mine.owner = t.owner
-              AND mine.ontology = t.ontology
-              AND mine.source = t.source
-              AND mine.stream = t.stream
+            WHERE mine.owner = ${alias}.owner
+              AND mine.ontology = ${alias}.ontology
+              AND mine.source = ${alias}.source
+              AND mine.stream = ${alias}.stream
               AND mine.state IN ('pending', 'canceled')
               AND mine.applied_at IS NULL
-          ) stream_prec ON true
+              AND mine.entity_keys && ${alias}.entity_keys
+              AND mine.entity_keys && prev.entity_keys
+          ) shared_min
+          WHERE prev.owner = ${alias}.owner
+            AND prev.ontology = ${alias}.ontology
+            AND (prev.source <> ${alias}.source OR prev.stream <> ${alias}.stream)
+            AND prev.state IN ('pending', 'canceled')
+            AND prev.applied_at IS NULL
+            AND prev.id <> ${alias}.id
+            AND cardinality(${alias}.entity_keys) > 0
+            AND prev.entity_keys && ${alias}.entity_keys
+            AND (
+              prev.enqueue_seq < shared_min.min_seq
+              OR (prev.enqueue_seq IS NOT DISTINCT FROM shared_min.min_seq AND prev.submitted_at < shared_min.min_at)
+            )
+        )`;
+
+        let row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
+          JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
           WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
             AND (t.retry_at IS NULL OR t.retry_at <= now())
             AND ($1::uuid IS NULL OR t.id=$1)
             ${partitionPredicate}
-            AND NOT EXISTS (
-              SELECT 1 FROM ${this.db.schema}.index_transactions prev
-              WHERE prev.owner = t.owner
-                AND prev.ontology = t.ontology
-                AND (prev.source <> t.source OR prev.stream <> t.stream)
-                AND prev.state IN ('pending', 'canceled')
-                AND prev.applied_at IS NULL
-                AND prev.id <> t.id
-                AND cardinality(t.entity_keys) > 0
-                AND prev.entity_keys && t.entity_keys
-                AND (
-                  prev.enqueue_seq < stream_prec.min_seq
-                  OR (prev.enqueue_seq IS NOT DISTINCT FROM stream_prec.min_seq AND prev.submitted_at < stream_prec.min_at)
-                )
-            )
-          ORDER BY stream_prec.min_seq ASC, t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+            AND ${entityScopedPrecedenceClause('t')}
+          ORDER BY t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+
+        // Multi-entity cycle fallback: ONLY when NO ready stream-head anywhere in (owner, ontology) passes
+        // the entity-scoped precedence check (e.g. A2(Y,1), B2(X,2), B1(Y,3), A1(X,4)), deterministically
+        // break the cycle via the stream holding the global minimum enqueue_seq across unapplied rows.
+        if (!row) {
+          row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
+            JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
+            JOIN LATERAL (
+              SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
+              FROM ${this.db.schema}.index_transactions mine
+              WHERE mine.owner = t.owner
+                AND mine.ontology = t.ontology
+                AND mine.source = t.source
+                AND mine.stream = t.stream
+                AND mine.state IN ('pending', 'canceled')
+                AND mine.applied_at IS NULL
+            ) stream_prec ON true
+            WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
+              AND (t.retry_at IS NULL OR t.retry_at <= now())
+              AND ($1::uuid IS NULL OR t.id=$1)
+              ${partitionPredicate}
+              AND NOT EXISTS (
+                SELECT 1 FROM ${this.db.schema}.index_transactions cand
+                JOIN ${this.db.schema}.index_streams cs USING(owner,ontology,source,stream)
+                WHERE cand.owner = t.owner
+                  AND cand.ontology = t.ontology
+                  AND cand.state IN ('pending', 'canceled')
+                  AND cand.applied_at IS NULL
+                  AND cand.offset_value = cs.applied_offset + 1
+                  AND (cand.retry_at IS NULL OR cand.retry_at <= now())
+                  AND ${entityScopedPrecedenceClause('cand')}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM ${this.db.schema}.index_transactions prev
+                WHERE prev.owner = t.owner
+                  AND prev.ontology = t.ontology
+                  AND (prev.source <> t.source OR prev.stream <> t.stream)
+                  AND prev.state IN ('pending', 'canceled')
+                  AND prev.applied_at IS NULL
+                  AND prev.id <> t.id
+                  AND cardinality(t.entity_keys) > 0
+                  AND prev.entity_keys && t.entity_keys
+                  AND (
+                    prev.enqueue_seq < stream_prec.min_seq
+                    OR (prev.enqueue_seq IS NOT DISTINCT FROM stream_prec.min_seq AND prev.submitted_at < stream_prec.min_at)
+                  )
+              )
+            ORDER BY stream_prec.min_seq ASC, t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+        }
         // The existing exclusive fallback reruns this callback. It must not switch to another stream.
         if (!row) { selected = undefined; return false; }
         selected=String(row.id); source=String(row.source);
