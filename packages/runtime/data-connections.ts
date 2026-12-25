@@ -9,11 +9,18 @@ import { isIP, type LookupFunction } from 'node:net';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
-import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
+import {
+  brotliDecompressSync,
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  gunzipSync,
+  inflateSync,
+} from 'node:zlib';
 import pg from 'pg';
 import { z } from 'zod';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
-import { foundryEnv } from '../core/env-compat.js';
+import { foundryEnv, foundryEnvNonEmpty } from '../core/env-compat.js';
 import {
   classificationSchema,
   combineClassification,
@@ -77,7 +84,7 @@ const httpJsonConfigSchema = z.strictObject({
   headers: z.record(z.string().min(1).max(64), z.string().max(512)).optional(),
   authHeader: z.string().regex(/^[A-Za-z0-9-]{1,64}$/).default('Authorization'),
   authPrefix: z.string().max(32).default('Bearer '),
-  timeoutMs: z.number().int().min(500).max(30_000).default(10_000),
+  timeoutMs: z.number().int().min(500).max(600_000).default(10_000),
   maxBytes: z.number().int().min(1024).max(25 * 1024 * 1024).default(10 * 1024 * 1024),
 });
 
@@ -246,12 +253,48 @@ export interface DataConnectionOptions {
    * OR an explicit `ingest_source` grant on `connectionSecretResource(ontology, owner, kind, secretRef)`.
    */
   allowedSecretRefs?: readonly string[];
-  /** Allow loopback/private IPs and plain HTTP/non-TLS PG for connections (testing/development only). */
+  /** Allow loopback hosts (127.0.0.1, ::1, localhost) and plain HTTP/non-TLS PG to loopback for connections. Non-loopback private/link-local/metadata IPs remain strictly blocked. */
   allowLocalHttp?: boolean;
   /** Optional custom fetch implementation for http_json connections (bypasses built-in pinned HTTP client). */
   httpFetch?: typeof fetch;
   /** Optional custom DNS resolver for connect-time SSRF validation (defaults to `dns/promises.lookup`). */
   dnsLookup?: DataConnectionDnsLookup;
+}
+
+function parseBooleanEnvValue(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === '1' || normalized === 'true' || normalized === 'yes') return true;
+  if (normalized === '0' || normalized === 'false' || normalized === 'no') return false;
+  return undefined;
+}
+
+function firstNonEmptyEnv(...values: (string | undefined)[]): string | undefined {
+  for (const value of values) {
+    if (value !== undefined && value.trim().length > 0) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves loopback HTTP allowance for DataConnections and ComputeRegistry.
+ * Precedence:
+ *   1. `FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP` (or `MDN_FOUNDRY_*` / `EIGOS_*` alias) if non-empty
+ *   2. `MDN_COMPUTE_ALLOW_LOCAL_HTTP` fallback if non-empty
+ *   3. Default `false` (strict HTTPS-only, loopback denied)
+ * An explicit falsy primary (`0`, `false`, `no`, or invalid non-empty value) overrides `MDN_COMPUTE_ALLOW_LOCAL_HTTP=1`.
+ */
+export function configuredAllowLocalHttp(env: NodeJS.ProcessEnv = process.env): boolean {
+  const primary = foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', env);
+  if (primary !== undefined) {
+    return parseBooleanEnvValue(primary) ?? false;
+  }
+  const fallback = firstNonEmptyEnv(env.MDN_COMPUTE_ALLOW_LOCAL_HTTP);
+  if (fallback !== undefined) {
+    return parseBooleanEnvValue(fallback) ?? false;
+  }
+  return false;
 }
 
 export function connectionSecretResource(
@@ -312,10 +355,15 @@ export function configuredDataConnectionOptions(
     : [];
   const allowedSecretRefs = configuredDataConnectionSecretAllowlist(env);
   const secrets = configuredComponentSourceSecrets(env);
+  const hasAllowLocalHttpEnv =
+    foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', env) !== undefined
+    || firstNonEmptyEnv(env.MDN_COMPUTE_ALLOW_LOCAL_HTTP) !== undefined;
+  const allowLocalHttp = configuredAllowLocalHttp(env);
   return {
     snapshotStorageRoot,
     allowedInputRoots,
     ...(allowedSecretRefs?.length ? { allowedSecretRefs } : {}),
+    ...(hasAllowLocalHttpEnv ? { allowLocalHttp } : {}),
     ...(secrets ? { secrets } : {}),
   };
 }
@@ -1273,7 +1321,8 @@ async function withReadOnlyPostgres<T>(
   const cleanHost = config.host.trim().replace(/^\[|\]$/g, '');
   const addresses = await validatePostgresHost(cleanHost, options.allowLocalHttp, dnsLookup);
   const pinnedHost = addresses[0]!.address;
-  const isLocalTarget = addresses.every(a => isPrivateOrLoopbackIp(a.address));
+  const isLoopbackTarget = addresses.every(a => isLoopbackIp(a.address));
+  const allowPlaintextLoopback = options.allowLocalHttp && isLoopbackTarget;
 
   const rawSecret = await secrets.get(secretRef);
   let parsedJson: unknown;
@@ -1319,8 +1368,15 @@ async function withReadOnlyPostgres<T>(
   if (secretRequiresSsl && config.ssl === false) {
     throw new InvalidInput('postgres_readonly secret URL requires SSL; ssl: false is forbidden');
   }
-  if (!options.allowLocalHttp && config.ssl === false) {
-    throw new InvalidInput('postgres_readonly connections require SSL (ssl: false is only permitted when allowLocalHttp is enabled)');
+  if (config.ssl === false && !allowPlaintextLoopback) {
+    throw new InvalidInput(
+      'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
+    );
+  }
+  if (secretSslMode === 'disable' && !allowPlaintextLoopback) {
+    throw new InvalidInput(
+      'postgres_readonly connections require SSL (secret URL sslmode=disable is only permitted for loopback targets when allowLocalHttp is enabled)',
+    );
   }
   const useSsl = config.ssl === true
     ? true
@@ -1328,7 +1384,7 @@ async function withReadOnlyPostgres<T>(
       ? false
       : secretRequiresSsl
         ? true
-        : !(options.allowLocalHttp && (isLocalTarget || secretSslMode === 'disable'));
+        : !allowPlaintextLoopback;
 
   const clientConfig: pg.ClientConfig = {
     host: pinnedHost,
@@ -1441,25 +1497,65 @@ function isPrivateOrLoopbackIp(address: string): boolean {
   return true;
 }
 
+function isLoopbackIp(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) {
+    const firstOctet = Number(address.split('.')[0]);
+    return firstOctet === 127;
+  }
+  if (family === 6) {
+    const groups = expandIpv6(address);
+    if (!groups) return false;
+    const isZeroPrefix = (count: number) => groups.slice(0, count).every(g => g === 0);
+    // Strict IPv6 loopback (::1)
+    if (isZeroPrefix(7) && groups[7] === 1) return true;
+    // IPv4-mapped IPv6 loopback (::ffff:127.0.0.0/104)
+    if (isZeroPrefix(5) && groups[5] === 0xffff) {
+      const a = (groups[6]! >> 8) & 0xff;
+      return a === 127;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isLoopbackHostname(cleanHost: string): boolean {
+  const normalized = cleanHost.toLowerCase().replace(/\.+$/, '');
+  return normalized === 'localhost' || normalized.endsWith('.localhost');
+}
+
+function isDisallowedIp(address: string, allowLoopback: boolean): boolean {
+  if (!isPrivateOrLoopbackIp(address)) return false;
+  return !(allowLoopback && isLoopbackIp(address));
+}
+
 const FORBIDDEN_HTTP_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'proxy-authorization']);
 
 export function validateHttpJsonUrlBase(rawUrl: string, allowLocalHttp: boolean): URL {
   const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:' && !(allowLocalHttp && parsed.protocol === 'http:')) {
+  const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '');
+  const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
+  const ipFamily = isIP(cleanHost);
+  const hostIsLoopback = isLoopbackHostname(cleanHost) || (ipFamily !== 0 && isLoopbackIp(cleanHost));
+
+  if (parsed.protocol !== 'https:' && !(allowLocalHttp && parsed.protocol === 'http:' && hostIsLoopback)) {
     throw new InvalidInput('http_json connection URL must use https://');
   }
   if (parsed.username || parsed.password) {
     throw new InvalidInput('http_json connection URL must not embed credentials; use secretRef');
   }
-  if (!allowLocalHttp) {
-    const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '');
-    const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
-    if (normalizedHost === 'localhost' || normalizedHost.endsWith('.localhost') || normalizedHost.endsWith('.local')) {
-      throw new InvalidInput('http_json connection cannot target localhost or local domains');
-    }
-    if (isIP(cleanHost) && isPrivateOrLoopbackIp(cleanHost)) {
-      throw new InvalidInput('http_json connection cannot target private or loopback IP addresses');
-    }
+  if (normalizedHost.endsWith('.local')) {
+    throw new InvalidInput('http_json connection cannot target localhost or local domains');
+  }
+  if (!allowLocalHttp && isLoopbackHostname(cleanHost)) {
+    throw new InvalidInput('http_json connection cannot target localhost or local domains');
+  }
+  if (ipFamily && isDisallowedIp(cleanHost, allowLocalHttp)) {
+    throw new InvalidInput(
+      allowLocalHttp
+        ? 'http_json connection cannot target non-loopback private or link-local IP addresses'
+        : 'http_json connection cannot target private or loopback IP addresses',
+    );
   }
   return parsed;
 }
@@ -1471,16 +1567,22 @@ export async function resolveValidatedAddresses(
   label = 'http_json connection',
 ): Promise<LookupAddress[]> {
   const cleanHost = hostname.replace(/^\[|\]$/g, '');
-  if (!allowLocalHttp) {
-    const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
-    if (normalizedHost === 'localhost' || normalizedHost.endsWith('.localhost') || normalizedHost.endsWith('.local')) {
-      throw new InvalidInput(`${label} cannot target localhost or local domains`);
-    }
+  const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
+  if (normalizedHost.endsWith('.local')) {
+    throw new InvalidInput(`${label} cannot target localhost or local domains`);
+  }
+  const loopbackHost = isLoopbackHostname(cleanHost);
+  if (!allowLocalHttp && loopbackHost) {
+    throw new InvalidInput(`${label} cannot target localhost or local domains`);
   }
   const ipFamily = isIP(cleanHost);
   if (ipFamily) {
-    if (!allowLocalHttp && isPrivateOrLoopbackIp(cleanHost)) {
-      throw new InvalidInput(`${label} cannot target private or loopback IP addresses`);
+    if (isDisallowedIp(cleanHost, allowLocalHttp)) {
+      throw new InvalidInput(
+        allowLocalHttp
+          ? `${label} cannot target non-loopback private or link-local IP addresses`
+          : `${label} cannot target private or loopback IP addresses`,
+      );
     }
     return [{ address: cleanHost, family: ipFamily }];
   }
@@ -1488,7 +1590,15 @@ export async function resolveValidatedAddresses(
   if (!records.length) {
     throw new InvalidInput(`${label} host did not resolve to any IP address`);
   }
-  if (!allowLocalHttp && records.some(r => isPrivateOrLoopbackIp(r.address))) {
+  if (loopbackHost) {
+    // Even when allowLocalHttp is enabled, localhost must only resolve to loopback addresses (never metadata/RFC1918/external hijack).
+    if (records.some(r => !isLoopbackIp(r.address))) {
+      throw new InvalidInput(`${label} localhost resolved to a non-loopback IP address`);
+    }
+    return records;
+  }
+  // Non-loopback hostnames must NEVER resolve to loopback, RFC1918, link-local, or cloud metadata IPs — even when allowLocalHttp is true!
+  if (records.some(r => isPrivateOrLoopbackIp(r.address))) {
     throw new InvalidInput(`${label} host resolved to a private or loopback IP address`);
   }
   return records;
@@ -1500,9 +1610,7 @@ async function validateHttpJsonUrl(
   dnsLookup: DataConnectionDnsLookup = defaultDnsLookup,
 ): Promise<URL> {
   const parsed = validateHttpJsonUrlBase(rawUrl, allowLocalHttp);
-  if (!allowLocalHttp) {
-    await resolveValidatedAddresses(parsed.hostname, allowLocalHttp, dnsLookup);
-  }
+  await resolveValidatedAddresses(parsed.hostname, allowLocalHttp, dnsLookup);
   return parsed;
 }
 
@@ -1583,10 +1691,105 @@ function extractItemsAtPath(payload: unknown, itemsPath?: string): Record<string
   return rows;
 }
 
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+export class HttpJsonUpstreamError extends Conflict {
+  readonly httpStatus: number;
+  readonly failClosedHeader: boolean;
+  readonly failClosedBody: boolean;
+  readonly upstreamCode: string | null;
+  readonly upstreamMessage: string | null;
+
+  constructor(
+    message: string,
+    info: {
+      httpStatus: number;
+      failClosedHeader: boolean;
+      failClosedBody: boolean;
+      upstreamCode?: string | null;
+      upstreamMessage?: string | null;
+    },
+  ) {
+    super(message);
+    this.httpStatus = info.httpStatus;
+    this.failClosedHeader = info.failClosedHeader;
+    this.failClosedBody = info.failClosedBody;
+    this.upstreamCode = info.upstreamCode ?? null;
+    this.upstreamMessage = info.upstreamMessage ?? null;
+  }
+}
+
+function isFailClosedHeaderValue(raw: string | string[] | undefined | null): boolean {
+  if (raw === undefined || raw === null) return false;
+  const entries = Array.isArray(raw) ? raw : [raw];
+  return entries.some(entry =>
+    entry.split(',').some(part => {
+      const normalized = part.trim().toLowerCase();
+      return normalized === 'true' || normalized === '1';
+    }),
+  );
+}
+
+function extractFailClosedFromJson(parsed: unknown): {
+  failClosedBody: boolean;
+  upstreamCode: string | null;
+  upstreamMessage: string | null;
+} {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { failClosedBody: false, upstreamCode: null, upstreamMessage: null };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const failClosedBody = obj.failClosed === true;
+  const upstreamCode = typeof obj.code === 'string' && obj.code.trim().length > 0 ? obj.code.trim() : null;
+  const upstreamMessage = typeof obj.message === 'string' && obj.message.trim().length > 0 ? obj.message.trim() : null;
+  return { failClosedBody, upstreamCode, upstreamMessage };
+}
+
+function parseFailClosedBodyText(rawText: string): {
+  failClosedBody: boolean;
+  upstreamCode: string | null;
+  upstreamMessage: string | null;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed || !trimmed.startsWith('{')) {
+    return { failClosedBody: false, upstreamCode: null, upstreamMessage: null };
+  }
+  try {
+    return extractFailClosedFromJson(JSON.parse(trimmed));
+  } catch {
+    return { failClosedBody: false, upstreamCode: null, upstreamMessage: null };
+  }
+}
+
+/**
+ * Unified non-2xx signal classification shared by native `pinnedHttpGet` and custom `fetchWithCustomClient`.
+ * Redirects (3xx) are never followed; when neither `X-Foundry-Fail-Closed` nor a strict JSON
+ * `{"failClosed": true}` body is present, 3xx rejects as a plain `Conflict` without mis-pausing schedules.
+ */
+function buildNon2xxUpstreamError(
+  statusCode: number,
+  failClosedHeader: boolean,
+  bodyText: string,
+): Conflict {
+  const parsed = parseFailClosedBodyText(bodyText);
+  if (statusCode >= 300 && statusCode < 400 && !failClosedHeader && !parsed.failClosedBody) {
+    return new Conflict('http_json upstream redirects are forbidden');
+  }
+  return new HttpJsonUpstreamError(`http_json upstream returned HTTP ${statusCode}`, {
+    httpStatus: statusCode,
+    failClosedHeader,
+    failClosedBody: parsed.failClosedBody,
+    upstreamCode: parsed.upstreamCode,
+    upstreamMessage: parsed.upstreamMessage,
+  });
+}
+
 type HttpJsonRawResponse = {
+  statusCode: number;
   body: Buffer;
   contentType: string;
   wholeResponse: boolean;
+  failClosedHeader: boolean;
 };
 
 function isWholeHttpResponse(status: number, contentRange: string | string[] | undefined | null, link: string | string[] | undefined | null) {
@@ -1653,19 +1856,80 @@ async function pinnedHttpGet(
         : {}),
     };
 
+    let activeUpstreamError: (() => Conflict) | undefined;
+
     const req = transport.request(reqOptions, res => {
       const statusCode = res.statusCode ?? 0;
-      if (statusCode >= 300 && statusCode < 400) {
-        finish(new Conflict('http_json upstream redirects are forbidden'));
-        res.destroy();
-        req.destroy();
+      const failClosedHeader = isFailClosedHeaderValue(res.headers['x-foundry-fail-closed']);
+      if (statusCode < 200 || statusCode >= 300) {
+        const errByteLimit = Math.min(options.maxBytes, MAX_ERROR_BODY_BYTES);
+        const errChunks: Buffer[] = [];
+        let errTotal = 0;
+        const errEncRaw = res.headers['content-encoding'];
+        const errEnc = (Array.isArray(errEncRaw) ? errEncRaw.join(',') : (errEncRaw ?? '')).trim().toLowerCase();
+        const buildUpstreamError = () => {
+          let rawBuf = Buffer.concat(errChunks);
+          if (rawBuf.byteLength > 0 && errEnc && errEnc !== 'identity') {
+            try {
+              if (errEnc === 'gzip' || errEnc === 'x-gzip') {
+                rawBuf = gunzipSync(rawBuf, { maxOutputLength: errByteLimit });
+              } else if (errEnc === 'deflate') {
+                rawBuf = inflateSync(rawBuf, { maxOutputLength: errByteLimit });
+              } else if (errEnc === 'br') {
+                rawBuf = brotliDecompressSync(rawBuf, { maxOutputLength: errByteLimit });
+              }
+            } catch {
+              rawBuf = Buffer.alloc(0);
+            }
+          }
+          return buildNon2xxUpstreamError(statusCode, failClosedHeader, rawBuf.toString('utf8'));
+        };
+        activeUpstreamError = buildUpstreamError;
+        const rejectUpstream = () => {
+          finish(buildUpstreamError());
+          if (!res.destroyed) res.destroy();
+          if (!req.destroyed) req.destroy();
+        };
+        res.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (errTotal < errByteLimit) {
+            const remaining = errByteLimit - errTotal;
+            errChunks.push(buf.byteLength <= remaining ? buf : buf.subarray(0, remaining));
+            errTotal += Math.min(buf.byteLength, remaining);
+          }
+          if (errTotal >= errByteLimit) {
+            rejectUpstream();
+          }
+        });
+        res.on('end', () => {
+          rejectUpstream();
+        });
+        res.on('aborted', () => {
+          rejectUpstream();
+        });
+        res.on('error', () => {
+          rejectUpstream();
+        });
         return;
       }
-      if (statusCode < 200 || statusCode >= 300) {
-        finish(new Conflict(`http_json upstream returned HTTP ${statusCode}`));
-        res.destroy();
-        req.destroy();
-        return;
+      const chunks: Buffer[] = [];
+      if (failClosedHeader) {
+        activeUpstreamError = () => {
+          const parsed = parseFailClosedBodyText(Buffer.concat(chunks).toString('utf8'));
+          return new HttpJsonUpstreamError(
+            parsed.upstreamMessage
+              ? `http_json upstream signaled fail-closed (HTTP ${statusCode}): ${parsed.upstreamMessage}`
+              : `http_json upstream signaled fail-closed (HTTP ${statusCode})`,
+            {
+              httpStatus: statusCode,
+              failClosedHeader: true,
+              failClosedBody: parsed.failClosedBody,
+              upstreamCode: parsed.upstreamCode,
+              upstreamMessage: parsed.upstreamMessage,
+            },
+          );
+        };
       }
       const rawEncoding = res.headers['content-encoding'];
       const encodings = (Array.isArray(rawEncoding) ? rawEncoding.join(',') : (rawEncoding ?? ''))
@@ -1673,7 +1937,7 @@ async function pinnedHttpGet(
         .map(v => v.trim().toLowerCase())
         .filter(v => v.length > 0 && v !== 'identity');
       if (encodings.length > 3) {
-        finish(new Conflict('http_json response has too many Content-Encoding layers'));
+        finish(activeUpstreamError ? activeUpstreamError() : new Conflict('http_json response has too many Content-Encoding layers'));
         res.destroy();
         req.destroy();
         return;
@@ -1697,13 +1961,13 @@ async function pinnedHttpGet(
         } else if (enc === 'br') {
           decoder = createBrotliDecompress();
         } else {
-          finish(new Conflict(`Unsupported http_json Content-Encoding "${enc}"`));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`Unsupported http_json Content-Encoding "${enc}"`));
           destroyAll();
           return;
         }
         activeStreams.push(decoder);
         decoder.on('error', err => {
-          finish(new Conflict(`Failed to decompress http_json response: ${err.message}`));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`Failed to decompress http_json response: ${err.message}`));
           destroyAll();
         });
         outputStream = outputStream.pipe(decoder);
@@ -1715,20 +1979,19 @@ async function pinnedHttpGet(
           if (settled) return;
           wireTotal += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
           if (wireTotal > options.maxBytes) {
-            finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
+            finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
             destroyAll();
           }
         });
       }
 
-      const chunks: Buffer[] = [];
       let total = 0;
       outputStream.on('data', (chunk: Buffer | string) => {
         if (settled) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.byteLength;
         if (total > options.maxBytes) {
-          finish(new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict(`http_json response exceeded maxBytes limit (${options.maxBytes})`));
           destroyAll();
           return;
         }
@@ -1736,34 +1999,52 @@ async function pinnedHttpGet(
       });
       outputStream.on('end', () => {
         if (!res.complete) {
-          finish(new Conflict('http_json upstream terminated response prematurely'));
+          finish(activeUpstreamError ? activeUpstreamError() : new Conflict('http_json upstream terminated response prematurely'));
           return;
         }
         const rawCt = res.headers['content-type'];
         const contentType = Array.isArray(rawCt) ? rawCt.join(', ') : (rawCt ?? '');
-        finish(undefined, { body: Buffer.concat(chunks), contentType,
+        finish(undefined, {
+          statusCode,
+          body: Buffer.concat(chunks),
+          contentType,
           wholeResponse: isWholeHttpResponse(statusCode, res.headers['content-range'], res.headers.link),
+          failClosedHeader,
         });
       });
       res.on('aborted', () => {
-        finish(new Conflict('http_json upstream aborted response'));
+        finish(activeUpstreamError ? activeUpstreamError() : new Conflict('http_json upstream aborted response'));
         destroyAll();
       });
       res.on('error', err => {
-        finish(err instanceof InvalidInput || err instanceof Conflict ? err : new Conflict(`http_json upstream error: ${err.message}`));
+        finish(
+          activeUpstreamError
+            ? activeUpstreamError()
+            : err instanceof InvalidInput || err instanceof Conflict
+              ? err
+              : new Conflict(`http_json upstream error: ${err.message}`),
+        );
         destroyAll();
       });
     });
 
     const timer = setTimeout(() => {
-      const err = new Conflict(`http_json upstream timed out after ${options.timeoutMs}ms`);
+      const err = activeUpstreamError
+        ? activeUpstreamError()
+        : new Conflict(`http_json upstream timed out after ${options.timeoutMs}ms`);
       finish(err);
       req.destroy(err);
     }, options.timeoutMs);
     timer.unref();
 
     req.on('error', err => {
-      finish(err instanceof InvalidInput || err instanceof Conflict ? err : new Conflict(`http_json upstream request failed: ${err.message}`));
+      finish(
+        activeUpstreamError
+          ? activeUpstreamError()
+          : err instanceof InvalidInput || err instanceof Conflict
+            ? err
+            : new Conflict(`http_json upstream request failed: ${err.message}`),
+      );
     });
     req.end();
   });
@@ -1784,41 +2065,88 @@ async function fetchWithCustomClient(
     const response = await httpFetch(url.toString(), {
       method: 'GET',
       headers,
-      redirect: 'error',
+      redirect: 'manual',
       signal: controller.signal,
     });
-    if (!response.ok) {
+    if (response.redirected || response.type === 'opaqueredirect') {
       await response.body?.cancel().catch(() => {});
-      throw new Conflict(`http_json upstream returned HTTP ${response.status}`);
+      throw new Conflict('http_json upstream redirects are forbidden');
+    }
+    const failClosedHeader = isFailClosedHeaderValue(response.headers.get('x-foundry-fail-closed'));
+    if (!response.ok) {
+      const errByteLimit = Math.min(config.maxBytes, MAX_ERROR_BODY_BYTES);
+      const errChunks: Buffer[] = [];
+      let errTotal = 0;
+      try {
+        reader = response.body?.getReader();
+        if (reader) {
+          while (errTotal < errByteLimit) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const remaining = errByteLimit - errTotal;
+            const slice = value.byteLength <= remaining ? value : value.subarray(0, remaining);
+            errChunks.push(Buffer.from(slice));
+            errTotal += slice.byteLength;
+          }
+          await reader.cancel().catch(() => {});
+        } else {
+          const buf = Buffer.from(await response.arrayBuffer());
+          errChunks.push(buf.byteLength <= errByteLimit ? buf : buf.subarray(0, errByteLimit));
+        }
+      } catch {
+        // Ignore error-body read failures; buildNon2xxUpstreamError still honors status & headers.
+      }
+      throw buildNon2xxUpstreamError(response.status, failClosedHeader, Buffer.concat(errChunks).toString('utf8'));
     }
     reader = response.body?.getReader();
     const chunks: Buffer[] = [];
     let total = 0;
-    if (reader) {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > config.maxBytes) {
+    try {
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > config.maxBytes) {
+            controller.abort();
+            await reader.cancel().catch(() => {});
+            throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } else {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.byteLength > config.maxBytes) {
           controller.abort();
-          await reader.cancel().catch(() => {});
           throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
         }
-        chunks.push(Buffer.from(value));
+        chunks.push(buf);
       }
-    } else {
-      const buf = Buffer.from(await response.arrayBuffer());
-      if (buf.byteLength > config.maxBytes) {
-        controller.abort();
-        throw new Conflict(`http_json response exceeded maxBytes limit (${config.maxBytes})`);
+    } catch (err) {
+      if (failClosedHeader) {
+        const parsed = parseFailClosedBodyText(Buffer.concat(chunks).toString('utf8'));
+        throw new HttpJsonUpstreamError(
+          parsed.upstreamMessage
+            ? `http_json upstream signaled fail-closed (HTTP ${response.status}): ${parsed.upstreamMessage}`
+            : `http_json upstream signaled fail-closed (HTTP ${response.status})`,
+          {
+            httpStatus: response.status,
+            failClosedHeader: true,
+            failClosedBody: parsed.failClosedBody,
+            upstreamCode: parsed.upstreamCode,
+            upstreamMessage: parsed.upstreamMessage,
+          },
+        );
       }
-      chunks.push(buf);
+      throw err;
     }
     completed = true;
     return {
+      statusCode: response.status,
       body: Buffer.concat(chunks),
       contentType: response.headers.get('content-type') ?? '',
       wholeResponse: isWholeHttpResponse(response.status, response.headers.get('content-range'), response.headers.get('link')),
+      failClosedHeader,
     };
   } finally {
     clearTimeout(timer);
@@ -1868,7 +2196,7 @@ async function fetchHttpJsonRows(
     const secret = await secrets.get(secretRef);
     headers[config.authHeader] = `${config.authPrefix}${secret}`;
   }
-  const { body, contentType, wholeResponse } = options.httpFetch
+  const { statusCode, body, contentType, wholeResponse, failClosedHeader } = options.httpFetch
     ? await fetchWithCustomClient(url, headers, config, options.httpFetch)
     : await pinnedHttpGet(url, headers, {
         timeoutMs: config.timeoutMs,
@@ -1877,15 +2205,63 @@ async function fetchHttpJsonRows(
         dnsLookup,
       });
   const rawText = body.toString('utf8').trim();
-  if (!rawText) return { rows: [], schema: { format: 'json', columns: [] } };
+  // Treat X-Foundry-Fail-Closed as an independent fail-closed signal BEFORE requiring valid JSON,
+  // parsing any optional diagnostic JSON body best-effort so HTML / malformed bodies still pause cleanly.
+  if (failClosedHeader) {
+    const signal = parseFailClosedBodyText(rawText);
+    throw new HttpJsonUpstreamError(
+      signal.upstreamMessage
+        ? `http_json upstream signaled fail-closed (HTTP ${statusCode}): ${signal.upstreamMessage}`
+        : `http_json upstream signaled fail-closed (HTTP ${statusCode})`,
+      {
+        httpStatus: statusCode,
+        failClosedHeader: true,
+        failClosedBody: signal.failClosedBody,
+        upstreamCode: signal.upstreamCode,
+        upstreamMessage: signal.upstreamMessage,
+      },
+    );
+  }
+  if (!rawText) {
+    return { rows: [], schema: { format: 'json', columns: [] } };
+  }
   let rows: Record<string, unknown>[];
   let envelope: unknown;
+  const checkEnvelopeFailClosed = (parsed: unknown) => {
+    const signal = extractFailClosedFromJson(parsed);
+    if (signal.failClosedBody) {
+      throw new HttpJsonUpstreamError(
+        signal.upstreamMessage
+          ? `http_json upstream signaled fail-closed (HTTP ${statusCode}): ${signal.upstreamMessage}`
+          : `http_json upstream signaled fail-closed (HTTP ${statusCode})`,
+        {
+          httpStatus: statusCode,
+          failClosedHeader: false,
+          failClosedBody: true,
+          upstreamCode: signal.upstreamCode,
+          upstreamMessage: signal.upstreamMessage,
+        },
+      );
+    }
+  };
   if (!config.itemsPath && (contentType.includes('ndjson') || (!rawText.startsWith('[') && !rawText.startsWith('{')) || (rawText.startsWith('{') && rawText.includes('\n')))) {
+    let parsedAsSingleJson = false;
+    let parsedSingle: unknown;
     try {
-      const parsed = JSON.parse(rawText);
-      rows = extractItemsAtPath(parsed, config.itemsPath);
+      parsedSingle = JSON.parse(rawText);
+      parsedAsSingleJson = true;
     } catch {
-      rows = rawText.split(/\r?\n/).filter(Boolean).map(line => {
+      parsedAsSingleJson = false;
+    }
+    if (parsedAsSingleJson) {
+      checkEnvelopeFailClosed(parsedSingle);
+      if (contentType.includes('ndjson') && parsedSingle && typeof parsedSingle === 'object' && !Array.isArray(parsedSingle)) {
+        rows = [parsedSingle as Record<string, unknown>];
+      } else {
+        rows = extractItemsAtPath(parsedSingle, config.itemsPath);
+      }
+    } else {
+      rows = rawText.split(/\r?\n/).filter(line => line.trim().length > 0).map(line => {
         const item = JSON.parse(line);
         if (!item || typeof item !== 'object' || Array.isArray(item)) {
           throw new Conflict('http_json NDJSON lines must be JSON objects');
@@ -1895,6 +2271,7 @@ async function fetchHttpJsonRows(
     }
   } else {
     envelope = JSON.parse(rawText);
+    checkEnvelopeFailClosed(envelope);
     rows = extractItemsAtPath(envelope, config.itemsPath);
   }
   if (options.maxRows !== undefined && rows.length > options.maxRows) {
@@ -2341,9 +2718,17 @@ export class DataConnections {
         validateReadOnlySelectQuery(input.config.query);
       }
       if (!this.allowLocalHttp && input.config.ssl === false) {
-        throw new InvalidInput('postgres_readonly connections require SSL (ssl: false is only permitted when allowLocalHttp is enabled)');
+        throw new InvalidInput(
+          'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
+        );
       }
-      await validatePostgresHost(input.config.host, this.allowLocalHttp, this.dnsLookup ?? defaultDnsLookup);
+      const addresses = await validatePostgresHost(input.config.host, this.allowLocalHttp, this.dnsLookup ?? defaultDnsLookup);
+      const isLoopbackTarget = addresses.every(a => isLoopbackIp(a.address));
+      if (input.config.ssl === false && !isLoopbackTarget) {
+        throw new InvalidInput(
+          'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
+        );
+      }
     }
     if (input.kind === 'file_csv' || input.kind === 'file_parquet') {
       await resolveContainedFile(input.config.path, this.allowedInputRoots, this.fileScope(access, model));

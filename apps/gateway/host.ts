@@ -26,6 +26,7 @@ import {
   type PrecompressedPayload,
 } from './http-compression.js';
 import {
+  configuredAllowLocalHttp,
   configuredDataConnectionOptions,
   DataConnections,
   DEFAULT_MAX_UPLOAD_BYTES,
@@ -42,7 +43,7 @@ import { AgentCard } from '@a2a-js/sdk';
 import type { InstalledRuntime } from '../../packages/runtime/installation.js';
 import { z } from 'zod';
 import { Conflict, digest, InvalidInput, NotFound, PermissionDenied, requireScope, type Principal } from '../../packages/core/identity.js';
-import { foundryEnv } from '../../packages/core/env-compat.js';
+import { foundryEnv, foundryEnvNonEmpty } from '../../packages/core/env-compat.js';
 import type { Config } from '../../packages/core/config.js';
 import { actionRequestSchema as actionInput, functionRequestSchema as functionInput, completeWithActionRequestSchema, type ActionCall } from '../../packages/ontology/invocation.js';
 import { ontologyName } from '../../packages/ontology/schema.js';
@@ -350,14 +351,35 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     next();
   });
   const licenseGate = options?.licenseGate === false ? undefined : (options?.licenseGate ?? createLicenseGateFromEnv());
-  const configuredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
-    ?? configuredDataConnectionOptions({
-      FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
-      FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
-      FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST: foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST'),
-      FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
-      FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
-    });
+  const nonEmptyEnvValue = (value: string | undefined): string | undefined =>
+    value !== undefined && value.trim().length > 0 ? value : undefined;
+  const primaryAllowLocalHttp =
+    nonEmptyEnvValue(config.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP)
+    ?? foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', process.env);
+  const fallbackAllowLocalHttp =
+    nonEmptyEnvValue(config.MDN_COMPUTE_ALLOW_LOCAL_HTTP)
+    ?? nonEmptyEnvValue(process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP);
+  const dataConnectionEnv: NodeJS.ProcessEnv = {
+    FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
+    FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
+    FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST: foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST'),
+    FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
+    FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
+    ...(primaryAllowLocalHttp !== undefined
+      ? { FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP: primaryAllowLocalHttp }
+      : {}),
+    ...(fallbackAllowLocalHttp !== undefined
+      ? { MDN_COMPUTE_ALLOW_LOCAL_HTTP: fallbackAllowLocalHttp }
+      : {}),
+  };
+  const rawConfiguredDataConnections: DataConnectionOptions | undefined = options?.dataConnections
+    ?? configuredDataConnectionOptions(dataConnectionEnv);
+  const resolvedAllowLocalHttp = options?.dataConnections?.allowLocalHttp
+    ?? rawConfiguredDataConnections?.allowLocalHttp
+    ?? configuredAllowLocalHttp(dataConnectionEnv);
+  const configuredDataConnections: DataConnectionOptions | undefined = rawConfiguredDataConnections
+    ? { ...rawConfiguredDataConnections, allowLocalHttp: resolvedAllowLocalHttp }
+    : undefined;
   const listenerSecrets = configuredDataConnections?.secrets ?? configuredComponentSourceSecrets();
   const inboundListeners = new InboundListeners(db, metadata, capabilities.functions, listenerSecrets);
   // External webhook delivery endpoint: authenticates via listener HMAC-SHA256 (±5m replay window) or listener Bearer token.
@@ -672,7 +694,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     ?? configuredModelEgress(db, { resilience: gatewayResilience });
   const computeRegistry = new ComputeRegistry(db, {
     secrets: computeSecrets,
-    allowLocalHttp: options?.compute?.allowLocalHttp ?? configuredDataConnections?.allowLocalHttp,
+    allowLocalHttp: options?.compute?.allowLocalHttp ?? resolvedAllowLocalHttp,
     dnsLookup: options?.compute?.dnsLookup ?? configuredDataConnections?.dnsLookup,
     resilience: gatewayResilience,
     modelEgress: gatewayModelEgress,
@@ -716,6 +738,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       name,
       {
         ...(configuredDataConnections ? { dataConnections: configuredDataConnections } : {}),
+        allowLocalHttp: resolvedAllowLocalHttp,
         listenerSecrets,
         computeRegistry,
         workflowLlmDriver: options?.workflowLlmDriver,

@@ -1,7 +1,7 @@
 import { workflowRevisionSourceCheck } from './workflow-records.js';
 import { workflowGraphTrialDdl } from './workflow-graph-trial-storage.js';
 import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors.js';
-import { scheduleDeletionDdl } from './pipeline-sync.js';
+import { PIPELINE_SYNC_TIMING_CHECK_EXPRESSION, scheduleDeletionDdl } from './pipeline-sync.js';
 import { catalogHistoryIndexes } from './resource-catalog.js';
 import { Conflict } from '../core/identity.js';
 import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDdl, solutionAlignmentSuccessorDdl, solutionInstallJobsDdl } from './solution-packages.js';
@@ -1606,6 +1606,52 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   residentAlignmentStep,
+  {
+    id: '0.20.2-pipeline-sync-wallclock-failclosed',
+    phase: 'expand',
+    description: 'Expand pipeline_sync_schedules with wall-clock daily_at/timezone scheduling and fail-closed auto-pause columns',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      const reg = (await db.query<{ reg: string | null }>(`SELECT to_regclass($1) AS reg`, [`${s}.pipeline_sync_schedules`])).rows[0]?.reg;
+      if (!reg) return;
+      const notNull = (await db.query<{ attnotnull: boolean }>(
+        `SELECT a.attnotnull
+           FROM pg_attribute a
+          WHERE a.attrelid = to_regclass($1) AND a.attname = 'interval_seconds' AND NOT a.attisdropped`,
+        [`${s}.pipeline_sync_schedules`],
+      )).rows[0]?.attnotnull;
+      if (notNull) {
+        await runLockSafeDdl(
+          db,
+          `ALTER TABLE ${s}.pipeline_sync_schedules ALTER COLUMN interval_seconds DROP NOT NULL`,
+          opts,
+        );
+      }
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'daily_at', definition: 'text' }, opts);
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'timezone', definition: 'text' }, opts);
+      await ensureColumnOnline(db, {
+        table: 'pipeline_sync_schedules',
+        column: 'pause_on_fatal_http_statuses',
+        definition: `integer[] NOT NULL DEFAULT '{}'::integer[]`,
+      }, opts);
+      await ensureColumnOnline(db, {
+        table: 'pipeline_sync_schedules',
+        column: 'pause_on_fail_closed_header',
+        definition: 'boolean NOT NULL DEFAULT true',
+      }, opts);
+      await ensureCheckConstraintOnline(
+        db,
+        {
+          table: 'pipeline_sync_schedules',
+          constraint: 'pipeline_sync_schedules_timing_check',
+          checkExpression: PIPELINE_SYNC_TIMING_CHECK_EXPRESSION,
+          matchSubstring: 'daily_at',
+        },
+        opts,
+      );
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {

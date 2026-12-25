@@ -1,8 +1,8 @@
 import { isIP } from 'node:net';
 import { z } from 'zod';
-import { foundryEnv, foundryHeader, normalizeFoundryEnv } from './env-compat.js';
+import { foundryEnv, foundryEnvNonEmpty, foundryHeader, normalizeFoundryEnv } from './env-compat.js';
 
-export { foundryEnv, foundryHeader, normalizeFoundryEnv };
+export { foundryEnv, foundryEnvNonEmpty, foundryHeader, normalizeFoundryEnv };
 
 // A bare lowercase DNS hostname of at least two labels: no scheme, port, path or trailing dot.
 const hostname = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -88,6 +88,8 @@ export const configSchema = z.object({
   EIGOS_AGENT_SANDBOX_ENABLED: z.enum(['true', 'false']).optional(),
   EIGOS_PIPELINE_INPUT_ROOTS: z.string().optional(),
   EIGOS_PIPELINE_SNAPSHOT_DIR: z.string().optional(),
+  EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: z.string().optional(),
+  MDN_COMPUTE_ALLOW_LOCAL_HTTP: z.string().optional(),
   EIGOS_AGENTS_BUDGET_URL: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TOKEN: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TENANT_ID: z.uuid().optional(),
@@ -117,6 +119,15 @@ function isLoopbackHost(hostname: string): boolean {
 }
 export function readConfig(env = process.env): Config {
   const normalizedEnv = normalizeFoundryEnv(env);
+  const effectiveAllowLocalHttp = foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', env);
+  if (effectiveAllowLocalHttp !== undefined) {
+    normalizedEnv.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP = effectiveAllowLocalHttp;
+  } else if (normalizedEnv.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP?.trim() === '') {
+    delete normalizedEnv.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP;
+  }
+  if (normalizedEnv.MDN_COMPUTE_ALLOW_LOCAL_HTTP?.trim() === '') {
+    delete normalizedEnv.MDN_COMPUTE_ALLOW_LOCAL_HTTP;
+  }
   const config = configSchema.parse(normalizedEnv);
   if (config.EIGOS_DIDI_PA_ORDERS_ENABLED === 'true' && config.EIGOS_DIDI_PA_READS_ENABLED !== 'true')
     throw new Error('DiDi PA ordering requires DiDi PA reads');

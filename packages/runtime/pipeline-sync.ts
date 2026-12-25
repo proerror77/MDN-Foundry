@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, NotFound } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound } from '../core/identity.js';
 import { Access, resource } from './access.js';
 import { SHARED_PUBLIC_SCOPE } from './organizations.js';
 import {
   authorizeDatasourceAccess,
   DataConnections,
+  HttpJsonUpstreamError,
   InputSnapshots,
   type DataConnectionOptions,
 } from './data-connections.js';
+import { DataHealthEngine } from './data-health.js';
 import type { Database, Sql } from './database.js';
 import { Datasets } from './datasets.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
@@ -16,14 +18,253 @@ import { Pipelines, pipelineDefinitionBodySchema, type PipelineBuildRecord, type
 import { readInputVerification } from './pipeline-input-verification.js';
 import { pipelineVisibility, unknownVisibility, type SyncVisibility } from './pipeline-visibility.js';
 
-export const configurePipelineSyncScheduleSchema = z.strictObject({
+const DAILY_AT_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+export function isValidIanaTimeZone(timeZone: string): boolean {
+  const trimmed = timeZone.trim();
+  if (!trimmed || trimmed !== timeZone || trimmed.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface ZonedDateTimeParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+const zonedFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getZonedFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = zonedFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    if (zonedFormatters.size > 128) zonedFormatters.clear();
+    zonedFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function getZonedParts(date: Date, timeZone: string): ZonedDateTimeParts {
+  const parts = getZonedFormatter(timeZone).formatToParts(date);
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const p of parts) {
+    if (p.type === 'year') year = Number(p.value);
+    else if (p.type === 'month') month = Number(p.value);
+    else if (p.type === 'day') day = Number(p.value);
+    else if (p.type === 'hour') hour = Number(p.value);
+    else if (p.type === 'minute') minute = Number(p.value);
+    else if (p.type === 'second') second = Number(p.value);
+  }
+  if (hour === 24) hour = 0;
+  return { year, month, day, hour, minute, second };
+}
+
+function zonedAsUtcMs(parts: ZonedDateTimeParts): number {
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+}
+
+function zoneOffsetMs(utcMs: number, timeZone: string): number {
+  const wholeSecMs = Math.floor(utcMs / 1000) * 1000;
+  return zonedAsUtcMs(getZonedParts(new Date(wholeSecMs), timeZone)) - wholeSecMs;
+}
+
+function matchesLocalWallClock(
+  utcMs: number,
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): boolean {
+  const p = getZonedParts(new Date(utcMs), timeZone);
+  return p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute && p.second === 0;
+}
+
+function resolveLocalWallClockOnDate(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): number {
+  const nominalUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0);
+  const baseApprox = nominalUtcMs - zoneOffsetMs(nominalUtcMs, timeZone);
+  const candidateOffsets = new Set<number>();
+  for (const h of [-24, -6, -3, 0, 3, 6, 24]) {
+    candidateOffsets.add(zoneOffsetMs(baseApprox + h * 3_600_000, timeZone));
+  }
+  const exactMatches: number[] = [];
+  for (const off of candidateOffsets) {
+    const cand = nominalUtcMs - off;
+    if (matchesLocalWallClock(cand, year, month, day, hour, minute, timeZone)) {
+      exactMatches.push(cand);
+    }
+  }
+  if (exactMatches.length > 0) {
+    // Normal time has 1 exact match; DST fall-back overlap has 2 matches -> pick deterministic first occurrence.
+    return Math.min(...exactMatches);
+  }
+  // DST spring-forward gap: wall time does not exist -> binary search to the exact first valid instant after the gap.
+  let lo = Math.floor((baseApprox - 6 * 3_600_000) / 1000) * 1000;
+  let hi = Math.floor((baseApprox + 6 * 3_600_000) / 1000) * 1000;
+  for (let expand = 0; expand < 4 && zonedAsUtcMs(getZonedParts(new Date(lo), timeZone)) >= nominalUtcMs; expand++) {
+    lo -= 24 * 3_600_000;
+  }
+  for (let expand = 0; expand < 4 && zonedAsUtcMs(getZonedParts(new Date(hi), timeZone)) < nominalUtcMs; expand++) {
+    hi += 24 * 3_600_000;
+  }
+  while (hi - lo > 1000) {
+    const mid = Math.floor((lo + hi) / 2000) * 1000;
+    if (zonedAsUtcMs(getZonedParts(new Date(mid), timeZone)) < nominalUtcMs) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return hi;
+}
+
+/**
+ * Computes the earliest UTC instant strictly after `now` matching wall-clock `dailyAt` ("HH:MM") in IANA `timezone`.
+ * DST-safe and restart-safe: spring-forward gaps advance cleanly to the first valid instant after the gap;
+ * fall-back overlaps pick the deterministic first occurrence and advance to the next calendar day after firing.
+ */
+export function computeNextWallClockRunAt(now: Date, dailyAt: string, timezone = 'UTC'): Date {
+  if (!DAILY_AT_RE.test(dailyAt)) {
+    throw new InvalidInput(`Invalid dailyAt "${dailyAt}": expected 24-hour HH:MM (00:00..23:59)`);
+  }
+  if (!isValidIanaTimeZone(timezone)) {
+    throw new InvalidInput(`Invalid IANA timezone "${timezone}"`);
+  }
+  const [hourStr, minuteStr] = dailyAt.split(':') as [string, string];
+  const targetHour = Number(hourStr);
+  const targetMinute = Number(minuteStr);
+  const nowParts = getZonedParts(now, timezone);
+  const nowMs = now.getTime();
+  for (let dayDelta = 0; dayDelta <= 7; dayDelta++) {
+    const cal = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + dayDelta));
+    const resolvedMs = resolveLocalWallClockOnDate(
+      cal.getUTCFullYear(),
+      cal.getUTCMonth() + 1,
+      cal.getUTCDate(),
+      targetHour,
+      targetMinute,
+      timezone,
+    );
+    if (resolvedMs > nowMs) {
+      return new Date(resolvedMs);
+    }
+  }
+  throw new Conflict(`Unable to resolve next wall-clock run time for ${dailyAt} in ${timezone}`);
+}
+
+function computeNextScheduledRunAt(
+  now: Date,
+  schedule: Pick<PipelineSyncScheduleRecord, 'intervalSeconds' | 'dailyAt' | 'timezone'>,
+): Date {
+  if (schedule.dailyAt) {
+    return computeNextWallClockRunAt(now, schedule.dailyAt, schedule.timezone ?? 'UTC');
+  }
+  const interval = schedule.intervalSeconds ?? 60;
+  return new Date(now.getTime() + interval * 1000);
+}
+
+function sanitizeFailClosedText(raw: string, maxLen: number): string {
+  const cleaned = raw.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLen - 3))}...`;
+}
+
+export function formatFailClosedError(err: HttpJsonUpstreamError): string {
+  const code = err.upstreamCode ? sanitizeFailClosedText(err.upstreamCode, 64) : '';
+  const prefix = code
+    ? `FAIL_CLOSED(${err.httpStatus}:${code}): `
+    : `FAIL_CLOSED(${err.httpStatus}): `;
+  const fallbackMessage = `http_json upstream returned HTTP ${err.httpStatus}`;
+  const rawMessage = err.upstreamMessage?.trim() || fallbackMessage;
+  const maxMessageLen = Math.max(32, 500 - prefix.length);
+  const message = sanitizeFailClosedText(rawMessage, maxMessageLen) || fallbackMessage;
+  return `${prefix}${message}`;
+}
+
+function isFailClosedPauseTrigger(
+  error: unknown,
+  schedule: Pick<PipelineSyncScheduleRecord, 'pauseOnFatalHttpStatuses' | 'pauseOnFailClosedHeader'>,
+): error is HttpJsonUpstreamError {
+  if (!(error instanceof HttpJsonUpstreamError)) return false;
+  if (schedule.pauseOnFatalHttpStatuses.includes(error.httpStatus)) return true;
+  if (schedule.pauseOnFailClosedHeader !== false && (error.failClosedHeader || error.failClosedBody)) return true;
+  return false;
+}
+
+/** Flat strict object schema safe for MCP `.safeExtend()` registration; full cross-field rules run in `configurePipelineSyncScheduleSchema`. */
+export const configurePipelineSyncScheduleBaseSchema = z.strictObject({
   pipelineId: z.uuid(),
-  intervalSeconds: z.number().int().min(10).max(86_400 * 30),
+  intervalSeconds: z.number().int().min(10).max(86_400 * 30).optional(),
+  dailyAt: z.string().regex(DAILY_AT_RE, 'dailyAt must be in 24-hour HH:MM format (00:00..23:59)').optional(),
+  timezone: z.string().min(1).max(64).optional(),
   mode: z.enum(['full', 'incremental']).default('incremental'),
   enabled: z.boolean().default(true),
   startImmediately: z.boolean().default(false),
   /** Skip the build when the inputs match the last successful build's. Left out, an existing schedule keeps its choice. */
   skipUnchanged: z.boolean().optional(),
+  /** Upstream HTTP status codes (400..599) that trigger fail-closed zero-retry auto-pause. */
+  pauseOnFatalHttpStatuses: z.array(z.number().int().min(400).max(599)).max(20).optional(),
+  /** Whether X-Foundry-Fail-Closed: true or JSON body { failClosed: true } triggers zero-retry auto-pause (default true). */
+  pauseOnFailClosedHeader: z.boolean().default(true),
+});
+
+export const configurePipelineSyncScheduleSchema = configurePipelineSyncScheduleBaseSchema.superRefine((val, ctx) => {
+  const hasInterval = val.intervalSeconds !== undefined;
+  const hasDailyAt = val.dailyAt !== undefined;
+  if (hasInterval === hasDailyAt) {
+    ctx.addIssue({
+      code: 'custom',
+      path: hasInterval ? ['dailyAt'] : ['intervalSeconds'],
+      message: hasInterval
+        ? 'Specify either intervalSeconds or dailyAt, not both'
+        : 'Specify either intervalSeconds or dailyAt',
+    });
+  }
+  if (val.timezone !== undefined) {
+    if (!hasDailyAt) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['timezone'],
+        message: 'timezone can only be specified with dailyAt',
+      });
+    } else if (!isValidIanaTimeZone(val.timezone)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['timezone'],
+        message: `Invalid IANA timezone "${val.timezone}"`,
+      });
+    }
+  }
 });
 
 export const setPipelineSyncScheduleEnabledSchema = z.strictObject({
@@ -36,7 +277,9 @@ export interface PipelineSyncScheduleRecord {
   owner: string;
   ontology: string;
   pipelineId: string;
-  intervalSeconds: number;
+  intervalSeconds: number | null;
+  dailyAt: string | null;
+  timezone: string | null;
   mode: 'full' | 'incremental';
   enabled: boolean;
   nextRunAt: string;
@@ -46,6 +289,8 @@ export interface PipelineSyncScheduleRecord {
   consecutiveFailures: number;
   checkpoints: Record<string, string>;
   skipUnchanged: boolean;
+  pauseOnFatalHttpStatuses: number[];
+  pauseOnFailClosedHeader: boolean;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -61,6 +306,10 @@ class ScheduleFenced extends Error {
 
 const LEASE_DURATION_MS = 60_000;
 const LEASE_RENEW_INTERVAL_MS = 20_000;
+
+export const PIPELINE_SYNC_TIMING_CHECK_EXPRESSION =
+  `(interval_seconds IS NOT NULL AND daily_at IS NULL AND timezone IS NULL) ` +
+  `OR (interval_seconds IS NULL AND daily_at IS NOT NULL AND daily_at ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' AND timezone IS NOT NULL AND length(timezone) BETWEEN 1 AND 64)`;
 
 export function scheduleDeletionDdl(schema: string) {
   return `CREATE TABLE IF NOT EXISTS ${schema}.pipeline_sync_schedule_deletions (
@@ -83,7 +332,9 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
       owner text NOT NULL,
       ontology text NOT NULL,
       pipeline_id uuid NOT NULL REFERENCES ${s}.pipeline_definitions(id) ON DELETE CASCADE,
-      interval_seconds integer NOT NULL CHECK (interval_seconds >= 10),
+      interval_seconds integer CHECK (interval_seconds >= 10),
+      daily_at text,
+      timezone text,
       mode text NOT NULL CHECK (mode IN ('full', 'incremental')) DEFAULT 'incremental',
       enabled boolean NOT NULL DEFAULT true,
       next_run_at timestamptz NOT NULL,
@@ -94,16 +345,39 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
       checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb,
       claim_token uuid,
       lease_until timestamptz,
+      skip_unchanged boolean NOT NULL DEFAULT false,
+      input_verification jsonb,
+      pause_on_fatal_http_statuses integer[] NOT NULL DEFAULT '{}'::integer[],
+      pause_on_fail_closed_header boolean NOT NULL DEFAULT true,
       created_by text NOT NULL,
       created_at timestamptz NOT NULL DEFAULT now(),
       updated_at timestamptz NOT NULL DEFAULT now(),
       UNIQUE (owner, ontology, pipeline_id)
     );
+    ALTER TABLE ${s}.pipeline_sync_schedules ALTER COLUMN interval_seconds DROP NOT NULL;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS daily_at text;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS timezone text;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS claim_token uuid;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS lease_until timestamptz;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS skip_unchanged boolean NOT NULL DEFAULT false;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS input_verification jsonb;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS pause_on_fatal_http_statuses integer[] NOT NULL DEFAULT '{}'::integer[];
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS pause_on_fail_closed_header boolean NOT NULL DEFAULT true;
+    DO $pss_timing$
+    DECLARE
+      v_oid oid;
+    BEGIN
+      SELECT c.oid INTO v_oid
+      FROM pg_constraint c
+      WHERE c.conrelid = to_regclass('${s}.pipeline_sync_schedules')
+        AND c.conname = 'pipeline_sync_schedules_timing_check';
+      IF v_oid IS NULL THEN
+        ALTER TABLE ${s}.pipeline_sync_schedules ADD CONSTRAINT pipeline_sync_schedules_timing_check
+          CHECK (${PIPELINE_SYNC_TIMING_CHECK_EXPRESSION}) NOT VALID;
+        ALTER TABLE ${s}.pipeline_sync_schedules VALIDATE CONSTRAINT pipeline_sync_schedules_timing_check;
+      END IF;
+    END $pss_timing$;
     CREATE INDEX IF NOT EXISTS pipeline_sync_schedules_due
       ON ${s}.pipeline_sync_schedules (enabled, next_run_at ASC);
   `);
@@ -118,13 +392,29 @@ function parseCheckpoints(raw: unknown): Record<string, string> {
   return out;
 }
 
+function parseFatalHttpStatuses(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const item of raw) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 400 && n <= 599 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
 function mapScheduleRow(row: Record<string, unknown>): PipelineSyncScheduleRecord {
   return {
     id: String(row.id),
     owner: String(row.owner),
     ontology: String(row.ontology),
     pipelineId: String(row.pipeline_id),
-    intervalSeconds: Number(row.interval_seconds),
+    intervalSeconds: row.interval_seconds === null || row.interval_seconds === undefined ? null : Number(row.interval_seconds),
+    dailyAt: row.daily_at === null || row.daily_at === undefined ? null : String(row.daily_at),
+    timezone: row.timezone === null || row.timezone === undefined ? null : String(row.timezone),
     mode: row.mode as 'full' | 'incremental',
     enabled: Boolean(row.enabled),
     nextRunAt: new Date(String(row.next_run_at)).toISOString(),
@@ -134,6 +424,8 @@ function mapScheduleRow(row: Record<string, unknown>): PipelineSyncScheduleRecor
     consecutiveFailures: Number(row.consecutive_failures ?? 0),
     checkpoints: parseCheckpoints(row.checkpoints),
     skipUnchanged: row.skip_unchanged === true,
+    pauseOnFatalHttpStatuses: parseFatalHttpStatuses(row.pause_on_fatal_http_statuses),
+    pauseOnFailClosedHeader: row.pause_on_fail_closed_header !== false,
     createdBy: String(row.created_by),
     createdAt: new Date(String(row.created_at)).toISOString(),
     updatedAt: new Date(String(row.updated_at)).toISOString(),
@@ -149,6 +441,9 @@ export interface PipelineSyncTickResult {
   fenced?: boolean;
   /** The inputs matched the last successful build's, so no build ran. */
   skipped?: boolean;
+  /** Schedule was automatically paused fail-closed with zero automatic retries. */
+  paused?: boolean;
+  failClosed?: boolean;
   build?: PipelineBuildRecord;
   error?: string;
 }
@@ -197,22 +492,36 @@ export class PipelineSyncScheduler {
     raw: unknown,
     client?: Sql,
   ): Promise<PipelineSyncScheduleRecord> {
-    const input = configurePipelineSyncScheduleSchema.parse(raw);
+    const parsed = configurePipelineSyncScheduleSchema.safeParse(raw);
+    if (!parsed.success) {
+      const detail = parsed.error.issues.map(i => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ');
+      throw new InvalidInput(`Invalid pipeline sync schedule: ${detail}`);
+    }
+    const input = parsed.data;
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
     this.authorizeScheduleWrite(access, model, pipeline);
 
+    const now = new Date();
+    const intervalSeconds = input.intervalSeconds ?? null;
+    const dailyAt = input.dailyAt ?? null;
+    const timezone = dailyAt !== null ? (input.timezone ?? 'UTC') : null;
+    const fatalStatuses = parseFatalHttpStatuses(input.pauseOnFatalHttpStatuses ?? []);
+    const pauseOnFailClosedHeader = input.pauseOnFailClosedHeader;
+
     const nextRunAt = input.startImmediately
-      ? new Date()
-      : new Date(Date.now() + input.intervalSeconds * 1000);
+      ? now
+      : computeNextScheduledRunAt(now, { intervalSeconds, dailyAt, timezone });
     const id = randomUUID();
     const res = await this.db.query(
       `INSERT INTO ${this.db.schema}.pipeline_sync_schedules AS existing
-        (id, owner, ontology, pipeline_id, interval_seconds, mode, enabled, next_run_at, created_by, skip_unchanged)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,coalesce($10::boolean, false))
+        (id, owner, ontology, pipeline_id, interval_seconds, daily_at, timezone, mode, enabled, next_run_at, created_by, skip_unchanged, pause_on_fatal_http_statuses, pause_on_fail_closed_header)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,coalesce($12::boolean, false),$13::integer[],$14)
        ON CONFLICT (owner, ontology, pipeline_id) DO UPDATE SET
          interval_seconds = excluded.interval_seconds,
+         daily_at = excluded.daily_at,
+         timezone = excluded.timezone,
          input_verification = NULL,
          claim_token = NULL,
          lease_until = NULL,
@@ -220,7 +529,9 @@ export class PipelineSyncScheduler {
          enabled = excluded.enabled,
          next_run_at = excluded.next_run_at,
          created_by = excluded.created_by,
-         skip_unchanged = coalesce($10::boolean, existing.skip_unchanged),
+         skip_unchanged = coalesce($12::boolean, existing.skip_unchanged),
+         pause_on_fatal_http_statuses = excluded.pause_on_fatal_http_statuses,
+         pause_on_fail_closed_header = excluded.pause_on_fail_closed_header,
          updated_at = now()
        RETURNING *`,
       [
@@ -228,12 +539,16 @@ export class PipelineSyncScheduler {
         scopeOwner,
         model.document.id,
         pipeline.id,
-        input.intervalSeconds,
+        intervalSeconds,
+        dailyAt,
+        timezone,
         input.mode,
         input.enabled,
         nextRunAt,
         access.actorOwner,
         input.skipUnchanged ?? null,
+        fatalStatuses,
+        pauseOnFailClosedHeader,
       ],
       client,
     );
@@ -286,20 +601,39 @@ export class PipelineSyncScheduler {
     access.requireWriteScope(scopeOwner);
     const pipeline = await this.pipelines.get(access, model, input.pipelineId, client);
     this.authorizeScheduleWrite(access, model, pipeline);
-    const res = await this.db.query(
-      `UPDATE ${this.db.schema}.pipeline_sync_schedules
-       SET enabled=$4,
-           input_verification=NULL,
-           claim_token=CASE WHEN NOT $4 THEN NULL ELSE claim_token END,
-           lease_until=CASE WHEN NOT $4 THEN NULL ELSE lease_until END,
-           updated_at=now()
-       WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
-       RETURNING *`,
-      [scopeOwner, model.document.id, pipeline.id, input.enabled],
-      client,
-    );
-    if (!res.rows[0]) throw new NotFound('Pipeline sync schedule not found');
-    return mapScheduleRow(res.rows[0]);
+    const run = async (tx: Sql) => {
+      const existing = await this.db.query<Record<string, unknown>>(
+        `SELECT * FROM ${this.db.schema}.pipeline_sync_schedules
+         WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
+         FOR UPDATE`,
+        [scopeOwner, model.document.id, pipeline.id],
+        tx,
+      );
+      if (!existing.rows[0]) throw new NotFound('Pipeline sync schedule not found');
+      const current = mapScheduleRow(existing.rows[0]);
+      if (input.enabled) {
+        const freshNextRunAt = computeNextScheduledRunAt(new Date(), current);
+        const res = await this.db.query<Record<string, unknown>>(
+          `UPDATE ${this.db.schema}.pipeline_sync_schedules
+           SET enabled=true, next_run_at=$4, input_verification=NULL, updated_at=now()
+           WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
+           RETURNING *`,
+          [scopeOwner, model.document.id, pipeline.id, freshNextRunAt],
+          tx,
+        );
+        return mapScheduleRow(res.rows[0]!);
+      }
+      const res = await this.db.query<Record<string, unknown>>(
+        `UPDATE ${this.db.schema}.pipeline_sync_schedules
+         SET enabled=false, input_verification=NULL, claim_token=NULL, lease_until=NULL, updated_at=now()
+         WHERE owner=$1 AND ontology=$2 AND pipeline_id=$3
+         RETURNING *`,
+        [scopeOwner, model.document.id, pipeline.id],
+        tx,
+      );
+      return mapScheduleRow(res.rows[0]!);
+    };
+    return client ? run(client) : this.db.transaction(run);
   }
 
   async remove(access: Access, model: PublishedOntology, pipelineId: string) {
@@ -341,9 +675,11 @@ export class PipelineSyncScheduler {
    */
   async tickOne(
     metadata: Metadata,
-    now = new Date(),
+    now?: Date,
     options: { leaseDurationMs?: number; renewIntervalMs?: number } = {},
   ): Promise<PipelineSyncTickResult | null> {
+    const explicitNow = now;
+    const effectiveNow = now ?? new Date();
     const s = this.db.schema;
     const leaseDurationMs = Math.max(1000, options.leaseDurationMs ?? LEASE_DURATION_MS);
     const renewIntervalMs = Math.max(250, options.renewIntervalMs ?? LEASE_RENEW_INTERVAL_MS);
@@ -358,7 +694,7 @@ export class PipelineSyncScheduler {
          ORDER BY next_run_at ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1`,
-        [now],
+        [effectiveNow],
         client,
       );
       if (!rows[0]) return null;
@@ -411,7 +747,7 @@ export class PipelineSyncScheduler {
     }, renewIntervalMs);
     renewTimer.unref();
 
-    const observedAt = now.toISOString();
+    const observedAt = effectiveNow.toISOString();
     try {
       return await this.db.withOwner(claimed.createdBy, async () => {
         const model = await metadata.active(claimed.ontology);
@@ -495,7 +831,7 @@ export class PipelineSyncScheduler {
                  lease_until=NULL,
                  updated_at=now()
              WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
-            [claimed.id, claimToken, now, JSON.stringify(nextCheckpoints), new Date(now.getTime() + claimed.intervalSeconds * 1000), verification],
+            [claimed.id, claimToken, effectiveNow, JSON.stringify(nextCheckpoints), computeNextScheduledRunAt(effectiveNow, claimed), verification],
           );
           const fenced = skippedRes.rowCount !== 1;
           return {
@@ -520,7 +856,7 @@ export class PipelineSyncScheduler {
           finish: async (client, build) => {
             const succeeded = build.state === 'succeeded';
             const updatedCheckpoints = succeeded ? nextCheckpoints : claimed.checkpoints;
-            const nextRunAt = new Date(now.getTime() + claimed.intervalSeconds * 1000);
+            const nextRunAt = computeNextScheduledRunAt(effectiveNow, claimed);
             const updateRes = await this.db.query(
               `UPDATE ${s}.pipeline_sync_schedules
                SET last_run_at=$3,
@@ -537,7 +873,7 @@ export class PipelineSyncScheduler {
               [
                 claimed.id,
                 claimToken,
-                now,
+                effectiveNow,
                 build.id,
                 succeeded ? null : `Pipeline build ended in state "${build.state}"`,
                 succeeded ? 0 : claimed.consecutiveFailures + 1,
@@ -560,13 +896,71 @@ export class PipelineSyncScheduler {
         };
       });
     } catch (error) {
+      if (isFailClosedPauseTrigger(error, claimed)) {
+        const failClosedMessage = formatFailClosedError(error);
+        const failures = claimed.consecutiveFailures + 1;
+        // Single atomic fail-closed auto-pause: disable schedule, zero automatic retries, release lease, keep checkpoints untouched.
+        const paused = await this.db.query(
+          `UPDATE ${s}.pipeline_sync_schedules
+           SET enabled=false,
+               last_run_at=$3,
+               last_error=$4,
+               input_verification=NULL,
+               consecutive_failures=$5,
+               claim_token=NULL,
+               lease_until=NULL,
+               updated_at=now()
+           WHERE id=$1
+             AND claim_token=$2
+             AND owner=$6
+             AND ontology=$7
+             AND pipeline_id=$8
+             AND enabled=true
+             AND lease_until > clock_timestamp()`,
+          [claimed.id, claimToken, effectiveNow, failClosedMessage, failures, claimed.owner, claimed.ontology, claimed.pipelineId],
+        );
+        if (paused.rowCount === 1) {
+          try {
+            await this.triggerSchedulePausedHealthChecks(metadata, claimed, explicitNow);
+          } catch {
+            // Non-fatal: health check evaluation errors must never roll back the fail-closed pause.
+          }
+          return {
+            scheduleId: claimed.id,
+            pipelineId: claimed.pipelineId,
+            owner: claimed.owner,
+            ontology: claimed.ontology,
+            ok: false,
+            paused: true,
+            failClosed: true,
+            error: failClosedMessage,
+          };
+        }
+        return {
+          scheduleId: claimed.id,
+          pipelineId: claimed.pipelineId,
+          owner: claimed.owner,
+          ontology: claimed.ontology,
+          ok: false,
+          fenced: true,
+          error: fencedMessage,
+        };
+      }
+
       const message = error instanceof Error ? error.message.slice(0, 500) : 'Pipeline sync failed';
       const failures = claimed.consecutiveFailures + 1;
-      const backoffSeconds = Math.min(
-        Math.max(3600, claimed.intervalSeconds),
-        claimed.intervalSeconds * Math.pow(2, Math.min(failures - 1, 4)),
-      );
-      const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000);
+      let nextRunAt: Date;
+      if (claimed.intervalSeconds !== null) {
+        const backoffSeconds = Math.min(
+          Math.max(3600, claimed.intervalSeconds),
+          claimed.intervalSeconds * Math.pow(2, Math.min(failures - 1, 4)),
+        );
+        nextRunAt = new Date(effectiveNow.getTime() + backoffSeconds * 1000);
+      } else {
+        const wallNext = computeNextScheduledRunAt(effectiveNow, claimed);
+        const backoffMs = Math.min(3600, 60 * Math.pow(2, Math.min(failures - 1, 4))) * 1000;
+        nextRunAt = new Date(Math.min(effectiveNow.getTime() + backoffMs, wallNext.getTime()));
+      }
       // Preserve prior checkpoints untouched on failure so rows are never skipped on retry!
       const failed = error instanceof ScheduleFenced ? undefined : await this.db.query(
         `UPDATE ${s}.pipeline_sync_schedules
@@ -579,7 +973,7 @@ export class PipelineSyncScheduler {
              lease_until=NULL,
              updated_at=now()
          WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
-        [claimed.id, claimToken, now, message, failures, nextRunAt],
+        [claimed.id, claimToken, effectiveNow, message, failures, nextRunAt],
       );
       return {
         scheduleId: claimed.id,
@@ -593,6 +987,49 @@ export class PipelineSyncScheduler {
       clearInterval(renewTimer);
       await renewing;
     }
+  }
+
+  private async triggerSchedulePausedHealthChecks(
+    metadata: Metadata,
+    claimed: PipelineSyncScheduleRecord,
+    now?: Date,
+  ): Promise<void> {
+    await this.db.withOwner(claimed.createdBy, async () => {
+      const model = await metadata.active(claimed.ontology);
+      if (model.scenario) return;
+      const baseAccess = await Access.load(this.db, {
+        owner: claimed.createdBy,
+        scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
+      });
+      const access = claimed.owner.startsWith('org:')
+        ? baseAccess.forOrganization(claimed.owner.slice(4))
+        : claimed.owner === SHARED_PUBLIC_SCOPE
+          ? baseAccess.forSharedCatalog()
+          : baseAccess;
+      if (access.principal.owner !== claimed.owner) return;
+      const { rows } = await this.db.query<{ id: string }>(
+        `SELECT id
+         FROM ${this.db.schema}.data_health_checks
+         WHERE owner = $1
+           AND ontology = $2
+           AND enabled = true
+           AND kind = 'freshness'
+           AND target->>'kind' = 'pipeline'
+           AND target->>'pipelineId' = $3
+           AND config->'alertOnSchedulePaused' = 'true'::jsonb
+         ORDER BY created_at ASC, id ASC`,
+        [claimed.owner, claimed.ontology, claimed.pipelineId],
+      );
+      if (!rows.length) return;
+      const dataHealth = new DataHealthEngine(this.db);
+      for (const row of rows) {
+        try {
+          await dataHealth.evaluateCheck(access, model, { checkId: row.id }, now ? { now } : undefined);
+        } catch {
+          // Isolate per-check evaluation errors.
+        }
+      }
+    });
   }
 
   /**

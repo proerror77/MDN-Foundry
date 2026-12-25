@@ -24,6 +24,21 @@ export function foundryEnv(
 }
 
 /**
+ * Resolves the first non-empty (trimmed) value across `FOUNDRY_* > MDN_FOUNDRY_* > EIGOS_*`.
+ * Empty or whitespace-only higher-precedence variables fall through to lower-precedence aliases.
+ */
+export function foundryEnvNonEmpty(
+  suffix: string,
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  for (const key of [`FOUNDRY_${suffix}`, `MDN_FOUNDRY_${suffix}`, `EIGOS_${suffix}`]) {
+    const value = env[key];
+    if (value !== undefined && value.trim().length > 0) return value;
+  }
+  return undefined;
+}
+
+/**
  * Projects `FOUNDRY_*` and `MDN_FOUNDRY_*` environment keys onto the internal config schema keys
  * while preserving strict precedence (`FOUNDRY_* > MDN_FOUNDRY_* > EIGOS_*`).
  */

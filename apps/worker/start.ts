@@ -11,7 +11,7 @@ import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js'
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
 import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
 import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
-import { configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import { configuredAllowLocalHttp, configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
 import {
   configuredDataHealthAlertDeliverer,
   DataHealthEngine,
@@ -45,23 +45,28 @@ export function createWorker(
   });
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
   const computeSecrets = connOpts?.secrets ?? configuredComponentSourceSecrets(env);
+  const resolvedAllowLocalHttp = connOpts?.allowLocalHttp ?? configuredAllowLocalHttp(env);
   capabilities.functions.attachRuntime({
     db,
     computeRegistry: new ComputeRegistry(db, {
       secrets: computeSecrets,
-      allowLocalHttp: connOpts?.allowLocalHttp,
+      allowLocalHttp: resolvedAllowLocalHttp,
       dnsLookup: connOpts?.dnsLookup,
       resilience: workerResilience,
       modelEgress: workerModelEgress,
     }),
   });
   const pipelineSync = connOpts
-    ? new PipelineSyncScheduler(db, { ...connOpts, functions: capabilities.functions })
+    ? new PipelineSyncScheduler(db, {
+        ...connOpts,
+        allowLocalHttp: resolvedAllowLocalHttp,
+        functions: capabilities.functions,
+      })
     : undefined;
   const dataHealthEnabled = options?.dataHealth ?? true;
   const dataHealthEngine = dataHealthEnabled ? new DataHealthEngine(db) : undefined;
   const dataHealthDeliverer = dataHealthEnabled
-    ? (options?.dataHealthAlertDeliverer ?? configuredDataHealthAlertDeliverer(env, { allowLocalHttp: connOpts?.allowLocalHttp }))
+    ? (options?.dataHealthAlertDeliverer ?? configuredDataHealthAlertDeliverer(env, { allowLocalHttp: resolvedAllowLocalHttp }))
     : undefined;
   const dataHealthIntervalSeconds = options?.dataHealthIntervalSeconds;
   const ontologyAgent = new OntologyAgent(db, metadata, tasks, capabilities, driver, {

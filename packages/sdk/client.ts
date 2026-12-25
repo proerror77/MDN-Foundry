@@ -1044,8 +1044,16 @@ export class OntologyClient {
   }
   configurePipelineSyncSchedule<T = Record<string, unknown>>(
     input: {
-      pipelineId: string; intervalSeconds: number; mode?: 'full' | 'incremental'; enabled?: boolean; startImmediately?: boolean;
+      pipelineId: string;
+      intervalSeconds?: number;
+      dailyAt?: string;
+      timezone?: string;
+      mode?: 'full' | 'incremental';
+      enabled?: boolean;
+      startImmediately?: boolean;
       skipUnchanged?: boolean;
+      pauseOnFatalHttpStatuses?: number[];
+      pauseOnFailClosedHeader?: boolean;
     },
     options?: ServiceCallOptions,
   ) {
