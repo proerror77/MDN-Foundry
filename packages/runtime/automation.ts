@@ -3723,7 +3723,7 @@ export class Automation {
   }
   private async executeRun(row: QueryResultRow, token: string, signal: AbortSignal): Promise<boolean> {
     const executionSignal = AbortSignal.any([signal, AbortSignal.timeout(120000)]);
-    const guard = async (client: Sql) => {
+    const guard = async (client: Sql, options?: { allowPaused?: boolean }) => {
       executionSignal.throwIfAborted();
       if (
         !(
@@ -3735,7 +3735,13 @@ export class Automation {
         ).rowCount
       )
         throw new Conflict('Workflow execution lease ended');
-      if (row.rule_id) {
+      if (row.rule_id && !options?.allowPaused) {
+        // Hold a shared transaction-scoped advisory lock on the exact per-rule key that
+        // pauseRule() locks exclusively, held through transaction COMMIT so pauseRule()
+        // can NEVER return before an in-flight side-effect commit finishes (nor race past it),
+        // while concurrent runs with maxInFlightRuns > 1 still execute in parallel.
+        const lockKey = `wf_rule_admit:${this.db.schema}:${String(row.rule_id)}`;
+        await this.db.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [lockKey], client);
         const paused = (
           await this.db.query<{ paused: boolean }>(
             `SELECT (status = 'paused' OR paused_at IS NOT NULL OR pause_reason = '${STORM_BREAKER_PAUSE_REASON}') AS paused
@@ -3981,7 +3987,7 @@ export class Automation {
             );
           };
           const commitGuard = (client: Sql) =>
-            (trigger || due) && client === this.db.pool ? this.db.transaction(checkCommit) : checkCommit(client);
+            (trigger || due || row.rule_id) && client === this.db.pool ? this.db.transaction(checkCommit) : checkCommit(client);
           const apply = () => this.actions.apply(
             access,
             model,
@@ -4009,7 +4015,9 @@ export class Automation {
           );
         }
         await this.db.transaction(async (client) => {
-          await guard(client);
+          // The Action side effect for this step has already committed; record step progress
+          // accurately even if pauseRule paused the rule right after COMMIT.
+          await guard(client, { allowPaused: true });
           await this.active(model, client);
           await this.db.query(
             `UPDATE ${this.db.schema}.workflow_steps SET result=$3,completed_at=now() WHERE run_id=$1 AND position=$2`,
@@ -4029,7 +4037,9 @@ export class Automation {
         return true;
       }
       await this.db.transaction(async (client) => {
-        await guard(client);
+        // All workflow steps have already committed; finalize completion accurately even if
+        // the rule was paused after the final step's side effect committed.
+        await guard(client, { allowPaused: true });
         await this.active(model, client);
         await this.db.query(
           `UPDATE ${this.db.schema}.workflow_runs SET state='completed',token=NULL,lease_until=NULL,error=NULL,updated_at=now() WHERE id=$1 AND token=$2`,
@@ -4041,10 +4051,12 @@ export class Automation {
     } catch (error) {
       if (error instanceof RulePausedError) {
         await this.db.transaction(async client => {
+          // Preserve attempts whenever prior steps already committed (step > 0); only restore
+          // attempts when paused before any step side effect committed.
           await this.db.query(
             `UPDATE ${this.db.schema}.workflow_runs
                 SET state='pending',token=NULL,lease_until=NULL,
-                    attempts=GREATEST(0, attempts - 1),
+                    attempts=CASE WHEN step > 0 THEN attempts ELSE GREATEST(0, attempts - 1) END,
                     updated_at=now()
               WHERE id=$1 AND token=$2 AND state='working'`,
             [row.id, token],

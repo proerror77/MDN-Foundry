@@ -2393,3 +2393,152 @@ test('25. [Round 3 P2 #4] Sub-second Date millisecond precision preserved on 500
     (err: unknown) => err instanceof Conflict && /in flight/i.test(err.message),
   );
 });
+
+test('26. [Round 4 P1] Side-effect commit guard holds shared per-rule lock through COMMIT so pauseRule strictly serializes and run progress stays consistent', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+
+  // Use a second independent RLS Database connection for pauseRule (same NOSUPERUSER NOBYPASSRLS role).
+  const rlsDb2 = f.openFreshRlsDb();
+  t.after(() => rlsDb2.close());
+  const metadata2 = new Metadata(rlsDb2, testOntology.id);
+  const runtime2 = assembleRuntime(rlsDb2, [], new Map(), new Map());
+  const accessA2 = await Access.load(rlsDb2, ownerA);
+  const automation2 = new Automation(rlsDb2, metadata2, runtime2.actions);
+
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const objectsA = new Objects(f.rlsDb, f.model, f.accessA);
+  const wf = await automation.workflow(f.accessA, f.model, {
+    name: 'Commit Lock Ack WF',
+    steps: [{ name: 'Ack', action: 'AckTicket', input: { ticket: { object: true }, expectedRevision: { property: '$revision' } } }],
+  });
+  const rule = await automation.rule(f.accessA, f.model, {
+    name: 'Commit Lock Rule',
+    workflow: wf.id,
+    query: { type: 'AlertTicket', where: { status: 'open' } },
+    enabled: true,
+    cooldownSeconds: 0,
+    maxInFlightRuns: 2,
+  });
+
+  // Create two tickets so we can observe:
+  //   1) In-flight Action commit holding shared lock blocks pauseRule until COMMIT, then finishes
+  //      with consistent state='completed', step=1, attempts=1 (NEVER pending/attempts=0!);
+  //   2) Once pauseRule commits, the second pending run is strictly blocked with 0 side effects.
+  await f.rlsDb.withOwner(ownerA.owner, async () => {
+    await objectsA.create({ type: 'AlertTicket', id: 'cl-1' }, { id: 'cl-1', title: 'Commit Lock 1', status: 'open' });
+    await objectsA.create({ type: 'AlertTicket', id: 'cl-2' }, { id: 'cl-2', title: 'Commit Lock 2', status: 'open' });
+  });
+  assert.equal(await automation.scanObjectRules(true), true);
+
+  let stepFrozen = false;
+  let pausePromise: Promise<unknown> | undefined;
+  let pauseCompleted = false;
+  let pauseCompletedWhileActionOpen = false;
+  let actionCountObservedRightAfterPause = -1;
+
+  const origQuery = f.rlsDb.query.bind(f.rlsDb);
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    const res = await origQuery(sql, params as never, client as never);
+    if (sql.includes('INSERT INTO') && sql.includes('.workflow_steps')) {
+      stepFrozen = true;
+    }
+    // Suspend inside the Action side-effect commit guard right after `AS paused` SELECT returns false!
+    if (stepFrozen && !pausePromise && sql.includes('AS paused') && sql.includes('.object_rules')) {
+      pausePromise = automation2.pauseRule(accessA2, f.model, { id: rule.id, reason: 'MID_COMMIT_PAUSE' }).then(async r => {
+        pauseCompleted = true;
+        const cnt = (
+          await rlsDb2.withOwner(ownerA.owner, () =>
+            rlsDb2.query<{ n: string }>(`SELECT count(*)::text AS n FROM ${f.schema}.actions WHERE action = 'AckTicket'`),
+          )
+        ).rows[0]!;
+        actionCountObservedRightAfterPause = Number(cnt.n);
+        return r;
+      });
+      // Hold the Action transaction open for 150ms — pauseRule MUST remain blocked on wf_rule_admit!
+      await new Promise(resolveWait => setTimeout(resolveWait, 150));
+      pauseCompletedWhileActionOpen = pauseCompleted;
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    const ran1 = await automation.runOne();
+    assert.ok(pausePromise, 'Test must have intercepted AS paused inside Action side-effect commit guard');
+    await pausePromise;
+    assert.equal(
+      pauseCompletedWhileActionOpen,
+      false,
+      'pauseRule on second RLS connection MUST block until in-flight Action transaction commits',
+    );
+    assert.equal(
+      actionCountObservedRightAfterPause,
+      1,
+      'Once pauseRule unblocks after COMMIT, the committed Action MUST already be visible (never 0 committed followed by post-pause mutation)',
+    );
+    assert.equal(ran1, true, 'Committed 1-step run must finish cleanly rather than aborting after side-effect commit');
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+
+  // Verify run state consistency: 1 completed run with step=1, attempts=1; 1 untouched pending run with attempts=0!
+  const runRows = (
+    await f.adminDb.query<{ state: string; step: number; attempts: number; object_ref: { id: string } }>(
+      `SELECT state, step, attempts, object_ref FROM ${f.schema}.workflow_runs WHERE rule_id = $1 ORDER BY state`,
+      [rule.id],
+    )
+  ).rows;
+  const completedRuns = runRows.filter(r => r.state === 'completed');
+  const pendingRuns = runRows.filter(r => r.state === 'pending');
+  assert.equal(completedRuns.length, 1, 'Committed action run must be marked completed (never reverted to pending attempts=0)');
+  assert.equal(Number(completedRuns[0]!.step), 1);
+  assert.equal(Number(completedRuns[0]!.attempts), 1);
+  assert.equal(pendingRuns.length, 1);
+  assert.equal(Number(pendingRuns[0]!.attempts), 0);
+
+  // Confirm the second pending run is strictly blocked while paused (0 additional side effects).
+  assert.equal(await automation.runOne(), false);
+  const completedTicketId = completedRuns[0]!.object_ref.id;
+  const pendingTicketId = pendingRuns[0]!.object_ref.id;
+  const completedTicket = await f.rlsDb.withOwner(ownerA.owner, () => objectsA.read({ type: 'AlertTicket', id: completedTicketId }));
+  const pendingTicket = await f.rlsDb.withOwner(ownerA.owner, () => objectsA.read({ type: 'AlertTicket', id: pendingTicketId }));
+  assert.equal(completedTicket.properties.status, 'acked');
+  assert.equal(pendingTicket.properties.status, 'open');
+
+  // Part B: If pauseRule commits right BEFORE the Action commit guard acquires its shared lock,
+  // the Action transaction sees paused=true, rolls back with 0 committed actions, and leaves the run pending with attempts=0!
+  await automation.resumeRule(f.accessA, f.model, { id: rule.id });
+  let stepFrozenB = false;
+  let pausedBeforeCommitGuard = false;
+  (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = (async (sql: string, params?: unknown[], client?: unknown) => {
+    if (stepFrozenB && !pausedBeforeCommitGuard && sql.includes('pg_advisory_xact_lock_shared')) {
+      pausedBeforeCommitGuard = true;
+      await automation2.pauseRule(accessA2, f.model, { id: rule.id, reason: 'BEFORE_COMMIT_LOCK_PAUSE' });
+    }
+    const res = await origQuery(sql, params as never, client as never);
+    if (sql.includes('INSERT INTO') && sql.includes('.workflow_steps')) {
+      stepFrozenB = true;
+    }
+    return res;
+  }) as typeof f.rlsDb.query;
+
+  try {
+    const ran2 = await automation.runOne();
+    assert.equal(pausedBeforeCommitGuard, true);
+    assert.equal(ran2, false, 'Action commit guard must roll back with 0 side effects when pauseRule committed before shared lock');
+  } finally {
+    (f.rlsDb as unknown as { query: typeof f.rlsDb.query }).query = origQuery;
+  }
+
+  const pendingTicketAfterB = await f.rlsDb.withOwner(ownerA.owner, () => objectsA.read({ type: 'AlertTicket', id: pendingTicketId }));
+  assert.equal(pendingTicketAfterB.properties.status, 'open', 'Rolled-back action must leave second ticket open (0 side effects)');
+  const secondRunAfterB = (
+    await f.adminDb.query<{ state: string; step: number; attempts: number }>(
+      `SELECT state, step, attempts FROM ${f.schema}.workflow_runs WHERE rule_id = $1 AND object_ref->>'id' = $2`,
+      [rule.id, pendingTicketId],
+    )
+  ).rows[0]!;
+  assert.equal(secondRunAfterB.state, 'pending');
+  assert.equal(Number(secondRunAfterB.step), 0);
+  assert.equal(Number(secondRunAfterB.attempts), 0);
+});
