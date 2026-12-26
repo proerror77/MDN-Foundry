@@ -2613,3 +2613,60 @@ test('22. [P1 Codex Round 7] Cycle-breaker disqualifies SCC heads with external 
     await f.close();
   }
 });
+
+test('Public upsert_objects isolates malformed rows and invalid scopes, preserving the transaction and RLS', async () => {
+  const f = await createRlsFixture();
+  try {
+    const services = ontologyServices(
+      f.rlsDb, f.metadata, { ...f.runtime, projectTaskResult: (value: unknown) => value },
+      f.runtime.functions, f.runtime.effects, f.runtime.actions, f.model.document.id,
+    );
+    const batch = services.get('upsert_objects')!;
+    const customer = (id: string) => ({
+      type: 'Customer',
+      properties: { id, name: id, email: id + '@example.org' },
+    });
+    const poison: unknown[] = [
+      null, ['not an object'], { type: 'Customer' }, { type: 'Customer', properties: 42 },
+      { ...customer('malformed-id'), id: { secret: 'invalid-key' } },
+      { ...customer('bad-scope'), scope: ownerB.owner },
+      { ...customer('malformed-scope'), scope: ['org:other'] },
+      { type: 'Customer', properties: { id: 'bad-email', password: 'redact-me' } },
+      { type: 'Customer', properties: { id: 'large-key', externalId: 'x'.repeat(10000) } },
+      { ...customer('unknown-type'), type: 'NotPublished' },
+    ];
+    const items = Array.from({ length: 1000 }, (_, i) =>
+      i % 100 === 1 ? poison[Math.floor(i / 100)] : customer('ok-' + i));
+    const request = { quarantineInvalidRows: true, sourceId: 'mixed-public', items };
+    assert.equal(batch.mcpInputSchema.safeParse(request).success, true);
+    assert.equal(batch.mcpInputSchema.safeParse({ ...request, quarantineInvalidRows: false }).success, false);
+    assert.equal(batch.mcpInputSchema.safeParse({ ...request, items: [...items, null] }).success, false);
+    const result = await batch.invoke(ownerA, request) as import('../packages/runtime/objects.js').UpsertBatchResult;
+    assert.equal(result.created, 990);
+    assert.equal(result.succeeded, 990);
+    assert.equal(result.quarantined, 10);
+    assert.equal(result.items.at(0)?.object.ref.id, 'ok-0');
+    assert.equal(result.items.at(-1)?.object.ref.id, 'ok-999');
+    assert.ok(result.quarantinedRows.every((row, i) =>
+      row.owner === ownerA.owner && row.tenantId === ownerA.owner && row.rowLocator.startsWith(`batch[${i * 100 + 1}]`)));
+    assert.equal(result.quarantinedRows[0]!.errorCode, 'SCHEMA_VALIDATION_ERROR');
+    assert.equal(result.quarantinedRows[5]!.errorCode, 'INVALID_SCOPE');
+    assert.deepEqual(result.quarantinedRows[5]!.rawPayload, {});
+    assert.doesNotMatch(JSON.stringify(result.quarantinedRows), /invalid-key|redact-me|bad-scope/);
+    const count = async (table: 'objects' | 'edit_history' | 'quarantined_rows', owner: string) =>
+      Number((await f.adminDb.query(`SELECT count(*) FROM ${f.adminDb.schema}.${table} WHERE owner=$1`, [owner])).rows[0]!.count);
+    assert.equal(await count('objects', ownerA.owner), 990);
+    assert.equal(await count('edit_history', ownerA.owner), 990);
+    assert.equal(await count('quarantined_rows', ownerA.owner), 10);
+    assert.equal(await count('quarantined_rows', ownerB.owner), 0);
+    assert.equal(await count('objects', ownerB.owner), 0);
+
+    // Default and explicit strict batches reject structural errors and roll back domain errors.
+    await assert.rejects(batch.invoke(ownerA, { items: [customer('strict'), null] }));
+    await assert.rejects(batch.invoke(ownerA, { quarantineInvalidRows: false, items: [customer('strict'), poison[7]] }));
+    assert.equal(await count('objects', ownerA.owner), 990);
+    assert.equal(await count('quarantined_rows', ownerA.owner), 10);
+  } finally {
+    await f.close();
+  }
+});

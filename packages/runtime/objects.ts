@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import pg from 'pg';
 import { scenarioInterfaceName } from '../ontology/scenario-definition.js';
 import { HotEditBuffer } from './hot-edit-buffer.js';
 import type { CognitiveStep } from './cognitive-workflow.js';
@@ -121,11 +120,19 @@ export interface UpsertObjectResult {
 }
 
 export const upsertBatchInputSchema = z.strictObject({
-  items: z.array(upsertObjectInputSchema).min(1).max(1000),
+  // Keep the item shape discoverable by MCP while allowing a malformed row to reach
+  // the per-row validator when the caller explicitly requested quarantine.
+  items: z.array(z.union([upsertObjectInputSchema, z.unknown().describe('Malformed input for quarantine only')])).min(1).max(1000),
   quarantineInvalidRows: z.boolean().default(false),
   sourceKind: z.enum(['pipeline', 'ingest', 'indexer', 'upsert']).default('upsert'),
   sourceId: z.string().min(1).max(200).optional(),
   datasource: z.string().max(80).optional(),
+}).superRefine(({ items, quarantineInvalidRows }, ctx) => {
+  if (quarantineInvalidRows) return;
+  const checked = z.array(upsertObjectInputSchema).safeParse(items);
+  if (!checked.success) {
+    for (const issue of checked.error.issues) ctx.addIssue({ ...issue, path: ['items', ...issue.path] });
+  }
 });
 export type UpsertBatchOptions = {
   quarantineInvalidRows?: boolean;
@@ -3122,7 +3129,10 @@ export class Objects {
    * - Conflicting natural keys matching two distinct existing objects throw deterministic `409 Conflict`.
    */
   async upsertObject(rawInput: UpsertObjectInput): Promise<UpsertObjectResult> {
-    const input = upsertObjectInputSchema.parse(rawInput);
+    return this.upsertParsedObject(upsertObjectInputSchema.parse(rawInput));
+  }
+
+  private async upsertParsedObject(input: z.output<typeof upsertObjectInputSchema>): Promise<UpsertObjectResult> {
     if (this.model.scenario) {
       throw new Conflict('Natural-key upsertObject requires a live publication');
     }
@@ -3653,7 +3663,7 @@ export class Objects {
    * per-row savepoints so a rolled-back invalid row never releases locks or leaves `writeReady` stale.
    */
   async upsertBatch(
-    items: readonly UpsertObjectInput[],
+    items: readonly unknown[],
     options: UpsertBatchOptions = {},
   ): Promise<UpsertBatchResult> {
     if (!items.length) {
@@ -3680,16 +3690,22 @@ export class Objects {
 
     // Pre-acquire publication + owner write locks OUTSIDE all per-row savepoints so rolling back
     // a malformed row can NEVER release locks acquired inside a savepoint while leaving writeReady cached.
+    const targets = new Map<number, string>();
     if (quarantine) {
       const scopesToPrepare = new Set<string>([this.owner]);
-      for (const rawItem of items) {
-        if (!rawItem || typeof rawItem !== 'object') continue;
-        const typeName = typeof rawItem.type === 'string' ? rawItem.type : undefined;
-        if (!typeName || !this.model.objects.has(typeName)) continue;
+      for (const [i, rawItem] of items.entries()) {
+        const parsed = upsertObjectInputSchema.safeParse(rawItem);
+        if (!parsed.success || !this.model.objects.has(parsed.data.type)) continue;
+        const { type, scope } = parsed.data;
+        this.access.read(this.model, type);
         try {
-          scopesToPrepare.add(this.access.resolveWriteScope(this.model, typeName, rawItem.scope));
-        } catch {
-          // Invalid scope for an individual row will be caught and quarantined inside its row savepoint.
+          const owner = this.access.resolveWriteScope(this.model, type, scope);
+          scopesToPrepare.add(owner);
+          targets.set(i, owner);
+        } catch (error) {
+          // Only an invalid explicit destination is a row error. Never fall back
+          // to writing the object or its payload in a different tenant.
+          if (!(error instanceof PermissionDenied) || scope === undefined) throw error;
         }
       }
       for (const scopeOwner of [...scopesToPrepare].sort()) {
@@ -3701,9 +3717,9 @@ export class Objects {
     }
 
     for (let i = 0; i < items.length; i++) {
-      const rawItem = items[i]!;
+      const rawItem = items[i];
       if (!quarantine) {
-        const res = await this.upsertObject(rawItem);
+        const res = await this.upsertParsedObject(upsertObjectInputSchema.parse(rawItem));
         results.push(res);
         if (res.action === 'created') created++;
         else if (res.action === 'updated') updated++;
@@ -3711,19 +3727,37 @@ export class Objects {
         continue;
       }
 
+      const parsed = upsertObjectInputSchema.safeParse(rawItem);
+      const targetScope = targets.get(i);
+      if (!parsed.success || !targetScope) {
+        const knownType = parsed.success && this.model.objects.has(parsed.data.type);
+        const reason = !parsed.success ? 'SCHEMA_VALIDATION_ERROR' : knownType ? 'INVALID_SCOPE' : 'UNKNOWN_OBJECT_TYPE';
+        // The owner/type binding is incomplete. Persist only a positional diagnostic
+        // under the caller's verified scope, never raw values, IDs or the supplied scope.
+        quarantinedRows.push(await quarantine.record(this.access, this.model, {
+          owner: this.owner, sourceKind, sourceId, datasource: options.datasource,
+          rowLocator: `batch[${i}]`, rawPayload: {}, errorCode: reason,
+          errorMessage: !parsed.success ? 'Malformed upsert row' : knownType ? 'Invalid write scope' : 'Unknown object type',
+        }, this.client));
+        continue;
+      }
+      const input = parsed.data;
       const sp = `upsert_row_${i}`;
       const readyBeforeRow = new Set(this.writeReady);
       await this.db.query(`SAVEPOINT ${sp}`, [], this.client);
       try {
-        const res = await this.upsertObject(rawItem);
+        const res = await this.upsertParsedObject(input);
         await this.db.query(`RELEASE SAVEPOINT ${sp}`, [], this.client);
         results.push(res);
         if (res.action === 'created') created++;
         else if (res.action === 'updated') updated++;
         else noop++;
       } catch (error) {
-        // Never quarantine transient PostgreSQL concurrency / deadlock / lock-timeout errors.
-        if (error instanceof pg.DatabaseError && (error.code === '40P01' || error.code === '55P03' || error.code === '40001')) {
+        // Only deterministic row errors are safe to isolate. Propagate storage,
+        // permission, concurrency, publication and unexpected failures atomically.
+        if (!(error instanceof z.ZodError ||
+            (error instanceof InvalidInput && !error.retryable) ||
+            (error instanceof Conflict && !error.retryable && error.details?.reason === 'UNIQUE_KEY_CONFLICT'))) {
           throw error;
         }
         await this.db.query(`ROLLBACK TO SAVEPOINT ${sp}`, [], this.client);
@@ -3733,25 +3767,10 @@ export class Objects {
           if (!readyBeforeRow.has(cachedScope)) this.writeReady.delete(cachedScope);
         }
         const classified = classifyQuarantineError(error);
-        const rawObj = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Partial<UpsertObjectInput>;
-        const rawProps = rawObj.properties && typeof rawObj.properties === 'object' && !Array.isArray(rawObj.properties)
-          ? rawObj.properties
-          : rawItem;
-        const objectType = typeof rawObj.type === 'string' && rawObj.type ? rawObj.type : null;
-        const targetScope = objectType && this.model.objects.has(objectType)
-          ? this.access.resolveWriteScope(this.model, objectType, rawObj.scope)
-          : this.owner;
-        const rowKeyCandidate =
-          rawObj.id
-          ?? (rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps)
-            ? (typeof (rawProps as Record<string, unknown>).externalId === 'string'
-              ? String((rawProps as Record<string, unknown>).externalId)
-              : typeof (rawProps as Record<string, unknown>).id === 'string'
-                ? String((rawProps as Record<string, unknown>).id)
-                : typeof (rawProps as Record<string, unknown>).email === 'string'
-                  ? String((rawProps as Record<string, unknown>).email)
-                  : null)
-            : null);
+        const objectType = input.type;
+        const rawProps = input.properties;
+        const rowKeyCandidate = [input.id, rawProps.externalId, rawProps.id, rawProps.email]
+          .find((key): key is string => typeof key === 'string' && key.length > 0 && key.length <= 256) ?? null;
 
         const qRow = await quarantine.record(
           this.access,
