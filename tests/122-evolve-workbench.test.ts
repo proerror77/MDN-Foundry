@@ -266,7 +266,7 @@ async function evolveList(t: TestContext) {
     ['list_sets', { items: [] }],
   ]);
   t.mock.method(globalThis, 'fetch', async (url: string) => {
-    const reply = replies.get(url.replace('/workbench/aifde', ''));
+    const reply = await replies.get(url.replace('/workbench/aifde', ''));
     if (reply instanceof Error) throw reply;
     if (typeof reply === 'number') return Response.json({ error: 'private server detail' }, { status: reply });
     return Response.json(reply);
@@ -274,8 +274,10 @@ async function evolveList(t: TestContext) {
   const buttons = new Map<string, { action: () => Promise<void>; disabled?: boolean }>();
   const element = (_tag: string, _attrs: unknown, ...children: unknown[]) => children.flat(Infinity).join(' ');
   let content = '';
-  await renderAipEvolvePage({ replaceChildren(value: string) { content = value; } }, {
-    state: { ontology: target.target_ontology }, element,
+  const state = { page: 'aipEvolve', organization: 'first', ontology: target.target_ontology };
+  const container = { replaceChildren(value: string) { content = value; } };
+  const mount = () => renderAipEvolvePage(container, {
+    state, element,
     heading: (...children: unknown[]) => children.join(' '),
     surface: (value: unknown, ...rest: unknown[]) => [value, ...rest].join(' '),
     empty: (value: string) => value, table: (_headers: unknown, rows: unknown[]) => rows.flat(Infinity).join(' '),
@@ -290,8 +292,9 @@ async function evolveList(t: TestContext) {
       return reply;
     },
   });
+  await mount();
   return {
-    replies, status, text: () => content, refresh: () => buttons.get('刷新')!.action(),
+    replies, status, state, mount, text: () => content, refresh: () => buttons.get('刷新')!.action(),
     canCreate: () => !buttons.get('+ 新建演进')!.disabled,
   };
 }
@@ -369,5 +372,38 @@ test('Evolve requires MCP routing, published cognitive workflows and approved mo
     if (reply instanceof Error) assert.doesNotMatch(page.text(), /当前账户没有/);
     assert.match(page.text(), /previous-run/);
     page.replies.set(key, original);
+  }
+});
+
+test('Evolve ignores late refreshes after navigation, organization or ontology changes', async t => {
+  const page = await evolveList(t);
+  for (const key of ['page', 'organization', 'ontology'] as const) {
+    const original = page.state[key];
+    let finish!: (reply: unknown) => void;
+    page.replies.set('workflows', new Promise(resolve => { finish = resolve; }));
+    const before = page.text();
+    const pending = page.refresh();
+    page.state[key] = 'another-scope';
+    finish({ items: [] });
+    await pending;
+    assert.equal(page.text(), before, key);
+    page.state[key] = original;
+  }
+});
+
+test('Evolve ignores late lists when a newer refresh or page mount already completed', async t => {
+  const page = await evolveList(t);
+  for (const newer of [page.refresh, page.mount]) {
+    let finish!: (reply: unknown) => void;
+    page.replies.set('/evolve/runs', new Promise(resolve => { finish = resolve; }));
+    const pending = page.refresh();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    page.replies.set('/evolve/runs', [{ id: 'current-run' }]);
+    await newer();
+    assert.match(page.text(), /current-run/);
+    finish([{ id: 'obsolete-run' }]);
+    await pending;
+    assert.match(page.text(), /current-run/);
+    assert.doesNotMatch(page.text(), /obsolete-run/);
   }
 });

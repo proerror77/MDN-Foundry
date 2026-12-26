@@ -477,8 +477,19 @@ export function renderEvolveRecommendations(run, ctx, ui, aifdeFetch) {
   );
 }
 
+// A new mount can reuse #main even when the workbench scope is unchanged.
+const evolveMounts = new WeakMap();
+
 export async function renderAipEvolvePage(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state } = ctx;
+
+  if (state.page !== 'aipEvolve') return;
+  const { ontology, organization } = state;
+  const mount = Symbol();
+  evolveMounts.set(container, mount);
+  const isCurrentPage = () => evolveMounts.get(container) === mount && state.page === 'aipEvolve'
+    && state.ontology === ontology && state.organization === organization;
+  let refreshGeneration = 0;
 
   const ui = {
     view: 'list', // 'list' | 'new' | 'review' | 'run' | 'proposal'
@@ -568,6 +579,9 @@ export async function renderAipEvolvePage(container, ctx) {
   };
 
   const loadBootstrapData = async () => {
+    if (!isCurrentPage()) return false;
+    const generation = ++refreshGeneration;
+    const current = () => generation === refreshGeneration && isCurrentPage();
     const errors = {};
     let runsDenied = false;
     // Never display raw upstream errors (which can include server or customer data).
@@ -594,6 +608,7 @@ export async function renderAipEvolvePage(container, ctx) {
         data.allowedModels.every((m) => m?.provider && m.model) ? data : null),
       readService('对象集合', 'list_sets', items),
     ]);
+    if (!current()) return false;
     const readList = (label, path, keys) => read(label, () => aifdeFetch(path),
       (data) => normalizeArrayResponse(data, keys));
     const [runs, datasets, packs] = status?.configured && status.healthy
@@ -604,6 +619,7 @@ export async function renderAipEvolvePage(container, ctx) {
         ])
       : [null, null, null];
 
+    if (!current()) return false;
     ui.readErrors = errors;
     ui.aifdeStatus = status;
     ui.workflows = workflows ?? [];
@@ -630,6 +646,7 @@ export async function renderAipEvolvePage(container, ctx) {
     if (!ui.objectSets.some((s) => s.id === draft.objectSetId)) draft.objectSetId = '';
     const eligible = ui.workflows.filter((w) => w?.proposal && w.publication?.revision);
     selectDraftWorkflow(eligible.find((w) => w.id === draft.workflowId) ?? eligible[0]);
+    return true;
   };
 
   const selectDraftWorkflow = (wf) => {
@@ -639,7 +656,7 @@ export async function renderAipEvolvePage(container, ctx) {
     ui.draft.baseRevision = wf.publication?.revision ?? wf.revision ?? null;
     ui.draft.stepId = wf.proposal?.name ?? '';
     ui.draft.targetType = wf.publication?.targetType ?? '';
-    ui.draft.ontology = state.ontology || '';
+    ui.draft.ontology = ontology || '';
   };
 
   const loadRunContext = async (runId, targetView = 'run') => {
@@ -710,8 +727,7 @@ export async function renderAipEvolvePage(container, ctx) {
   const executeAndRefresh = async (runId) => {
     const outcome = await executeEvolveOnce(aifdeFetch, runId);
     if (outcome.confirmed) {
-      await loadBootstrapData();
-      await loadRunContext(runId, 'run');
+      if (await loadBootstrapData()) await loadRunContext(runId, 'run');
       return;
     }
     ui.activeRunId = runId;
@@ -774,8 +790,7 @@ export async function renderAipEvolvePage(container, ctx) {
       '协调多专家 AI FDE 团队在隔离 Scenario 中真实试验并演进已发布工作流的模型与提示词（New → Review → Evolve → Approve → Apply）。',
       button('刷新', async () => {
         create.disabled = true;
-        await loadBootstrapData();
-        render();
+        if (await loadBootstrapData()) render();
       }),
       create,
     );
@@ -1774,8 +1789,7 @@ export async function renderAipEvolvePage(container, ctx) {
           });
           ui.lastApplyOutcome = { ok: true, result };
           notice(`候选工作流版本已发布（rev ${result?.result?.publishedRevision ?? result?.result?.candidateRevision ?? ''}）`);
-          await loadBootstrapData();
-          await loadRunContext(ui.activeRunId, 'proposal');
+          if (await loadBootstrapData()) await loadRunContext(ui.activeRunId, 'proposal');
         } catch (err) {
           ui.lastApplyOutcome = { ok: false, code: err.code || err.data?.code, error: err.message };
           render();
@@ -1884,6 +1898,7 @@ export async function renderAipEvolvePage(container, ctx) {
   };
 
   const render = () => {
+    if (!isCurrentPage()) return;
     let viewNode;
     if (ui.view === 'new') viewNode = renderNewStepView();
     else if (ui.view === 'review') viewNode = renderReviewStepView();
@@ -1893,6 +1908,5 @@ export async function renderAipEvolvePage(container, ctx) {
     container.replaceChildren(viewNode);
   };
 
-  await loadBootstrapData();
-  render();
+  if (await loadBootstrapData()) render();
 }
