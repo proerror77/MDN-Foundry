@@ -265,7 +265,9 @@ async function evolveList(t: TestContext) {
     ['list_cleared_models', { allowedModels: [{ provider: 'local', model: 'approved' }] }],
     ['list_sets', { items: [] }],
   ]);
+  const requested: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requested.push(url);
     const reply = await replies.get(url.replace('/workbench/aifde', ''));
     if (reply instanceof Error) throw reply;
     if (typeof reply === 'number') return Response.json({ error: 'private server detail' }, { status: reply });
@@ -294,7 +296,7 @@ async function evolveList(t: TestContext) {
   });
   await mount();
   return {
-    replies, status, state, mount, text: () => content, refresh: () => buttons.get('刷新')!.action(),
+    requested, replies, status, state, mount, text: () => content, refresh: () => buttons.get('刷新')!.action(),
     canCreate: () => !buttons.get('+ 新建演进')!.disabled,
   };
 }
@@ -406,4 +408,207 @@ test('Evolve ignores late lists when a newer refresh or page mount already compl
     assert.match(page.text(), /current-run/);
     assert.doesNotMatch(page.text(), /obsolete-run/);
   }
+});
+
+test('A dedicated Evolve MCP binds requests and stored targets without changing FDE defaults', async t => {
+  const chat = randomUUID(), fleet = randomUUID(), id = randomUUID();
+  const env = { FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID: fleet.toUpperCase() };
+  const scoped = { ...target, mcp_server_id: fleet };
+  const run = { id, created_by: 'operator', target: scoped };
+  const calls: { path: string; body: Record<string, unknown> }[] = [];
+  const baseUrl = await listen(t, createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const path = req.url!;
+    calls.push({ path, body: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {} });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(path.startsWith('/api/evolve/runs?') ? [
+      run, { ...run, target: { ...scoped, mcp_server_id: chat } }, { ...run, target: {} },
+      { ...run, target: { ...scoped, target_ontology: 'Other' } },
+    ] : { run }));
+  }));
+  const app = express();
+  app.use(express.json());
+  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'operator', scopes: ['ontology:read'] }), {
+    baseUrl, env, token: 'fixture-upstream', defaultMcpServerId: chat, defaultOntology: target.target_ontology,
+    outboxReconcileIntervalMs: 0, invokeOntologyService: async () => ({ status: 403, data: {} }),
+  });
+  const url = await listen(t, createServer(app)) + '/workbench/aifde';
+  const request = async (path: string, status: number, payload?: unknown) => {
+    const response = await fetch(url + path, payload === undefined ? {} : {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    const data = await response.json();
+    assert.equal(response.status, status, path + ' ' + JSON.stringify(data));
+    return data;
+  };
+  const defaults = (await request('/status', 200)).defaults;
+  assert.equal(defaults.mcpServerId, chat);
+  assert.equal(defaults.evolveMcpServerId, fleet);
+  await request('/evolve/catalog', 404);
+  const { buildEvolveRunPayload } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
+  const draft = { workflowId: target.workflow_id, baseRevision: 1, allowedModels: [model] };
+  assert.equal(buildEvolveRunPayload(draft, defaults).target.mcp_server_id, fleet);
+  assert.equal(buildEvolveRunPayload(draft, { mcpServerId: chat }).target.mcp_server_id, chat);
+  for (const path of ['/sessions', '/proposals']) {
+    await request(path, 200, {});
+    assert.equal(calls.at(-1)?.body.mcp_server_id, chat);
+  }
+  const runs = '/evolve/runs';
+  for (const path of [runs, runs + '/preview-brief']) {
+    await request(path, 200, { target: { workflow_id: target.workflow_id, base_revision: '1' } });
+    assert.deepEqual(calls.at(-1)?.body.target, scoped);
+    await request(path, 400, { target: { ...scoped, mcp_server_id: chat } });
+    await request(path, 400, { target: { ...scoped, target_ontology: 'Other' } });
+  }
+  assert.deepEqual(await request(runs, 200), [run]);
+  assert.equal(new URL(calls.at(-1)!.path, baseUrl).searchParams.get('mcp_server_id'), fleet);
+  const before = calls.length;
+  await request(runs + '?mcp_server_id=' + chat, 400);
+  await request(runs + '?target_ontology=Other', 400);
+  assert.equal(calls.length, before);
+  const detail = runs + '/' + id;
+  for (const expected of [200, 403]) {
+    if (expected === 403) run.target = { ...scoped, mcp_server_id: chat };
+    await request(detail, expected);
+    await request(detail + '/graph', expected);
+    await request(detail + '/execute', expected, {});
+    await request(detail + '/recommendations/preview-structure', expected, {});
+  }
+  run.target = { ...scoped, mcp_server_id: '' };
+  await request(detail, 403);
+  for (const invalid of ['', 'not-a-uuid']) {
+    env.FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID = invalid;
+    const invalidDefaults = (await request('/status', 200)).defaults;
+    assert.equal(invalidDefaults.evolveMcpServerId, null);
+    assert.throws(() => buildEvolveRunPayload(draft, invalidDefaults));
+    const count = calls.length;
+    await request(runs, 503);
+    await request(runs, 503, { target: scoped });
+    assert.equal(calls.length, count);
+    await request('/sessions', 200, {});
+    assert.equal(calls.at(-1)?.body.mcp_server_id, chat);
+  }
+});
+
+test('Evolve bearer is confined to the configured client and Fleet routes, even for aliases of one owner', async t => {
+  const fleet = randomUUID(), id = randomUUID();
+  const binding = {
+    FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID: fleet,
+    FOUNDRY_AIFDE_EVOLVE_TOKEN: 'dedicated-fleet-token',
+    FOUNDRY_AIFDE_EVOLVE_CLIENT_ID: 'workbench-operator',
+  };
+  const env: Record<string, string | undefined> = { ...binding };
+  const calls: { path: string; auth?: string; actor?: unknown; subject?: unknown }[] = [];
+  const baseUrl = await listen(t, createServer(async (req, res) => {
+    const path = req.url!;
+    calls.push({ path, auth: req.headers.authorization, actor: req.headers['x-foundry-actor'], subject: req.headers['x-mdn-agents-subject'] });
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(path === '/api/evolve/catalog' ? {
+      datasets: [{ id, name: 'Team set', private: true }],
+      packs: [{ pack_id: 'aip-evolve', status: 'staged', manifest: {} }], internal: 'workbench-operator',
+    } : { run: { id, created_by: 'same-owner', target: { ...target, mcp_server_id: fleet } } }));
+  }));
+  const app = express();
+  app.use(express.json());
+  let clientId: string | undefined = binding.FOUNDRY_AIFDE_EVOLVE_CLIENT_ID;
+  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'same-owner', clientId, scopes: ['ontology:read'] }), {
+    baseUrl, env, token: 'ordinary-token', reviewerToken: 'reviewer-token',
+    defaultMcpServerId: randomUUID(), defaultOntology: target.target_ontology,
+    outboxReconcileIntervalMs: 0, invokeOntologyService: async () => ({ status: 403, data: {} }),
+  });
+  const url = await listen(t, createServer(app)) + '/workbench/aifde';
+  const request = async (path: string, status: number, payload?: unknown) => {
+    const response = await fetch(url + path, {
+      method: payload === undefined ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', 'x-client-id': binding.FOUNDRY_AIFDE_EVOLVE_CLIENT_ID },
+      body: JSON.stringify(payload),
+    });
+    const body = await response.text();
+    assert.equal(response.status, status, path + ' ' + body);
+    assert.doesNotMatch(body, /dedicated-fleet-token|ordinary-token|reviewer-token|workbench-operator/);
+    return JSON.parse(body);
+  };
+  const input = { target: { workflow_id: target.workflow_id, base_revision: '1' } };
+  const runs = '/evolve/runs';
+  const paths = [
+    [runs], [runs, input], [runs + '/preview-brief', input], [runs + '/' + id],
+    [runs + '/' + id + '/graph'], [runs + '/' + id + '/execute', {}],
+    [runs + '/' + id + '/recommendations/preview-structure', {}],
+  ] as const;
+  for (const [path, payload] of paths) await request(path, 200, payload);
+  assert.ok(calls.length >= paths.length);
+  assert.ok(calls.every(c => c.auth === 'Bearer dedicated-fleet-token' && c.path.startsWith('/api/evolve/runs')));
+  assert.equal((await request('/status', 200)).defaults.evolveCatalog, true);
+  assert.deepEqual(await request('/evolve/catalog', 200), {
+    datasets: [{ id, name: 'Team set' }], packs: [{ pack_id: 'aip-evolve', status: 'staged' }],
+  });
+  assert.deepEqual(calls.at(-1), {
+    path: '/api/evolve/catalog', auth: 'Bearer dedicated-fleet-token', actor: 'same-owner', subject: 'same-owner',
+  });
+  calls.length = 0;
+  for (clientId of ['other-client', undefined]) {
+    const status = await request('/status', 200);
+    assert.equal(status.defaults.evolveAccess, 'forbidden');
+    assert.equal(status.defaults.evolveMcpServerId, null);
+    const before = calls.length;
+    await request('/evolve/catalog', 403);
+    for (const [path, payload] of paths) await request(path, 403, payload);
+    assert.equal(calls.length, before);
+    for (const path of ['/eval/datasets', '/packs', '/proposals', '/sessions']) await request(path, 200);
+  }
+  assert.ok(calls.every(c => c.path === '/healthz' ? !c.auth : c.auth === 'Bearer ordinary-token'));
+  clientId = binding.FOUNDRY_AIFDE_EVOLVE_CLIENT_ID;
+  for (const bad of [
+    { FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID: undefined },
+    { FOUNDRY_AIFDE_EVOLVE_TOKEN: undefined },
+    { FOUNDRY_AIFDE_EVOLVE_TOKEN: ' ' },
+    { FOUNDRY_AIFDE_EVOLVE_TOKEN: 'bad credential' },
+    { FOUNDRY_AIFDE_EVOLVE_TOKEN: 'Bearer ordinary-token' },
+    { FOUNDRY_AIFDE_EVOLVE_TOKEN: 'reviewer-token' },
+    { FOUNDRY_AIFDE_EVOLVE_CLIENT_ID: undefined },
+    { FOUNDRY_AIFDE_EVOLVE_CLIENT_ID: '' },
+  ]) {
+    Object.assign(env, binding, bad);
+    const status = await request('/status', 200);
+    assert.equal(status.defaults.evolveAccess, 'invalid');
+    assert.equal(status.defaults.evolveMcpServerId, null);
+    const before = calls.length;
+    await request(runs, 503);
+    await request(runs, 503, input);
+    await request('/evolve/catalog', 503);
+    assert.equal(calls.length, before);
+    await request('/sessions', 200, {});
+    assert.equal(calls.at(-1)?.auth, 'Bearer ordinary-token');
+  }
+});
+
+test('An unavailable dedicated Evolve binding disables launch without suggesting an unrelated chat change', async t => {
+  const page = await evolveList(t);
+  for (const evolveAccess of ['forbidden', 'invalid']) {
+    page.replies.set('/status', { configured: true, healthy: true, defaults: {
+      mcpServerId: 'chat', evolveMcpServerId: null, evolveAccess,
+    } });
+    await page.refresh();
+    assert.equal(page.canCreate(), false);
+    assert.match(page.text(), evolveAccess === 'forbidden' ? /当前客户端未获授权/ : /演进专用配置无效/);
+  }
+});
+
+test('Paired UI fetches scoped catalog once and never falls back to administrative endpoints', async t => {
+  const page = await evolveList(t);
+  page.replies.set('/status', { ...page.status, defaults: { evolveMcpServerId: randomUUID(), evolveCatalog: true } });
+  page.replies.set('/evolve/catalog', { datasets: [], packs: [{ pack_id: 'aip-evolve', status: 'installed' }] });
+  page.requested.length = 0;
+  await page.refresh();
+  assert.match(page.text(), /尚未进入暂存或发布状态/);
+  assert.equal(page.canCreate(), true);
+  page.replies.set('/evolve/catalog', 403);
+  await page.refresh();
+  assert.match(page.text(), /评估数据集读取失败（HTTP 403）/);
+  assert.match(page.text(), /技能包读取失败（HTTP 403）/);
+  assert.doesNotMatch(page.text(), /技能包已安装/);
+  assert.deepEqual(page.requested.filter(url => !url.endsWith('/status') && !url.endsWith('/runs')),
+    ['/workbench/aifde/evolve/catalog', '/workbench/aifde/evolve/catalog']);
 });

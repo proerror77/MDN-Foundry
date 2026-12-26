@@ -120,6 +120,8 @@ export interface ResolvedAiFdeConfig {
   operatorToken?: string;
   reviewerToken?: string;
   defaultMcpServerId?: string;
+  /** Undefined inherits chat routing. Null rejects invalid explicit configuration. */
+  evolveMcpServerId?: string | null;
   defaultOntology?: string;
   defaultProjectId?: string;
   defaultAgentId?: string;
@@ -453,6 +455,7 @@ export function resolveAiFdeConfig(options?: WorkbenchAiFdeProxyOptions): Resolv
       ? options.defaultMcpServerId
       : foundryEnv('AIFDE_DEFAULT_MCP_SERVER_ID', env),
   );
+  const evolveId = foundryEnv('AIFDE_EVOLVE_MCP_SERVER_ID', env)?.trim();
   const rawDefaultOntology = trimOptional(
     options?.defaultOntology !== undefined
       ? options.defaultOntology
@@ -490,6 +493,7 @@ export function resolveAiFdeConfig(options?: WorkbenchAiFdeProxyOptions): Resolv
     operatorToken,
     reviewerToken,
     defaultMcpServerId,
+    ...(evolveId !== undefined ? { evolveMcpServerId: UUID_RE.test(evolveId) ? evolveId.toLowerCase() : null } : {}),
     defaultOntology,
     defaultProjectId,
     defaultAgentId,
@@ -1624,6 +1628,7 @@ const workshopValidateBodySchema = z.strictObject({
 });
 
 export interface AiFdeScopeFilter {
+  requireEvolveTarget?: boolean;
   mcpServerId?: string;
   ontology?: string;
 }
@@ -1688,6 +1693,9 @@ export function extractRecordScopeMetadata(record: unknown): {
 
 export function matchesAiFdeScope(record: unknown, scope: AiFdeScopeFilter): boolean {
   if (!isPlainObject(record)) return false;
+  if (scope.requireEvolveTarget && (!isPlainObject(record.target)
+      || record.target.mcp_server_id !== scope.mcpServerId
+      || (scope.ontology && record.target.target_ontology !== scope.ontology))) return false;
   const { mcpServerId, mcpServerIds, ontology } = extractRecordScopeMetadata(record);
   if (scope.mcpServerId) {
     if (mcpServerId && mcpServerId !== scope.mcpServerId) return false;
@@ -2111,8 +2119,34 @@ export function mountWorkbenchAiFdeProxy(
     }
   };
 
+  // Several Workbench clients can share an owner. Only the authenticated client
+  // ID may select the dedicated bearer. It is never used for chat or approval.
+  const evolveBinding = (req: Request, config: ResolvedAiFdeConfig) => {
+    const env = options?.env ?? process.env;
+    const token = foundryEnv('AIFDE_EVOLVE_TOKEN', env);
+    const clientId = foundryEnv('AIFDE_EVOLVE_CLIENT_ID', env);
+    if (token === undefined && clientId === undefined) {
+      return { access: 'legacy' as const };
+    }
+    if (!config.evolveMcpServerId || !token || !/^[a-zA-Z0-9._~+/-]+=*$/.test(token)
+        || !clientId || /[\s\x00-\x1F\x7F]/.test(clientId)
+        || constantTimeEqualStrings(token, extractBearerToken(config.operatorToken))
+        || constantTimeEqualStrings(token, extractBearerToken(config.reviewerToken))) {
+      return { access: 'invalid' as const };
+    }
+    if (principal(req).clientId !== clientId) return { access: 'forbidden' as const };
+    return { access: 'paired' as const, token };
+  };
+
   router.get('/status', async (req, res) => {
     const config = getConfig();
+    const { access } = evolveBinding(req, config);
+    const fleetDefaults = access === 'invalid' || access === 'forbidden'
+      ? { evolveMcpServerId: null, evolveAccess: access }
+      : {
+          ...(config.evolveMcpServerId !== undefined ? { evolveMcpServerId: config.evolveMcpServerId } : {}),
+          ...(access === 'paired' ? { evolveCatalog: true } : {}),
+        };
     if (!config.configured || !config.baseUrl) {
       res.json({
         configured: false,
@@ -2122,6 +2156,7 @@ export function mountWorkbenchAiFdeProxy(
         capabilities: [...LOCAL_CAPABILITIES],
         defaults: {
           mcpServerId: config.defaultMcpServerId ?? null,
+          ...fleetDefaults,
           ontology: config.defaultOntology ?? null,
           projectId: config.defaultProjectId ?? null,
           agentId: config.defaultAgentId ?? null,
@@ -2184,6 +2219,7 @@ export function mountWorkbenchAiFdeProxy(
       capabilities: healthy ? [...GOVERNED_CAPABILITIES] : [...LOCAL_CAPABILITIES],
       defaults: {
         mcpServerId: config.defaultMcpServerId ?? null,
+        ...fleetDefaults,
         ontology: config.defaultOntology ?? null,
         projectId: config.defaultProjectId ?? null,
         agentId: config.defaultAgentId ?? null,
@@ -4650,12 +4686,64 @@ export function mountWorkbenchAiFdeProxy(
     });
   });
 
+  const getEvolveConfig = (req: Request, res: Response, catalog = false): ResolvedAiFdeConfig | null => {
+    const config = getConfig();
+    const binding = evolveBinding(req, config);
+    if (binding.access === 'invalid' || config.evolveMcpServerId === null) {
+      res.status(503).json({ error: '演进专用配置无效。', code: 'invalid_evolve_binding' });
+      return null;
+    }
+    if (binding.access === 'forbidden') {
+      res.status(403).json({ error: '当前客户端未获授权使用演进。', code: 'forbidden' });
+      return null;
+    }
+    if (catalog && binding.access !== 'paired') {
+      res.status(404).json({ error: '未启用专用演进目录。' });
+      return null;
+    }
+    return {
+      ...config,
+      defaultMcpServerId: config.evolveMcpServerId ?? config.defaultMcpServerId,
+      ...(binding.access === 'paired' ? { operatorToken: binding.token } : {}),
+    };
+  };
+
+  // Return only selection metadata. Never fall back to the administrative catalog.
+  const catalogSchema = z.object({
+    datasets: z.array(z.object({ id: z.string(), name: z.string() })),
+    packs: z.array(z.object({ pack_id: z.string(), status: z.string() })),
+  });
+  router.get('/evolve/catalog', async (req, res) => {
+    const config = getEvolveConfig(req, res, true);
+    if (!config) return;
+    const read = await fetchUpstreamJson(config, {
+      method: 'GET',
+      apiPath: '/api/evolve/catalog',
+      authHeader: resolveOperatorAuthHeader(req, config),
+      actor: principal(req),
+    });
+    if (!read.ok) {
+      res.status(read.status).json({ error: '演进目录读取失败。', code: read.code });
+      return;
+    }
+    const parsed = catalogSchema.safeParse(read.data);
+    if (!parsed.success) {
+      res.status(502).json({ error: '演进目录响应格式异常。' });
+      return;
+    }
+    res.json(parsed.data);
+  });
+
   const bindEvolveTargetScope = (
     target: z.output<typeof evolveTargetSchema> | undefined,
     config: ResolvedAiFdeConfig,
   ): { ok: true; target?: z.output<typeof evolveTargetSchema> } | { ok: false; error: string } => {
-    if (!target) return { ok: true };
+    if (!target && !config.evolveMcpServerId) return { ok: true };
     const next = { ...target };
+    if (config.evolveMcpServerId && config.defaultOntology && next.target_ontology
+        && next.target_ontology !== config.defaultOntology) {
+      return { ok: false, error: '不允许跨本体重定向演进目标。' };
+    }
     if (config.defaultMcpServerId) {
       if (next.mcp_server_id && next.mcp_server_id !== config.defaultMcpServerId) {
         return { ok: false, error: '不允许跨 MCP Server 重定向 target.mcp_server_id。' };
@@ -4669,7 +4757,8 @@ export function mountWorkbenchAiFdeProxy(
   };
 
   router.post('/evolve/runs/preview-brief', async (req, res) => {
-    const config = getConfig();
+    const config = getEvolveConfig(req, res);
+    if (!config) return;
     const parsed = evolvePreviewBriefBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: '生成 Brief 请求体参数无效。', code: 'INVALID_INPUT' });
@@ -4704,7 +4793,7 @@ export function mountWorkbenchAiFdeProxy(
     | { ok: true; data?: unknown; status?: number }
     | { ok: false; status: number; error: string; code: string }
   > => {
-    if (!config.operatorToken) {
+    if (!config.operatorToken && config.evolveMcpServerId === undefined) {
       return { ok: true };
     }
     const read = await fetchUpstreamJson(config, {
@@ -4729,6 +4818,12 @@ export function mountWorkbenchAiFdeProxy(
     ) {
       return { ok: false, status: 403, error: '目标演进运行不在当前 MCP 服务和本体范围内。', code: 'forbidden' };
     }
+    if (config.evolveMcpServerId && (run?.id !== id || !matchesAiFdeScope(run, {
+      mcpServerId: config.evolveMcpServerId, ontology: config.defaultOntology, requireEvolveTarget: true,
+    }))) {
+      return { ok: false, status: 403, error: '演进运行缺少匹配的目标范围。', code: 'forbidden' };
+    }
+    if (!config.operatorToken) return { ok: true, data: read.data, status: read.status };
     const owner = extractResourceCreator(run) ?? evolveRunCreators.get(id);
     const targetOntology =
       target && typeof target.target_ontology === 'string' ? target.target_ontology : config.defaultOntology;
@@ -4743,11 +4838,17 @@ export function mountWorkbenchAiFdeProxy(
   };
 
   router.get('/evolve/runs', async (req, res) => {
-    const config = getConfig();
+    const config = getEvolveConfig(req, res);
+    if (!config) return;
     const search = new URLSearchParams();
     const scope = resolveListScope(req, config);
     if (!scope.ok) {
       res.status(400).json({ error: scope.error });
+      return;
+    }
+    if (config.evolveMcpServerId && (scope.mcpServerId !== config.evolveMcpServerId
+        || (config.defaultOntology && scope.ontology !== config.defaultOntology))) {
+      res.status(400).json({ error: '不允许跨 MCP 服务或本体查询演进运行。' });
       return;
     }
     if (scope.mcpServerId) {
@@ -4781,10 +4882,9 @@ export function mountWorkbenchAiFdeProxy(
       authHeader: resolveOperatorAuthHeader(req, config),
       actor,
       transformSuccessJson: (data) => {
-        const scoped = filterScopedAiFdeResponse(data, { mcpServerId: scope.mcpServerId, ontology: scope.ontology }, [
-          'items',
-          'runs',
-        ]);
+        const scoped = filterScopedAiFdeResponse(data, {
+          mcpServerId: scope.mcpServerId, ontology: scope.ontology, requireEvolveTarget: Boolean(config.evolveMcpServerId),
+        }, ['items', 'runs']);
         if (config.operatorToken && !isReviewer) {
           return filterOwnedItems(scoped, actor.owner, ['items', 'runs'], evolveRunCreators);
         }
@@ -4794,7 +4894,8 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   router.post('/evolve/runs', async (req, res) => {
-    const config = getConfig();
+    const config = getEvolveConfig(req, res);
+    if (!config) return;
     const parsed = evolveCreateRunBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: '创建 AIP Evolve 运行参数无效。', code: 'INVALID_INPUT' });
@@ -4833,7 +4934,8 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   router.get('/evolve/runs/:id', async (req, res) => {
-    const config = getConfig();
+    const config = getEvolveConfig(req, res);
+    if (!config) return;
     const id = assertValidResourceId(req.params.id);
     if (!id) {
       res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });
@@ -4859,7 +4961,8 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   router.get('/evolve/runs/:id/graph', async (req, res) => {
-    const config = getConfig();
+    const config = getEvolveConfig(req, res);
+    if (!config) return;
     const id = assertValidResourceId(req.params.id);
     if (!id) {
       res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });
@@ -4881,7 +4984,8 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   router.post('/evolve/runs/:id/recommendations/:action', async (req, res) => {
-    const config = getConfig();
+    const config = getEvolveConfig(req, res);
+    if (!config) return;
     const { id, action } = req.params;
     const schema = action === 'handoff-ontology' || action === 'prepare-ontology'
       ? z.strictObject({ session_id: z.uuid() })
@@ -4921,7 +5025,8 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   router.post('/evolve/runs/:id/:action', async (req, res) => {
-    const config = getConfig();
+    const config = getEvolveConfig(req, res);
+    if (!config) return;
     const id = assertValidResourceId(req.params.id);
     if (!id) {
       res.status(400).json({ error: '无效的 AIP Evolve 运行 ID。' });

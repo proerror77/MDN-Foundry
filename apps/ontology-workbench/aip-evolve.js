@@ -155,6 +155,12 @@ export function computeEvolveBriefPreview(draft) {
 export const EVOLVE_ALLOWED_PROMPT_FIELDS = Object.freeze(['systemPrompt', 'goal']);
 
 export function buildEvolveRunPayload(draft, defaults = {}) {
+  const { evolveMcpServerId = defaults.mcpServerId } = defaults;
+  if (defaults.evolveAccess === 'forbidden') throw new Error('当前客户端未获授权使用演进。');
+  if (defaults.evolveAccess === 'invalid') throw new Error('演进专用配置无效。');
+  if (defaults.evolveMcpServerId === null) {
+    throw new Error('请修正 FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID。');
+  }
   const allowedModels = (Array.isArray(draft.allowedModels) ? draft.allowedModels : []).map((m) => ({
     provider: m.provider,
     name: m.name ?? m.model,
@@ -184,7 +190,7 @@ export function buildEvolveRunPayload(draft, defaults = {}) {
   return {
     title: String(draft.title || '').trim() || `${draft.workflowName || 'Workflow'} · ${GOAL_BY_ID.get(draft.goalKind)?.label ?? '演进'}`,
     target: {
-      ...(defaults.mcpServerId ? { mcp_server_id: defaults.mcpServerId } : {}),
+      ...(evolveMcpServerId ? { mcp_server_id: evolveMcpServerId } : {}),
       workflow_id: draft.workflowId,
       base_revision: String(draft.baseRevision),
       ...(draft.stepId ? { step_id: draft.stepId } : {}),
@@ -611,13 +617,15 @@ export async function renderAipEvolvePage(container, ctx) {
     if (!current()) return false;
     const readList = (label, path, keys) => read(label, () => aifdeFetch(path),
       (data) => normalizeArrayResponse(data, keys));
-    const [runs, datasets, packs] = status?.configured && status.healthy
-      ? await Promise.all([
-          readList('运行记录', '/evolve/runs', ['items', 'runs']),
-          readList('评估数据集', '/eval/datasets', ['items', 'datasets']),
-          readList('技能包', '/packs', ['items', 'installations', 'packs']),
-        ])
-      : [null, null, null];
+    const available = status?.configured && status.healthy && status.defaults?.evolveMcpServerId !== null;
+    const catalog = available && status.defaults?.evolveCatalog ? aifdeFetch('/evolve/catalog') : null;
+    const [runs, datasets, packs] = available ? await Promise.all([
+      readList('运行记录', '/evolve/runs', ['items', 'runs']),
+      catalog ? read('评估数据集', () => catalog, (data) => Array.isArray(data?.datasets) ? data.datasets : null)
+        : readList('评估数据集', '/eval/datasets', ['items', 'datasets']),
+      catalog ? read('技能包', () => catalog, (data) => Array.isArray(data?.packs) ? data.packs : null)
+        : readList('技能包', '/packs', ['items', 'installations', 'packs']),
+    ]) : [null, null, null];
 
     if (!current()) return false;
     ui.readErrors = errors;
@@ -749,7 +757,12 @@ export async function renderAipEvolvePage(container, ctx) {
     if (!status.healthy) return ['MDN-Agents 服务不可达，请检查上游服务后刷新。'];
     const blockers = [];
     if (ui.runsDenied) blockers.push(ui.readErrors['运行记录'] + '，请检查 MDN-Agents 身份与访问权限。');
-    if (!status.defaults?.mcpServerId) blockers.push('请配置 FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID 以指定目标 MCP 服务。');
+    if (status.defaults?.evolveAccess === 'forbidden') blockers.push('当前客户端未获授权使用演进。');
+    else if (status.defaults?.evolveAccess === 'invalid') blockers.push('演进专用配置无效，请检查 MCP、客户端和凭据。');
+    else if (status.defaults?.evolveMcpServerId === null) blockers.push('请修正 FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID。');
+    else if (!status.defaults?.evolveMcpServerId && !status.defaults?.mcpServerId) {
+      blockers.push('请配置 FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID 或 FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID 以指定目标 MCP 服务。');
+    }
     if (!ui.workflows.some((w) => w?.proposal && w.publication?.revision)) {
       blockers.push(ui.readErrors['工作流'] ?? '当前列表中没有已发布且包含认知步骤的工作流。');
     }
