@@ -666,6 +666,8 @@ test('Paired resume cannot change the base or exceed the run budget, while legac
     assert.ok(!page.fields.has('补充指令'));
   }
   assert.match(page.text(), /迭代.*上限.*最新已发布版本.*新建演进/);
+  assert.equal((await open({ status: 'completed', current_iteration: 3, max_iterations: 3 })).disabled, true);
+  assert.doesNotMatch(page.text(), /新建演进/);
   assert.equal((await open({ current_iteration: 7 })).disabled, false);
   Object.assign(page.state, { membership: { canPublishWorkflows: true } });
   const available = await open({ current_iteration: 1, limits: { max_iterations: 3 } });
@@ -692,4 +694,41 @@ test('Paired resume cannot change the base or exceed the run budget, while legac
   page.fields.get(rebase)!.value = '2';
   await assert.rejects(page.buttons.get('提交并继续演进')!.action(), { status: 409 });
   assert.deepEqual(page.posts.pop(), { instructions: 'retry', auto_execute: true, rebase_base_revision: '2' });
+});
+
+test('Paired graph and empty proposal explain a stale baseline or exhausted iterations before a proposal exists', async t => {
+  const page = await evolveList(t);
+  const id = randomUUID();
+  const path = '/evolve/runs/' + id;
+  page.replies.set('/status', { ...page.status, defaults: { evolveCatalog: true } });
+  page.replies.set('/evolve/catalog', { datasets: [], packs: [] });
+  page.replies.set('/evolve/runs', [{ id, status: 'stale_base' }]);
+  const open = async (view: string, run: object, graph = {}) => {
+    page.buttons.clear();
+    page.replies.set(path, { run: { id, ...run } });
+    page.replies.set(path + '/graph', graph);
+    await page.mount();
+    await page.buttons.get(view)!.action();
+    if (view === '查看提案') assert.match(page.text(), /尚未生成 workflow_revision 提案/);
+  };
+  for (const view of ['运行图谱', '查看提案']) {
+    await open(view, { status: 'stale_base' });
+    assert.match(page.text(), /基线版本已过期.*最新已发布版本.*新建演进/);
+    assert.doesNotMatch(page.text(), /请点击「Resume/);
+    await open(view, { status: 'created', current_iteration: 3 }, { max_iterations: 3 });
+    assert.match(page.text(), /迭代.*上限.*最新已发布版本.*新建演进/);
+    assert.equal(page.buttons.has('执行下一轮迭代'), false);
+    for (const status of ['completed', 'completed_no_improvement', 'applied', 'cancelled']) {
+      await open(view, { status, current_iteration: 3, max_iterations: 3 }, { status: 'stale_base' });
+      assert.doesNotMatch(page.text(), /新建演进|请点击「Resume/);
+    }
+  }
+  await open('运行图谱', { status: 'created', current_iteration: 2, max_iterations: 3 });
+  assert.equal(page.buttons.has('执行下一轮迭代'), true);
+  assert.doesNotMatch(page.text(), /新建演进/);
+  page.replies.set('/status', page.status);
+  for (const view of ['运行图谱', '查看提案']) {
+    await open(view, { status: 'stale_base' });
+    assert.doesNotMatch(page.text(), /新建演进|请点击「Resume/);
+  }
 });
