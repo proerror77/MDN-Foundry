@@ -2835,3 +2835,38 @@ test('Public upsert_objects isolates invalid PostgreSQL text and stores bounded 
   assert.equal(await count('edit_history'), 2);
   assert.equal(await count('quarantined_rows'), unsafe.length + oversized.length);
 });
+
+test('Indexing drains wide disjoint batches on one stream in offset order', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+    // Keep the row payload small and reproduce the key arrays of a 25,000-row bulk ingest.
+    // A canceled batch still participates in stream ordering but needs no object writes.
+    const ids: string[] = [];
+    for (const offset of [1, 2, 3]) {
+      const tx = await indexing.submit(f.accessA, f.model, {
+        source: 'CustomerFeed', stream: 'wide', offset, mode: 'stream',
+        observedAt: '2026-12-25T16:00:00.000Z',
+        rows: [{ id: `wide-${offset}`, name: 'Batch', email: `wide-${offset}@example.org`, tier: 'free', seq: 1 }],
+      });
+      ids.push(tx.id);
+    }
+    await f.adminDb.query(
+      `UPDATE ${f.adminDb.schema}.index_transactions t SET state = 'canceled',
+         entity_keys = ARRAY(SELECT 'Customer:id:' || t.offset_value || ':' || md5(i::text)
+                             FROM generate_series(1, CASE WHEN t.offset_value = 3 THEN 5000 ELSE 10000 END) i)
+       WHERE t.id = ANY($1::uuid[])`, [ids],
+    );
+    for (let n = 1; n <= ids.length; n++) {
+      assert.equal(await indexing.runOne(), true);
+      const applied = await f.adminDb.query<{ id: string }>(
+        `SELECT id FROM ${f.adminDb.schema}.index_transactions
+         WHERE id = ANY($1::uuid[]) AND applied_at IS NOT NULL ORDER BY offset_value`, [ids],
+      );
+      assert.deepEqual(applied.rows.map(r => r.id), ids.slice(0, n));
+    }
+    assert.equal(await indexing.runOne(), false);
+  } finally {
+    await f.close();
+  }
+});

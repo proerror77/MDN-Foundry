@@ -1373,6 +1373,14 @@ export class Indexing {
           : '';
         const queryParams = partitioned ? [selected ?? null, partitionCount, partitionId!] : [selected ?? null];
 
+        // PostgreSQL can reorder AND clauses and compare every pair of disjoint bulk
+        // arrays before excluding same-stream rows. CASE gates the expensive overlap
+        // in both the normal queue and the cycle graph. Keep join keys visible too.
+        const crossStreamOverlap = (head: string, other: string) => `CASE
+          WHEN ${other}.source <> ${head}.source OR ${other}.stream <> ${head}.stream
+          THEN ${other}.entity_keys && ${head}.entity_keys
+          ELSE false END`;
+
         // Entity-scoped cross-stream precedence: another stream `prev` sharing an entity with `alias`
         // blocks `alias` iff `prev` precedes the minimum enqueue_seq among ALL unapplied rows in
         // `alias`'s own stream that actually touch the SAME shared entity key(s).
@@ -1392,12 +1400,11 @@ export class Indexing {
           ) shared_min
           WHERE prev.owner = ${alias}.owner
             AND prev.ontology = ${alias}.ontology
-            AND (prev.source <> ${alias}.source OR prev.stream <> ${alias}.stream)
             AND prev.state IN ('pending', 'canceled')
             AND prev.applied_at IS NULL
             AND prev.id <> ${alias}.id
             AND cardinality(${alias}.entity_keys) > 0
-            AND prev.entity_keys && ${alias}.entity_keys
+            AND ${crossStreamOverlap(alias, 'prev')}
             AND (
               prev.enqueue_seq < shared_min.min_seq
               OR (prev.enqueue_seq IS NOT DISTINCT FROM shared_min.min_seq AND prev.submitted_at < shared_min.min_at)
@@ -1446,11 +1453,10 @@ export class Indexing {
                  JOIN unapplied v
                    ON v.owner = u.owner
                   AND v.ontology = u.ontology
-                  AND (v.source <> u.source OR v.stream <> u.stream)
                   AND v.id <> u.id
                   AND u.is_ready_head
                   AND cardinality(u.entity_keys) > 0
-                  AND v.entity_keys && u.entity_keys
+                  AND ${crossStreamOverlap('u', 'v')}
                  CROSS JOIN LATERAL (
                    SELECT MIN(mine.enqueue_seq) AS min_seq, MIN(mine.submitted_at) AS min_at
                    FROM unapplied mine
