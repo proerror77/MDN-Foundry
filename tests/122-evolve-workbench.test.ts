@@ -253,6 +253,21 @@ test('A verified publication enables explicit monitoring and immutable human jud
   assert.equal(calls.length, 4);
 });
 
+const workflow = {
+  id: target.workflow_id, revision: 4, proposal: { name: 'step', llm: { model: { provider: 'local', name: 'draft' } } },
+  publication: { revision: 1, targetType: 'Account' }, publicationGeneration: '9007199254740993',
+};
+const published = {
+  workflowId: workflow.id, ontology: target.target_ontology, publishedRevision: 1, publishedTarget: 'Account',
+  publicationGeneration: workflow.publicationGeneration, publishedConfigDigest: 'a'.repeat(64),
+  release: 'b'.repeat(64), publishedRelease: 'c'.repeat(64), draftRevision: 4, revisions: [],
+  snapshot: {
+    revision: 1, configDigest: 'a'.repeat(64), bodyDigest: 'd'.repeat(64),
+    body: { proposal: { name: 'step', llm: { model: { provider: 'local', name: 'approved' }, systemPrompt: 'test' } } },
+  },
+};
+const startLabel = '启动 Evolve（打开多专家运行图谱）';
+
 async function evolveList(t: TestContext) {
   const { renderAipEvolvePage } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
   const status = { configured: true, healthy: true, defaults: { mcpServerId: randomUUID() } };
@@ -261,7 +276,9 @@ async function evolveList(t: TestContext) {
     ['/evolve/runs', { runs: [{ id: 'previous-run' }] }],
     ['/eval/datasets', []],
     ['/packs', { installations: [{ pack_id: 'aip-evolve', status: 'released' }] }],
-    ['workflows', { items: [{ id: target.workflow_id, proposal: { name: 'step' }, publication: { revision: 1 } }] }],
+    ['workflows', { items: [workflow] }],
+    ['inspect_workflow_revisions', published],
+    ['/evolve/runs/preview-brief', { brief: 'Six specialist preview' }],
     ['list_cleared_models', { allowedModels: [{ provider: 'local', model: 'approved' }] }],
     ['list_sets', { items: [] }],
   ]);
@@ -277,16 +294,21 @@ async function evolveList(t: TestContext) {
     return Response.json(reply);
   });
   const buttons = new Map<string, { action: () => Promise<void>; disabled?: boolean }>();
-  const fields = new Map<string, { value: string }>();
+  const fields = new Map<string, { value: string; change?: (value: string) => Promise<void> }>();
+  const inspections: unknown[] = [];
+  const baseline = { textContent: '', toString: () => '[baseline]' };
   const element = (tag: string, attrs: unknown, ...children: unknown[]) => {
     if (tag === 'input' || tag === 'textarea') return { ...Object(attrs), addEventListener() {} };
-    return children.flat(Infinity).join(' ');
+    const role = Object(attrs).role;
+    if (tag === 'p' && role === 'status') return baseline;
+    return [role, ...children.flat(Infinity)].join(' ');
   };
   let content = '';
   const state = { page: 'aipEvolve', organization: 'first', ontology: target.target_ontology };
-  const container = { replaceChildren(value: string) { content = value; } };
+  const container = { isConnected: true, replaceChildren(value: string) { content = value; } };
   const mount = () => renderAipEvolvePage(container, {
-    state, element,
+    state, element, notice() {},
+    select(_items: unknown[], value: string, change: (value: string) => Promise<void>) { return { value, change }; },
     field(label: string, input: { value: string }) { fields.set(label, input); return label; },
     modal() {},
     heading: (...children: unknown[]) => children.join(' '),
@@ -297,18 +319,284 @@ async function evolveList(t: TestContext) {
       buttons.set(label, button);
       return button;
     },
-    service: async (name: string) => {
-      const reply = replies.get(name);
+    service: async (name: string, input: unknown, options: unknown) => {
+      if (name === 'inspect_workflow_revisions') inspections.push({ input, options });
+      const reply = await replies.get(name);
       if (reply instanceof Error) throw reply;
       return reply;
     },
   });
   await mount();
   return {
-    requested, replies, status, state, mount, buttons, fields, posts, text: () => content, refresh: () => buttons.get('刷新')!.action(),
+    requested, replies, status, state, mount, buttons, fields, posts, inspections, container,
+    runTarget: { ...target, step_id: 'step', mcp_server_id: status.defaults.mcpServerId },
+    text: () => content.replace('[baseline]', baseline.textContent),
+    refresh: () => buttons.get('刷新')!.action(),
+    open: () => buttons.get('+ 新建演进')!.action(),
+    preview: () => buttons.get('下一步：审阅限制与 Brief →')!.action(),
+    start: () => buttons.get(startLabel)!,
     canCreate: () => !buttons.get('+ 新建演进')!.disabled,
   };
 }
+
+test('A draft model cannot enable execution. Published candidates are review pointers only', async t => {
+  const page = await evolveList(t);
+  page.replies.set('inspect_workflow_revisions', {
+    ...published, snapshot: { ...published.snapshot, body: { proposal: { name: 'step' } } },
+    revisions: [
+      { revision: 10, source: 'evolve_candidate', baseRevision: 8 },
+      { revision: 9, source: 'evolve_candidate', baseRevision: 1 },
+      { revision: 4, source: 'manual', baseRevision: 1 },
+      { revision: 3, source: 'evolve_candidate', baseRevision: 1 },
+    ],
+  });
+  await page.open();
+  assert.match(page.text(), /缺少有效的 llm.model.*未发布候选版本：rev 9、rev 3/);
+  assert.doesNotMatch(page.text(), /local\/draft|rev 10|rev 4/);
+  await page.preview();
+  assert.equal(page.fields.get('编排器 Brief（可自由编辑）')!.value, 'Six specialist preview');
+  assert.match(page.text(), /免费预览六专家 Brief/);
+  assert.equal(page.start().disabled, true);
+  await page.start().action();
+  assert.equal(page.posts.length, 1);
+  assert.equal(page.requested.at(-1), '/workbench/aifde/evolve/runs/preview-brief');
+});
+
+test('A verified published model is read uncached twice before creating and executing the selected target', async t => {
+  const page = await evolveList(t);
+  await page.open();
+  assert.match(page.text(), /已发布模型：local\/approved/);
+  await page.preview();
+  assert.match(page.text(), /已发布模型：local\/approved/);
+  assert.doesNotMatch(page.text(), /local\/draft/);
+  assert.equal(page.start().disabled, false);
+  const id = randomUUID();
+  page.replies.set('/evolve/runs', { id, target: page.runTarget });
+  page.replies.set('/evolve/runs/' + id + '/execute', 409);
+  await assert.rejects(page.start().action(), /private server detail/);
+  const check = { input: { workflowId: workflow.id, revision: 1 }, options: { bypassCache: true } };
+  assert.deepEqual(page.inspections, [check, check]);
+  assert.deepEqual(page.requested.slice(-2), ['/workbench/aifde/evolve/runs', '/workbench/aifde/evolve/runs/' + id + '/execute']);
+  assert.deepEqual((page.posts[1] as { target: unknown }).target, {
+    ...target, mcp_server_id: page.status.defaults.mcpServerId, step_id: 'step',
+  });
+});
+
+test('Denied, ambiguous or changed baselines block launch without exposing the service error', async t => {
+  const page = await evolveList(t);
+  for (const response of [
+    Object.assign(new Error('private detail'), { status: 403 }), null,
+    { ...published, workflowId: randomUUID() }, { ...published, ontology: 'Other' },
+    { ...published, publishedRevision: 2 }, { ...published, publishedTarget: 'Other' },
+    { ...published, publicationGeneration: '9007199254740992' },
+    { ...published, snapshot: { ...published.snapshot, revision: 2 } },
+    { ...published, snapshot: { ...published.snapshot, body: { proposal: { ...published.snapshot.body.proposal, name: 'other' } } } },
+    { ...published, revisions: [{ revision: 1, bodyDigest: 'e'.repeat(64) }] },
+    { ...published, publishedConfigDigest: null },
+    { ...published, revisions: [{ revision: 2 }, { revision: 2 }] },
+    { ...published, snapshot: { ...published.snapshot, body: { proposal: { name: 'step', llm: { model: { provider: ' ', name: 'ok' } } } } } },
+  ]) {
+    await page.mount();
+    page.replies.set('inspect_workflow_revisions', response);
+    await page.open();
+    await page.preview();
+    assert.equal(page.start().disabled, true);
+    await page.start().action();
+    if (response instanceof Error) assert.match(page.text(), /HTTP 403/);
+    assert.doesNotMatch(page.text(), /private detail|local\/draft/);
+  }
+  for (const change of [
+    { ...published, publicationGeneration: '9007199254740994' },
+    { ...published, release: 'e'.repeat(64) },
+    { ...published, snapshot: { ...published.snapshot, bodyDigest: 'f'.repeat(64) } },
+    new Error('private detail'),
+  ]) {
+    await page.mount();
+    page.replies.set('inspect_workflow_revisions', published);
+    await page.open();
+    await page.preview();
+    assert.equal(page.start().disabled, false);
+    page.replies.set('inspect_workflow_revisions', change);
+    await page.start().action();
+    assert.equal(page.start().disabled, true);
+    assert.match(page.text(), /暂不能启动/);
+  }
+  assert.equal(page.posts.length, page.requested.filter(path => path.endsWith('/preview-brief')).length);
+});
+
+test('Late baseline responses cannot enable a different selection or launch after navigation', async t => {
+  const page = await evolveList(t);
+  const second = { ...workflow, id: randomUUID() };
+  page.replies.set('workflows', { items: [workflow, second] });
+  await page.refresh();
+  let finish!: (reply: unknown) => void;
+  page.replies.set('inspect_workflow_revisions', new Promise(resolve => { finish = resolve; }));
+  const pending = page.open();
+  page.replies.set('inspect_workflow_revisions', { ...published, workflowId: second.id, snapshot: null });
+  await page.fields.get('目标工作流')!.change!(second.id);
+  await page.preview();
+  finish(published);
+  await pending;
+  assert.equal(page.start().disabled, true);
+  assert.doesNotMatch(page.text(), /local\/approved/);
+  await page.mount();
+  page.replies.set('inspect_workflow_revisions', published);
+  await page.open();
+  await page.preview();
+  page.replies.set('inspect_workflow_revisions', new Promise(resolve => { finish = resolve; }));
+  const launching = page.start().action();
+  await page.buttons.get('← 上一步')!.action();
+  await page.preview();
+  finish(published);
+  await launching;
+  assert.equal(page.posts.length, 3);
+  assert.equal(page.requested.at(-1), '/workbench/aifde/evolve/runs/preview-brief');
+});
+
+test('Leaving the page before create returns never dispatches a stale execute', async t => {
+  const page = await evolveList(t);
+  await page.open();
+  await page.preview();
+  let finish!: (reply: unknown) => void;
+  page.replies.set('/evolve/runs', new Promise(resolve => { finish = resolve; }));
+  const launching = page.start().action();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(page.requested.at(-1), '/workbench/aifde/evolve/runs');
+  page.state.organization = 'another-organization';
+  finish({ id: randomUUID() });
+  await launching;
+  assert.equal(page.posts.length, 2);
+  assert.ok(!page.requested.some(path => path.endsWith('/execute')));
+});
+
+test('Creation must return the same stored target before execution', async t => {
+  const page = await evolveList(t);
+  await page.open();
+  await page.preview();
+  for (const stored of [undefined, { ...page.runTarget, workflow_id: randomUUID() }]) {
+    page.replies.set('/evolve/runs', { id: randomUUID(), target: stored });
+    await assert.rejects(page.start().action(), /无法核对已创建的运行目标/);
+  }
+  assert.ok(!page.requested.some(path => path.endsWith('/execute')));
+});
+
+test('An old list refresh cannot replace the selected workflow between preview and creation', async t => {
+  const page = await evolveList(t);
+  const id = randomUUID();
+  const other = { ...workflow, id: randomUUID() };
+  page.replies.set('/evolve/runs/previous-run', { run: { id: 'previous-run', status: 'completed' } });
+  let finish!: (reply: unknown) => void;
+  page.replies.set('workflows', new Promise(resolve => { finish = resolve; }));
+  const pending = page.refresh();
+  await page.buttons.get('运行图谱')!.action();
+  await page.buttons.get('← 运行列表')!.action();
+  await page.open();
+  await page.preview();
+  const brief = page.fields.get('编排器 Brief（可自由编辑）')!;
+  finish({ items: [other] });
+  await pending;
+  assert.equal(page.fields.get('编排器 Brief（可自由编辑）'), brief);
+  page.replies.set('/evolve/runs', { id, target: page.runTarget });
+  page.replies.set('/evolve/runs/' + id + '/execute', 409);
+  await assert.rejects(page.start().action(), { status: 409 });
+  assert.deepEqual(page.posts.slice(0, 2).map(post => (post as { target: unknown }).target),
+    [page.runTarget, page.runTarget]);
+  assert.doesNotMatch(JSON.stringify(page.posts), new RegExp(other.id));
+});
+
+test('A late baseline updates controls in place without replacing form or review edits', async t => {
+  const page = await evolveList(t);
+  for (const review of [false, true]) {
+    await page.mount();
+    let finish!: (reply: unknown) => void;
+    page.replies.set('inspect_workflow_revisions', new Promise(resolve => { finish = resolve; }));
+    const opening = page.open();
+    if (review) {
+      await page.preview();
+      assert.equal(page.start().disabled, true);
+      await page.start().action();
+    }
+    const label = review ? '编排器 Brief（可自由编辑）' : '运行名称（可选）';
+    const input = page.fields.get(label)!;
+    input.value = 'unsaved edits';
+    finish(published);
+    await opening;
+    assert.equal(page.fields.get(label), input);
+    assert.equal(input.value, 'unsaved edits');
+    if (review) assert.equal(page.start().disabled, false);
+  }
+  assert.equal(page.posts.length, 1);
+});
+
+test('Existing graph execution and auto-resume require an exact, readable and explicit published target', async t => {
+  const page = await evolveList(t);
+  const id = randomUUID();
+  const path = '/evolve/runs/' + id;
+  const proposal = { id: randomUUID(), status: 'approved' };
+  page.replies.set('/evolve/runs', [{ id, status: 'proposal_ready' }]);
+  page.replies.set('/status', { ...page.status, defaults: { ...page.status.defaults, evolveCatalog: true } });
+  page.replies.set('/evolve/catalog', { datasets: [], packs: [] });
+  for (const action of ['execute', 'resume']) {
+    const open = async (overrides = {}) => {
+      page.replies.set(path, { run: { id, status: action === 'execute' ? 'created' : 'proposal_ready',
+        target: { ...page.runTarget, ...overrides } }, proposal });
+      await page.mount();
+      await page.buttons.get(action === 'execute' ? '运行图谱' : '查看提案')!.action();
+      if (action === 'execute') return page.buttons.get('执行下一轮迭代')!;
+      await page.buttons.get('Resume with instructions…（补充指令继续）')!.action();
+      page.fields.get('补充指令')!.value = 'retry';
+      return page.buttons.get('提交并继续演进')!;
+    };
+    page.replies.set(path + '/' + action, 409);
+    for (const overrides of [{ base_revision: '2' }, { step_id: 'another' }, { workflow_id: randomUUID() },
+      { target_ontology: 'Other' }, { mcp_server_id: randomUUID() }]) {
+      await assert.rejects((await open(overrides)).action(), /运行目标/);
+    }
+    const button = await open();
+    for (const failure of [
+      { ...published, snapshot: { ...published.snapshot, body: { proposal: { name: 'step' } } } },
+      { ...published, publishedTarget: 'Other' }, { ...published, publicationGeneration: '5' },
+      Object.assign(new Error('private detail'), { status: 403 }),
+    ]) {
+      page.replies.set('inspect_workflow_revisions', failure);
+      await assert.rejects(button.action(), /缺少有效的 llm.model|无法核对|读取失败（HTTP 403）/);
+    }
+    assert.equal(page.posts.length, 0);
+    page.replies.set('inspect_workflow_revisions', published);
+    await assert.rejects(button.action(), { status: 409 });
+    assert.equal(page.requested.at(-1), '/workbench/aifde' + path + '/' + action);
+    assert.deepEqual(page.inspections.at(-1), { input: { workflowId: workflow.id, revision: 1 }, options: { bypassCache: true } });
+    assert.deepEqual(page.posts.pop(), action === 'execute' ? {} : { instructions: 'retry', auto_execute: true });
+    let finish!: (reply: unknown) => void;
+    page.replies.set('inspect_workflow_revisions', new Promise(resolve => { finish = resolve; }));
+    const pending = button.action();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (action === 'execute') {
+      await page.buttons.get('← 运行列表')!.action();
+    } else {
+      page.container.isConnected = false;
+    }
+    finish(published);
+    await pending;
+    await button.action();
+    assert.equal(page.posts.length, 0);
+    page.container.isConnected = true;
+    page.replies.set('inspect_workflow_revisions', published);
+  }
+});
+
+test('A missing baseline does not block cancellation of an existing created run', async t => {
+  const page = await evolveList(t);
+  const path = '/evolve/runs/previous-run';
+  page.replies.set(path, { run: { id: 'previous-run', status: 'created', target: page.runTarget } });
+  page.replies.set(path + '/cancel', 409);
+  page.replies.set('inspect_workflow_revisions', new Error('denied'));
+  await page.buttons.get('运行图谱')!.action();
+  await assert.rejects(page.buttons.get('取消运行')!.action(), { status: 409 });
+  page.replies.set(path + '/cancel', {});
+  await page.buttons.get('取消运行')!.action();
+  assert.deepEqual(page.posts, Array(2).fill({ reason: 'operator_cancelled_from_workbench' }));
+});
 
 test('Evolve distinguishes failed and invalid status reads from a disconnected or unconfigured bridge', async t => {
   const page = await evolveList(t);
@@ -624,15 +912,24 @@ test('Paired UI fetches scoped catalog once and never falls back to administrati
   page.replies.set('/evolve/catalog', { datasets: [], packs: [{ pack_id: 'aip-evolve', status: 'installed' }] });
   page.requested.length = 0;
   await page.refresh();
-  assert.match(page.text(), /尚未进入暂存或发布状态/);
+  assert.match(page.text(), /尚未进入暂存或发布状态.*内置六专家/);
+  assert.doesNotMatch(page.text(), /alert/);
   assert.equal(page.canCreate(), true);
+  page.replies.set('/evolve/catalog', { datasets: [], packs: [] });
+  await page.refresh();
+  assert.match(page.text(), /未发现可用的 aip-evolve.*内置六专家/);
+  assert.doesNotMatch(page.text(), /alert|技能包已安装/);
+  page.replies.set('/evolve/catalog', { datasets: [], packs: [{ pack_id: 'aip-evolve' }] });
+  await page.refresh();
+  assert.match(page.text(), /alert.*技能包读取失败（响应格式异常）/);
+  assert.doesNotMatch(page.text(), /未发现可用的 aip-evolve|技能包已安装/);
   page.replies.set('/evolve/catalog', 403);
   await page.refresh();
   assert.match(page.text(), /评估数据集读取失败（HTTP 403）/);
   assert.match(page.text(), /技能包读取失败（HTTP 403）/);
   assert.doesNotMatch(page.text(), /技能包已安装/);
   assert.deepEqual(page.requested.filter(url => !url.endsWith('/status') && !url.endsWith('/runs')),
-    ['/workbench/aifde/evolve/catalog', '/workbench/aifde/evolve/catalog']);
+    Array(4).fill('/workbench/aifde/evolve/catalog'));
 });
 
 test('Paired resume cannot change the base or exceed the run budget, while legacy rebase still works', async t => {
@@ -640,14 +937,14 @@ test('Paired resume cannot change the base or exceed the run budget, while legac
   const id = randomUUID();
   const path = '/evolve/runs/' + id;
   const proposal = { id: randomUUID(), status: 'approved', artifact_digest: 'digest' };
-  page.replies.set('/status', { ...page.status, defaults: { evolveCatalog: true } });
+  page.replies.set('/status', { ...page.status, defaults: { ...page.status.defaults, evolveCatalog: true } });
   page.replies.set('/evolve/catalog', { datasets: [], packs: [] });
   page.replies.set('/evolve/runs', [{ id, status: 'proposal_ready' }]);
   page.replies.set(path + '/resume', 409); // Capture the submitted body before any DOM navigation.
   const open = async (run: object, graph = {}) => {
     page.fields.clear();
     page.buttons.clear();
-    page.replies.set(path, { run: { id, status: 'proposal_ready', ...run }, proposal });
+    page.replies.set(path, { run: { id, target: page.runTarget, status: 'proposal_ready', ...run }, proposal });
     page.replies.set(path + '/graph', graph);
     await page.mount();
     await page.buttons.get('查看提案')!.action();
@@ -692,7 +989,15 @@ test('Paired resume cannot change the base or exceed the run budget, while legac
   await legacy.action();
   page.fields.get('补充指令')!.value = 'retry';
   page.fields.get(rebase)!.value = '2';
+  await assert.rejects(page.buttons.get('提交并继续演进')!.action(), /运行目标/);
+  const rebased = { ...workflow, publication: { ...workflow.publication, revision: 2 }, publicationGeneration: '9007199254740994' };
+  page.replies.set('workflows', { items: [rebased] });
+  page.replies.set('inspect_workflow_revisions', {
+    ...published, publishedRevision: 2, publicationGeneration: rebased.publicationGeneration,
+    snapshot: { ...published.snapshot, revision: 2 },
+  });
   await assert.rejects(page.buttons.get('提交并继续演进')!.action(), { status: 409 });
+  assert.deepEqual(page.inspections.at(-1), { input: { workflowId: workflow.id, revision: 2 }, options: { bypassCache: true } });
   assert.deepEqual(page.posts.pop(), { instructions: 'retry', auto_execute: true, rebase_base_revision: '2' });
 });
 

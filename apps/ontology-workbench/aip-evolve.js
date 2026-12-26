@@ -286,6 +286,45 @@ function extractModelLabel(llmOrModel) {
   return '默认模型';
 }
 
+// workflows returns the mutable draft. Only the exact published snapshot can attest the baseline.
+function inspectBaseline(wf, ontology, history) {
+  const revision = wf.publication?.revision;
+  const snapshot = history?.snapshot;
+  const proposal = snapshot?.body?.proposal;
+  const digest = (value) => typeof value === 'string' && digestPattern.test(value);
+  const generation = wf.publicationGeneration;
+  const revisions = history?.revisions;
+  if (!Number.isSafeInteger(revision) || revision < 1 || !uuidPattern.test(wf.id) || history?.workflowId !== wf.id ||
+      !ontology || history.ontology !== ontology || !wf.publication.targetType ||
+      history.publishedTarget !== wf.publication.targetType || history.publishedRevision !== revision ||
+      typeof generation !== 'string' || !/^[1-9][0-9]{0,18}$/.test(generation) || BigInt(generation) > 9223372036854775807n ||
+      history.publicationGeneration !== generation ||
+      snapshot?.revision !== revision || !digest(snapshot.bodyDigest) || !digest(snapshot.configDigest) ||
+      snapshot.configDigest !== history.publishedConfigDigest || !digest(history.release) ||
+      !digest(history.publishedRelease) || !Array.isArray(revisions) ||
+      revisions.some((r) => !Number.isSafeInteger(r?.revision) || r.revision < 1 ||
+        (r.revision === revision && (r.bodyDigest !== snapshot.bodyDigest || r.configDigest !== snapshot.configDigest))) ||
+      new Set(revisions.map((r) => r.revision)).size !== revisions.length ||
+      typeof proposal?.name !== 'string' || !proposal.name.trim() || proposal.name !== wf.proposal?.name) {
+    return { message: '无法核对已发布版本、认知步骤或发布记录。请返回列表刷新后重试。' };
+  }
+  const model = proposal.llm?.model;
+  // Foundry workflowModelRefSchema, bounded by the Fleet's identifier length.
+  const identifier = (part) => typeof part === 'string' && /^[A-Za-z0-9_.:/-]{1,128}$/.test(part);
+  if (!identifier(model?.provider) || !identifier(model?.name)) {
+    const candidates = revisions
+      .filter((r) => r.source === 'evolve_candidate' && r.baseRevision === revision && r.revision > revision)
+      .map((r) => 'rev ' + r.revision);
+    return { message: '已发布步骤缺少有效的 llm.model。请由工作流负责人配置模型，经独立审核发布后刷新。' +
+      (candidates.length ? ' 可供核对的未发布候选版本：' + candidates.join('、') + '。' : '') };
+  }
+  return {
+    message: '已发布模型：' + model.provider + '/' + model.name,
+    key: JSON.stringify([wf.id, revision, generation, proposal.name, model.provider, model.name,
+      snapshot.bodyDigest, snapshot.configDigest, history.release, history.publishedRelease]),
+  };
+}
+
 function statusPill(element, text, tone = 'neutral') {
   return element('span', { class: `evolve-pill evolve-pill-${tone}` }, text);
 }
@@ -493,9 +532,16 @@ export async function renderAipEvolvePage(container, ctx) {
   const { ontology, organization } = state;
   const mount = Symbol();
   evolveMounts.set(container, mount);
-  const isCurrentPage = () => evolveMounts.get(container) === mount && state.page === 'aipEvolve'
+  const isCurrentPage = () => container.isConnected !== false && evolveMounts.get(container) === mount && state.page === 'aipEvolve'
     && state.ontology === ontology && state.organization === organization;
   let refreshGeneration = 0;
+  let selection;
+  // A navigation request also invalidates reads from the outgoing view before its replacement loads.
+  let viewGeneration = 0;
+  const viewGuard = () => {
+    const generation = viewGeneration;
+    return () => generation === viewGeneration && isCurrentPage();
+  };
 
   const ui = {
     view: 'list', // 'list' | 'new' | 'review' | 'run' | 'proposal'
@@ -587,7 +633,8 @@ export async function renderAipEvolvePage(container, ctx) {
   const loadBootstrapData = async () => {
     if (!isCurrentPage()) return false;
     const generation = ++refreshGeneration;
-    const current = () => generation === refreshGeneration && isCurrentPage();
+    const sameView = viewGuard();
+    const current = () => generation === refreshGeneration && sameView();
     const errors = {};
     let runsDenied = false;
     // Never display raw upstream errors (which can include server or customer data).
@@ -619,12 +666,16 @@ export async function renderAipEvolvePage(container, ctx) {
       (data) => normalizeArrayResponse(data, keys));
     const available = status?.configured && status.healthy && status.defaults?.evolveMcpServerId !== null;
     const catalog = available && status.defaults?.evolveCatalog ? aifdeFetch('/evolve/catalog') : null;
+    const parsePacks = (data) => {
+      const rows = catalog ? data?.packs : normalizeArrayResponse(data, ['items', 'installations', 'packs']);
+      return Array.isArray(rows) && rows.every((p) => typeof p?.pack_id === 'string' && p.pack_id.trim() &&
+        typeof p.status === 'string' && p.status.trim()) ? rows : null;
+    };
     const [runs, datasets, packs] = available ? await Promise.all([
       readList('运行记录', '/evolve/runs', ['items', 'runs']),
       catalog ? read('评估数据集', () => catalog, (data) => Array.isArray(data?.datasets) ? data.datasets : null)
         : readList('评估数据集', '/eval/datasets', ['items', 'datasets']),
-      catalog ? read('技能包', () => catalog, (data) => Array.isArray(data?.packs) ? data.packs : null)
-        : readList('技能包', '/packs', ['items', 'installations', 'packs']),
+      read('技能包', () => catalog ?? aifdeFetch('/packs'), parsePacks),
     ]) : [null, null, null];
 
     if (!current()) return false;
@@ -667,18 +718,77 @@ export async function renderAipEvolvePage(container, ctx) {
     ui.draft.ontology = ontology || '';
   };
 
+  const readBaseline = async (wf) => {
+    if (!wf?.publication?.revision) return { message: '尚未发布，请先发布工作流。' };
+    try {
+      const history = await service('inspect_workflow_revisions',
+        { workflowId: wf.id, revision: wf.publication.revision }, { bypassCache: true });
+      return inspectBaseline(wf, ontology, history);
+    } catch (error) {
+      const status = Number.isInteger(error?.status) ? '（HTTP ' + error.status + '）' : '';
+      return { message: '已发布基线读取失败' + status + '，请检查访问权限与连接后重试。' };
+    }
+  };
+
+  // targetType is Foundry publication metadata, not a field of the Fleet target.
+  const matchesTarget = (wf, target) => {
+    const defaults = ui.aifdeStatus?.defaults;
+    const mcp = defaults?.evolveMcpServerId ?? defaults?.mcpServerId;
+    const revision = target?.base_revision;
+    return Boolean(wf?.publication?.revision && target?.workflow_id === wf.id &&
+      (typeof revision === 'string' || Number.isSafeInteger(revision)) && String(revision) === String(wf.publication.revision) &&
+      target.target_ontology === ontology && target.step_id === wf.proposal?.name && wf.proposal?.name &&
+      mcp && target.mcp_server_id === mcp);
+  };
+
+  const openWorkflow = async (wf) => {
+    if (!isCurrentPage() || !wf) return;
+    selectDraftWorkflow(wf);
+    const current = { wf, baseline: null };
+    selection = current;
+    ui.view = 'new';
+    render();
+    const baseline = await readBaseline(wf);
+    if (!isCurrentPage() || selection !== current) return;
+    current.baseline = baseline;
+    current.syncBaseline();
+  };
+
+  // Leave partially typed fields, focus and the cursor intact when the snapshot arrives.
+  const baselineNote = (launchBtn) => {
+    const current = selection;
+    const note = element('p', { role: 'status', class: 'subtle' });
+    current.syncBaseline = () => {
+      const baseline = current.baseline;
+      note.textContent = (baseline?.message ?? '正在核对已发布基线…') +
+        (!baseline?.key && current.wf.publication?.revision ? ' 可免费预览六专家 Brief，暂不能启动运行。' : '');
+      if (launchBtn) launchBtn.disabled = !baseline?.key || Boolean(current.launching) || launchBlockers().length > 0;
+    };
+    current.syncBaseline();
+    return note;
+  };
+
+  // Re-arm the outgoing view's controls if navigation fails after invalidating its handlers.
+  const recoverView = (current) => (error) => {
+    if (!current()) return;
+    render();
+    throw error;
+  };
+
   const loadRunContext = async (runId, targetView = 'run') => {
-    ui.activeRunId = runId;
-    ui.lastApplyOutcome = null;
-    ui.activeReceipt = null;
-    ui.activeBaseSnapshot = null;
-    ui.activeCandidateSnapshot = null;
-    const [detail, graph] = await Promise.all([
+    if (!isCurrentPage()) return;
+    ++viewGeneration;
+    const current = viewGuard();
+    const next = { activeRunId: runId, lastApplyOutcome: null, activeReceipt: null,
+      activeBaseSnapshot: null, activeCandidateSnapshot: null };
+    const loaded = await Promise.all([
       aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}`),
       aifdeFetch(`/evolve/runs/${encodeURIComponent(runId)}/graph`).catch(() => null),
-    ]);
-    ui.activeRunDetail = detail;
-    ui.activeGraph = graph;
+    ]).catch(recoverView(current));
+    if (!current()) return;
+    const [detail, graph] = loaded;
+    next.activeRunDetail = detail;
+    next.activeGraph = graph;
 
     // Load full proposal if backend returned fde_proposal_id without inlining the proposal body.
     const runObj = detail?.run ?? (detail?.id ? detail : null);
@@ -692,9 +802,8 @@ export async function renderAipEvolvePage(container, ctx) {
       null;
     if (!proposal && linkedProposalId) {
       proposal = await aifdeFetch(`/proposals/${encodeURIComponent(linkedProposalId)}`).catch(() => null);
-      if (proposal && ui.activeRunDetail && typeof ui.activeRunDetail === 'object') {
-        ui.activeRunDetail = { ...ui.activeRunDetail, proposal };
-      }
+      if (!current()) return;
+      if (proposal && detail && typeof detail === 'object') next.activeRunDetail = { ...detail, proposal };
     }
 
     // Load full trial receipt directly from Foundry using viewer's own Foundry credentials (Section 7.7).
@@ -707,7 +816,8 @@ export async function renderAipEvolvePage(container, ctx) {
       detail?.artifacts?.find?.((a) => a?.receipt_id || a?.receiptId)?.receiptId ??
       null;
     if (receiptId && /^[0-9a-f-]{36}$/i.test(String(receiptId))) {
-      ui.activeReceipt = await safeService('get_trial_workflow_receipt', { receiptId: String(receiptId) }, null);
+      next.activeReceipt = await safeService('get_trial_workflow_receipt', { receiptId: String(receiptId) }, null);
+      if (!current()) return;
     }
 
     const wfId = proposal?.artifact?.workflowId ?? proposal?.artifact?.workflow_id ?? runObj?.target?.workflow_id;
@@ -717,23 +827,28 @@ export async function renderAipEvolvePage(container, ctx) {
       const baseNum = Number(baseRevRaw);
       if (Number.isInteger(baseNum) && baseNum > 0) {
         const revInfo = await safeService('inspect_workflow_revisions', { workflowId: wfId, revision: baseNum }, null);
-        ui.activeBaseSnapshot = revInfo?.snapshot ?? null;
+        if (!current()) return;
+        next.activeBaseSnapshot = revInfo?.snapshot ?? null;
       }
     }
     if (wfId && candRevRaw) {
       const candNum = Number(candRevRaw);
       if (Number.isInteger(candNum) && candNum > 0) {
         const candInfo = await safeService('inspect_workflow_revisions', { workflowId: wfId, revision: candNum }, null);
-        ui.activeCandidateSnapshot = candInfo?.snapshot ?? null;
+        if (!current()) return;
+        next.activeCandidateSnapshot = candInfo?.snapshot ?? null;
       }
     }
 
+    Object.assign(ui, next);
     ui.view = targetView;
     render();
   };
 
   const executeAndRefresh = async (runId) => {
+    const current = viewGuard();
     const outcome = await executeEvolveOnce(aifdeFetch, runId);
+    if (!current()) return;
     if (outcome.confirmed) {
       if (await loadBootstrapData()) await loadRunContext(runId, 'run');
       return;
@@ -776,8 +891,8 @@ export async function renderAipEvolvePage(container, ctx) {
     const blockers = launchBlockers();
     const warnings = Object.values(ui.readErrors).filter((error) => !blockers.some((msg) => msg.startsWith(error)));
     // MDN-Agents can resolve fleet agents without a workflow pack.
-    if (ui.evolvePackState === 'installed') warnings.push('aip-evolve 技能包已安装，尚未进入暂存或发布状态。');
-    if (ui.evolvePackState === 'unavailable') warnings.push('未发现可用的 aip-evolve 技能包。');
+    const packNote = ui.evolvePackState === 'installed' ? 'aip-evolve 技能包已安装，尚未进入暂存或发布状态。'
+      : ui.evolvePackState === 'unavailable' ? '未发现可用的 aip-evolve 技能包。' : '';
     const issues = [...blockers, ...warnings];
     const tone = issues.length ? 'warning' : 'info';
     return element(
@@ -785,23 +900,25 @@ export async function renderAipEvolvePage(container, ctx) {
       { class: 'evolve-banner evolve-banner-' + tone, role: issues.length ? 'alert' : 'status' },
       blockers.length ? element('strong', {}, '暂时无法新建演进') : null,
       issues.map((message) => element('span', {}, message)),
+      packNote ? element('span', { class: 'subtle' }, packNote + '该包为可选项，内置六专家流程无需此包。') : null,
       ui.evolvePackState === 'available' ? statusPill(element, 'aip-evolve 技能包已安装', 'success') : null,
       element('span', { class: 'subtle' }, `本体：${state.ontology || '—'}`),
     );
   };
 
   const renderRunsListView = () => {
+    const current = viewGuard();
     const create = button('+ 新建演进', () => {
-      if (launchBlockers().length) return;
+      if (!current() || launchBlockers().length) return;
       ui.draft.specialistModel = null;
-      ui.view = 'new';
-      render();
+      return openWorkflow(ui.workflows.find((w) => w.id === ui.draft.workflowId));
     }, 'primary');
     create.disabled = launchBlockers().length > 0;
     const header = heading(
       'AIP Evolve',
       '协调多专家 AI FDE 团队在隔离 Scenario 中真实试验并演进已发布工作流的模型与提示词（New → Review → Evolve → Approve → Apply）。',
       button('刷新', async () => {
+        if (!current()) return;
         create.disabled = true;
         if (await loadBootstrapData()) render();
       }),
@@ -822,9 +939,9 @@ export async function renderAipEvolvePage(container, ctx) {
       const actions = element(
         'div',
         { class: 'evolve-row-actions' },
-        button('运行图谱', () => loadRunContext(run.id, 'run')),
+        button('运行图谱', () => current() && loadRunContext(run.id, 'run')),
         run.fde_proposal_id || run.proposal_id || run.status === 'proposal_ready' || run.status === 'applied' || run.status === 'stale_base'
-          ? button('查看提案', () => loadRunContext(run.id, 'proposal'), 'primary')
+          ? button('查看提案', () => current() && loadRunContext(run.id, 'proposal'), 'primary')
           : null,
       );
       return [
@@ -860,10 +977,9 @@ export async function renderAipEvolvePage(container, ctx) {
 
   const renderNewStepView = () => {
     const cognitiveWorkflows = ui.workflows.filter((w) => Boolean(w?.proposal));
-    const selectedWf = cognitiveWorkflows.find((w) => w.id === ui.draft.workflowId) ?? cognitiveWorkflows[0] ?? null;
-    if (selectedWf && ui.draft.workflowId !== selectedWf.id) {
-      selectDraftWorkflow(selectedWf);
-    }
+    const current = selection;
+    const selectedWf = current.wf;
+    const sameView = viewGuard();
 
     const wfSelect = select(
       cognitiveWorkflows.map((w) => [
@@ -871,11 +987,7 @@ export async function renderAipEvolvePage(container, ctx) {
         `${w.name} · ${w.publication?.revision ? `已发布 rev ${w.publication.revision}` : `未发布（草稿 rev ${w.revision}）`}`,
       ]),
       ui.draft.workflowId,
-      (val) => {
-        const match = cognitiveWorkflows.find((w) => w.id === val);
-        selectDraftWorkflow(match);
-        render();
-      },
+      (val) => sameView() && openWorkflow(cognitiveWorkflows.find((w) => w.id === val)),
     );
 
     const titleInput = element('input', {
@@ -945,7 +1057,6 @@ export async function renderAipEvolvePage(container, ctx) {
           'div',
           { class: 'evolve-meta-grid' },
           element('span', {}, `认知步骤：${selectedWf.proposal?.name || '—'}`),
-          element('span', {}, `当前模型：${extractModelLabel(selectedWf.proposal?.llm)}`),
           element('span', {}, `已发布基线：${selectedWf.publication?.revision ? `rev ${selectedWf.publication.revision}` : '尚未发布（请先发布工作流）'}`),
           element('span', {}, `目标对象类型：${selectedWf.publication?.targetType || '—'}`),
         )
@@ -955,6 +1066,7 @@ export async function renderAipEvolvePage(container, ctx) {
       'AIP Evolve · 步骤 1 / 2：选择目标与演进方向',
       '选择要演进的已发布认知工作流及优化目标（New → Review → Evolve）。',
       button('← 返回列表', () => {
+        selection = null;
         ui.view = 'list';
         render();
       }),
@@ -963,6 +1075,7 @@ export async function renderAipEvolvePage(container, ctx) {
     const nextBtn = button(
       '下一步：审阅限制与 Brief →',
       async () => {
+        if (!sameView() || selection !== current) return;
         if (!selectedWf) throw new Error('请先选择目标工作流');
         if (!selectedWf.publication?.revision) {
           throw new Error('目标工作流尚未发布，请先在工作流管理中发布一个基线版本后再执行 Evolve');
@@ -970,19 +1083,21 @@ export async function renderAipEvolvePage(container, ctx) {
         if (ui.draft.goalKind === 'custom' && !String(ui.draft.goalText).trim()) {
           throw new Error('自定义目标请填写具体说明');
         }
-        ui.draft.brief = computeEvolveBriefPreview(ui.draft);
+        let brief = computeEvolveBriefPreview(ui.draft);
         // Best-effort fetch generated brief from MDN-Agents preview-brief endpoint.
         if (ui.aifdeStatus?.configured && ui.aifdeStatus?.healthy) {
           try {
             const payload = buildEvolveRunPayload(ui.draft, ui.aifdeStatus?.defaults ?? {});
             const preview = await aifdeFetch('/evolve/runs/preview-brief', { method: 'POST', body: payload });
             if (typeof preview?.brief === 'string' && preview.brief.trim()) {
-              ui.draft.brief = preview.brief;
+              brief = preview.brief;
             }
           } catch {
             // Keep locally generated brief preview if upstream preview-brief is unavailable.
           }
         }
+        if (!sameView() || selection !== current) return;
+        ui.draft.brief = brief;
         ui.view = 'review';
         render();
       },
@@ -998,6 +1113,7 @@ export async function renderAipEvolvePage(container, ctx) {
         field('运行名称（可选）', titleInput),
         field('目标工作流', cognitiveWorkflows.length > 0 ? wfSelect : empty('暂无可演进的认知工作流')),
         currentConfigNote,
+        baselineNote(),
         field('演进目标（Goal）', goalRadios),
         targetModelSection,
         field('目标说明与业务约束', goalTextArea),
@@ -1007,6 +1123,8 @@ export async function renderAipEvolvePage(container, ctx) {
   };
 
   const renderReviewStepView = () => {
+    const current = selection;
+    const reviewing = viewGuard();
     const header = heading(
       'AIP Evolve · 步骤 2 / 2：审阅验证策略、安全边界与 Brief',
       '确认评估策略、允许的已核准模型、可编辑提示词字段与预算上限，并可按需编辑编排器 Brief。',
@@ -1205,9 +1323,11 @@ export async function renderAipEvolvePage(container, ctx) {
     });
     briefArea.value = ui.draft.brief || computeEvolveBriefPreview(ui.draft);
 
+    const launchLabel = '启动 Evolve（打开多专家运行图谱）';
     const launchBtn = button(
-      '启动 Evolve（打开多专家运行图谱）',
+      launchLabel,
       async () => {
+        if (!reviewing() || !current.baseline?.key || current.launching) return;
         const blockers = launchBlockers();
         if (blockers.length) throw new Error(blockers.join(' '));
         if (ui.draft.allowedModels.length === 0) {
@@ -1220,11 +1340,38 @@ export async function renderAipEvolvePage(container, ctx) {
           throw new Error('请选择当前已核准的六专家模型或关闭额外调用。');
         }
         const payload = buildEvolveRunPayload(ui.draft, ui.aifdeStatus?.defaults ?? {});
-        const created = await aifdeFetch('/evolve/runs', { method: 'POST', body: payload });
-        const runId = created?.id ?? created?.run?.id;
-        if (!runId) throw new Error('创建 AIP Evolve 运行未返回 run id');
-        ui.draft.specialistModel = null;
-        await executeAndRefresh(runId);
+        current.launching = true;
+        try {
+          const fresh = await readBaseline(current.wf);
+          if (!reviewing()) return;
+          if (fresh.key !== current.baseline.key || !matchesTarget(current.wf, payload.target) ||
+              ui.draft.targetType !== current.wf.publication.targetType) {
+            current.baseline = fresh.key ? { message: '基线已变化，请返回列表刷新后重新审阅。' } : fresh;
+            return;
+          }
+          if (JSON.stringify(payload) !== JSON.stringify(buildEvolveRunPayload(ui.draft, ui.aifdeStatus.defaults))) {
+            throw new Error('审阅期间参数已变化，请确认后重新启动。');
+          }
+          const created = await aifdeFetch('/evolve/runs', { method: 'POST', body: payload });
+          if (!reviewing()) return;
+          const stored = created?.run ?? created;
+          const runId = stored?.id;
+          if (!runId) throw new Error('创建 AIP Evolve 运行未返回 run id');
+          if (!matchesTarget(current.wf, stored.target)) throw new Error('无法核对已创建的运行目标，已停止执行。');
+          ui.draft.specialistModel = null;
+          await executeAndRefresh(runId);
+        } finally {
+          current.launching = false;
+          if (current === selection && ui.view === 'review' && isCurrentPage()) {
+            current.syncBaseline();
+            if (reviewing() && !current.baseline?.key) {
+              // The shared button wrapper re-enables the clicked node in its finally block.
+              const disabled = button(launchLabel, () => {}, 'primary');
+              disabled.disabled = true;
+              launchBtn.replaceWith?.(disabled);
+            }
+          }
+        }
       },
       'primary',
     );
@@ -1236,6 +1383,7 @@ export async function renderAipEvolvePage(container, ctx) {
       renderConnectionBanner(),
       surface(
         element('h3', {}, `目标：${ui.draft.workflowName}（基线 rev ${ui.draft.baseRevision}）`),
+        baselineNote(launchBtn),
         field('验证策略', valKindSelect),
         valDetailControls,
         field('允许使用的已核准模型', modelCheckboxes),
@@ -1281,9 +1429,36 @@ export async function renderAipEvolvePage(container, ctx) {
     return { paired, blocked, resumeAlert };
   };
 
+  const runGuard = (run) => {
+    const sameView = viewGuard();
+    return () => sameView() && run.id === ui.activeRunId;
+  };
+
+  // Created/imported runs and auto-executing resumes must pass the same published model gate.
+  // A legacy rebase may legitimately point at a newer publication than the cached list.
+  const canExecuteRun = async (run, current, rebase) => {
+    if (!current() || resumeState(run, ui.activeRunDetail?.proposal).blocked) return false;
+    const blockers = launchBlockers();
+    if (blockers.length) throw new Error(blockers.join(' '));
+    const target = rebase ? { ...run.target, base_revision: rebase } : run.target;
+    const workflows = await service('workflows', {}, { bypassCache: true })
+      .then((data) => normalizeArrayResponse(data, ['items'])).catch(() => null);
+    if (!current()) return false;
+    if (!workflows) throw new Error('工作流读取失败，无法核对运行目标。请检查访问权限与连接后重试。');
+    const matches = workflows.filter((wf) => wf.id === target?.workflow_id);
+    if (matches.length !== 1 || !matchesTarget(matches[0], target)) {
+      throw new Error('运行目标与当前已发布工作流、版本或认知步骤不一致，请刷新后核对。');
+    }
+    const baseline = await readBaseline(matches[0]);
+    if (!current()) return false;
+    if (!baseline.key) throw new Error(baseline.message);
+    return true;
+  };
+
   const renderRunGraphView = () => {
     const detail = ui.activeRunDetail;
     const run = detail?.run ?? (detail?.id ? detail : {});
+    const current = runGuard(run);
     const graph = ui.activeGraph ?? {};
     const { blocked, resumeAlert } = resumeState(run, detail?.proposal);
     const status = formatEvolveStatus(run.status ?? graph.status);
@@ -1303,18 +1478,24 @@ export async function renderAipEvolvePage(container, ctx) {
       }),
       button('刷新进度', () => loadRunContext(ui.activeRunId, 'run')),
       run.status === 'created' && !blocked
-        ? button('执行下一轮迭代', () => executeAndRefresh(ui.activeRunId))
+        ? button('执行下一轮迭代', async () => {
+            if (await canExecuteRun(run, current) && current()) await executeAndRefresh(run.id);
+          })
         : null,
       hasProposal
         ? button('查看演进提案与证据 →', () => loadRunContext(ui.activeRunId, 'proposal'), 'primary')
         : null,
       run.status === 'running' || run.status === 'created'
         ? button('取消运行', async () => {
-            await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/cancel`, {
+            if (!current()) return;
+            ++viewGeneration;
+            const cancelling = viewGuard();
+            await aifdeFetch(`/evolve/runs/${encodeURIComponent(run.id)}/cancel`, {
               method: 'POST',
               body: { reason: 'operator_cancelled_from_workbench' },
-            });
-            await loadRunContext(ui.activeRunId, 'run');
+            }).catch(recoverView(cancelling));
+            if (!cancelling()) return;
+            await loadRunContext(run.id, 'run');
             notice('已取消演进运行');
           })
         : null,
@@ -1457,6 +1638,7 @@ export async function renderAipEvolvePage(container, ctx) {
     const detail = ui.activeRunDetail;
     const run = detail?.run ?? (detail?.id ? detail : {});
     const proposal = detail?.proposal ?? null;
+    const current = runGuard(run);
     const { paired, blocked, resumeAlert } = resumeState(run, proposal);
     const artifact = proposal?.artifact ?? {};
     const evolveResult = proposal?.evolve_result ?? {};
@@ -1844,7 +2026,7 @@ export async function renderAipEvolvePage(container, ctx) {
     if (perms.applyDisabledReason) applyBtn.title = perms.applyDisabledReason;
 
     const resumeBtn = button('Resume with instructions…（补充指令继续）', () => {
-      if (!perms.canResume || blocked) return;
+      if (!current() || !perms.canResume || blocked) return;
       const instrInput = element('textarea', {
         rows: 4,
         placeholder: paired ? '输入补充指导意见（例如：缩短系统提示词或修复边界用例）'
@@ -1869,20 +2051,26 @@ export async function renderAipEvolvePage(container, ctx) {
             async () => {
               const instructions = instrInput.value.trim();
               if (!instructions) throw new Error('请填写补充演进指令');
-              const rebaseNum = rebaseInput ? Number(rebaseInput.value) : 0;
-              await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/resume`, {
+              const rebase = rebaseInput?.value.trim() ?? '';
+              if (rebase && !/^[1-9][0-9]{0,9}$/.test(rebase)) throw new Error('请输入有效的已发布版本号。');
+              const editing = () => current() && instrInput.isConnected !== false &&
+                instrInput.closest?.('dialog')?.open !== false && instrInput.value.trim() === instructions &&
+                (rebaseInput?.value.trim() ?? '') === rebase;
+              if (!await canExecuteRun(run, editing, rebase) || !editing()) return;
+              await aifdeFetch(`/evolve/runs/${encodeURIComponent(run.id)}/resume`, {
                 method: 'POST',
                 body: {
                   instructions,
-                  ...(Number.isInteger(rebaseNum) && rebaseNum > 0 ? { rebase_base_revision: String(rebaseNum) } : {}),
+                  ...(rebase ? { rebase_base_revision: rebase } : {}),
                   auto_execute: true,
                 },
               });
+              if (!current()) return;
               ui.resumeInstructions = '';
               ui.resumeRebaseRevision = '';
               document.querySelector('#editor')?.close?.();
               notice('已提交补充指令并恢复演进');
-              await loadRunContext(ui.activeRunId, 'run');
+              await loadRunContext(run.id, 'run');
             },
             'primary',
           ),
@@ -1933,6 +2121,7 @@ export async function renderAipEvolvePage(container, ctx) {
 
   const render = () => {
     if (!isCurrentPage()) return;
+    ++viewGeneration;
     let viewNode;
     if (ui.view === 'new') viewNode = renderNewStepView();
     else if (ui.view === 'review') viewNode = renderReviewStepView();
