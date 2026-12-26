@@ -413,7 +413,7 @@ test('Evolve ignores late lists when a newer refresh or page mount already compl
 test('A dedicated Evolve MCP binds requests and stored targets without changing FDE defaults', async t => {
   const chat = randomUUID(), fleet = randomUUID(), id = randomUUID();
   const env = { FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID: fleet.toUpperCase() };
-  const scoped = { ...target, mcp_server_id: fleet };
+  const scoped: typeof target = { ...target, mcp_server_id: fleet };
   const run = { id, created_by: 'operator', target: scoped };
   const calls: { path: string; body: Record<string, unknown> }[] = [];
   const baseUrl = await listen(t, createServer(async (req, res) => {
@@ -446,6 +446,10 @@ test('A dedicated Evolve MCP binds requests and stored targets without changing 
   assert.equal(defaults.mcpServerId, chat);
   assert.equal(defaults.evolveMcpServerId, fleet);
   await request('/evolve/catalog', 404);
+  await request('/eval/datasets', 200);
+  assert.equal(calls.at(-1)?.path, '/api/eval/datasets');
+  await request('/packs', 200);
+  assert.equal(calls.at(-1)?.path, '/api/workflow-packs/installations');
   const { buildEvolveRunPayload } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
   const draft = { workflowId: target.workflow_id, baseRevision: 1, allowedModels: [model] };
   assert.equal(buildEvolveRunPayload(draft, defaults).target.mcp_server_id, fleet);
@@ -547,6 +551,13 @@ test('Evolve bearer is confined to the configured client and Fleet routes, even 
   assert.deepEqual(calls.at(-1), {
     path: '/api/evolve/catalog', auth: 'Bearer dedicated-fleet-token', actor: 'same-owner', subject: 'same-owner',
   });
+  const assertRawCatalogDenied = async () => {
+    const before = calls.length;
+    await request('/eval/datasets', 403);
+    await request('/packs', 403);
+    assert.equal(calls.length, before);
+  };
+  await assertRawCatalogDenied();
   calls.length = 0;
   for (clientId of ['other-client', undefined]) {
     const status = await request('/status', 200);
@@ -556,7 +567,8 @@ test('Evolve bearer is confined to the configured client and Fleet routes, even 
     await request('/evolve/catalog', 403);
     for (const [path, payload] of paths) await request(path, 403, payload);
     assert.equal(calls.length, before);
-    for (const path of ['/eval/datasets', '/packs', '/proposals', '/sessions']) await request(path, 200);
+    await assertRawCatalogDenied();
+    for (const path of ['/proposals', '/sessions']) await request(path, 200);
   }
   assert.ok(calls.every(c => c.path === '/healthz' ? !c.auth : c.auth === 'Bearer ordinary-token'));
   clientId = binding.FOUNDRY_AIFDE_EVOLVE_CLIENT_ID;
@@ -578,6 +590,7 @@ test('Evolve bearer is confined to the configured client and Fleet routes, even 
     await request(runs, 503);
     await request(runs, 503, input);
     await request('/evolve/catalog', 503);
+    await assertRawCatalogDenied();
     assert.equal(calls.length, before);
     await request('/sessions', 200, {});
     assert.equal(calls.at(-1)?.auth, 'Bearer ordinary-token');

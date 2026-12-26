@@ -4666,25 +4666,25 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   // AIP Evolve Fleet & Eval Dataset governed proxy routes (Phase 3 Workbench -> MDN-Agents).
-  router.get('/eval/datasets', async (req, res) => {
-    const config = getConfig();
-    await forwardUpstream(req, res, config, {
-      method: 'GET',
-      apiPath: '/api/eval/datasets',
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
+  for (const [path, apiPath] of [
+    ['/eval/datasets', '/api/eval/datasets'],
+    ['/packs', '/api/workflow-packs/installations'],
+  ] as const) {
+    router.get(path, async (req, res) => {
+      const config = getConfig();
+      // Never fall back to the operator's raw lists for a partial or paired binding.
+      if (evolveBinding(req, config).access !== 'legacy') {
+        res.status(403).json({ error: '请通过受限演进目录读取数据集和技能包。', code: 'forbidden' });
+        return;
+      }
+      await forwardUpstream(req, res, config, {
+        method: 'GET',
+        apiPath,
+        authHeader: resolveOperatorAuthHeader(req, config),
+        actor: principal(req),
+      });
     });
-  });
-
-  router.get('/packs', async (req, res) => {
-    const config = getConfig();
-    await forwardUpstream(req, res, config, {
-      method: 'GET',
-      apiPath: '/api/workflow-packs/installations',
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor: principal(req),
-    });
-  });
+  }
 
   const getEvolveConfig = (req: Request, res: Response, catalog = false): ResolvedAiFdeConfig | null => {
     const config = getConfig();
