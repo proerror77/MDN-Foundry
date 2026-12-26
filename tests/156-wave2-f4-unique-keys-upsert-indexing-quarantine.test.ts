@@ -22,7 +22,7 @@ import { ModelEgress } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { Pipelines } from '../packages/runtime/pipelines.js';
-import { QuarantineService } from '../packages/runtime/quarantine.js';
+import { MAX_QUARANTINE_PAYLOAD_BYTES, QuarantineService, sanitizeQuarantinePayload } from '../packages/runtime/quarantine.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import type { SourceProjection } from '../packages/runtime/sources.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
@@ -2612,4 +2612,120 @@ test('22. [P1 Codex Round 7] Cycle-breaker disqualifies SCC heads with external 
   } finally {
     await f.close();
   }
+});
+
+test('Public upsert_objects isolates malformed rows and invalid scopes, preserving the transaction and RLS', async () => {
+  const f = await createRlsFixture();
+  try {
+    const services = ontologyServices(
+      f.rlsDb, f.metadata, { ...f.runtime, projectTaskResult: (value: unknown) => value },
+      f.runtime.functions, f.runtime.effects, f.runtime.actions, f.model.document.id,
+    );
+    const batch = services.get('upsert_objects')!;
+    const customer = (id: string) => ({
+      type: 'Customer',
+      properties: { id, name: id, email: id + '@example.org' },
+    });
+    const poison: unknown[] = [
+      null, ['not an object'], { type: 'Customer' }, { type: 'Customer', properties: 42 },
+      { ...customer('malformed-id'), id: { secret: 'invalid-key' } },
+      { ...customer('bad-scope'), scope: ownerB.owner },
+      { ...customer('malformed-scope'), scope: ['org:other'] },
+      { type: 'Customer', properties: { id: 'bad-email', password: 'redact-me' } },
+      { type: 'Customer', properties: { id: 'large-key', externalId: 'x'.repeat(10000) } },
+      { ...customer('unknown-type'), type: 'NotPublished' },
+    ];
+    const items = Array.from({ length: 1000 }, (_, i) =>
+      i % 100 === 1 ? poison[Math.floor(i / 100)] : customer('ok-' + i));
+    const request = { quarantineInvalidRows: true, sourceId: 'mixed-public', items };
+    assert.equal(batch.mcpInputSchema.safeParse(request).success, true);
+    assert.equal(batch.mcpInputSchema.safeParse({ ...request, quarantineInvalidRows: false }).success, false);
+    assert.equal(batch.mcpInputSchema.safeParse({ ...request, items: [...items, null] }).success, false);
+    const result = await batch.invoke(ownerA, request) as import('../packages/runtime/objects.js').UpsertBatchResult;
+    assert.equal(result.created, 990);
+    assert.equal(result.succeeded, 990);
+    assert.equal(result.quarantined, 10);
+    assert.equal(result.items.at(0)?.object.ref.id, 'ok-0');
+    assert.equal(result.items.at(-1)?.object.ref.id, 'ok-999');
+    assert.ok(result.quarantinedRows.every((row, i) =>
+      row.owner === ownerA.owner && row.tenantId === ownerA.owner && row.rowLocator.startsWith(`batch[${i * 100 + 1}]`)));
+    assert.equal(result.quarantinedRows[0]!.errorCode, 'SCHEMA_VALIDATION_ERROR');
+    assert.equal(result.quarantinedRows[5]!.errorCode, 'INVALID_SCOPE');
+    assert.deepEqual(result.quarantinedRows[5]!.rawPayload, {});
+    assert.doesNotMatch(JSON.stringify(result.quarantinedRows), /invalid-key|redact-me|bad-scope/);
+    const count = async (table: 'objects' | 'edit_history' | 'quarantined_rows', owner: string) =>
+      Number((await f.adminDb.query(`SELECT count(*) FROM ${f.adminDb.schema}.${table} WHERE owner=$1`, [owner])).rows[0]!.count);
+    assert.equal(await count('objects', ownerA.owner), 990);
+    assert.equal(await count('edit_history', ownerA.owner), 990);
+    assert.equal(await count('quarantined_rows', ownerA.owner), 10);
+    assert.equal(await count('quarantined_rows', ownerB.owner), 0);
+    assert.equal(await count('objects', ownerB.owner), 0);
+
+    // Default and explicit strict batches reject structural errors and roll back domain errors.
+    await assert.rejects(batch.invoke(ownerA, { items: [customer('strict'), null] }));
+    await assert.rejects(batch.invoke(ownerA, { quarantineInvalidRows: false, items: [customer('strict'), poison[7]] }));
+    assert.equal(await count('objects', ownerA.owner), 990);
+    assert.equal(await count('quarantined_rows', ownerA.owner), 10);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Quarantine previews preserve whole Unicode characters and bound the final encoded JSON', () => {
+  for (const name of ['x'.repeat(16118) + '🙂'.repeat(120), '亚'.repeat(20000), '"\\'.repeat(15000)]) {
+    const payload = sanitizeQuarantinePayload({ name });
+    assert.equal(payload.__truncated, true);
+    assert.equal(typeof payload.preview, 'string');
+    assert.doesNotMatch(String(payload.preview), /[\u0000\uD800-\uDFFF]/u);
+    assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= MAX_QUARANTINE_PAYLOAD_BYTES);
+    assert.ok(JSON.stringify({ name }).startsWith(String(payload.preview)));
+  }
+  assert.deepEqual(sanitizeQuarantinePayload({ password: 'hidden', name: '合法🙂' }), { password: '[REDACTED]', name: '合法🙂' });
+  assert.deepEqual(sanitizeQuarantinePayload({ nested: [{ ['bad\0key']: 'bad' }] }), {});
+  assert.deepEqual(sanitizeQuarantinePayload({ nested: ['bad\udc00'] }), {});
+});
+
+test('Public upsert_objects isolates invalid PostgreSQL text and stores bounded Unicode previews', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+  const batch = ontologyServices(
+    f.rlsDb, f.metadata, { ...f.runtime, projectTaskResult: (value: unknown) => value },
+    f.runtime.functions, f.runtime.effects, f.runtime.actions, f.model.document.id,
+  ).get('upsert_objects')!;
+  const customer = (id: string, name = '正常🙂') => ({ type: 'Customer', properties: { id, name, email: id + '@example.org' } });
+  const unsafe = [
+    customer('nul', 'bad\0name'), customer('lone', 'bad\ud800'),
+    { type: 'Customer', properties: { nested: [{ ['bad\udc00']: 'private' }] } },
+    { type: 'Customer', properties: { nested: [{ name: 'bad\0name' }] } },
+    { ...customer('bad-id'), id: 'bad\0id' },
+  ];
+  // Without an email these reach the domain-error path and must still yield durable previews.
+  const oversized = ['x'.repeat(16118) + '🙂'.repeat(120), '中文'.repeat(10000)].map(name => ({
+    type: 'Customer', properties: { name },
+  }));
+  const items = [customer('first'), ...unsafe, ...oversized, customer('last')];
+  const result = await batch.invoke(ownerA, { items, quarantineInvalidRows: true }) as import('../packages/runtime/objects.js').UpsertBatchResult;
+  assert.equal(result.created, 2);
+  assert.equal(result.quarantined, unsafe.length + oversized.length);
+  assert.deepEqual(result.items.map(x => x.object.properties.name), ['正常🙂', '正常🙂']);
+  for (const [i, row] of result.quarantinedRows.entries()) {
+    assert.equal(row.rowLocator, 'batch[' + (i + 1) + ']');
+    if (i < unsafe.length) {
+      assert.deepEqual(row.rawPayload, {});
+      assert.equal(row.errorCode, 'SCHEMA_VALIDATION_ERROR');
+    } else {
+      assert.equal(row.rawPayload.__truncated, true);
+      assert.ok(Buffer.byteLength(JSON.stringify(row.rawPayload)) <= MAX_QUARANTINE_PAYLOAD_BYTES);
+    }
+  }
+  for (const invalid of unsafe) {
+    const strict = { items: [customer('strict'), invalid] };
+    assert.equal(batch.mcpInputSchema.safeParse(strict).success, false);
+    await assert.rejects(batch.invoke(ownerA, strict));
+  }
+  const count = async (table: 'objects' | 'edit_history' | 'quarantined_rows') =>
+    Number((await f.adminDb.query(`SELECT count(*) FROM ${f.adminDb.schema}.${table} WHERE owner=$1`, [ownerA.owner])).rows[0]!.count);
+  assert.equal(await count('objects'), 2);
+  assert.equal(await count('edit_history'), 2);
+  assert.equal(await count('quarantined_rows'), unsafe.length + oversized.length);
 });

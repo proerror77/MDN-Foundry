@@ -18,7 +18,7 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
 import type { GenericDecisionMemory } from '../packages/runtime/decision-loop.js';
-import { InboundListeners } from '../packages/runtime/inbound-listeners.js';
+import { InboundListeners, initializeInboundListeners } from '../packages/runtime/inbound-listeners.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -375,7 +375,7 @@ function wave2Document(): OntologyDocument {
   return base;
 }
 
-async function wave2Fixture() {
+async function wave2Fixture(handlers = wave2Handlers()) {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   assert.equal(new URL(url).hostname, '127.0.0.1');
   const schema = 'eigos_wave2_' + randomUUID().replaceAll('-', '');
@@ -395,7 +395,7 @@ async function wave2Fixture() {
       ...assembleRuntime(
         db,
         doc.functionTypes,
-        wave2Handlers(),
+        handlers,
         new Map([
           ['SensorFeed', producerOnly],
           ['RouteObservationFeed', producerOnly],
@@ -824,6 +824,140 @@ test('P1.2: Normalizer dead-letters poison payloads without blocking stream, Str
     await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     await f.close();
   }
+});
+
+for (const identical of [true, false]) {
+  test('Concurrent inbound retries recheck the winning receipt before dead-lettering: ' + (identical ? 'same payload' : 'different payload'), async t => {
+    // Hold the first request after its fast-path read. The second request persists its
+    // receipt before the first normalizer fails, without relying on scheduler timing.
+    let enter!: () => void, resume!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const resumed = new Promise<void>(resolve => { resume = resolve; });
+    const handlers = wave2Handlers();
+    const normalize = handlers.get('normalizeSensorWebhook')!;
+    let first = true;
+    handlers.set('normalizeSensorWebhook', async (input, context) => {
+      if (first) {
+        first = false;
+        enter();
+        await resumed;
+      }
+      return normalize(input, context);
+    });
+    const { db, metadata, capabilities, model, close } = await wave2Fixture(handlers);
+    t.after(close);
+    await setGrants(db, principal.owner, [
+      ...businessGrants(model, true),
+      { resource: 'WaveTwo/datasource/SensorFeed', permission: 'ingest_source' },
+      { resource: 'WaveTwo/listener/SensorFeed', permission: 'ingest_listener' },
+    ]);
+    const access = await Access.load(db, principal);
+    const listeners = new InboundListeners(db, metadata, capabilities.functions);
+    const listener = await listeners.create(access, model, {
+      datasource: 'SensorFeed', stream: 'concurrent', authKind: 'bearer_token', normalizerFunction: 'normalizeSensorWebhook',
+      rateLimit: { perMinute: 600, burst: 20 }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    const deliver = (poison: boolean) => listeners.deliver(listener.id, {
+      authorization: `Bearer ${listener.secret}`, 'x-foundry-delivery-id': 'same-id',
+    }, Buffer.from(JSON.stringify(poison ? { poison: true } : { events: [{ id: 's', label: 'sensor', reading: 42 }] })));
+    const pending = deliver(true);
+    try {
+      await Promise.race([entered, pending]);
+      assert.equal(first, false);
+      const winner = await deliver(identical);
+      assert.equal(winner.status, identical ? 422 : 202);
+      assert.equal(winner.body.duplicate, false);
+      resume();
+      if (identical) {
+        assert.deepEqual(await pending, await deliver(true));
+        assert.equal((await pending).body.duplicate, true);
+      } else {
+        await assert.rejects(pending, /Delivery ID already exists with a different payload/);
+      }
+      const page = await listeners.eventPage(access, model, { listenerId: listener.id, eventPage: { version: 1 } });
+      assert.deepEqual(page.events.map(e => e.payload.state), [winner.body.state]);
+    } finally {
+      resume();
+      await pending.catch(() => {});
+    }
+  });
+}
+
+test('Inbound event pages cover migrated receipts, concurrent writes, dead letters and exclusive replay', async t => {
+  const f = await wave2Fixture();
+  t.after(f.close);
+  const { db, metadata, model, capabilities: runtime } = f;
+  const services = ontologyServices(db, metadata, runtime, runtime.functions, runtime.effects, runtime.actions);
+  const endpoint = services.get('inbound_listener_deliveries')!;
+  const listeners = new InboundListeners(db, metadata, runtime.functions);
+  const grants = [
+    ...businessGrants(model, true),
+    { resource: 'WaveTwo/datasource/SensorFeed', permission: 'ingest_source' as const },
+    { resource: 'WaveTwo/listener/SensorFeed', permission: 'ingest_listener' as const },
+  ];
+  await setGrants(db, principal.owner, grants);
+  const access = await Access.load(db, principal);
+  const listener = await listeners.create(access, model, {
+    datasource: 'SensorFeed', stream: 'event-page', authKind: 'bearer_token',
+    rateLimit: { perMinute: 600, burst: 20 }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  const read = async (cursor?: string, limit = 1) => {
+    const input = { listenerId: listener.id, limit, eventPage: { version: 1, ...(cursor !== undefined && { cursor }) } };
+    endpoint.mcpInputSchema.parse({ ...input, _ontology: model.document.id });
+    return await endpoint.invoke(principal, input) as Awaited<ReturnType<InboundListeners['eventPage']>>;
+  };
+  const deliver = (id: string, valid: boolean) => listeners.deliver(listener.id, {
+    authorization: `Bearer ${listener.secret}`, 'x-foundry-delivery-id': id,
+  }, Buffer.from(JSON.stringify(valid
+    ? { rows: [{ id, name: 'Reading', status: 'live', value: 20 }] }
+    : { invalid: true })));
+  assert.deepEqual(await read(), {
+    schemaVersion: 'foundry_event_page.v1', streamKind: 'inbound_listeners', streamKey: listener.id,
+    events: [], nextCursor: '', hasMore: false,
+  });
+  await assert.rejects(endpoint.invoke(principal, { listenerId: listener.id, state: 'dead_letter', eventPage: { version: 1 } }));
+  await assert.rejects(endpoint.invoke({ ...principal, owner: 'other' }, { listenerId: listener.id, eventPage: { version: 1 } }));
+  await assert.rejects(read(undefined, 101));
+  // A pre-migration database still supports diagnostics and both writers. Reading an
+  // event cursor fails closed until maintenance assigns positions to all old records.
+  await db.query(`ALTER TABLE ${db.schema}.inbound_deliveries DROP COLUMN delivery_seq`);
+  assert.equal((await deliver('legacy-good', true)).status, 202);
+  assert.equal((await deliver('legacy-bad', false)).status, 422);
+  assert.equal((await listeners.deliveries(access, model, { listenerId: listener.id })).items.length, 2);
+  await assert.rejects(read(), /maintenance/);
+  await initializeInboundListeners(db);
+  const first = await read();
+  assert.equal(first.hasMore, true);
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0]!.cursor, first.nextCursor);
+  assert.equal(first.events[0]!.eventType, 'inbound_delivery');
+  assert.equal(first.events[0]!.eventId, first.events[0]!.payload.deliveryId);
+  await initializeInboundListeners(db);
+  assert.deepEqual(await read(), first);
+  const second = await read(first.nextCursor);
+  assert.deepEqual(new Set([first.events[0]!.eventId, second.events[0]!.eventId]), new Set(['legacy-good', 'legacy-bad']));
+  assert.equal(second.hasMore, false);
+  assert.equal((await deliver('legacy-good', true)).body.duplicate, true);
+  const results = await Promise.all([deliver('new-good', true), deliver('new-bad', false)]);
+  assert.deepEqual(results.map(r => r.status), [202, 422]);
+  await db.query(`UPDATE ${db.schema}.inbound_deliveries SET received_at='2026-01-01T00:00:00Z'`);
+  const remaining = await read(second.nextCursor, 100);
+  assert.equal(remaining.events.length, 2);
+  assert.deepEqual(new Set(remaining.events.map(e => e.eventId)), new Set(['new-good', 'new-bad']));
+  assert.equal(remaining.events.find(e => e.eventId === 'new-bad')!.payload.offset, null);
+  assert.ok(remaining.events.every(e => !('error' in e.payload) && e.payload.listenerId === listener.id));
+  assert.deepEqual(await read(second.nextCursor, 100), remaining);
+  const drained = await read(remaining.nextCursor);
+  assert.equal(drained.nextCursor, remaining.nextCursor);
+  assert.equal(drained.events.length, 0);
+  await assert.rejects(read(first.nextCursor.replace(listener.id, randomUUID())), /cursor/);
+  await assert.rejects(read(`v1:inbound_listeners:${listener.id}:9999`), /anchor/);
+  await setGrants(db, principal.owner, businessGrants(model, true));
+  await assert.rejects(read());
+  await setGrants(db, principal.owner, grants);
+  await listeners.revoke(access, model, { id: listener.id });
+  await assert.rejects(read(), /revoked/);
+  assert.equal((await listeners.deliveries(access, model, { listenerId: listener.id })).items.length, 4);
 });
 
 test('P3.1: Declarative DecisionPolicy closes the 4-step feedback loop with P1 webhook, P2 ObservationInterest, live permission enforcement, and tamper rejection', async () => {
