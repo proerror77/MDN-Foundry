@@ -101,7 +101,8 @@ function compilePredicate(
       return parts.length ? `(${parts.join(' OR ')})` : 'FALSE';
     }
     case 'regex':
-      return `${col} IS NOT NULL AND regexp_like(CAST(${col} AS VARCHAR), ${sqlLiteral(pred.pattern)})`;
+      if (colType !== 'string') return null;
+      return `${col} IS NOT NULL AND regexp_like(${col}, ${sqlLiteral(pred.pattern)})`;
     default:
       return null;
   }
@@ -358,10 +359,14 @@ function compileSingleRelationStep(
   if (step.kind === 'deduplicate') {
     if (step.onDuplicate !== 'drop') return null;
     if (step.keys.some(k => !isTopLevelField(k) || !knownSet.has(k))) return null;
-    if (step.orderBy && (!isTopLevelField(step.orderBy.field) || !knownSet.has(step.orderBy.field))) return null;
+    if (step.orderBy) {
+      if (!isTopLevelField(step.orderBy.field) || !knownSet.has(step.orderBy.field)) return null;
+      const ordType = upstream.colTypes.get(step.orderBy.field);
+      if (ordType !== 'integer' && ordType !== 'number' && ordType !== 'boolean') return null;
+    }
     const partCols = step.keys.map(quoteIdent).join(', ');
     const ordClause = step.orderBy
-      ? `ORDER BY ${quoteIdent(step.orderBy.field)} ${step.orderBy.direction.toUpperCase()} NULLS LAST, "__row_ordinal" ASC`
+      ? `ORDER BY ${quoteIdent(step.orderBy.field)} ${step.orderBy.direction.toUpperCase()} ${step.orderBy.direction === 'desc' ? 'NULLS LAST' : 'NULLS FIRST'}, "__row_ordinal" ASC`
       : `ORDER BY "__row_ordinal" ASC`;
     const rankedName = nextCteName('_rk');
     const cteName = nextCteName();
@@ -454,24 +459,39 @@ function compileSingleRelationStep(
   if (step.kind === 'window') {
     if (!isTopLevelField(step.as) || nextColCollision(currentCols, step.as)) return null;
     if (step.partitionBy.some(p => !isTopLevelField(p) || !knownSet.has(p))) return null;
-    if (step.orderBy.some(o => !isTopLevelField(o.field) || !knownSet.has(o.field))) return null;
+    if (
+      step.orderBy.some(o => {
+        if (!isTopLevelField(o.field) || !knownSet.has(o.field)) return true;
+        const ordType = upstream.colTypes.get(o.field);
+        return ordType !== 'integer' && ordType !== 'number' && ordType !== 'boolean';
+      })
+    ) {
+      return null;
+    }
     if ((step.op === 'lag' || step.op === 'lead' || step.op === 'running_sum') && (!step.field || !knownSet.has(step.field))) {
       return null;
     }
     const partClause = step.partitionBy.length
       ? `PARTITION BY ${step.partitionBy.map(quoteIdent).join(', ')} `
       : '';
-    const ordClause = `ORDER BY ${step.orderBy.map(o => `${quoteIdent(o.field)} ${o.direction.toUpperCase()} ${o.direction === 'desc' ? 'NULLS LAST' : 'NULLS FIRST'}`).join(', ')}`;
+    const peerOrdTerms = step.orderBy.map(
+      o => `${quoteIdent(o.field)} ${o.direction.toUpperCase()} ${o.direction === 'desc' ? 'NULLS LAST' : 'NULLS FIRST'}`,
+    );
+    const rankOrdClause = peerOrdTerms.length ? `ORDER BY ${peerOrdTerms.join(', ')}` : `ORDER BY "__row_ordinal" ASC`;
+    const deterministicOrdClause = `ORDER BY ${[...peerOrdTerms, '"__row_ordinal" ASC'].join(', ')}`;
     let winExpr: string;
     let winType: ProbedColumnType;
     if (step.op === 'row_number') {
-      winExpr = `ROW_NUMBER() OVER (${partClause}${ordClause})`;
+      winExpr = `ROW_NUMBER() OVER (${partClause}${deterministicOrdClause})`;
       winType = 'integer';
     } else if (step.op === 'rank') {
-      winExpr = `RANK() OVER (${partClause}${ordClause})`;
+      winExpr = peerOrdTerms.length
+        ? `RANK() OVER (${partClause}${rankOrdClause})`
+        : 'CAST(1 AS BIGINT)';
       winType = 'integer';
     } else if (step.op === 'lag' || step.op === 'lead') {
       const srcType = upstream.colTypes.get(step.field!) ?? 'unknown';
+      if (srcType === 'unknown') return null;
       if (step.defaultValue !== undefined) {
         const defKind = inferredDefaultType(step.defaultValue);
         if (defKind !== 'null' && defKind !== srcType && !(srcType === 'number' && defKind === 'integer')) {
@@ -480,10 +500,12 @@ function compileSingleRelationStep(
       }
       const fn = step.op.toUpperCase();
       const defArg = step.defaultValue !== undefined ? `, ${sqlLiteral(step.defaultValue)}` : '';
-      winExpr = `${fn}(${quoteIdent(step.field!)}, ${step.offset}${defArg}) OVER (${partClause}${ordClause})`;
+      winExpr = `${fn}(${quoteIdent(step.field!)}, ${step.offset}${defArg}) OVER (${partClause}${deterministicOrdClause})`;
       winType = srcType;
     } else {
-      winExpr = `SUM(CAST(${quoteIdent(step.field!)} AS DOUBLE)) OVER (${partClause}${ordClause} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
+      const srcType = upstream.colTypes.get(step.field!);
+      if (srcType !== 'integer' && srcType !== 'number') return null;
+      winExpr = `SUM(CAST(${quoteIdent(step.field!)} AS DOUBLE)) OVER (${partClause}${deterministicOrdClause} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
       winType = 'number';
     }
     const baseProj = ['"__row_locator"', '"__row_ordinal"', ...currentCols.map(quoteIdent)].join(', ');
@@ -528,6 +550,17 @@ function compileBinaryJoin(
   }
   const rightCols = right.cols;
   if (rightCols.some(c => !isTopLevelField(c)) || !rightCols.includes(step.rightKey)) return null;
+  const leftKeyType = left.colTypes.get(step.leftKey);
+  const rightKeyType = right.colTypes.get(step.rightKey);
+  const compatibleJoinKeyTypes =
+    leftKeyType !== undefined &&
+    leftKeyType !== 'unknown' &&
+    rightKeyType !== undefined &&
+    rightKeyType !== 'unknown' &&
+    (leftKeyType === rightKeyType ||
+      ((leftKeyType === 'integer' || leftKeyType === 'number') &&
+        (rightKeyType === 'integer' || rightKeyType === 'number')));
+  if (!compatibleJoinKeyTypes) return null;
 
   const how = (step.how ?? step.joinType ?? 'left').toUpperCase();
   const joinKeyword =
@@ -608,6 +641,7 @@ function compileMultiUnion(
   for (const b of branches) {
     for (const c of b.cols) {
       const bType = b.colTypes.get(c) ?? 'unknown';
+      if (bType === 'unknown') return null;
       if (!seen.has(c)) {
         seen.add(c);
         unionCols.push(c);
@@ -618,7 +652,7 @@ function compileMultiUnion(
           if ((prev === 'integer' && bType === 'number') || (prev === 'number' && bType === 'integer')) {
             nextTypes.set(c, 'number');
           } else {
-            nextTypes.set(c, 'unknown');
+            return null;
           }
         }
       }
