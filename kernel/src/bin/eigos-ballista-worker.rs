@@ -974,9 +974,15 @@ async fn run_job_execution(
             .map_err(|e| format!("Failed to bind SQL parameters: {e}"))?;
         }
 
+        let caller_bounded = max_rows.is_some_and(|m| m < max_tot_rows);
         let effective_max = max_rows.unwrap_or(max_tot_rows).min(max_tot_rows);
+        let probe_limit = if caller_bounded {
+          effective_max
+        } else {
+          effective_max.saturating_add(1)
+        };
         df = df
-          .limit(0, Some(effective_max))
+          .limit(0, Some(probe_limit))
           .map_err(|e| format!("Failed to apply max_rows limit: {e}"))?;
 
         let out_schema = Arc::new(df.schema().as_arrow().clone());
@@ -985,11 +991,18 @@ async fn run_job_execution(
           .await
           .map_err(|e| format!("Staged Ontology SQL execution failed: {e}"))?;
         let mut collected: Vec<RecordBatch> = Vec::new();
+        let mut observed_rows: usize = 0;
         while let Some(batch) = stream
           .try_next()
           .await
           .map_err(|e| format!("Staged Ontology SQL stream failed: {e}"))?
         {
+          observed_rows = observed_rows.saturating_add(batch.num_rows());
+          if !caller_bounded && observed_rows > max_tot_rows {
+            return Err(format!(
+              "Staged Ontology SQL result exceeds worker row cap ({max_tot_rows}); specify maxRows < {max_tot_rows} or narrow the query"
+            ));
+          }
           collected.push(batch);
         }
         write_output_parquet_partitions(&out_dir, out_schema, collected, max_part_rows, effective_max)

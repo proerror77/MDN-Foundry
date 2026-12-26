@@ -785,8 +785,20 @@ export class Indexing {
         row = (await findPrevious()).rows[0]!;
       }
       // Producer identity is the immutable payload at this offset. Its original publication stays pinned across retries.
-      if (digest(row.input) !== digest(input)) throw new Conflict('Source offset already contains another transaction');
-      if (row.digest !== digest({input:row.input,release:row.release})) throw new Conflict('Stored source transaction differs from its fingerprint');
+      const storedInput = row.input;
+      const isCompacted =
+        storedInput !== null &&
+        typeof storedInput === 'object' &&
+        !Array.isArray(storedInput) &&
+        (storedInput as Record<string, unknown>)._compacted === true;
+      if (isCompacted) {
+        if (String(row.digest) !== digest({ input, release: String(row.release) })) {
+          throw new Conflict('Source offset already contains another transaction');
+        }
+      } else {
+        if (digest(storedInput) !== digest(input)) throw new Conflict('Source offset already contains another transaction');
+        if (row.digest !== digest({ input: storedInput, release: row.release })) throw new Conflict('Stored source transaction differs from its fingerprint');
+      }
       await access.refresh(client);
       await this.db.query("SELECT pg_notify('eigos_indexing','ready')",[],client);
       return {id:String(row.id),state:String(row.state),offset:input.offset,provenance:'authenticated_producer'};

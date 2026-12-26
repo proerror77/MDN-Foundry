@@ -50,28 +50,46 @@ function isTopLevelField(field: string): boolean {
   return !field.includes('.') && /^[A-Za-z_][A-Za-z0-9_]*$/.test(field);
 }
 
-function compilePredicate(pred: RowPredicate, knownCols: ReadonlySet<string>): string | null {
+function scalarMatchesColumnType(colType: ProbedColumnType | undefined, val: string | number | boolean): boolean {
+  if (colType === 'string') return typeof val === 'string';
+  if (colType === 'integer' || colType === 'number') return typeof val === 'number';
+  if (colType === 'boolean') return typeof val === 'boolean';
+  return false;
+}
+
+function compilePredicate(
+  pred: RowPredicate,
+  knownCols: ReadonlySet<string>,
+  colTypes: ReadonlyMap<string, ProbedColumnType>,
+): string | null {
   if (!isTopLevelField(pred.field) || !knownCols.has(pred.field)) return null;
   const col = quoteIdent(pred.field);
+  const colType = colTypes.get(pred.field);
   switch (pred.op) {
     case 'not_null':
       return `${col} IS NOT NULL AND CAST(${col} AS VARCHAR) <> ''`;
     case 'is_null':
       return `(${col} IS NULL OR CAST(${col} AS VARCHAR) = '')`;
     case 'eq':
-      return pred.value === null ? `${col} IS NULL` : `${col} = ${sqlLiteral(pred.value)}`;
+      if (pred.value === null) return `${col} IS NULL`;
+      if (!scalarMatchesColumnType(colType, pred.value)) return null;
+      return `${col} = ${sqlLiteral(pred.value)}`;
     case 'neq':
-      return pred.value === null ? `${col} IS NOT NULL` : `(${col} IS NULL OR ${col} <> ${sqlLiteral(pred.value)})`;
+      if (pred.value === null) return `${col} IS NOT NULL`;
+      if (!scalarMatchesColumnType(colType, pred.value)) return null;
+      return `(${col} IS NULL OR ${col} <> ${sqlLiteral(pred.value)})`;
     case 'gt':
-      return `${col} > ${sqlLiteral(pred.value)}`;
     case 'gte':
-      return `${col} >= ${sqlLiteral(pred.value)}`;
     case 'lt':
-      return `${col} < ${sqlLiteral(pred.value)}`;
-    case 'lte':
-      return `${col} <= ${sqlLiteral(pred.value)}`;
+    case 'lte': {
+      // JS `compareValues` uses numeric-aware string ordering on string fields; only push down true numeric comparisons.
+      if ((colType !== 'integer' && colType !== 'number') || typeof pred.value !== 'number') return null;
+      const opSql = pred.op === 'gt' ? '>' : pred.op === 'gte' ? '>=' : pred.op === 'lt' ? '<' : '<=';
+      return `${col} ${opSql} ${sqlLiteral(pred.value)}`;
+    }
     case 'in': {
-      const nonNull = pred.values.filter(v => v !== null);
+      const nonNull = pred.values.filter((v): v is string | number | boolean => v !== null);
+      if (nonNull.some(v => !scalarMatchesColumnType(colType, v))) return null;
       const hasNull = nonNull.length !== pred.values.length;
       const parts: string[] = [];
       if (nonNull.length) {
@@ -146,24 +164,7 @@ function compileTypedDefaultExpr(
       if (defKind !== 'string' && defKind !== 'null') return null;
       return { sql: `COALESCE(NULLIF(${expr}, ''), CAST(${lit} AS VARCHAR))`, type: 'string' };
     }
-    if (explicitCast === 'integer' && (defKind === 'integer' || defKind === 'null')) {
-      return {
-        sql: `CASE WHEN ${expr} IS NULL OR ${expr} = '' THEN CAST(${lit} AS BIGINT) ELSE CAST(${expr} AS BIGINT) END`,
-        type: 'integer',
-      };
-    }
-    if (explicitCast === 'number' && (defKind === 'number' || defKind === 'integer' || defKind === 'null')) {
-      return {
-        sql: `CASE WHEN ${expr} IS NULL OR ${expr} = '' THEN CAST(${lit} AS DOUBLE) ELSE CAST(${expr} AS DOUBLE) END`,
-        type: 'number',
-      };
-    }
-    if (explicitCast === 'boolean' && (defKind === 'boolean' || defKind === 'null')) {
-      return {
-        sql: `CASE WHEN ${expr} IS NULL OR ${expr} = '' THEN CAST(${lit} AS BOOLEAN) ELSE CAST(${expr} AS BOOLEAN) END`,
-        type: 'boolean',
-      };
-    }
+    // Decline string -> numeric/boolean SQL CAST pushdown so invalid inputs preserve row-level quarantine semantics.
     return null;
   }
 
@@ -189,9 +190,6 @@ function compileTypedDefaultExpr(
   if (colType === 'number') {
     if ((!explicitCast || explicitCast === 'number') && (defKind === 'number' || defKind === 'integer' || defKind === 'null')) {
       return { sql: `COALESCE(CAST(${expr} AS DOUBLE), CAST(${lit} AS DOUBLE))`, type: 'number' };
-    }
-    if (explicitCast === 'integer' && (defKind === 'integer' || defKind === 'null')) {
-      return { sql: `CAST(COALESCE(${expr}, CAST(${lit} AS DOUBLE)) AS BIGINT)`, type: 'integer' };
     }
     if (explicitCast === 'string') {
       return { sql: `COALESCE(CAST(${expr} AS VARCHAR), CAST(${lit} AS VARCHAR))`, type: 'string' };
@@ -223,7 +221,7 @@ function compileSingleRelationStep(
   const knownSet = new Set(currentCols);
 
   if (step.kind === 'filter') {
-    const cond = compilePredicate(step.predicate, knownSet);
+    const cond = compilePredicate(step.predicate, knownSet, upstream.colTypes);
     if (!cond) return null;
     const cteName = nextCteName();
     const proj = ['"__row_locator"', '"__row_ordinal"', ...currentCols.map(quoteIdent)].join(', ');
@@ -319,12 +317,15 @@ function compileSingleRelationStep(
         expr = `CAST(${expr} AS VARCHAR)`;
         colType = 'string';
       } else if (m.cast === 'integer') {
+        if (expr !== 'NULL' && colType !== 'integer') return null;
         expr = `CAST(${expr} AS BIGINT)`;
         colType = 'integer';
       } else if (m.cast === 'number') {
+        if (expr !== 'NULL' && colType !== 'integer' && colType !== 'number') return null;
         expr = `CAST(${expr} AS DOUBLE)`;
         colType = 'number';
       } else if (m.cast === 'boolean') {
+        if (expr !== 'NULL' && colType !== 'boolean') return null;
         expr = `CAST(${expr} AS BOOLEAN)`;
         colType = 'boolean';
       }
@@ -422,13 +423,14 @@ function compileSingleRelationStep(
       exprs.push(`${aggExpr} AS ${quoteIdent(m.as)}`);
     }
     const groupClause = step.groupBy.length ? ` GROUP BY ${step.groupBy.map(quoteIdent).join(', ')}` : '';
+    const havingClause = step.groupBy.length === 0 ? ' HAVING COUNT(*) > 0' : '';
     const orderClause = step.groupBy.length
       ? ` ORDER BY ${step.groupBy.map(g => `${quoteIdent(g)} ASC NULLS FIRST`).join(', ')}`
       : '';
     const cteName = nextCteName();
     return {
       ctes: [
-        `${quoteIdent(cteName)} AS (SELECT ${exprs.join(', ')} FROM ${quoteIdent(currentRelation)}${groupClause}${orderClause})`,
+        `${quoteIdent(cteName)} AS (SELECT ${exprs.join(', ')} FROM ${quoteIdent(currentRelation)}${groupClause}${havingClause}${orderClause})`,
       ],
       state: {
         relation: cteName,
@@ -451,7 +453,7 @@ function compileSingleRelationStep(
     const partClause = step.partitionBy.length
       ? `PARTITION BY ${step.partitionBy.map(quoteIdent).join(', ')} `
       : '';
-    const ordClause = `ORDER BY ${step.orderBy.map(o => `${quoteIdent(o.field)} ${o.direction.toUpperCase()} NULLS FIRST`).join(', ')}`;
+    const ordClause = `ORDER BY ${step.orderBy.map(o => `${quoteIdent(o.field)} ${o.direction.toUpperCase()} ${o.direction === 'desc' ? 'NULLS LAST' : 'NULLS FIRST'}`).join(', ')}`;
     let winExpr: string;
     let winType: ProbedColumnType;
     if (step.op === 'row_number') {

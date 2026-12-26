@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { createWriteStream, existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
@@ -2649,31 +2649,39 @@ export class Datasets {
           this.localCacheDir,
           `view-${headTx.id}-${headTx.contentDigest.slice(0, 16)}.parquet`,
         );
-        const workDir = await mkdtemp(join(tmpdir(), 'foundry-ds-view-pq-'));
-        const ndjsonPath = join(workDir, 'view.ndjson');
-        try {
-          await new Promise<void>((resolveWrite, rejectWrite) => {
-            const out = createWriteStream(ndjsonPath, { mode: 0o600 });
-            out.on('error', rejectWrite);
-            (async () => {
-              for (const row of replayed.rows) {
-                if (!out.write(`${JSON.stringify(row)}\n`)) {
-                  await new Promise<void>(r => out.once('drain', r));
+        if (!existsSync(cacheParquetPath)) {
+          const workDir = await mkdtemp(join(tmpdir(), 'foundry-ds-view-pq-'));
+          const ndjsonPath = join(workDir, 'view.ndjson');
+          const stagedParquetPath = join(
+            this.localCacheDir,
+            `.tmp-view-${headTx.id}-${randomUUID()}.parquet`,
+          );
+          try {
+            await new Promise<void>((resolveWrite, rejectWrite) => {
+              const out = createWriteStream(ndjsonPath, { mode: 0o600 });
+              out.on('error', rejectWrite);
+              (async () => {
+                for (const row of replayed.rows) {
+                  if (!out.write(`${JSON.stringify(row)}\n`)) {
+                    await new Promise<void>(r => out.once('drain', r));
+                  }
                 }
-              }
-              out.end(() => resolveWrite());
-            })().catch(rejectWrite);
-          });
-          await convertNdjsonToParquet({
-            ndjsonPath,
-            parquetPath: cacheParquetPath,
-            columns: headTx.schema.columns.map(c => ({
-              name: c.name,
-              type: (c.type === 'unknown' ? 'string' : c.type) as ProbedColumnType,
-            })),
-          });
-        } finally {
-          await rm(workDir, { recursive: true, force: true });
+                out.end(() => resolveWrite());
+              })().catch(rejectWrite);
+            });
+            await convertNdjsonToParquet({
+              ndjsonPath,
+              parquetPath: stagedParquetPath,
+              columns: headTx.schema.columns.map(c => ({
+                name: c.name,
+                type: (c.type === 'unknown' ? 'string' : c.type) as ProbedColumnType,
+              })),
+            });
+            await rename(stagedParquetPath, cacheParquetPath);
+          } finally {
+            await rm(stagedParquetPath, { force: true }).catch(() => {});
+            await rm(workDir, { recursive: true, force: true });
+          }
         }
 
         return {
