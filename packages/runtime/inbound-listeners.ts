@@ -598,25 +598,29 @@ export class InboundListeners {
       if (listener.secret_ref) requireListenerSecret(access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref);
       if (listener.normalizer_function) validateNormalizer(access, model, listener.normalizer_function);
 
-      // Fast-path idempotency check before invoking normalizer.
-      const existing = (await this.db.query<DeliveryRow>(
-        `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3`,
-        [listener.owner, listener.id, deliveryId],
-      )).rows[0];
-      if (existing) {
+      // Reuse the exact same receipt and digest check before normalization and
+      // under the listener lock, including when normalization failed.
+      const replay = async (client?: Sql) => {
+        const existing = (await this.db.query<DeliveryRow>(
+          `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3${client ? ' FOR UPDATE' : ''}`,
+          [listener.owner, listener.id, deliveryId], client,
+        )).rows[0];
+        if (!existing) return;
         if (existing.payload_digest !== payloadDigest) throw new Conflict('Delivery ID already exists with a different payload');
         return {
-          status: existing.state === 'dead_letter' ? 422 : 202,
+          status: existing.state === 'dead_letter' ? 422 as const : 202 as const,
           body: {
             deliveryId,
-            state: existing.state === 'dead_letter' ? 'dead_letter' : 'enqueued',
+            state: existing.state === 'dead_letter' ? 'dead_letter' as const : 'enqueued' as const,
             duplicate: true,
             indexTransactionId: existing.index_transaction_id,
             offset: existing.offset_value !== null ? Number(existing.offset_value) : null,
             ...(existing.error ? { error: existing.error } : {}),
           },
         };
-      }
+      };
+      const existing = await replay();
+      if (existing) return existing;
 
       let parsedRaw: unknown;
       try {
@@ -639,22 +643,21 @@ export class InboundListeners {
         access.requireWriteScope(listener.owner);
         return current;
       };
-      const deadLetter = async (reason: string) => {
+      const deadLetter = (reason: string) => this.db.transaction(async client => {
+        await lockListener(client);
+        const raced = await replay(client);
+        if (raced) return raced;
         const safeError = reason.slice(0, 500);
-        await this.db.transaction(async client => {
-          await lockListener(client);
-          await this.db.query(
-            `INSERT INTO ${this.db.schema}.inbound_deliveries(listener_id,owner,delivery_id,payload_digest,state,error)
-              VALUES($1,$2,$3,$4,'dead_letter',$5)
-              ON CONFLICT (listener_id,delivery_id) DO NOTHING`,
-            [listener.id, listener.owner, deliveryId, payloadDigest, safeError], client,
-          );
-        });
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.inbound_deliveries(listener_id,owner,delivery_id,payload_digest,state,error)
+            VALUES($1,$2,$3,$4,'dead_letter',$5)`,
+          [listener.id, listener.owner, deliveryId, payloadDigest, safeError], client,
+        );
         return {
           status: 422 as const,
           body: { deliveryId, state: 'dead_letter' as const, duplicate: false, error: safeError },
         };
-      };
+      });
 
       let normalized: z.output<typeof normalizedPayloadSchema>;
       try {
@@ -702,26 +705,8 @@ export class InboundListeners {
           // The revoke UPDATE conflicts with this lock until enqueue commits.
           // Never hold it during external secret resolution or normalization.
           const current = await lockListener(client);
-          // Re-check inside transaction for concurrent duplicate delivery safety.
-          const raced = (await this.db.query<DeliveryRow>(
-            `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3 FOR UPDATE`,
-            [listener.owner, listener.id, deliveryId],
-            client,
-          )).rows[0];
-          if (raced) {
-            if (raced.payload_digest !== payloadDigest) throw new Conflict('Delivery ID already exists with a different payload');
-            return {
-              status: raced.state === 'dead_letter' ? (422 as const) : (202 as const),
-              body: {
-                deliveryId,
-                state: raced.state === 'dead_letter' ? ('dead_letter' as const) : ('enqueued' as const),
-                duplicate: true,
-                indexTransactionId: raced.index_transaction_id,
-                offset: raced.offset_value !== null ? Number(raced.offset_value) : null,
-                ...(raced.error ? { error: raced.error } : {}),
-              },
-            };
-          }
+          const raced = await replay(client);
+          if (raced) return raced;
           this.assertActive(current);
           const receipt = await this.indexing.submitNext(
             access,

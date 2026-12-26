@@ -375,7 +375,7 @@ function wave2Document(): OntologyDocument {
   return base;
 }
 
-async function wave2Fixture() {
+async function wave2Fixture(handlers = wave2Handlers()) {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   assert.equal(new URL(url).hostname, '127.0.0.1');
   const schema = 'eigos_wave2_' + randomUUID().replaceAll('-', '');
@@ -395,7 +395,7 @@ async function wave2Fixture() {
       ...assembleRuntime(
         db,
         doc.functionTypes,
-        wave2Handlers(),
+        handlers,
         new Map([
           ['SensorFeed', producerOnly],
           ['RouteObservationFeed', producerOnly],
@@ -825,6 +825,63 @@ test('P1.2: Normalizer dead-letters poison payloads without blocking stream, Str
     await f.close();
   }
 });
+
+for (const identical of [true, false]) {
+  test('Concurrent inbound retries recheck the winning receipt before dead-lettering: ' + (identical ? 'same payload' : 'different payload'), async t => {
+    // Hold the first request after its fast-path read. The second request persists its
+    // receipt before the first normalizer fails, without relying on scheduler timing.
+    let enter!: () => void, resume!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const resumed = new Promise<void>(resolve => { resume = resolve; });
+    const handlers = wave2Handlers();
+    const normalize = handlers.get('normalizeSensorWebhook')!;
+    let first = true;
+    handlers.set('normalizeSensorWebhook', async (input, context) => {
+      if (first) {
+        first = false;
+        enter();
+        await resumed;
+      }
+      return normalize(input, context);
+    });
+    const { db, metadata, capabilities, model, close } = await wave2Fixture(handlers);
+    t.after(close);
+    await setGrants(db, principal.owner, [
+      ...businessGrants(model, true),
+      { resource: 'WaveTwo/datasource/SensorFeed', permission: 'ingest_source' },
+      { resource: 'WaveTwo/listener/SensorFeed', permission: 'ingest_listener' },
+    ]);
+    const access = await Access.load(db, principal);
+    const listeners = new InboundListeners(db, metadata, capabilities.functions);
+    const listener = await listeners.create(access, model, {
+      datasource: 'SensorFeed', stream: 'concurrent', authKind: 'bearer_token', normalizerFunction: 'normalizeSensorWebhook',
+      rateLimit: { perMinute: 600, burst: 20 }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    const deliver = (poison: boolean) => listeners.deliver(listener.id, {
+      authorization: `Bearer ${listener.secret}`, 'x-foundry-delivery-id': 'same-id',
+    }, Buffer.from(JSON.stringify(poison ? { poison: true } : { events: [{ id: 's', label: 'sensor', reading: 42 }] })));
+    const pending = deliver(true);
+    try {
+      await Promise.race([entered, pending]);
+      assert.equal(first, false);
+      const winner = await deliver(identical);
+      assert.equal(winner.status, identical ? 422 : 202);
+      assert.equal(winner.body.duplicate, false);
+      resume();
+      if (identical) {
+        assert.deepEqual(await pending, await deliver(true));
+        assert.equal((await pending).body.duplicate, true);
+      } else {
+        await assert.rejects(pending, /Delivery ID already exists with a different payload/);
+      }
+      const page = await listeners.eventPage(access, model, { listenerId: listener.id, eventPage: { version: 1 } });
+      assert.deepEqual(page.events.map(e => e.payload.state), [winner.body.state]);
+    } finally {
+      resume();
+      await pending.catch(() => {});
+    }
+  });
+}
 
 test('Inbound event pages cover migrated receipts, concurrent writes, dead letters and exclusive replay', async t => {
   const f = await wave2Fixture();
