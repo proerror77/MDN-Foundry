@@ -61,6 +61,29 @@ import { initializeAccounts } from './accounts.js';
 import { initializeWorkbenchSessions } from './workbench-sessions.js';
 import { initializeOrganizations, memberCollaborationOrgPrefixes } from './organizations.js';
 
+// pg-pool removes its idle error listener while a client is checked out. A server timeout
+// between statements then emits 'error' on the client without a pending query to reject.
+function guardTransactionClient(client: PoolClient) {
+  let disconnect: Error | undefined;
+  let rollbackFailed = false;
+  const onError = (error: Error) => { disconnect ??= error; };
+  client.on('error', onError);
+  return {
+    assertConnected() {
+      if (disconnect) throw disconnect;
+    },
+    async abort(error: unknown, rollback: () => Promise<unknown>): Promise<never> {
+      if (disconnect) throw disconnect;
+      try { await rollback(); } catch { rollbackFailed = true; }
+      throw error;
+    },
+    release() {
+      client.removeListener('error', onError);
+      client.release(disconnect !== undefined || rollbackFailed);
+    },
+  };
+}
+
 export interface OwnerSessionOptions {
   memberAccess?: boolean;
   memberCollabPrefixes?: readonly string[];
@@ -838,6 +861,7 @@ export class Database {
   }
   async transaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
+    const guard = guardTransactionClient(client);
     try {
       const session = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
       if (session) {
@@ -848,7 +872,9 @@ export class Database {
         await this.query('BEGIN', [], client);
       }
       this.transactionSecurity.set(client, { id: this.nextTransactionId++, repeatableRead: false, securityVersion: 0 });
+      guard.assertConnected();
       const result = await action(client);
+      guard.assertConnected();
       if (this.queryPool && this.transactionMutated.has(client)) {
         const committed = await this.query<{ position: string }>('COMMIT; SELECT pg_current_wal_lsn()::text AS position', [], client);
         const results = Array.isArray(committed) ? committed : [committed];
@@ -871,8 +897,7 @@ export class Database {
       return result;
     } catch (error) {
       // After the statements already queued on this connection, so none of them runs outside the transaction.
-      await this.onConnection(client, () => client.query('ROLLBACK')).catch(() => {});
-      throw error;
+      return await guard.abort(error, () => this.onConnection(client, () => client.query('ROLLBACK')));
     } finally {
       const held = this.editLocks.get(client);
       if (held) {
@@ -885,11 +910,12 @@ export class Database {
       this.transactionIntrospectionMutated.delete(client);
       this.transactionTouchedOwners.delete(client);
       this.transactionOwners.delete(client);
-      client.release();
+      guard.release();
     }
   }
   private async readTransaction<T extends QueryResultRow>(pool: pg.Pool, text: string, values: unknown[], authority?: { id: string; position?: string }): Promise<{ result?: pg.QueryResult<T>; fallback?: 'identity_mismatch' | 'replica_lag' }> {
     const connection = await pool.connect();
+    const guard = guardTransactionClient(connection);
     try {
       const session = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
       if (session) {
@@ -937,13 +963,17 @@ export class Database {
           this.verifiedReplicaClients.set(connection, { id: replica.id, verifiedAt: now });
         }
       }
+      guard.assertConnected();
       const result = await this.query<T>(text, values, connection);
+      guard.assertConnected();
       await connection.query('COMMIT');
       return { result };
     } catch (error) {
-      await connection.query('ROLLBACK').catch(() => {});
-      throw error;
-    } finally { this.transactionOwners.delete(connection); connection.release(); }
+      return await guard.abort(error, () => connection.query('ROLLBACK'));
+    } finally {
+      this.transactionOwners.delete(connection);
+      guard.release();
+    }
   }
   async readQuery<T extends QueryResultRow = QueryResultRow>(text: string, values: unknown[] = [], client: Sql = this.pool, options?: ReadQueryOptions) {
     if (!this.queryPool || client !== this.pool) return this.query<T>(text, values, client);
