@@ -1748,11 +1748,23 @@ export class ObjectSet<T = ObjectData> {
     return this.filter(geoIntersects(property, input));
   }
 
+  private assertComposable(operation: string): void {
+    if (this.spec.orderBy !== undefined || this.spec.select !== undefined) {
+      throw new Error(`orderBy() and select() cannot be combined with composed ObjectSet ${operation}()`);
+    }
+  }
+
   orderBy(orderBy: NonNullable<Query['orderBy']>): ObjectSet<T> {
+    if (this.expr) {
+      throw new Error('orderBy() is not supported on a composed ObjectSet; order a root query or sort fetched items');
+    }
     return new ObjectSet<T>(this.client, { ...this.spec, orderBy }, this.expr);
   }
 
   select(select: string[]): ObjectSet<T> {
+    if (this.expr) {
+      throw new Error('select() is not supported on a composed ObjectSet');
+    }
     return new ObjectSet<T>(this.client, { ...this.spec, select }, this.expr);
   }
 
@@ -1777,6 +1789,7 @@ export class ObjectSet<T = ObjectData> {
     link: string,
     options: { as?: string; targetType?: string; frontierLimit?: number } = {},
   ): ObjectSet<Next> {
+    this.assertComposable('pivotTo');
     const base = this.baseExpression();
     const step: SetTraverseStepWire = { link, ...(options.as ? { as: options.as } : {}) };
     const nextExpr: SetExpressionWire =
@@ -1804,6 +1817,8 @@ export class ObjectSet<T = ObjectData> {
 
   union(...others: ObjectSet<T>[]): ObjectSet<T> {
     if (!others.length) return this;
+    this.assertComposable('union');
+    for (const other of others) other.assertComposable('union');
     return new ObjectSet<T>(
       this.client,
       { type: this.spec.type },
@@ -1813,6 +1828,8 @@ export class ObjectSet<T = ObjectData> {
 
   intersect(...others: ObjectSet<T>[]): ObjectSet<T> {
     if (!others.length) return this;
+    this.assertComposable('intersect');
+    for (const other of others) other.assertComposable('intersect');
     return new ObjectSet<T>(
       this.client,
       { type: this.spec.type },
@@ -1821,6 +1838,8 @@ export class ObjectSet<T = ObjectData> {
   }
 
   subtract(other: ObjectSet<T>): ObjectSet<T> {
+    this.assertComposable('subtract');
+    other.assertComposable('subtract');
     return new ObjectSet<T>(
       this.client,
       { type: this.spec.type },

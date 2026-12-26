@@ -119,6 +119,7 @@ export interface BallistaStagedTransport {
   status(jobId: string): Promise<BallistaStatus>;
   cancel(jobId: string): Promise<boolean>;
   collect(jobId: string): Promise<BallistaCollectedOutput>;
+  release?(jobId: string): Promise<boolean | void>;
 }
 
 function buildObjectAndInterfaceSchemas(
@@ -434,6 +435,9 @@ export class BallistaStagedAdapter {
       },
       normalizedUsage,
     );
+    if (this.transport.release) {
+      await this.transport.release(current.upstreamId).catch(() => {});
+    }
     return { status, resultId };
   }
 }

@@ -361,11 +361,23 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
     return this.filter(geoIntersects(property, input));
   }
 
+  private assertComposable(operation: string): void {
+    if (this.spec.orderBy !== undefined || this.spec.select !== undefined) {
+      throw new Error(`orderBy() and select() cannot be combined with composed ObjectSet ${operation}()`);
+    }
+  }
+
   orderBy(orderBy: NonNullable<Query['orderBy']>): TypedObjectSet<T, K> {
+    if (this.expr) {
+      throw new Error('orderBy() is not supported on a composed TypedObjectSet; order a root query or sort fetched items');
+    }
     return new TypedObjectSet(this.client, { ...this.spec, orderBy }, this.linkTargets, this.expr);
   }
 
   select(select: (Name<T['objects'][K]> | (string & {}))[]): TypedObjectSet<T, K> {
+    if (this.expr) {
+      throw new Error('select() is not supported on a composed TypedObjectSet');
+    }
     return new TypedObjectSet(this.client, { ...this.spec, select }, this.linkTargets, this.expr);
   }
 
@@ -400,6 +412,7 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
     link: L,
     options: { targetType?: Target; frontierLimit?: number } = {},
   ): TypedObjectSet<T, Target> {
+    this.assertComposable('pivotTo');
     const resolvedTarget = (options.targetType ?? this.linkTargets?.[this.spec.type]?.[link] ?? '') as Target;
     const nextExpr = appendTraversalStep(this.baseExpression(), { link }, options.frontierLimit);
     return new TypedObjectSet<T, Target>(
@@ -423,6 +436,8 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
 
   union(...others: TypedObjectSet<T, K>[]): TypedObjectSet<T, K> {
     if (!others.length) return this;
+    this.assertComposable('union');
+    for (const other of others) other.assertComposable('union');
     return new TypedObjectSet<T, K>(
       this.client,
       { type: this.spec.type },
@@ -433,6 +448,8 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
 
   intersect(...others: TypedObjectSet<T, K>[]): TypedObjectSet<T, K> {
     if (!others.length) return this;
+    this.assertComposable('intersect');
+    for (const other of others) other.assertComposable('intersect');
     return new TypedObjectSet<T, K>(
       this.client,
       { type: this.spec.type },
@@ -442,6 +459,8 @@ export class TypedObjectSet<T extends OntologyBindings, K extends Name<T['object
   }
 
   subtract(other: TypedObjectSet<T, K>): TypedObjectSet<T, K> {
+    this.assertComposable('subtract');
+    other.assertComposable('subtract');
     return new TypedObjectSet<T, K>(
       this.client,
       { type: this.spec.type },
@@ -702,7 +721,16 @@ export class TypedInterfaceObjectSet<
     return this.filter(filterNot(clause as UntypedFilterClause));
   }
 
+  private assertComposable(operation: string): void {
+    if (this.spec.orderBy !== undefined || this.spec.select !== undefined) {
+      throw new Error(`orderBy() and select() cannot be combined with composed Interface ObjectSet ${operation}()`);
+    }
+  }
+
   orderBy(orderBy: NonNullable<Query['orderBy']>): TypedInterfaceObjectSet<T, I> {
+    if (this.expr) {
+      throw new Error('orderBy() is not supported on a composed TypedInterfaceObjectSet; order a root query or sort fetched items');
+    }
     return new TypedInterfaceObjectSet(this.client, this.interfaceName, { ...this.spec, orderBy }, this.linkTargets, this.expr);
   }
 
@@ -724,6 +752,7 @@ export class TypedInterfaceObjectSet<
     link: L,
     options: { targetType?: Target; isInterfaceTarget?: boolean; frontierLimit?: number } = {},
   ): PivotedSetForTarget<T, Target> {
+    this.assertComposable('pivotTo');
     const resolvedTarget = (options.targetType ?? this.linkTargets?.[this.interfaceName]?.[link] ?? '') as Target;
     const nextExpr = appendTraversalStep(
       this.baseExpression(),
@@ -761,6 +790,8 @@ export class TypedInterfaceObjectSet<
 
   union(...others: TypedInterfaceObjectSet<T, I>[]): TypedInterfaceObjectSet<T, I> {
     if (!others.length) return this;
+    this.assertComposable('union');
+    for (const other of others) other.assertComposable('union');
     return new TypedInterfaceObjectSet<T, I>(
       this.client,
       this.interfaceName,
@@ -772,6 +803,8 @@ export class TypedInterfaceObjectSet<
 
   intersect(...others: TypedInterfaceObjectSet<T, I>[]): TypedInterfaceObjectSet<T, I> {
     if (!others.length) return this;
+    this.assertComposable('intersect');
+    for (const other of others) other.assertComposable('intersect');
     return new TypedInterfaceObjectSet<T, I>(
       this.client,
       this.interfaceName,
@@ -782,6 +815,8 @@ export class TypedInterfaceObjectSet<
   }
 
   subtract(other: TypedInterfaceObjectSet<T, I>): TypedInterfaceObjectSet<T, I> {
+    this.assertComposable('subtract');
+    other.assertComposable('subtract');
     return new TypedInterfaceObjectSet<T, I>(
       this.client,
       this.interfaceName,

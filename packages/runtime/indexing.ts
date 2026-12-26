@@ -270,6 +270,8 @@ const storedInputSchema = z.strictObject({
   uniqueKeyFields: z.array(z.string().min(1).max(80)).min(1).max(16).optional(),
   onUnchanged: upsertOnUnchangedSchema.optional(),
   replacement: replacementSchema.optional(),
+  bulkBatch: z.boolean().optional(),
+  provenance: z.string().min(1).max(200).optional(),
 });
 type StoredInput = z.output<typeof storedInputSchema>;
 
@@ -841,8 +843,13 @@ export class Indexing {
       const highest = Math.max(Number(streamRow.applied_offset), Number(maxRow?.max_offset ?? 0));
       const offset = highest + 1;
       if (!Number.isSafeInteger(offset)) throw new Conflict('Stream offset exceeds safe integer range');
-      const input: StoredInput = options.replacement
-        ? { ...base, offset, replacement: replacementSchema.parse(options.replacement) } : { ...base, offset };
+      const input: StoredInput = {
+        ...base,
+        offset,
+        ...(options.replacement ? { replacement: replacementSchema.parse(options.replacement) } : {}),
+        ...(options.bulkBatch ? { bulkBatch: true } : {}),
+        ...(options.provenance ? { provenance: options.provenance } : {}),
+      };
       if (!usesUpsertOrQuarantine) mapRows(model, input);
 
       let derived = options.partitionHash !== undefined
@@ -1623,7 +1630,17 @@ export class Indexing {
         const headQuarantineInvalid = input.onRowError === 'quarantine' || options?.quarantineInvalidRows === true;
         const headUseNaturalKeyUpsert = Boolean(input.upsertByUniqueKey || input.uniqueKeyName || input.uniqueKeyFields);
         const maxCoalesce = maxCoalescedBatchTxs();
-        if (!partitioned && row.mode === 'batch' && !input.replacement && !headQuarantineInvalid && !headUseNaturalKeyUpsert && maxCoalesce > 1) {
+        const headProvenance = input.provenance ?? null;
+        if (
+          !partitioned &&
+          row.mode === 'batch' &&
+          input.bulkBatch === true &&
+          headProvenance !== null &&
+          !input.replacement &&
+          !headQuarantineInvalid &&
+          !headUseNaturalKeyUpsert &&
+          maxCoalesce > 1
+        ) {
           const headScopesJson = JSON.stringify(row.scopes);
           const { rows: extraRows } = await this.db.query<Record<string, unknown>>(
             `SELECT t.*
@@ -1656,6 +1673,8 @@ export class Indexing {
             const parsedExtra = storedInputSchema.safeParse(extra.input);
             if (
               !parsedExtra.success ||
+              parsedExtra.data.bulkBatch !== true ||
+              parsedExtra.data.provenance !== headProvenance ||
               parsedExtra.data.replacement ||
               parsedExtra.data.onRowError === 'quarantine' ||
               parsedExtra.data.upsertByUniqueKey ||
@@ -1792,7 +1811,12 @@ export class Indexing {
             }
             groupObservedAt = item.input.observedAt;
             for (const entry of mapped) {
-              groupMerged.set(`${entry.ref.type}:${entry.ref.id}`, entry);
+              const objKey = `${entry.ref.type}:${entry.ref.id}`;
+              const prior = groupMerged.get(objKey);
+              if (prior && digest(prior.properties) !== digest(entry.properties)) {
+                throw new Conflict('Source rows disagree about one object');
+              }
+              groupMerged.set(objKey, entry);
             }
             appliedIds.push(item.id);
           }

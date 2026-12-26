@@ -99,15 +99,124 @@ export interface CompiledDataFusionPipelinePlan {
 interface RelationState {
   relation: string;
   cols: string[];
+  colTypes: ReadonlyMap<string, ProbedColumnType>;
   hasUnaccountedDrops: boolean;
   isSetReducingOrExpanding: boolean;
+}
+
+function inferredDefaultType(val: string | number | boolean | null): ProbedColumnType | 'null' {
+  if (val === null) return 'null';
+  if (typeof val === 'boolean') return 'boolean';
+  if (typeof val === 'number') return Number.isInteger(val) ? 'integer' : 'number';
+  return 'string';
+}
+
+function compileTypedDefaultExpr(
+  expr: string,
+  colType: ProbedColumnType | undefined,
+  defaultValue: string | number | boolean | null,
+  explicitCast?: 'string' | 'number' | 'integer' | 'boolean',
+): { sql: string; type: ProbedColumnType } | null {
+  const defKind = inferredDefaultType(defaultValue);
+  const lit = sqlLiteral(defaultValue);
+
+  if (expr === 'NULL') {
+    if (explicitCast === 'string') return { sql: `CAST(${lit} AS VARCHAR)`, type: 'string' };
+    if (explicitCast === 'integer') {
+      if (defKind !== 'integer' && defKind !== 'null') return null;
+      return { sql: `CAST(${lit} AS BIGINT)`, type: 'integer' };
+    }
+    if (explicitCast === 'number') {
+      if (defKind !== 'number' && defKind !== 'integer' && defKind !== 'null') return null;
+      return { sql: `CAST(${lit} AS DOUBLE)`, type: 'number' };
+    }
+    if (explicitCast === 'boolean') {
+      if (defKind !== 'boolean' && defKind !== 'null') return null;
+      return { sql: `CAST(${lit} AS BOOLEAN)`, type: 'boolean' };
+    }
+    if (defKind === 'string') return { sql: `CAST(${lit} AS VARCHAR)`, type: 'string' };
+    if (defKind === 'integer') return { sql: `CAST(${lit} AS BIGINT)`, type: 'integer' };
+    if (defKind === 'number') return { sql: `CAST(${lit} AS DOUBLE)`, type: 'number' };
+    if (defKind === 'boolean') return { sql: `CAST(${lit} AS BOOLEAN)`, type: 'boolean' };
+    return { sql: 'NULL', type: 'unknown' };
+  }
+
+  if (colType === 'string') {
+    if (!explicitCast || explicitCast === 'string') {
+      if (defKind !== 'string' && defKind !== 'null') return null;
+      return { sql: `COALESCE(NULLIF(${expr}, ''), CAST(${lit} AS VARCHAR))`, type: 'string' };
+    }
+    if (explicitCast === 'integer' && (defKind === 'integer' || defKind === 'null')) {
+      return {
+        sql: `CASE WHEN ${expr} IS NULL OR ${expr} = '' THEN CAST(${lit} AS BIGINT) ELSE CAST(${expr} AS BIGINT) END`,
+        type: 'integer',
+      };
+    }
+    if (explicitCast === 'number' && (defKind === 'number' || defKind === 'integer' || defKind === 'null')) {
+      return {
+        sql: `CASE WHEN ${expr} IS NULL OR ${expr} = '' THEN CAST(${lit} AS DOUBLE) ELSE CAST(${expr} AS DOUBLE) END`,
+        type: 'number',
+      };
+    }
+    if (explicitCast === 'boolean' && (defKind === 'boolean' || defKind === 'null')) {
+      return {
+        sql: `CASE WHEN ${expr} IS NULL OR ${expr} = '' THEN CAST(${lit} AS BOOLEAN) ELSE CAST(${expr} AS BOOLEAN) END`,
+        type: 'boolean',
+      };
+    }
+    return null;
+  }
+
+  if (colType === 'integer') {
+    if (!explicitCast || explicitCast === 'integer') {
+      if (defKind === 'integer' || defKind === 'null') {
+        return { sql: `COALESCE(${expr}, CAST(${lit} AS BIGINT))`, type: 'integer' };
+      }
+      if (!explicitCast && defKind === 'number') {
+        return { sql: `COALESCE(CAST(${expr} AS DOUBLE), CAST(${lit} AS DOUBLE))`, type: 'number' };
+      }
+      return null;
+    }
+    if (explicitCast === 'number' && (defKind === 'number' || defKind === 'integer' || defKind === 'null')) {
+      return { sql: `COALESCE(CAST(${expr} AS DOUBLE), CAST(${lit} AS DOUBLE))`, type: 'number' };
+    }
+    if (explicitCast === 'string') {
+      return { sql: `COALESCE(CAST(${expr} AS VARCHAR), CAST(${lit} AS VARCHAR))`, type: 'string' };
+    }
+    return null;
+  }
+
+  if (colType === 'number') {
+    if ((!explicitCast || explicitCast === 'number') && (defKind === 'number' || defKind === 'integer' || defKind === 'null')) {
+      return { sql: `COALESCE(CAST(${expr} AS DOUBLE), CAST(${lit} AS DOUBLE))`, type: 'number' };
+    }
+    if (explicitCast === 'integer' && (defKind === 'integer' || defKind === 'null')) {
+      return { sql: `CAST(COALESCE(${expr}, CAST(${lit} AS DOUBLE)) AS BIGINT)`, type: 'integer' };
+    }
+    if (explicitCast === 'string') {
+      return { sql: `COALESCE(CAST(${expr} AS VARCHAR), CAST(${lit} AS VARCHAR))`, type: 'string' };
+    }
+    return null;
+  }
+
+  if (colType === 'boolean') {
+    if ((!explicitCast || explicitCast === 'boolean') && (defKind === 'boolean' || defKind === 'null')) {
+      return { sql: `COALESCE(${expr}, CAST(${lit} AS BOOLEAN))`, type: 'boolean' };
+    }
+    if (explicitCast === 'string') {
+      return { sql: `COALESCE(CAST(${expr} AS VARCHAR), CAST(${lit} AS VARCHAR))`, type: 'string' };
+    }
+    return null;
+  }
+
+  return null;
 }
 
 function compileSingleRelationStep(
   step: PipelineStep,
   upstream: RelationState,
   nextCteName: (suffix?: string) => string,
-  resolveRightRelation: (rightAlias: string) => { relation: string; cols: string[] } | null,
+  resolveRightRelation: (rightAlias: string) => { relation: string; cols: string[]; colTypes: ReadonlyMap<string, ProbedColumnType> } | null,
 ): { ctes: string[]; state: RelationState } | null {
   const currentRelation = upstream.relation;
   const currentCols = upstream.cols;
@@ -117,12 +226,13 @@ function compileSingleRelationStep(
     const cond = compilePredicate(step.predicate, knownSet);
     if (!cond) return null;
     const cteName = nextCteName();
-    const proj = ['"__row_locator"', ...currentCols.map(quoteIdent)].join(', ');
+    const proj = ['"__row_locator"', '"__row_ordinal"', ...currentCols.map(quoteIdent)].join(', ');
     return {
       ctes: [`${quoteIdent(cteName)} AS (SELECT ${proj} FROM ${quoteIdent(currentRelation)} WHERE ${cond})`],
       state: {
         relation: cteName,
         cols: [...currentCols],
+        colTypes: new Map(upstream.colTypes),
         hasUnaccountedDrops: true,
         isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
       },
@@ -132,31 +242,39 @@ function compileSingleRelationStep(
   if (step.kind === 'normalize') {
     let workingCols = [...currentCols];
     const exprByCol = new Map<string, string>(workingCols.map(c => [c, quoteIdent(c)]));
+    const typeByCol = new Map<string, ProbedColumnType>(upstream.colTypes);
     for (const rule of step.rules) {
       if (!isTopLevelField(rule.field) || !exprByCol.has(rule.field)) return null;
       const target = rule.targetField ?? rule.field;
       if (!isTopLevelField(target)) return null;
       if (rule.unicodeNfc || rule.mapValues || rule.parseNumber || rule.parseBoolean) return null;
       let expr = exprByCol.get(rule.field)!;
+      let colType: ProbedColumnType = typeByCol.get(rule.field) ?? 'unknown';
       if (rule.trim || rule.lowercase || rule.uppercase) {
         expr = `CAST(${expr} AS VARCHAR)`;
         if (rule.trim) expr = `TRIM(${expr})`;
         if (rule.lowercase) expr = `LOWER(${expr})`;
         if (rule.uppercase) expr = `UPPER(${expr})`;
+        colType = 'string';
       }
       if (rule.defaultValue !== undefined) {
-        expr = `COALESCE(NULLIF(CAST(${expr} AS VARCHAR), ''), CAST(${sqlLiteral(rule.defaultValue)} AS VARCHAR))`;
+        const withDef = compileTypedDefaultExpr(expr, colType, rule.defaultValue);
+        if (!withDef) return null;
+        expr = withDef.sql;
+        colType = withDef.type;
       }
       if (!workingCols.includes(target)) workingCols = [...workingCols, target];
       exprByCol.set(target, expr);
+      typeByCol.set(target, colType);
     }
     const cteName = nextCteName();
-    const proj = ['"__row_locator"', ...workingCols.map(c => `${exprByCol.get(c)!} AS ${quoteIdent(c)}`)];
+    const proj = ['"__row_locator"', '"__row_ordinal"', ...workingCols.map(c => `${exprByCol.get(c)!} AS ${quoteIdent(c)}`)];
     return {
       ctes: [`${quoteIdent(cteName)} AS (SELECT ${proj.join(', ')} FROM ${quoteIdent(currentRelation)})`],
       state: {
         relation: cteName,
         cols: workingCols,
+        colTypes: typeByCol,
         hasUnaccountedDrops: upstream.hasUnaccountedDrops,
         isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
       },
@@ -165,12 +283,14 @@ function compileSingleRelationStep(
 
   if (step.kind === 'map_fields') {
     const nextCols: string[] = [];
-    const exprs: string[] = ['"__row_locator"'];
+    const nextTypes = new Map<string, ProbedColumnType>();
+    const exprs: string[] = ['"__row_locator"', '"__row_ordinal"'];
     if (!step.dropUnmapped) {
       const overwritten = new Set(step.mappings.map(m => m.targetField));
       for (const col of currentCols) {
         if (!overwritten.has(col)) {
           nextCols.push(col);
+          nextTypes.set(col, upstream.colTypes.get(col) ?? 'unknown');
           exprs.push(quoteIdent(col));
         }
       }
@@ -182,25 +302,34 @@ function compileSingleRelationStep(
         return null;
       }
       let expr = m.sourceField !== undefined ? quoteIdent(m.sourceField) : 'NULL';
+      let colType: ProbedColumnType = m.sourceField !== undefined ? (upstream.colTypes.get(m.sourceField) ?? 'unknown') : 'unknown';
       if (m.trim || m.lowercase || m.uppercase) {
         expr = `CAST(${expr} AS VARCHAR)`;
         if (m.trim) expr = `TRIM(${expr})`;
         if (m.lowercase) expr = `LOWER(${expr})`;
         if (m.uppercase) expr = `UPPER(${expr})`;
+        colType = 'string';
       }
       if (m.defaultValue !== undefined) {
-        expr = `COALESCE(NULLIF(CAST(${expr} AS VARCHAR), ''), CAST(${sqlLiteral(m.defaultValue)} AS VARCHAR))`;
-      }
-      if (m.cast === 'string') {
+        const withDef = compileTypedDefaultExpr(expr, colType, m.defaultValue, m.cast);
+        if (!withDef) return null;
+        expr = withDef.sql;
+        colType = withDef.type;
+      } else if (m.cast === 'string') {
         expr = `CAST(${expr} AS VARCHAR)`;
+        colType = 'string';
       } else if (m.cast === 'integer') {
         expr = `CAST(${expr} AS BIGINT)`;
+        colType = 'integer';
       } else if (m.cast === 'number') {
         expr = `CAST(${expr} AS DOUBLE)`;
+        colType = 'number';
       } else if (m.cast === 'boolean') {
         expr = `CAST(${expr} AS BOOLEAN)`;
+        colType = 'boolean';
       }
       nextCols.push(m.targetField);
+      nextTypes.set(m.targetField, colType);
       exprs.push(`${expr} AS ${quoteIdent(m.targetField)}`);
     }
     const cteName = nextCteName();
@@ -209,6 +338,7 @@ function compileSingleRelationStep(
       state: {
         relation: cteName,
         cols: nextCols,
+        colTypes: nextTypes,
         hasUnaccountedDrops: upstream.hasUnaccountedDrops,
         isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
       },
@@ -230,11 +360,11 @@ function compileSingleRelationStep(
     if (step.orderBy && (!isTopLevelField(step.orderBy.field) || !knownSet.has(step.orderBy.field))) return null;
     const partCols = step.keys.map(quoteIdent).join(', ');
     const ordClause = step.orderBy
-      ? `ORDER BY ${quoteIdent(step.orderBy.field)} ${step.orderBy.direction.toUpperCase()} NULLS LAST, "__row_locator" ASC`
-      : `ORDER BY "__row_locator" ASC`;
+      ? `ORDER BY ${quoteIdent(step.orderBy.field)} ${step.orderBy.direction.toUpperCase()} NULLS LAST, "__row_ordinal" ASC`
+      : `ORDER BY "__row_ordinal" ASC`;
     const rankedName = nextCteName('_rk');
     const cteName = nextCteName();
-    const baseProj = ['"__row_locator"', ...currentCols.map(quoteIdent)].join(', ');
+    const baseProj = ['"__row_locator"', '"__row_ordinal"', ...currentCols.map(quoteIdent)].join(', ');
     const notBlankCond = step.keys
       .map(k => `${quoteIdent(k)} IS NOT NULL AND CAST(${quoteIdent(k)} AS VARCHAR) <> ''`)
       .join(' AND ');
@@ -246,6 +376,7 @@ function compileSingleRelationStep(
       state: {
         relation: cteName,
         cols: [...currentCols],
+        colTypes: new Map(upstream.colTypes),
         hasUnaccountedDrops: true,
         isSetReducingOrExpanding: true,
       },
@@ -255,24 +386,39 @@ function compileSingleRelationStep(
   if (step.kind === 'aggregate') {
     if (step.groupBy.some(g => !isTopLevelField(g) || !knownSet.has(g))) return null;
     const nextCols: string[] = [...step.groupBy];
-    const exprs: string[] = [`MIN("__row_locator") AS "__row_locator"`, ...step.groupBy.map(quoteIdent)];
+    const nextTypes = new Map<string, ProbedColumnType>();
+    for (const g of step.groupBy) {
+      nextTypes.set(g, upstream.colTypes.get(g) ?? 'unknown');
+    }
+    const exprs: string[] = [
+      `MIN("__row_locator") AS "__row_locator"`,
+      `MIN("__row_ordinal") AS "__row_ordinal"`,
+      ...step.groupBy.map(quoteIdent),
+    ];
     for (const m of step.metrics) {
       if (!isTopLevelField(m.as) || m.op === 'collect_list') return null;
       if (m.op !== 'count' && (!m.field || !isTopLevelField(m.field) || !knownSet.has(m.field))) return null;
       if (m.op === 'count' && m.field && (!isTopLevelField(m.field) || !knownSet.has(m.field))) return null;
       let aggExpr: string;
+      let metricType: ProbedColumnType;
       if (m.op === 'count') {
         aggExpr = m.field ? `COUNT(${quoteIdent(m.field)})` : 'COUNT(*)';
+        metricType = 'integer';
       } else if (m.op === 'sum') {
         aggExpr = `SUM(CAST(${quoteIdent(m.field!)} AS DOUBLE))`;
+        metricType = 'number';
       } else if (m.op === 'avg') {
         aggExpr = `AVG(CAST(${quoteIdent(m.field!)} AS DOUBLE))`;
+        metricType = 'number';
       } else if (m.op === 'min') {
         aggExpr = `MIN(${quoteIdent(m.field!)})`;
+        metricType = upstream.colTypes.get(m.field!) ?? 'unknown';
       } else {
         aggExpr = `MAX(${quoteIdent(m.field!)})`;
+        metricType = upstream.colTypes.get(m.field!) ?? 'unknown';
       }
       nextCols.push(m.as);
+      nextTypes.set(m.as, metricType);
       exprs.push(`${aggExpr} AS ${quoteIdent(m.as)}`);
     }
     const groupClause = step.groupBy.length ? ` GROUP BY ${step.groupBy.map(quoteIdent).join(', ')}` : '';
@@ -287,6 +433,7 @@ function compileSingleRelationStep(
       state: {
         relation: cteName,
         cols: nextCols,
+        colTypes: nextTypes,
         // Aggregation redefines the row cardinality as grouped records (matching JS aggregate outcome accounting).
         hasUnaccountedDrops: false,
         isSetReducingOrExpanding: true,
@@ -306,19 +453,33 @@ function compileSingleRelationStep(
       : '';
     const ordClause = `ORDER BY ${step.orderBy.map(o => `${quoteIdent(o.field)} ${o.direction.toUpperCase()} NULLS FIRST`).join(', ')}`;
     let winExpr: string;
+    let winType: ProbedColumnType;
     if (step.op === 'row_number') {
       winExpr = `ROW_NUMBER() OVER (${partClause}${ordClause})`;
+      winType = 'integer';
     } else if (step.op === 'rank') {
       winExpr = `RANK() OVER (${partClause}${ordClause})`;
+      winType = 'integer';
     } else if (step.op === 'lag' || step.op === 'lead') {
+      const srcType = upstream.colTypes.get(step.field!) ?? 'unknown';
+      if (step.defaultValue !== undefined) {
+        const defKind = inferredDefaultType(step.defaultValue);
+        if (defKind !== 'null' && defKind !== srcType && !(srcType === 'number' && defKind === 'integer')) {
+          return null;
+        }
+      }
       const fn = step.op.toUpperCase();
       const defArg = step.defaultValue !== undefined ? `, ${sqlLiteral(step.defaultValue)}` : '';
       winExpr = `${fn}(${quoteIdent(step.field!)}, ${step.offset}${defArg}) OVER (${partClause}${ordClause})`;
+      winType = srcType;
     } else {
       winExpr = `SUM(CAST(${quoteIdent(step.field!)} AS DOUBLE)) OVER (${partClause}${ordClause} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
+      winType = 'number';
     }
-    const baseProj = ['"__row_locator"', ...currentCols.map(quoteIdent)].join(', ');
+    const baseProj = ['"__row_locator"', '"__row_ordinal"', ...currentCols.map(quoteIdent)].join(', ');
     const cteName = nextCteName();
+    const nextTypes = new Map(upstream.colTypes);
+    nextTypes.set(step.as, winType);
     return {
       ctes: [
         `${quoteIdent(cteName)} AS (SELECT ${baseProj}, ${winExpr} AS ${quoteIdent(step.as)} FROM ${quoteIdent(currentRelation)})`,
@@ -326,6 +487,7 @@ function compileSingleRelationStep(
       state: {
         relation: cteName,
         cols: [...currentCols, step.as],
+        colTypes: nextTypes,
         hasUnaccountedDrops: upstream.hasUnaccountedDrops,
         isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
       },
@@ -345,7 +507,7 @@ function compileSingleRelationStep(
 function compileBinaryJoin(
   step: Extract<PipelineStep, { kind: 'join' }>,
   left: RelationState,
-  right: { relation: string; cols: string[]; hasUnaccountedDrops?: boolean },
+  right: { relation: string; cols: string[]; colTypes: ReadonlyMap<string, ProbedColumnType>; hasUnaccountedDrops?: boolean },
   nextCteName: (suffix?: string) => string,
 ): { ctes: string[]; state: RelationState } | null {
   if (step.maxOutputRows !== undefined) return null;
@@ -362,7 +524,11 @@ function compileBinaryJoin(
     how === 'INNER' ? 'INNER JOIN' : how === 'RIGHT' ? 'RIGHT JOIN' : how === 'FULL' ? 'FULL OUTER JOIN' : 'LEFT JOIN';
 
   const nextCols = [...left.cols];
-  const exprs: string[] = [`COALESCE(l."__row_locator", r."__row_locator") AS "__row_locator"`];
+  const nextTypes = new Map<string, ProbedColumnType>(left.colTypes);
+  const exprs: string[] = [
+    `COALESCE(l."__row_locator", r."__row_locator") AS "__row_locator"`,
+    `COALESCE(l."__row_ordinal", r."__row_ordinal") AS "__row_ordinal"`,
+  ];
   for (const c of left.cols) {
     exprs.push(`l.${quoteIdent(c)} AS ${quoteIdent(c)}`);
   }
@@ -370,6 +536,7 @@ function compileBinaryJoin(
     for (const [rField, alias] of Object.entries(step.selectRight)) {
       if (!rightCols.includes(rField) || !isTopLevelField(alias) || nextCols.includes(alias)) return null;
       nextCols.push(alias);
+      nextTypes.set(alias, right.colTypes.get(rField) ?? 'unknown');
       exprs.push(`r.${quoteIdent(rField)} AS ${quoteIdent(alias)}`);
     }
   } else {
@@ -389,6 +556,7 @@ function compileBinaryJoin(
       }
       if (!isTopLevelField(outName) || nextCols.includes(outName)) return null;
       nextCols.push(outName);
+      nextTypes.set(outName, right.colTypes.get(rc) ?? 'unknown');
       exprs.push(`r.${quoteIdent(rc)} AS ${quoteIdent(outName)}`);
     }
   }
@@ -401,6 +569,7 @@ function compileBinaryJoin(
     state: {
       relation: cteName,
       cols: nextCols,
+      colTypes: nextTypes,
       hasUnaccountedDrops: Boolean(left.hasUnaccountedDrops || right.hasUnaccountedDrops || dropsLeft),
       isSetReducingOrExpanding: true,
     },
@@ -424,19 +593,32 @@ function compileMultiUnion(
     }
   }
   const unionCols: string[] = [];
+  const nextTypes = new Map<string, ProbedColumnType>();
   const seen = new Set<string>();
   for (const b of branches) {
     for (const c of b.cols) {
+      const bType = b.colTypes.get(c) ?? 'unknown';
       if (!seen.has(c)) {
         seen.add(c);
         unionCols.push(c);
+        nextTypes.set(c, bType);
+      } else {
+        const prev = nextTypes.get(c) ?? 'unknown';
+        if (prev !== bType) {
+          if ((prev === 'integer' && bType === 'number') || (prev === 'number' && bType === 'integer')) {
+            nextTypes.set(c, 'number');
+          } else {
+            nextTypes.set(c, 'unknown');
+          }
+        }
       }
     }
   }
-  const selects = branches.map(b => {
+  const selects = branches.map((b, branchIdx) => {
     const colSet = new Set(b.cols);
     const proj = [
       '"__row_locator"',
+      `(${branchIdx} * 1000000000000 + "__row_ordinal") AS "__row_ordinal"`,
       ...unionCols.map(c => (colSet.has(c) ? quoteIdent(c) : `NULL AS ${quoteIdent(c)}`)),
     ].join(', ');
     return `SELECT ${proj} FROM ${quoteIdent(b.relation)}`;
@@ -447,6 +629,7 @@ function compileMultiUnion(
     state: {
       relation: cteName,
       cols: unionCols,
+      colTypes: nextTypes,
       hasUnaccountedDrops: branches.some(b => b.hasUnaccountedDrops),
       isSetReducingOrExpanding: true,
     },
@@ -468,9 +651,10 @@ export function tryCompilePipelineToDataFusionSql(params: {
   if (!primary) return null;
 
   const registeredTables = new Map<string, DataFusionBatchInputTable>();
-  const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[] } | null => {
+  const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[]; colTypes: ReadonlyMap<string, ProbedColumnType> } | null => {
     const cols = inp.schema.columns.map(c => c.name);
     if (cols.some(c => !isTopLevelField(c))) return null;
+    const colTypes = new Map<string, ProbedColumnType>(inp.schema.columns.map(c => [c.name, c.type as ProbedColumnType]));
     const tableName = `in_${inp.alias}`;
     if (!registeredTables.has(inp.alias)) {
       registeredTables.set(inp.alias, {
@@ -481,7 +665,7 @@ export function tryCompilePipelineToDataFusionSql(params: {
         hasRowLocator: inp.hasRowLocator,
       });
     }
-    return { relation: tableName, cols };
+    return { relation: tableName, cols, colTypes };
   };
 
   const primaryRel = registerInput(primary);
@@ -490,6 +674,7 @@ export function tryCompilePipelineToDataFusionSql(params: {
   let currentState: RelationState = {
     relation: primaryRel.relation,
     cols: primaryRel.cols,
+    colTypes: primaryRel.colTypes,
     hasUnaccountedDrops: false,
     isSetReducingOrExpanding: false,
   };
@@ -554,9 +739,10 @@ export function tryCompileDagToDataFusionSql(params: {
   preserveOutcomeConservation?: boolean;
 }): CompiledDataFusionDagPlan | null {
   const registeredTables = new Map<string, DataFusionBatchInputTable>();
-  const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[] } | null => {
+  const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[]; colTypes: ReadonlyMap<string, ProbedColumnType> } | null => {
     const cols = inp.schema.columns.map(c => c.name);
     if (cols.length === 0 || cols.some(c => !isTopLevelField(c))) return null;
+    const colTypes = new Map<string, ProbedColumnType>(inp.schema.columns.map(c => [c.name, c.type as ProbedColumnType]));
     const tableName = `in_${inp.alias}`;
     if (!registeredTables.has(inp.alias)) {
       registeredTables.set(inp.alias, {
@@ -567,7 +753,7 @@ export function tryCompileDagToDataFusionSql(params: {
         hasRowLocator: inp.hasRowLocator,
       });
     }
-    return { relation: tableName, cols };
+    return { relation: tableName, cols, colTypes };
   };
 
   interface DagNodeCompileState extends RelationState {
@@ -603,6 +789,7 @@ export function tryCompileDagToDataFusionSql(params: {
       stateByNodeId.set(node.id, {
         relation: reg.relation,
         cols: reg.cols,
+        colTypes: reg.colTypes,
         hasUnaccountedDrops: false,
         isSetReducingOrExpanding: false,
         primaryInputSnapshotId: inp.snapshotId,
@@ -635,7 +822,7 @@ export function tryCompileDagToDataFusionSql(params: {
 
     if (node.kind === 'join') {
       let leftState: DagNodeCompileState | undefined;
-      let rightState: { relation: string; cols: string[]; hasUnaccountedDrops?: boolean } | undefined;
+      let rightState: { relation: string; cols: string[]; colTypes: ReadonlyMap<string, ProbedColumnType>; hasUnaccountedDrops?: boolean } | undefined;
       if (inEdges.length === 2) {
         const leftEdge =
           inEdges.find(e => e.port === 'left') ??
@@ -684,6 +871,7 @@ export function tryCompileDagToDataFusionSql(params: {
         branches.push({
           relation: reg.relation,
           cols: reg.cols,
+          colTypes: reg.colTypes,
           hasUnaccountedDrops: false,
           isSetReducingOrExpanding: false,
         });

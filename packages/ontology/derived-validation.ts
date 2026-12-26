@@ -193,22 +193,16 @@ export function validateDerivedProperties(model: Ontology, validate: typeof vali
       const result = property(target, node.property);
       const mergedDepth = Math.max(result.depth, filterDepth);
       if (node.aggregate === 'select') {
-        const outKinds = node.where && !result.kinds.includes('null') ? [...result.kinds, 'null'].sort() : result.kinds;
-        return { kinds: outKinds, depth: mergedDepth };
+        return { kinds: result.kinds, depth: mergedDepth };
       }
       const nonNull = numeric(result.kinds);
       const baseKinds = node.aggregate === 'avg' ? ['integer', 'number'] : nonNull;
-      const outKinds = result.kinds.includes('null') || node.where
-        ? [...new Set([...baseKinds, 'null'])].sort()
-        : baseKinds;
-      return { depth: mergedDepth, kinds: outKinds };
+      return { depth: mergedDepth, kinds: baseKinds };
     }
     if (node.op === 'coalesce') {
       const valRes = expression(type, node.value, depth + 1);
       const fbRes = expression(type, node.fallback, depth + 1);
-      const outKinds = valRes.kinds.includes('null')
-        ? [...new Set([...valRes.kinds.filter(k => k !== 'null'), ...fbRes.kinds])].sort()
-        : valRes.kinds;
+      const outKinds = [...new Set([...valRes.kinds.filter(k => k !== 'null'), ...fbRes.kinds])].sort();
       return { kinds: outKinds, depth: Math.max(valRes.depth, fbRes.depth) };
     }
     if (node.op === 'compare') {

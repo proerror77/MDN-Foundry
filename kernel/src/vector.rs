@@ -354,10 +354,14 @@ pub async fn execute_vector_search(
   let mut matched_count: usize = 0;
 
   for cand in &request.candidates {
-    // Priority 1: vector owned by the object's own scope; Priority 2: fallback scopes in caller's precedence order.
+    let is_fresh = |entry: &VectorEntry| -> bool {
+      entry.text_digest == cand.text_digest && (request.scenario || entry.revision == cand.revision)
+    };
+    // Priority 1: fresh vector owned by the object's own scope; Priority 2: fresh fallback scopes in caller's precedence order.
     let mut found: Option<&VectorEntry> = index
       .entries
-      .get(&(cand.owner.clone(), cand.obj_type.clone(), cand.id.clone()));
+      .get(&(cand.owner.clone(), cand.obj_type.clone(), cand.id.clone()))
+      .filter(|entry| is_fresh(entry));
     if found.is_none() {
       for scope in &request.scopes {
         if scope == &cand.owner {
@@ -366,6 +370,7 @@ pub async fn execute_vector_search(
         if let Some(entry) = index
           .entries
           .get(&(scope.clone(), cand.obj_type.clone(), cand.id.clone()))
+          .filter(|entry| is_fresh(entry))
         {
           found = Some(entry);
           break;
@@ -376,12 +381,6 @@ pub async fn execute_vector_search(
     let Some(entry) = found else {
       continue;
     };
-    if entry.text_digest != cand.text_digest {
-      continue;
-    }
-    if !request.scenario && entry.revision != cand.revision {
-      continue;
-    }
     let slice = &index.flat_vectors[entry.offset..entry.offset + dims];
     let score = dot_f32_unrolled(slice, &q_unit);
     if !score.is_finite() {

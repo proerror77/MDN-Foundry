@@ -283,67 +283,85 @@ export async function computeScenarioImpactInTx(
   }
 
   // 2. Upstream objects whose derived properties depend via `linked` paths on mutated objects or mutated links
-  for (const revPath of reversePaths) {
-    if (truncated) break;
-    const hopCount = revPath.hops.length;
-    // Track discovered IDs at each hop boundary 0..hopCount (0 = ownerType, hopCount = final targetType)
-    const frontierByLevel = new Map<number, Set<string>>();
-    const ensureLevel = (lvl: number) => {
-      let s = frontierByLevel.get(lvl);
-      if (!s) {
-        s = new Set();
-        frontierByLevel.set(lvl, s);
-      }
-      return s;
-    };
+  //    (iterated to a fixed point up to max derived dependency depth 16 so derived-on-derived chains A -> B -> C propagate).
+  for (let pass = 0; pass < 16 && !truncated; pass++) {
+    let newlySeeded = false;
+    for (const revPath of reversePaths) {
+      if (truncated) break;
+      const hopCount = revPath.hops.length;
+      // Track discovered IDs at each hop boundary 0..hopCount (0 = ownerType, hopCount = final targetType)
+      const frontierByLevel = new Map<number, Set<string>>();
+      const ensureLevel = (lvl: number) => {
+        let s = frontierByLevel.get(lvl);
+        if (!s) {
+          s = new Set();
+          frontierByLevel.set(lvl, s);
+        }
+        return s;
+      };
 
-    for (let i = 0; i < hopCount; i++) {
-      const hop = revPath.hops[i]!;
-      const mutatedTargets = mutatedIdsByType.get(hop.targetType);
-      if (mutatedTargets?.size) {
-        const lvlSet = ensureLevel(i + 1);
-        for (const id of mutatedTargets) lvlSet.add(id);
+      for (let i = 0; i < hopCount; i++) {
+        const hop = revPath.hops[i]!;
+        const mutatedTargets = mutatedIdsByType.get(hop.targetType);
+        if (mutatedTargets?.size) {
+          const lvlSet = ensureLevel(i + 1);
+          for (const id of mutatedTargets) lvlSet.add(id);
+        }
+        if (pass === 0) {
+          const changedEdges = changedLinksByType.get(hop.linkType);
+          if (changedEdges?.length) {
+            const srcLvl = ensureLevel(i);
+            for (const edge of changedEdges) {
+              const srcEndpoint = hop.forward ? edge.from : edge.to;
+              if (srcEndpoint.type === hop.sourceType) {
+                srcLvl.add(srcEndpoint.id);
+              }
+            }
+          }
+        }
       }
-      const changedEdges = changedLinksByType.get(hop.linkType);
-      if (changedEdges?.length) {
-        const srcLvl = ensureLevel(i);
-        for (const edge of changedEdges) {
-          const srcEndpoint = hop.forward ? edge.from : edge.to;
-          if (srcEndpoint.type === hop.sourceType) {
-            srcLvl.add(srcEndpoint.id);
+
+      for (let lvl = hopCount; lvl >= 1; lvl--) {
+        const currentIds = frontierByLevel.get(lvl);
+        if (!currentIds?.size) continue;
+        const hop = revPath.hops[lvl - 1]!;
+        const parentIds = await walkReverseHopIds(
+          db,
+          model,
+          scenarioOwner,
+          diff.id,
+          readScopes,
+          hop,
+          [...currentIds],
+          maxAffected + 1,
+          client,
+        );
+        if (parentIds.length > maxAffected) truncated = true;
+        const parentSet = ensureLevel(lvl - 1);
+        for (const pid of parentIds.slice(0, maxAffected)) {
+          parentSet.add(pid);
+        }
+      }
+
+      const rootIds = frontierByLevel.get(0);
+      if (rootIds?.size) {
+        let ownerMutated = mutatedIdsByType.get(revPath.ownerType);
+        for (const id of [...rootIds].sort()) {
+          addCandidate({ type: revPath.ownerType, id });
+          if (!truncated && typesWithDerived.has(revPath.ownerType)) {
+            if (!ownerMutated) {
+              ownerMutated = new Set();
+              mutatedIdsByType.set(revPath.ownerType, ownerMutated);
+            }
+            if (!ownerMutated.has(id)) {
+              ownerMutated.add(id);
+              newlySeeded = true;
+            }
           }
         }
       }
     }
-
-    for (let lvl = hopCount; lvl >= 1; lvl--) {
-      const currentIds = frontierByLevel.get(lvl);
-      if (!currentIds?.size) continue;
-      const hop = revPath.hops[lvl - 1]!;
-      const parentIds = await walkReverseHopIds(
-        db,
-        model,
-        scenarioOwner,
-        diff.id,
-        readScopes,
-        hop,
-        [...currentIds],
-        maxAffected + 1,
-        client,
-      );
-      if (parentIds.length > maxAffected) truncated = true;
-      const parentSet = ensureLevel(lvl - 1);
-      for (const pid of parentIds.slice(0, maxAffected)) {
-        parentSet.add(pid);
-      }
-    }
-
-    const rootIds = frontierByLevel.get(0);
-    if (rootIds?.size) {
-      for (const id of [...rootIds].sort()) {
-        addCandidate({ type: revPath.ownerType, id });
-      }
-    }
+    if (!newlySeeded) break;
   }
 
   // 3. Evaluate live baseline vs scenario view for each candidate object under caller RLS/CBAC

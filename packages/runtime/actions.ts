@@ -294,26 +294,74 @@ export class Actions {
     } else if (parsed.objects) {
       for (const ref of parsed.objects) pushTarget(ref);
     } else if (parsed.set) {
-      let cursor: string | undefined;
-      do {
-        signal.throwIfAborted();
-        const page = await sets.evaluate(access, model, {
-          set: parsed.set,
-          view: parsed.interface,
-          limit: Math.min(100, parsed.maxObjects),
-          ...(cursor ? { cursor } : {}),
-        });
-        for (const item of page.items) {
-          pushTarget(item.ref);
-          if (targets.length > parsed.maxObjects) {
-            throw new LimitExceededError(
-              `Interface action ObjectSet matched more than maxObjects (${parsed.maxObjects})`,
-              { details: { limit: parsed.maxObjects } },
-            );
-          }
+      const selectionKey =
+        'interface-action-set:' +
+        digest([model.document.id, model.release, model.scenario ?? null, parsed.requestId]);
+      const requestDigest = digest({
+        interface: parsed.interface,
+        action: parsed.action,
+        set: parsed.set,
+        maxObjects: parsed.maxObjects,
+        parameters: parsed.parameters,
+        scenarioId: model.scenario ?? null,
+      });
+      const existingSelection = await this.db.withOwner(access.principal.owner, async () =>
+        (
+          await this.db.query<{ scope_digest: string; result: ObjectRef[] | null }>(
+            `SELECT scope_digest, result FROM ${this.db.schema}.external_operations WHERE owner = $1 AND operation_key = $2`,
+            [access.principal.owner, selectionKey],
+          )
+        ).rows[0],
+      );
+      if (existingSelection) {
+        if (existingSelection.scope_digest !== requestDigest) {
+          throw new Conflict('Request ID already used by another Interface Action');
         }
-        cursor = page.cursor;
-      } while (cursor);
+        for (const ref of existingSelection.result ?? []) pushTarget(objectRefSchema.parse(ref));
+      } else {
+        let cursor: string | undefined;
+        do {
+          signal.throwIfAborted();
+          const page = await sets.evaluate(access, model, {
+            set: parsed.set,
+            view: parsed.interface,
+            limit: Math.min(100, parsed.maxObjects),
+            ...(cursor ? { cursor } : {}),
+          });
+          for (const item of page.items) {
+            pushTarget(item.ref);
+            if (targets.length > parsed.maxObjects) {
+              throw new LimitExceededError(
+                `Interface action ObjectSet matched more than maxObjects (${parsed.maxObjects})`,
+                { details: { limit: parsed.maxObjects } },
+              );
+            }
+          }
+          cursor = page.cursor;
+        } while (cursor);
+        const persisted = await this.db.withOwner(access.principal.owner, async () => {
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.external_operations(owner, operation_key, scope_digest, state, result)
+             VALUES ($1, $2, $3, 'confirmed', $4::jsonb)
+             ON CONFLICT (owner, operation_key) DO NOTHING`,
+            [access.principal.owner, selectionKey, requestDigest, JSON.stringify(targets)],
+          );
+          return (
+            await this.db.query<{ scope_digest: string; result: ObjectRef[] | null }>(
+              `SELECT scope_digest, result FROM ${this.db.schema}.external_operations WHERE owner = $1 AND operation_key = $2`,
+              [access.principal.owner, selectionKey],
+            )
+          ).rows[0];
+        });
+        if (persisted) {
+          if (persisted.scope_digest !== requestDigest) {
+            throw new Conflict('Request ID already used by another Interface Action');
+          }
+          targets.length = 0;
+          seen.clear();
+          for (const ref of persisted.result ?? []) pushTarget(objectRefSchema.parse(ref));
+        }
+      }
     }
 
     if (targets.length === 0) {
@@ -327,8 +375,11 @@ export class Actions {
       };
     }
 
-    const prepared = targets.map((target, idx) => {
-      const itemRequestId = targets.length === 1 && parsed.object ? parsed.requestId : `${parsed.requestId}:${idx}`;
+    const prepared = targets.map(target => {
+      const itemRequestId =
+        targets.length === 1 && parsed.object
+          ? parsed.requestId
+          : `${parsed.requestId}:${digest([target.type, target.id]).slice(0, 11)}`;
       const resolved = this.resolve(access, model, {
         interface: { type: parsed.interface, action: parsed.action, object: target },
         input: parsed.parameters,

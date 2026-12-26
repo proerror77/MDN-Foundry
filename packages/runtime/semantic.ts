@@ -8,6 +8,7 @@ import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/sc
 import { Access } from './access.js';
 import { latestCommit } from './change-feed.js';
 import type { Database, Sql } from './database.js';
+import { DerivedProperties } from './derived.js';
 import type { PublishedOntology } from './metadata.js';
 import { Functions, type FunctionComputeBridge } from './functions.js';
 import { Objects, querySchema, scopedViewTables } from './objects.js';
@@ -27,7 +28,7 @@ import {
   semanticIndexBinding,
   semanticIndexName as indexName,
 } from './semantic-publication.js';
-import { matchesPredicate, nestedValue, predicateFields, propertyPathSchema, type Predicate } from './query-filter.js';
+import { regexMatches, matchesPredicate, nestedValue, predicateFields, propertyPathSchema, type Predicate } from './query-filter.js';
 export const semanticConfigureSchema = z.strictObject({
   name: indexName,
   type: z.string().min(1),
@@ -847,8 +848,27 @@ export class SemanticSearch {
           candidates.push({ object, citation, textDigest: digest(text), tie: digest(object.ref) });
         }
       };
-      if (from) accept(await this.documentChunks(graph, from));
-      else if (filter) {
+      if (from) {
+        if (filter) {
+          for (const field of predicateFields(filter)) {
+            model.propertyPath(configuration.type, field);
+            access.property(model, configuration.type, field.split('.')[0]!);
+          }
+        }
+        let chunks = await this.documentChunks(graph, from);
+        if (filter && chunks.length) {
+          if (Object.values(model.object(configuration.type).properties).some(prop => prop.derived)) {
+            const derived = new DerivedProperties(graph);
+            await derived.prefetch(chunks);
+            const enriched: ObjectData[] = [];
+            for (const chunk of chunks) enriched.push(await derived.enrich(chunk));
+            chunks = enriched;
+          }
+          const regex = await regexMatches(filter, chunks);
+          chunks = chunks.filter(chunk => matchesPredicate(filter, chunk.properties, regex));
+        }
+        accept(chunks);
+      } else if (filter) {
         let cursor: string | undefined;
         do {
           const page = await graph.query({ type: configuration.type, filter, limit: 100, cursor });

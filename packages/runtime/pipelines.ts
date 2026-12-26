@@ -5666,10 +5666,13 @@ export class Pipelines {
             else emittedByDatasource.set(ds, [item]);
           }
           const BULK_INDEX_CHUNK = 10_000;
+          const STANDARD_INDEX_CHUNK = 1_000;
           for (const [dsName, dsItems] of emittedByDatasource.entries()) {
-            for (let i = 0; i < dsItems.length; i += BULK_INDEX_CHUNK) {
-              const slice = dsItems.slice(i, i + BULK_INDEX_CHUNK);
-              const isLastSlice = i + BULK_INDEX_CHUNK >= dsItems.length;
+            const useBulkBatch = dsItems.length >= BULK_INDEX_CHUNK;
+            const chunkSize = useBulkBatch ? BULK_INDEX_CHUNK : STANDARD_INDEX_CHUNK;
+            for (let i = 0; i < dsItems.length; i += chunkSize) {
+              const slice = dsItems.slice(i, i + chunkSize);
+              const isLastSlice = i + chunkSize >= dsItems.length;
               const submitted = await this.indexing.submitNext(
                 access,
                 model,
@@ -5691,8 +5694,8 @@ export class Pipelines {
                 {
                   client,
                   provenance: `pipeline_build:${buildId}`,
-                  bulkBatch: true,
-                  suppressNotify: !isLastSlice,
+                  bulkBatch: useBulkBatch,
+                  suppressNotify: useBulkBatch && !isLastSlice,
                 },
               );
               indexTxIds.push(submitted.id);

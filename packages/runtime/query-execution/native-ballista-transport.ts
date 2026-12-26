@@ -160,7 +160,7 @@ export class NativeBallistaStagedTransport implements BallistaStagedTransport {
     this.timeoutMs = Math.max(500, options.requestTimeoutMs ?? 30_000);
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.useBinaryFraming = options.useBinaryFraming ?? true;
-    this.releaseOnCollect = options.releaseOnCollect ?? true;
+    this.releaseOnCollect = options.releaseOnCollect ?? false;
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -361,6 +361,10 @@ export class NativeBallistaStagedTransport implements BallistaStagedTransport {
       }
     }
     return false;
+  }
+
+  release(jobId: string): Promise<boolean> {
+    return this.releaseJob(jobId);
   }
 
   async releaseJob(jobId: string): Promise<boolean> {

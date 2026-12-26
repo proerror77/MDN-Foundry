@@ -981,8 +981,9 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
   let file = File::open(&input.path)?;
   let reader = BufReader::with_capacity(256 * 1024, file);
 
-  let mut fields = Vec::with_capacity(input.columns.len() + 1);
+  let mut fields = Vec::with_capacity(input.columns.len() + 2);
   fields.push(Field::new("__row_locator", DataType::Utf8, false));
+  fields.push(Field::new("__row_ordinal", DataType::Int64, false));
   for col in &input.columns {
     let dt = match col.col_type.as_str() {
       "integer" => DataType::Int64,
@@ -1057,6 +1058,7 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
 
   let mut batches: Vec<RecordBatch> = Vec::new();
   let mut loc_builder = StringBuilder::new();
+  let mut ord_builder = Int64Builder::new();
   let mut col_builders: Vec<ColBuilder> = input
     .columns
     .iter()
@@ -1085,13 +1087,15 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
     };
 
     loc_builder.append_value(&locator);
+    ord_builder.append_value(line_no as i64);
     for (idx, col) in input.columns.iter().enumerate() {
       col_builders[idx].append(data_obj.get(&col.name));
     }
     in_batch += 1;
     if in_batch >= DEFAULT_SCAN_BATCH_ROWS {
-      let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_builders.len() + 1);
+      let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_builders.len() + 2);
       arrays.push(Arc::new(loc_builder.finish()));
+      arrays.push(Arc::new(ord_builder.finish()));
       for b in &mut col_builders {
         arrays.push(b.finish());
       }
@@ -1101,8 +1105,9 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
   }
 
   if in_batch > 0 || batches.is_empty() {
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_builders.len() + 1);
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_builders.len() + 2);
     arrays.push(Arc::new(loc_builder.finish()));
+    arrays.push(Arc::new(ord_builder.finish()));
     for b in &mut col_builders {
       arrays.push(b.finish());
     }
@@ -1162,7 +1167,10 @@ async fn cmd_batch_sql(spec_path: &str, output_path: &str) -> BoxResult<()> {
           .await?;
         let raw_df = ctx.table(&raw_table).await?;
         let raw_schema = raw_df.schema().as_arrow().clone();
-        let mut proj = vec!["CONCAT('parquet:row=', CAST(ROW_NUMBER() OVER () AS VARCHAR)) AS \"__row_locator\"".to_string()];
+        let mut proj = vec![
+          "CONCAT('parquet:row=', CAST(ROW_NUMBER() OVER () AS VARCHAR)) AS \"__row_locator\"".to_string(),
+          "CAST(ROW_NUMBER() OVER () AS BIGINT) AS \"__row_ordinal\"".to_string(),
+        ];
         for f in raw_schema.fields() {
           let escaped = f.name().replace('"', "\"\"");
           proj.push(format!("\"{escaped}\""));
@@ -1197,7 +1205,7 @@ async fn cmd_batch_sql(spec_path: &str, output_path: &str) -> BoxResult<()> {
   let out_schema = df.schema().as_arrow().clone();
   let mut out_columns = Vec::new();
   for field in out_schema.fields() {
-    if field.name() == "__row_locator" {
+    if field.name() == "__row_locator" || field.name() == "__row_ordinal" {
       continue;
     }
     out_columns.push(ProbedColumn {
@@ -1236,6 +1244,8 @@ async fn cmd_batch_sql(spec_path: &str, output_path: &str) -> BoxResult<()> {
           if let Value::String(s) = val {
             row_locator = Some(s);
           }
+        } else if field.name() == "__row_ordinal" {
+          continue;
         } else {
           data_map.insert(field.name().clone(), val);
         }

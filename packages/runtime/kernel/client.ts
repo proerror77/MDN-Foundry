@@ -729,33 +729,28 @@ function needsLinkedReadback(
     case 'coalesce':
       if (!crossedLink && exprHasLocalOnlyShortCircuit(model, access, plan, type, expr)) return false;
       return (
-        needsLinkedReadback(model, access, plan, type, expr.value, hasResultValue, crossedLink, seen) ||
-        needsLinkedReadback(model, access, plan, type, expr.fallback, hasResultValue, crossedLink, seen)
+        needsLinkedReadback(model, access, plan, type, expr.value, false, crossedLink, seen) ||
+        needsLinkedReadback(model, access, plan, type, expr.fallback, false, crossedLink, seen)
       );
     case 'case':
       if (!crossedLink && exprHasLocalOnlyShortCircuit(model, access, plan, type, expr)) return false;
       return (
         expr.branches.some(
           b =>
-            needsLinkedReadback(model, access, plan, type, b.when, hasResultValue, crossedLink, seen) ||
-            needsLinkedReadback(model, access, plan, type, b.then, hasResultValue, crossedLink, seen),
-        ) || needsLinkedReadback(model, access, plan, type, expr.elseExpr, hasResultValue, crossedLink, seen)
+            needsLinkedReadback(model, access, plan, type, b.when, false, crossedLink, seen) ||
+            needsLinkedReadback(model, access, plan, type, b.then, false, crossedLink, seen),
+        ) || needsLinkedReadback(model, access, plan, type, expr.elseExpr, false, crossedLink, seen)
       );
     case 'linked': {
       const target = expr.steps.at(-1)?.target;
       if (!target) return false;
-      if (expr.filter && predicateNeedsLinkedReadback(model, access, target, expr.filter)) return true;
-      if (!expr.value) return false;
-      // Only require readback when a linked value field is policy-guarded or classified
-      // and a NULL result cannot distinguish empty frontier vs masked value.
-      const valueNeedsPolicy = needsLinkedReadback(model, access, plan, target, expr.value, hasResultValue, true, seen);
-      if (valueNeedsPolicy) return true;
-      if (!hasResultValue && expr.value.op === 'field') {
-        const def = model.object(target).properties[expr.value.column];
-        const vis = access.cellVisibility(model, target, expr.value.column);
-        if (def?.classification || !vis.visible || Boolean(vis.policy)) return true;
+      if (expr.filter) {
+        if (!hasResultValue || predicateNeedsLinkedReadback(model, access, target, expr.filter)) return true;
       }
-      return false;
+      if (!expr.value) return false;
+      // NULL can mean an empty frontier or a target with an absent/null/masked value.
+      // Reference readback is required on NULL so dataRequirements() records only fields actually present on linked targets.
+      return !hasResultValue || needsLinkedReadback(model, access, plan, target, expr.value, hasResultValue, true, seen);
     }
   }
 }
@@ -778,7 +773,12 @@ function hydrateFromKernel(
       return undefined;
     }
     for (const spec of plan.derived[r.type] ?? []) {
-      if (!spec.hidden && needsLinkedReadback(model, access, plan, r.type, spec.expr, r.derived?.[spec.column] != null)) return undefined;
+      const val = r.derived?.[spec.column];
+      const hasNonEmptyResult =
+        spec.expr.op === 'linked' && spec.expr.aggregate === 'count' && spec.expr.filter
+          ? typeof val === 'number' && val > 0
+          : val != null;
+      if (!spec.hidden && needsLinkedReadback(model, access, plan, r.type, spec.expr, hasNonEmptyResult)) return undefined;
     }
   }
   const out: ObjectData[] = [];
