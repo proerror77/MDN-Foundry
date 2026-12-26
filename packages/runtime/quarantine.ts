@@ -53,6 +53,25 @@ export const QUARANTINED_ROWS_EXPAND_INDEXES: readonly ConcurrentIndexSpec[] = [
 export const MAX_QUARANTINE_PAYLOAD_BYTES = 16_384;
 const SENSITIVE_KEY_PATTERN = /(password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential)/i;
 
+// PostgreSQL text and JSONB reject NUL and unpaired UTF-16 surrogates. In
+// Unicode mode a valid surrogate pair is a single code point outside this range.
+const invalidPostgresText = /[\u0000\uD800-\uDFFF]/u;
+export function hasValidPostgresText(input: unknown): boolean {
+  const pending = [input];
+  const seen = new WeakSet<object>();
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === 'string' && invalidPostgresText.test(value)) return false;
+    if (!value || typeof value !== 'object' || seen.has(value)) continue;
+    seen.add(value);
+    for (const [key, child] of Object.entries(value)) {
+      if (invalidPostgresText.test(key)) return false;
+      pending.push(child);
+    }
+  }
+  return true;
+}
+
 function sanitizeValue(value: unknown, depth: number, seen: WeakSet<object>): unknown {
   if (value === null || value === undefined) return value === undefined ? null : null;
   if (typeof value === 'string' || typeof value === 'boolean') return value;
@@ -94,15 +113,23 @@ export function sanitizeQuarantinePayload(raw: unknown, maxBytes = MAX_QUARANTIN
     sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)
       ? (sanitized as Record<string, unknown>)
       : { value: sanitized };
+  if (!hasValidPostgresText(obj)) return {};
   const serialized = JSON.stringify(obj);
   const byteLength = Buffer.byteLength(serialized, 'utf8');
   if (byteLength <= maxBytes) return obj;
-  const previewLen = Math.max(128, maxBytes - 256);
-  return {
-    __truncated: true,
-    byteLength,
-    preview: serialized.slice(0, previewLen),
-  };
+  const result = { __truncated: true, byteLength, preview: '' };
+  let remaining = maxBytes - Buffer.byteLength(JSON.stringify(result));
+  if (remaining < 0) return {};
+  // The preview is a string *inside* JSON. Control characters were already
+  // escaped by stringify, but each quote and backslash requires another byte.
+  let end = 0;
+  for (const ch of serialized) {
+    remaining -= ch === '"' || ch === '\\' ? 2 : Buffer.byteLength(ch);
+    if (remaining < 0) break;
+    end += ch.length;
+  }
+  result.preview = serialized.slice(0, end);
+  return result;
 }
 
 export function sanitizeQuarantineErrorMessage(raw: string, maxLen = 1000): string {

@@ -54,6 +54,7 @@ import {
 import {
   QuarantineService,
   classifyQuarantineError,
+  hasValidPostgresText,
   type QuarantineSourceKind,
   type UnifiedQuarantinedRowRecord,
 } from './quarantine.js';
@@ -109,7 +110,7 @@ export const upsertObjectInputSchema = z.strictObject({
   onUnchanged: upsertOnUnchangedSchema.default('noop'),
   mode: z.enum(['replace', 'merge']).default('replace'),
   scope: z.string().min(1).max(200).optional(),
-});
+}).refine(hasValidPostgresText, 'Object contains invalid PostgreSQL text');
 export type UpsertObjectInput = z.input<typeof upsertObjectInputSchema>;
 
 export interface UpsertObjectResult {
