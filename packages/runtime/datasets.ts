@@ -14,7 +14,7 @@ import {
   type Classification,
 } from '../ontology/classification.js';
 import type { Access } from './access.js';
-import { configuredBlobStore, type BlobStore } from './blob-store.js';
+import { configuredBlobStore, hasDurableBlobStoreConfig, type BlobStore } from './blob-store.js';
 import type { ProbedColumnType } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
@@ -1056,11 +1056,14 @@ function replayTransactions(
 export class Datasets {
   private readonly clock: () => Date;
   readonly blobStore: BlobStore;
+  private readonly hasDurableBlobStorage: boolean;
   private readonly localCacheDir: string;
   private readonly storageBackend: 'auto' | 'parquet' | 'postgres_rows';
 
   constructor(private readonly db: Database, options?: DatasetsOptions) {
     this.clock = options?.now ?? (() => new Date());
+    this.hasDurableBlobStorage =
+      options?.blobStore !== undefined || hasDurableBlobStoreConfig({ rootDir: options?.storageRoot });
     this.blobStore =
       options?.blobStore ??
       configuredBlobStore({
@@ -1082,6 +1085,14 @@ export class Datasets {
     schema: DatasetSchemaSpec,
   ): boolean {
     if (this.storageBackend === 'postgres_rows') return false;
+    if (!this.hasDurableBlobStorage) {
+      if (this.storageBackend === 'parquet') {
+        throw new Conflict(
+          'Dataset storageBackend="parquet" requires durable blob storage (blobStore, storageRoot, FOUNDRY_DATASET_STORAGE_DIR, FOUNDRY_BLOB_STORE_DIR, or S3 configuration)',
+        );
+      }
+      return false;
+    }
     if (!hasNativeParquetBatch()) {
       if (this.storageBackend === 'parquet') {
         throw new Conflict('Dataset storageBackend="parquet" requires native eigos-parquet-batch binary');

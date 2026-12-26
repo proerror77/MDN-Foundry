@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parquetSchema, type SchemaElement, type SchemaTree } from 'hyparquet';
+import { isListLike } from 'hyparquet/src/schema.js';
 import { z } from 'zod';
 import { foundryEnv } from '../../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, digest } from '../../core/identity.js';
@@ -215,6 +217,102 @@ function inferColumnDataType(value: unknown): string {
   if (typeof value === 'string') return 'string';
   if (Array.isArray(value)) return 'array<unknown>';
   return 'unknown';
+}
+
+function parquetElementScalarDataType(element: SchemaElement): string {
+  const logical = element.logical_type?.type ?? element.converted_type;
+  if (logical === 'NULL') return 'null';
+  if (logical === 'DECIMAL' || logical === 'FLOAT16') return 'number';
+  if (logical === 'INTEGER') return 'integer';
+  if (
+    logical === 'STRING' ||
+    logical === 'UTF8' ||
+    logical === 'ENUM' ||
+    logical === 'UUID' ||
+    logical === 'JSON' ||
+    logical === 'DATE' ||
+    logical === 'TIME' ||
+    logical === 'TIME_MILLIS' ||
+    logical === 'TIME_MICROS' ||
+    logical?.startsWith('TIMESTAMP')
+  ) {
+    return 'string';
+  }
+  switch (element.type) {
+    case 'BOOLEAN':
+      return 'boolean';
+    case 'INT32':
+    case 'INT64':
+      return 'integer';
+    case 'FLOAT':
+    case 'DOUBLE':
+      return 'number';
+    case 'INT96':
+      return 'string';
+    case 'BYTE_ARRAY':
+    case 'FIXED_LEN_BYTE_ARRAY':
+      return 'binary';
+    default:
+      return 'unknown';
+  }
+}
+
+function parquetFieldDataType(field: SchemaTree): string {
+  const logical = field.element.logical_type?.type ?? field.element.converted_type;
+  if (isListLike(field) || logical === 'LIST') {
+    const listGroup = field.children[0];
+    const itemField = listGroup ? (listGroup.children[0] ?? listGroup) : undefined;
+    return `array<${itemField ? parquetFieldDataType(itemField) : 'unknown'}>`;
+  }
+  if (field.element.repetition_type === 'REPEATED' && field.children.length === 0) {
+    return `array<${parquetElementScalarDataType(field.element)}>`;
+  }
+  if (field.children.length > 0) {
+    return 'json';
+  }
+  return parquetElementScalarDataType(field.element);
+}
+
+function columnsFromDeclaredSchema(rawSchema: unknown): { name: string; dataType: string }[] | null {
+  if (Array.isArray(rawSchema) && rawSchema.length > 0) {
+    const first = rawSchema[0];
+    if (first && typeof first === 'object' && 'name' in first && typeof (first as { name?: unknown }).name === 'string') {
+      if ('dataType' in first && typeof (first as { dataType?: unknown }).dataType === 'string') {
+        return (rawSchema as { name: string; dataType: string }[]).map(col => ({
+          name: col.name,
+          dataType: col.dataType,
+        }));
+      }
+      try {
+        const tree = parquetSchema({ schema: rawSchema as SchemaElement[] });
+        return tree.children.map(field => ({
+          name: field.element.name,
+          dataType: parquetFieldDataType(field),
+        }));
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (rawSchema && typeof rawSchema === 'object' && 'columns' in rawSchema) {
+    const cols = (rawSchema as { columns?: unknown }).columns;
+    if (
+      Array.isArray(cols) &&
+      cols.every(
+        c =>
+          c &&
+          typeof c === 'object' &&
+          typeof (c as { name?: unknown }).name === 'string' &&
+          typeof (c as { dataType?: unknown }).dataType === 'string',
+      )
+    ) {
+      return (cols as { name: string; dataType: string }[]).map(col => ({
+        name: col.name,
+        dataType: col.dataType,
+      }));
+    }
+  }
+  return null;
 }
 
 function resolveConfiguredBallistaOptions(
@@ -627,7 +725,7 @@ export class StagedOntologySqlService {
     const settledJob = await this.store.getJob(context, job.id);
     const manifest = await this.store.getResult(context, job.id, resultId);
     const firstPage = await ballista.results.readPage(context, job.id, resultId, { limit: 1 });
-    const columns = await this.inferAndPersistBallistaColumns(context, job.id, firstPage.rows);
+    const columns = await this.inferAndPersistBallistaColumns(context, job.id, resultId, firstPage.rows);
     const executionMs = Math.max(0, Math.round(performance.now() - started));
 
     return {
@@ -684,14 +782,22 @@ export class StagedOntologySqlService {
   private async inferAndPersistBallistaColumns(
     context: { access: Access; model: PublishedOntology },
     jobId: string,
+    resultId: string,
     sampleRows: readonly Record<string, unknown>[],
   ): Promise<{ name: string; dataType: string }[]> {
     const meta = await this.loadBallistaJobMeta(context.access, context.model, jobId);
     if (meta?.columns?.length) return meta.columns;
-    const first = sampleRows[0];
-    const columns = first
-      ? Object.entries(first).map(([name, val]) => ({ name, dataType: inferColumnDataType(val) }))
-      : [];
+    let columns: { name: string; dataType: string }[] | null = null;
+    if (this.ballista) {
+      const declaredSchema = await this.ballista.results.readSchema(context, jobId, resultId).catch(() => null);
+      columns = columnsFromDeclaredSchema(declaredSchema);
+    }
+    if (!columns) {
+      const first = sampleRows[0];
+      columns = first
+        ? Object.entries(first).map(([name, val]) => ({ name, dataType: inferColumnDataType(val) }))
+        : [];
+    }
     if (columns.length > 0) {
       await this.db.withOwner(context.access.actorOwner, () =>
         this.db.query(
@@ -946,7 +1052,7 @@ export class StagedOntologySqlService {
           if (seen >= targetEnd) break;
         }
       }
-      const columns = await this.inferAndPersistBallistaColumns(context, job.id, collected);
+      const columns = await this.inferAndPersistBallistaColumns(context, job.id, resultId, collected);
       const nextOffset = input.offset + collected.length < totalRows ? input.offset + collected.length : null;
       return {
         jobId: job.id,

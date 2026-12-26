@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::checkpoint::{checkpoint, data_dir, restore};
-use crate::funnel::{catch_up, latest_commits};
+use crate::funnel::{catch_up, catch_up_pinned, latest_commits};
 use crate::overlay::{load_overlay, Overlay};
 use crate::pg::PgPool;
 use crate::query::query;
@@ -328,14 +328,20 @@ async fn execute_query(state: &Shared, request: QueryRequest) -> Result<Value, F
   }
 
   if !pending.is_empty() {
+    let resident_scopes: Vec<String> = effective_scopes
+      .iter()
+      .filter(|s| !snapshot.scope_needs_load(s))
+      .cloned()
+      .collect();
     // Scope commits are applied in a task of their own, so a query that stops waiting does not interrupt them.
     let pending_check = pending.clone();
+    let pinned_scopes = effective_scopes.clone();
     let task = tokio::spawn({
       let state = state.clone();
       let actor = request.owner.clone();
       async move {
         for (scope, needed) in pending {
-          catch_up(&state, &actor, &scope, Some(needed)).await?;
+          catch_up_pinned(&state, &actor, &scope, Some(needed), &pinned_scopes).await?;
         }
         Ok::<(), Failure>(())
       }
@@ -346,6 +352,23 @@ async fn execute_query(state: &Shared, request: QueryRequest) -> Result<Value, F
       Err(_) => return Err(stale("the kernel is still applying the owner's commits")),
     }
     snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+    if request.projection.as_ref().is_some_and(|p| p != &snapshot.request.projection) {
+      return Err(stale("the kernel holds another projection"));
+    }
+    if resident_scopes.iter().any(|s| snapshot.scope_needs_load(s))
+      || effective_scopes.iter().any(|s| snapshot.evicted_scopes.contains(s))
+    {
+      ensure_scopes_loaded(state, &request.owner, &effective_scopes).await?;
+      snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+      if request.projection.as_ref().is_some_and(|p| p != &snapshot.request.projection) {
+        return Err(stale("the kernel holds another projection"));
+      }
+      if resident_scopes.iter().any(|s| snapshot.scope_needs_load(s))
+        || effective_scopes.iter().any(|s| snapshot.evicted_scopes.contains(s))
+      {
+        return Err(stale("memory budget exceeded"));
+      }
+    }
     for (scope, needed) in &pending_check {
       if snapshot.position(scope) < *needed {
         return Err(stale("the kernel has not seen the commit"));
@@ -457,13 +480,19 @@ async fn prepare_snapshot(
   }
 
   if !pending.is_empty() {
+    let resident_scopes: Vec<String> = effective_scopes
+      .iter()
+      .filter(|s| !snapshot.scope_needs_load(s))
+      .cloned()
+      .collect();
     let pending_check = pending.clone();
+    let pinned_scopes = effective_scopes.clone();
     let task = tokio::spawn({
       let state = state.clone();
       let actor = owner.to_string();
       async move {
         for (scope, needed) in pending {
-          catch_up(&state, &actor, &scope, Some(needed)).await?;
+          catch_up_pinned(&state, &actor, &scope, Some(needed), &pinned_scopes).await?;
         }
         Ok::<(), Failure>(())
       }
@@ -474,6 +503,23 @@ async fn prepare_snapshot(
       Err(_) => return Err(stale("the kernel is still applying the owner's commits")),
     }
     snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+    if projection.is_some_and(|p| p != snapshot.request.projection.as_str()) {
+      return Err(stale("the kernel holds another projection"));
+    }
+    if resident_scopes.iter().any(|s| snapshot.scope_needs_load(s))
+      || effective_scopes.iter().any(|s| snapshot.evicted_scopes.contains(s))
+    {
+      ensure_scopes_loaded(state, owner, &effective_scopes).await?;
+      snapshot = state.snapshot.read().await.clone().ok_or_else(unloaded)?;
+      if projection.is_some_and(|p| p != snapshot.request.projection.as_str()) {
+        return Err(stale("the kernel holds another projection"));
+      }
+      if resident_scopes.iter().any(|s| snapshot.scope_needs_load(s))
+        || effective_scopes.iter().any(|s| snapshot.evicted_scopes.contains(s))
+      {
+        return Err(stale("memory budget exceeded"));
+      }
+    }
     for (scope, needed) in &pending_check {
       if snapshot.position(scope) < *needed {
         return Err(stale("the kernel has not seen the commit"));

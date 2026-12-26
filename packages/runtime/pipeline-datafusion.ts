@@ -406,17 +406,25 @@ function compileSingleRelationStep(
         aggExpr = m.field ? `COUNT(${quoteIdent(m.field)})` : 'COUNT(*)';
         metricType = 'integer';
       } else if (m.op === 'sum') {
+        const fieldType = upstream.colTypes.get(m.field!);
+        if (fieldType !== 'integer' && fieldType !== 'number') return null;
         aggExpr = `SUM(CAST(${quoteIdent(m.field!)} AS DOUBLE))`;
         metricType = 'number';
       } else if (m.op === 'avg') {
+        const fieldType = upstream.colTypes.get(m.field!);
+        if (fieldType !== 'integer' && fieldType !== 'number') return null;
         aggExpr = `AVG(CAST(${quoteIdent(m.field!)} AS DOUBLE))`;
         metricType = 'number';
       } else if (m.op === 'min') {
+        const fieldType = upstream.colTypes.get(m.field!);
+        if (fieldType !== 'integer' && fieldType !== 'number' && fieldType !== 'boolean') return null;
         aggExpr = `MIN(${quoteIdent(m.field!)})`;
-        metricType = upstream.colTypes.get(m.field!) ?? 'unknown';
+        metricType = fieldType;
       } else {
+        const fieldType = upstream.colTypes.get(m.field!);
+        if (fieldType !== 'integer' && fieldType !== 'number' && fieldType !== 'boolean') return null;
         aggExpr = `MAX(${quoteIdent(m.field!)})`;
-        metricType = upstream.colTypes.get(m.field!) ?? 'unknown';
+        metricType = fieldType;
       }
       nextCols.push(m.as);
       nextTypes.set(m.as, metricType);
@@ -653,9 +661,12 @@ export function tryCompilePipelineToDataFusionSql(params: {
   if (!primary) return null;
 
   const registeredTables = new Map<string, DataFusionBatchInputTable>();
+  const isPushableScalarType = (t: string): boolean =>
+    t === 'string' || t === 'integer' || t === 'number' || t === 'boolean';
   const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[]; colTypes: ReadonlyMap<string, ProbedColumnType> } | null => {
     const cols = inp.schema.columns.map(c => c.name);
     if (cols.some(c => !isTopLevelField(c))) return null;
+    if (inp.schema.columns.some(c => !isPushableScalarType(c.type))) return null;
     const colTypes = new Map<string, ProbedColumnType>(inp.schema.columns.map(c => [c.name, c.type as ProbedColumnType]));
     const tableName = `in_${inp.alias}`;
     if (!registeredTables.has(inp.alias)) {
@@ -741,9 +752,12 @@ export function tryCompileDagToDataFusionSql(params: {
   preserveOutcomeConservation?: boolean;
 }): CompiledDataFusionDagPlan | null {
   const registeredTables = new Map<string, DataFusionBatchInputTable>();
+  const isPushableScalarType = (t: string): boolean =>
+    t === 'string' || t === 'integer' || t === 'number' || t === 'boolean';
   const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[]; colTypes: ReadonlyMap<string, ProbedColumnType> } | null => {
     const cols = inp.schema.columns.map(c => c.name);
     if (cols.length === 0 || cols.some(c => !isTopLevelField(c))) return null;
+    if (inp.schema.columns.some(c => !isPushableScalarType(c.type))) return null;
     const colTypes = new Map<string, ProbedColumnType>(inp.schema.columns.map(c => [c.name, c.type as ProbedColumnType]));
     const tableName = `in_${inp.alias}`;
     if (!registeredTables.has(inp.alias)) {

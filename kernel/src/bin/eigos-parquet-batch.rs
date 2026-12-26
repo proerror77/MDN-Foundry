@@ -989,7 +989,13 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
       "integer" => DataType::Int64,
       "number" => DataType::Float64,
       "boolean" => DataType::Boolean,
-      _ => DataType::Utf8,
+      "string" => DataType::Utf8,
+      other => {
+        return Err(format!(
+          "InvalidInput: Unsupported non-scalar column type \"{other}\" for DataFusion NDJSON batch input"
+        )
+        .into());
+      }
     };
     fields.push(Field::new(&col.name, dt, true));
   }
@@ -1011,7 +1017,7 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
         _ => Self::Str(StringBuilder::new()),
       }
     }
-    fn append(&mut self, val: Option<&Value>) {
+    fn append(&mut self, val: Option<&Value>) -> Result<(), &'static str> {
       match self {
         Self::Int(b) => {
           let parsed = val.and_then(|v| {
@@ -1019,6 +1025,7 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
               .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
           });
           b.append_option(parsed);
+          Ok(())
         }
         Self::Num(b) => {
           let parsed = val.and_then(|v| {
@@ -1026,6 +1033,7 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
               .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
           });
           b.append_option(parsed.filter(|n| n.is_finite()));
+          Ok(())
         }
         Self::Bool(b) => {
           let parsed = val.and_then(|v| {
@@ -1038,11 +1046,24 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
             })
           });
           b.append_option(parsed);
+          Ok(())
         }
         Self::Str(b) => match val {
-          None | Some(Value::Null) => b.append_null(),
-          Some(Value::String(s)) => b.append_value(s),
-          Some(other) => b.append_value(other.to_string()),
+          None | Some(Value::Null) => {
+            b.append_null();
+            Ok(())
+          }
+          Some(Value::String(s)) => {
+            b.append_value(s);
+            Ok(())
+          }
+          Some(Value::Object(_)) | Some(Value::Array(_)) => Err(
+            "InvalidInput: Structured JSON object/array value cannot be coerced into scalar string column",
+          ),
+          Some(other) => {
+            b.append_value(other.to_string());
+            Ok(())
+          }
         },
       }
     }
@@ -1089,7 +1110,7 @@ fn load_ndjson_table(input: &BatchTableInput) -> BoxResult<Arc<MemTable>> {
     loc_builder.append_value(&locator);
     ord_builder.append_value(line_no as i64);
     for (idx, col) in input.columns.iter().enumerate() {
-      col_builders[idx].append(data_obj.get(&col.name));
+      col_builders[idx].append(data_obj.get(&col.name))?;
     }
     in_batch += 1;
     if in_batch >= DEFAULT_SCAN_BATCH_ROWS {

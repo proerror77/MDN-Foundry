@@ -804,6 +804,25 @@ export class HttpS3CompatibleBlobStore implements BlobStore {
   }
 }
 
+export function hasDurableBlobStoreConfig(options?: {
+  rootDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): boolean {
+  const env = options?.env ?? process.env;
+  const driver = (foundryEnv('BLOB_STORE_DRIVER', env) ?? 'local').trim().toLowerCase();
+  if (driver === 's3' || driver === 'oss' || driver === 'minio') {
+    return Boolean(
+      foundryEnv('BLOB_S3_ENDPOINT', env) &&
+        foundryEnv('BLOB_S3_BUCKET', env) &&
+        foundryEnv('BLOB_S3_ACCESS_KEY_ID', env) &&
+        foundryEnv('BLOB_S3_SECRET_ACCESS_KEY', env),
+    );
+  }
+  return Boolean(
+    options?.rootDir ?? foundryEnv('BLOB_STORE_DIR', env) ?? foundryEnv('DATASET_STORAGE_DIR', env),
+  );
+}
+
 export function configuredBlobStore(options?: {
   rootDir?: string;
   namespace?: string;

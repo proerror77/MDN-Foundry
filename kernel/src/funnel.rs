@@ -256,6 +256,17 @@ pub async fn read_commits(
 /// Applies ONE owner/scope's commits after the last one applied, up to its latest committed one, as a new snapshot version.
 /// `actor_owner` sets `eigos.owner` for PostgreSQL RLS verification while reading `owner`'s commits.
 pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: Option<i64>) -> Result<(), Failure> {
+  catch_up_pinned(state, actor_owner, owner, needed, &[]).await
+}
+
+/// Applies ONE owner/scope's commits while pinning `pinned_scopes` so foreground multi-scope queries never evict sibling scopes.
+pub async fn catch_up_pinned(
+  state: &AppState,
+  actor_owner: &str,
+  owner: &str,
+  needed: Option<i64>,
+  pinned_scopes: &[String],
+) -> Result<(), Failure> {
   let _writer = state.writer.lock().await;
   let Some(current) = state.snapshot.read().await.clone() else { return Ok(()) };
   // Skip background catch-up for non-resident (evicted or unloaded lazy) cold owners;
@@ -391,6 +402,11 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
         let mut pinned = HashSet::from([owner.to_string()]);
         if !actor_owner.is_empty() {
           pinned.insert(actor_owner.to_string());
+        }
+        for scope in pinned_scopes {
+          if !scope.is_empty() {
+            pinned.insert(scope.clone());
+          }
         }
         let lru_snapshot = state.scope_lru.lock().await.clone();
         let evicted = evict_cold_scopes(&mut next, &lru_snapshot, limit, &pinned);
