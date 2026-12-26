@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { MCP_AGENT_CORE_TOOLS, MCP_INGEST_TOOLS } from '../apps/gateway/mcp-profiles.js';
-import { Conflict, InvalidInput, NotFound, type Principal } from '../packages/core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, type Principal } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
@@ -845,6 +845,112 @@ test('4. Partitioned concurrent indexing: parallel partitions, strict per-object
       );
       assert.equal(obj.properties.seq, 7, `Rebalanced worker set must apply seq=7 for ${id} with zero drops`);
     }
+  } finally {
+    await f.close();
+  }
+});
+
+test('Quarantine uses policy evidence from the source snapshot, including aliases and legacy rows', async () => {
+  const doc = structuredClone(testOntology);
+  doc.dataSources[0]!.properties.name = 'display_name';
+  const f = await createRlsFixture(doc);
+  try {
+    const quarantine = new QuarantineService(f.rlsDb);
+    const services = ontologyServices(
+      f.rlsDb, f.metadata, { ...f.runtime, projectTaskResult: (value: unknown) => value },
+      f.runtime.functions, f.runtime.effects, f.runtime.actions, doc.id,
+    );
+    const get = (id: string) => services.get('get_quarantined_row')!.invoke(ownerA, { id });
+    const list = (sourceId: string) => services.get('list_quarantined_rows')!.invoke(ownerA, { sourceId });
+    const record = (rawPayload: Record<string, unknown>, objectType: string | null = 'Customer') =>
+      quarantine.record(f.accessA, f.model, {
+        sourceKind: 'pipeline', datasource: 'CustomerFeed', sourceId: randomUUID(), objectType,
+        rawPayload, errorCode: 'parse_failure', errorMessage: 'Cannot transform the row',
+      });
+    await f.adminDb.query(
+      `INSERT INTO ${f.adminDb.schema}.object_policies (ontology, type, policy) VALUES ($1, 'Customer', $2)`,
+      [doc.id, { read: { all: [], any: [
+        { op: 'equals', property: 'tier', value: null }, { op: 'member', property: 'tier' },
+      ] }, properties: {} }],
+    );
+    await f.adminDb.query(
+      `INSERT INTO ${f.adminDb.schema}.security_memberships (subject, kind, name) VALUES ($1, 'group', 'pro')`,
+      [ownerA.owner],
+    );
+    // No live Customer row exists. Both API shapes must authorize the immutable source snapshot.
+    const input = { id: 'c1', tier: 'pro', display_name: 'Fixture', email: 'x' };
+    const allowed = await record(input);
+    const legacy = await record(input, null);
+    for (const row of [allowed, legacy]) {
+      const result = await get(row.id) as typeof row;
+      assert.deepEqual(result.rawRow, input);
+      assert.deepEqual(result.rawPayload, input);
+      const page = await list(row.sourceId!) as { items: typeof row[] };
+      assert.deepEqual(page.items, [result]);
+    }
+    const dismissed = await services.get('dismiss_quarantined_row')!.invoke(ownerA, { id: legacy.id }) as typeof legacy;
+    assert.equal(dismissed.state, 'dismissed');
+    assert.equal(dismissed.resolvedBy, ownerA.owner);
+    assert.deepEqual(dismissed.rawRow, input);
+    const dataset = await quarantine.record(f.accessA, f.model, {
+      sourceKind: 'pipeline', datasource: 'dataset', rawPayload: { score: null },
+      errorCode: 'expectation:not_null', errorMessage: 'Missing score',
+    });
+    assert.deepEqual((await get(dataset.id) as typeof dataset).rawRow, dataset.rawRow);
+
+    const denied = await record({ ...input, tier: 'enterprise' });
+    await assert.rejects(list(denied.sourceId!), PermissionDenied);
+    for (const row of [
+      denied,
+      await record({ ...input, tier: 'enterprise' }, null),
+      await record({ id: 'no-policy-input', display_name: 'Fixture' }),
+      await record({ ...input, tier: ['pro'] }),
+      await record({ ...input, extra: 'unmapped' }),
+      await record({ ...input, name: 'ambiguous name' }),
+      await record(input, 'Product'),
+    ]) {
+      await assert.rejects(get(row.id), PermissionDenied);
+    }
+    await assert.rejects(services.get('dismiss_quarantined_row')!.invoke(ownerA, { id: denied.id }), PermissionDenied);
+    await assert.rejects(services.get('replay_quarantined_row')!.invoke(ownerA, {
+      id: denied.id, patch: { tier: 'pro' },
+    }), PermissionDenied);
+    const state = await f.adminDb.query(
+      `SELECT state, attempt_count, resolved_at FROM ${f.adminDb.schema}.quarantined_rows WHERE id = $1`, [denied.id],
+    );
+    assert.deepEqual(state.rows, [{ state: 'open', attempt_count: 1, resolved_at: null }]);
+
+    // Cell security is keyed by the object property, not by the raw source column.
+    await f.adminDb.query(
+      `INSERT INTO ${f.adminDb.schema}.property_security (ontology, type, property) VALUES ($1, 'Customer', 'name')`,
+      [doc.id],
+    );
+    await assert.rejects(get(allowed.id), PermissionDenied);
+    await f.adminDb.query(`DELETE FROM ${f.adminDb.schema}.property_security WHERE ontology = $1`, [doc.id]);
+
+    // A masked null and an explicitly readable null have identical serialized values.
+    // Require positive cell authorization before returning either raw payload.
+    await f.adminDb.query(
+      `UPDATE ${f.adminDb.schema}.object_policies SET policy = jsonb_set(policy, '{properties}', $1)
+       WHERE ontology = $2 AND type = 'Customer'`,
+      [{ orgCode: { all: [{ op: 'member', property: 'externalId' }], any: [] } }, doc.id],
+    );
+    await assert.rejects(get((await record({ ...input, orgCode: null })).id), PermissionDenied);
+    await assert.rejects(get((await record({ ...input, orgCode: null, externalId: 'free' })).id), PermissionDenied);
+    const readable = await record({ ...input, orgCode: null, externalId: 'pro' });
+    assert.deepEqual((await get(readable.id) as typeof readable).rawRow, readable.rawRow);
+
+    // Revalidate a successful read's original evidence across a membership change.
+    const before = await Access.load(f.rlsDb, ownerA);
+    await quarantine.get(before, f.model, allowed.id);
+    const requirements = before.dataRequirements();
+    assert.equal(await before.canReturn(requirements), true);
+    await f.adminDb.query(
+      `DELETE FROM ${f.adminDb.schema}.security_memberships WHERE subject = $1 AND kind = 'group'`, [ownerA.owner],
+    );
+    assert.equal(await before.canReturn(requirements), false);
+    await assert.rejects(get(allowed.id), PermissionDenied);
+    await assert.rejects(list(allowed.sourceId!), PermissionDenied);
   } finally {
     await f.close();
   }
