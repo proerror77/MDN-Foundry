@@ -11,7 +11,7 @@ import {
   workshopAppSchema,
 } from './solution-views.js';
 import { analyzeProposal } from './machinery-proposal.js';
-import { ChangeSubscriptions, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
+import { ChangeSubscriptions, listChangeSubscriptionsSchema, subscribeSchema, watchMachinerySchema } from './change-subscriptions.js';
 import { MachineryWatchPlanner } from './machinery-watch.js';
 import { ObservationInterests,startInterestSchema,listInterestsSchema,cancelInterestSchema } from './observation-interests.js';
 import {
@@ -1125,10 +1125,12 @@ export function ontologyServices(
   );
   register(
     'inbound_listener_deliveries',
-    'Inspect recorded deliveries and dead-letter diagnostics for an owned inbound listener.',
+    'Inspect delivery diagnostics or use eventPage to read ordered receipts for an owned active listener.',
     inboundDeliveriesQuerySchema,
     false,
-    async (a, input) => inboundListeners.deliveries(a, await active(), input),
+    async (a, input) => input.eventPage
+      ? inboundListeners.eventPage(a, await active(), input)
+      : inboundListeners.deliveries(a, await active(), input),
   );
   register(
     'submit_stream_batch',
@@ -1765,8 +1767,10 @@ export function ontologyServices(
   const processWatches = new ChangeSubscriptions(db,new Tasks(db,metadata),new MachineryWatchPlanner(db,metadata,new MachineryExecution(db,actions)), metadata);
   register('subscribe_changes','Subscribe to committed Ontology changes for types, links, queries, or geospatial geofence enter/exit transitions.',
     subscribeSchema,true,async(a,input)=>processWatches.subscribe(a,await active(),input));
-  register('list_change_subscriptions','List active change and geofence subscriptions owned by the caller.',
-    emptyObjectSchema,false,async a=>processWatches.list(a));
+  register('list_change_subscriptions','List active owned subscriptions, or read a page of committed change or machinery wakes with eventPage.',
+    listChangeSubscriptionsSchema, false, async (a, { eventPage }) => eventPage
+      ? processWatches.eventPage(a, await active(), eventPage)
+      : processWatches.list(a));
   register('cancel_change_subscription','Cancel an active change or geofence subscription owned by the caller.',
     idSchema,true,async(a,{id})=>{ await processWatches.cancel(a,id,false); return {id}; });
   register('watch_machinery_process','Watch one process and refresh its Action candidates and observation schedules on committed changes.',

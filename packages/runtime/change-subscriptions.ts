@@ -17,9 +17,15 @@ import { changedObjects, footprintChanges, latestCommit, queryFootprint } from '
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects, querySchema } from './objects.js';
-import type { Tasks } from './tasks.js';
-import { configuredMdnAgentsMaxAttempts } from './agents-session-bridge.js';
+import type { Task, Tasks } from './tasks.js';
+import { buildMdnAgentsWakeEvent, configuredMdnAgentsMaxAttempts, parseFoundryChangeWakeTask } from './agents-session-bridge.js';
+import { eventPageSchema, readEventPage } from './foundry-event-page.js';
 import { timeSeriesSpatialFilterSchema } from './time-series-sync.js';
+
+// A scanner commits each wake and the subscription's new position together. The request ID's
+// decimal suffix is the exclusive start of that commit window, independent of task coalescing.
+const wakePosition = `CASE WHEN request_id ~ '^subscription:[0-9a-f-]{36}:[0-9]{1,19}$'
+  THEN split_part(request_id, ':', 3)::numeric END`;
 
 /**
  * Funnel 05.4: change subscriptions. A subscription is a footprint (the object types and link types whose committed
@@ -35,8 +41,22 @@ export async function initializeChangeSubscriptions(db: Database) {
       principal jsonb NOT NULL, footprint jsonb NOT NULL, position bigint NOT NULL, last_scan timestamptz,
       created_at timestamptz NOT NULL DEFAULT now(), cancelled_at timestamptz, UNIQUE(owner, request_id));
     ALTER TABLE ${db.schema}.change_subscriptions ADD COLUMN IF NOT EXISTS plan_digest text;
-    CREATE INDEX IF NOT EXISTS change_subscriptions_due ON ${db.schema}.change_subscriptions(last_scan NULLS FIRST) WHERE cancelled_at IS NULL;`);
+    CREATE INDEX IF NOT EXISTS change_subscriptions_due ON ${db.schema}.change_subscriptions(last_scan NULLS FIRST) WHERE cancelled_at IS NULL;
+    CREATE INDEX IF NOT EXISTS task_inbox_subscription_windows ON ${db.schema}.task_inbox_events
+      (ontology, owner, split_part(request_id, ':', 2), (${wakePosition})) WHERE request_id LIKE 'subscription:%';`);
 }
+
+export const listChangeSubscriptionsSchema = z.strictObject({
+  eventPage: eventPageSchema.extend({
+    streamKind: z.enum(['subscribe_changes', 'watch_machinery_process']),
+    subscriptionId: z.uuid(),
+    limit: z.number().int().min(1).max(100),
+  }).optional(),
+});
+type SubscriptionPage = NonNullable<z.output<typeof listChangeSubscriptionsSchema>['eventPage']>;
+type InboxWake = Pick<Task, 'task_kind' | 'input' | 'cognitive_context' | 'conversation_id' | 'request_id'> & {
+  event_position: string; message: string; position: number;
+};
 
 const subscriptionIdentity = z.strictObject({
   requestId: z.string().min(1).max(128),
@@ -186,6 +206,86 @@ export class ChangeSubscriptions {
   async list(access: Access) {
     return (await this.db.query(`SELECT id, request_id AS "requestId", conversation_id AS "conversationId", footprint, position::text, created_at AS "createdAt"
       FROM ${this.db.schema}.change_subscriptions WHERE owner=$1 AND cancelled_at IS NULL ORDER BY created_at, id`, [access.principal.owner])).rows;
+  }
+
+  /** Read only persisted scanner output. Never advance a subscription or resubmit a task on poll. */
+  async eventPage(access: Access, model: PublishedOntology, page: SubscriptionPage) {
+    const { owner, clientId } = access.principal;
+    const { streamKind, cursor, limit } = page;
+    const s = this.db.schema;
+    requireScope(access.principal, 'tasks:read');
+    return this.db.withOwner(access.actorOwner, () => this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
+      await access.refresh(client);
+      access.requireReadScope(owner);
+      const sub = (await this.db.query<Row>(
+        `SELECT id, conversation_id, footprint, position::text FROM ${s}.change_subscriptions
+         WHERE id=$1 AND owner=$2 AND ontology=$3 AND cancelled_at IS NULL
+           AND principal->>'clientId' IS NOT DISTINCT FROM $4::text`,
+        [page.subscriptionId, owner, model.document.id, clientId ?? null], client)).rows[0];
+      const watch = sub?.footprint.machinery;
+      if (!sub || Boolean(watch) !== (streamKind === 'watch_machinery_process')) {
+        throw new NotFound('Subscription is unavailable');
+      }
+      for (const type of sub.footprint.types) access.readMetadata(model, type);
+      for (const link of sub.footprint.links) access.definition(model, 'link', link);
+      const geofence = sub.footprint.geofence;
+      if (geofence && (!model.object(geofence.type).properties[geofence.property]
+        || !access.property(model, geofence.type, geofence.property))) {
+        throw new PermissionDenied('Geofence property is unavailable');
+      }
+      if (watch) {
+        if (!this.planner || model.release !== watch.release) throw new Conflict('Watched publication changed');
+        await this.planner.signature(model, access, watch.object, client);
+      }
+      const result = await readEventPage(streamKind, sub.id, limit, cursor, async (from, count) =>
+        (await this.db.query<InboxWake>(`WITH windows AS MATERIALIZED (
+           SELECT task_id, message, request_id, position, ${wakePosition} AS event_position
+           FROM ${s}.task_inbox_events
+           WHERE ontology=$1 AND owner=$2 AND request_id LIKE 'subscription:%'
+             AND split_part(request_id, ':', 2)=$3 AND (${wakePosition}) >= $4::numeric
+           ORDER BY event_position LIMIT $5
+         )
+         SELECT w.*, t.task_kind, t.conversation_id, t.input, t.cognitive_context
+         FROM windows w LEFT JOIN ${s}.tasks t ON t.id=w.task_id AND t.owner=$2 AND t.ontology=$1
+           AND t.task_kind='foundry_change_wake' AND t.conversation_id=$6
+           AND t.input->>'paClient' IS NOT DISTINCT FROM $7::text
+         ORDER BY w.event_position`,
+        [model.document.id, owner, sub.id, from, count, sub.conversation_id, clientId ?? null], client)).rows,
+      row => {
+        const entry = parseFoundryChangeWakeTask(row, [row])?.[0];
+        const wake = entry?.wake;
+        if (!entry || !wake || wake.subscription !== sub.id
+            || row.event_position !== wake.commits.after
+            || entry.requestId !== `subscription:${sub.id}:${wake.commits.after}`
+            || BigInt(wake.commits.through) <= BigInt(wake.commits.after)
+            || BigInt(wake.commits.through) > BigInt(sub.position)
+            || (wake.event === 'machinery_replanned'
+              ? !watch || wake.release !== watch.release || canonical(wake.object) !== canonical(watch.object)
+              : watch || wake.types.some(t => !sub.footprint.types.includes(t))
+                || wake.links.some(l => !sub.footprint.links.includes(l))
+                || wake.geofenceTransitions?.some(t => t.object.type !== geofence?.type))) {
+          throw new Conflict('Inconsistent subscription wake');
+        }
+        const { payload, idempotency_key } = buildMdnAgentsWakeEvent(sub.conversation_id, entry);
+        return {
+          eventId: idempotency_key, eventType: wake.event, payload,
+          ...(watch && { objectType: watch.object.type, objectId: watch.object.id }),
+        };
+      });
+      if (geofence) {
+        const graph = new Objects(this.db, model, access, client).withAllowedScopes([owner]);
+        for (const { payload } of result.events) {
+          if (payload.event !== 'ontology_changes' || !payload.geofence_transitions) continue;
+          for (const transition of payload.geofence_transitions) {
+            const commit = transition.transition === 'enter' ? payload.commits.through : payload.commits.after;
+            const object = await readObjectAsOf(graph, transition.object, { commitSeq: Number(commit) });
+            if (object.properties[geofence.property] == null) throw new PermissionDenied('Geofence location is unavailable');
+          }
+        }
+      }
+      return result;
+    }), { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id });
   }
 
   private async scanMachinery(row: Row, watch: NonNullable<SubscriptionFootprint['machinery']>) {

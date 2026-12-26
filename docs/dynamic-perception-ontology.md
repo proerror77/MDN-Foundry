@@ -84,3 +84,16 @@
 
 ### 09.x 规模化基准校准
 - 详见 [docs/scaling.md](scaling.md) 新增的 09.x 动态感知基准实测记录与 `tests/56-dynamic-perception-phase1.test.ts` 回归套件。
+
+## Agents 增量读取已提交事件
+
+两个既有只读 MCP 工具接受可选的 `eventPage`。省略该字段时，订阅列表和倒序投递诊断保持原行为。创建订阅和创建流程观察仍使用各自的写工具，每次轮询只调用以下读工具。
+
+- 调用 `ontology_list_change_subscriptions` 时传入 `{"eventPage":{"version":1,"streamKind":"subscribe_changes","subscriptionId":"<订阅 UUID>","limit":50}}`。流程观察改用 `watch_machinery_process`，传入创建观察返回的订阅 UUID。访问需要 `tasks:read`、原有本体读取权限及当前资源可见性，且须匹配订阅的所有者、本体和 PA 客户端。
+- 调用 `ontology_inbound_listener_deliveries` 时传入 `{"listenerId":"<监听器 UUID>","limit":50,"eventPage":{"version":1}}`。监听器须处于有效期内且未撤销。事件页同时包含已入队和死信记录，不接受 `state` 筛选，不返回原文、异常详情或凭据。
+- 每页 1 至 100 条。响应包含 `schemaVersion`（`foundry_event_page.v1`）、`streamKind`、`streamKey`、`events`、`nextCursor` 和 `hasMore`。每条事件包含 `eventId`、`eventType`、`cursor` 和 `payload`。订阅事件沿用推送的 `foundry_change_wake.v1` 载荷和幂等键，按提交窗口起点升序排列。入站事件使用投递 ID 及独立的投递序号，入站流名为 `inbound_listeners`。
+- 首次读取省略游标。整页处理持久化后，将非空 `nextCursor` 原样放入下一次请求的 `eventPage.cursor`。读取从该位置之后开始。空页保留原位置。流和游标不匹配、锚点已失效或权限不足时停止推进，核对来源和已处理事件后再恢复。轮询不会触发扫描、创建任务或确认消费。
+
+### 从旧版本升级
+
+启用事件轮询前，先排空并停止旧的投递写入进程，再通过维护模式升级存储（`upgradePublicationStorage(db, { mode: 'maintenance' })`）。初始化为历史 `inbound_deliveries` 增加 `delivery_seq` 身份列并构建索引，这一步可能重写投递表，需预留维护窗口。历史记录按迁移时分配的稳定序号分页，旧投递时间不保证严格有序。新投递在同一监听器的事务锁内分配序号，死信不消耗索引流的 offset。存储初始化还会为订阅事件窗口建立索引。仅执行在线升级可继续使用原来的诊断接口，在完成维护升级前，入站事件分页会明确返回需要升级的错误。

@@ -41,6 +41,7 @@ import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { publicTask, Tasks, type Task } from '../packages/runtime/tasks.js';
 import { principal } from './platform-fixture.js';
+import { ontologyServices } from '../packages/runtime/services.js';
 
 interface RecordedRequest {
   method: string;
@@ -698,6 +699,16 @@ test('E2E: Foundry ChangeSubscriptions (ontology_changes + geofence + machinery_
     assert.equal(machineryPayload.release, f.model.release);
     assert.ok((machineryPayload.summary as string).includes('Order/ord-1'));
 
+    // Pulling the same committed wake must agree with the event already sent to the session.
+    for (const [sub, pushed] of [[subType, directPayload], [subGeo, mappedPayload], [subMachinery, machineryPayload]] as const) {
+      const streamKind = sub.id === subMachinery.id ? 'watch_machinery_process' : 'subscribe_changes';
+      const page = await subs.eventPage(f.access, f.model, { version: 1, streamKind, subscriptionId: sub.id, limit: 10 });
+      assert.equal(page.events.length, 1);
+      assert.deepEqual(page.events[0]!.payload, pushed);
+      assert.equal(page.events[0]!.eventType, pushed.event);
+      assert.equal(page.events[0]!.cursor, page.nextCursor);
+    }
+
     // Verify all 3 Foundry tasks are completed with structured receipts & matching deterministic event IDs.
     const taskRows = (await f.db.query<{ id: string; state: string; result: ChangeWakeDeliveryReceipt; error: string | null }>(
       `SELECT id, state, result, error FROM ${f.db.schema}.tasks WHERE owner=$1 ORDER BY created_at ASC`,
@@ -724,6 +735,84 @@ test('E2E: Foundry ChangeSubscriptions (ontology_changes + geofence + machinery_
     await mock.close();
     await f.close();
   }
+});
+
+test('Subscription event pages use numeric commit windows, real inbox entries, exact push keys and current authority', async t => {
+  const f = await createBridgeDb();
+  t.after(f.close);
+  const { db, metadata, model, capabilities: runtime } = f;
+  const services = ontologyServices(db, metadata, { ...runtime, projectTaskResult: x => x },
+    runtime.functions, runtime.effects, runtime.actions);
+  const service = services.get('list_change_subscriptions')!;
+  const graph = new Objects(db, model, f.access);
+  const subs = new ChangeSubscriptions(db, new Tasks(db, metadata), undefined, metadata);
+  const conversationId = randomUUID();
+  const orders = await subs.subscribe(f.access, model, { requestId: 'order-changes', conversationId, types: ['Order'] });
+  const shipments = await subs.subscribe(f.access, model, { requestId: 'shipment-changes', conversationId, types: ['Shipment'] });
+  const list = () => service.invoke(principal, {});
+  const page = { version: 1, streamKind: 'subscribe_changes', subscriptionId: orders.id, limit: 1 };
+  const read = async (params = {}, reader: Principal = principal) => {
+    const input = { eventPage: { ...page, ...params } };
+    service.mcpInputSchema.parse({ ...input, _ontology: model.document.id });
+    return await service.invoke(reader, input) as Awaited<ReturnType<ChangeSubscriptions['eventPage']>>;
+  };
+  assert.deepEqual(await read(), {
+    schemaVersion: 'foundry_event_page.v1', streamKind: 'subscribe_changes', streamKey: orders.id,
+    events: [], nextCursor: '', hasMore: false,
+  });
+  assert.equal((await list() as unknown[]).length, 2);
+  for (const limit of [0, 101]) await assert.rejects(read({ limit }));
+  await assert.rejects(read({ version: 2 }));
+  await assert.rejects(read({ streamKind: 'watch_machinery_process' }), /unavailable/);
+  await assert.rejects(read({}, { ...principal, clientId: 'wrong' }), /unavailable/);
+  await assert.rejects(read({}, { ...principal, owner: 'other' }), /unavailable/);
+  await assert.rejects(read({}, { ...principal, scopes: ['ontology:read'] }), /tasks:read/);
+  const order = { type: 'Order', id: 'page-order' };
+  await graph.create(order, { id: order.id, title: 'Order', status: 'open' });
+  await graph.create({ type: 'Shipment', id: 'page-ship' }, { id: 'page-ship', code: 'S' });
+  await subs.scanOne(true);
+  await subs.scanOne(true);
+  const first = await read();
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0]!.eventType, 'ontology_changes');
+  const payload = first.events[0]!.payload;
+  assert.equal(payload.subscription, orders.id);
+  assert.equal(first.events[0]!.eventId, deriveFoundryWakeIdempotencyKey({
+    subscription: orders.id, commits: payload.commits, requestId: payload.request_id,
+  }));
+  assert.equal(first.nextCursor, `v1:subscribe_changes:${orders.id}:${payload.commits.after}`);
+  assert.equal(first.hasMore, false);
+  const foreignCursor = (await read({ subscriptionId: shipments.id })).nextCursor;
+  for (const cursor of [foreignCursor, '', '0', `v1:subscribe_changes:${orders.id}:00`, `v1:subscribe_changes:${orders.id}:9223372036854775808`]) {
+    await assert.rejects(read({ cursor }));
+  }
+  await assert.rejects(read({ cursor: `v1:subscribe_changes:${orders.id}:9999999` }), /anchor/);
+  // Commit enough changes to distinguish numeric ordering from lexical ordering.
+  for (let i = 0; i < 11; i++) {
+    await graph.edit(order, (await graph.read(order)).revision, { title: 'order-' + i });
+    await subs.scanOne(true);
+    await subs.scanOne(true);
+  }
+  const before = await list();
+  assert.deepEqual(await read(), { ...first, hasMore: true });
+  const rest = await read({ cursor: first.nextCursor, limit: 100 });
+  assert.equal(rest.events.length, 11);
+  assert.equal(rest.hasMore, false);
+  assert.deepEqual(await read({ cursor: first.nextCursor, limit: 100 }), rest);
+  const positions = rest.events.map(item => BigInt(item.payload.commits.after));
+  assert.ok(positions.every((n, i) => i === 0 || n > positions[i - 1]!));
+  const drained = await read({ cursor: rest.nextCursor });
+  assert.equal(drained.nextCursor, rest.nextCursor);
+  assert.deepEqual(drained.events, []);
+  assert.deepEqual(await list(), before);
+  await setGrants(db, principal.owner, []);
+  await assert.rejects(read());
+  await setGrants(db, principal.owner, businessGrants(model, true));
+  await db.query(`UPDATE ${db.schema}.tasks SET task_kind='user' WHERE conversation_id=$1`, [conversationId]);
+  await assert.rejects(read(), /Inconsistent subscription wake/);
+  await assert.rejects(read({ cursor: rest.nextCursor }), /Inconsistent subscription wake/);
+  await subs.cancel(f.access, orders.id);
+  await assert.rejects(read(), /unavailable/);
 });
 
 test('E2E reliability: transient 503/429 retry, post-commit crash & worker restart duplicate delivery produce identical idempotency key and wake session ONCE', async () => {
@@ -916,6 +1005,14 @@ test('E2E: coalesced multi-wake batch within batchWindowMs delivers each wake wi
     assert.deepEqual(subsDelivered, new Set([subOrders.id, subShipments.id]));
     assert.notEqual(body.events[0]!.idempotency_key, body.events[1]!.idempotency_key);
     assert.ok(body.events.every(ev => ev.payload.request_id.startsWith(`subscription:${ev.payload.subscription}:`)));
+    for (const pushed of body.events) {
+      const page = await subs.eventPage(f.access, f.model, {
+        version: 1, streamKind: 'subscribe_changes', subscriptionId: pushed.payload.subscription, limit: 10,
+      });
+      assert.equal(page.events.length, 1);
+      assert.equal(page.events[0]!.eventId, pushed.idempotency_key);
+      assert.deepEqual(page.events[0]!.payload, pushed.payload);
+    }
     assert.equal(mock.sessions.get(sessionId)!.events.length, 2);
     assert.equal(mock.sessions.get(sessionId)!.loopAdvanceCount, 1);
   } finally {

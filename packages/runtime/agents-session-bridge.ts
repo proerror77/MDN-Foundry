@@ -600,7 +600,7 @@ function tryParseJsonObject(line: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function isNonWakeTask(task: Task): boolean {
+function isNonWakeTask(task: Pick<Task, 'input' | 'cognitive_context'>): boolean {
   return Boolean(
     task.input.scheduledAction
     || task.input.actionInvocation
@@ -627,7 +627,7 @@ export function isFoundryChangeWakeTask(task: Task): boolean {
  * payload is malformed.
  */
 export function parseFoundryChangeWakeTask(
-  task: Task,
+  task: Pick<Task, 'task_kind' | 'input' | 'cognitive_context' | 'conversation_id' | 'request_id'>,
   inboxEvents?: readonly TaskInboxEventRow[],
 ): ParsedChangeWakeEntry[] | null {
   if (task.task_kind !== 'foundry_change_wake' || isNonWakeTask(task)) return null;
@@ -737,61 +737,40 @@ export function buildMdnAgentsWakeEvents(
   entry: ParsedChangeWakeEntry;
 }> {
   return entries.map(entry => {
-    const { wake, requestId } = entry;
-    const idempotencyKey = deriveFoundryWakeIdempotencyKey({
-      subscription: wake.subscription,
-      commits: wake.commits,
-      requestId,
-    });
-    const deterministicEventId = deriveMdnAgentsWakeEventId(sessionId, idempotencyKey);
-    if (wake.event === 'ontology_changes') {
-      const payload: MdnAgentsOntologyChangesPayload = {
-        schema_version: FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION,
-        source_system: FOUNDRY_SOURCE_SYSTEM,
-        event: 'ontology_changes',
-        subscription: wake.subscription,
-        request_id: requestId,
-        conversation_id: conversationId,
-        commits: { after: wake.commits.after, through: wake.commits.through },
-        types: wake.types,
-        links: wake.links,
-        ...(wake.geofenceTransitions && wake.geofenceTransitions.length > 0
-          ? { geofence_transitions: wake.geofenceTransitions }
-          : {}),
-        summary: summarizeWake(wake),
-      };
-      return {
-        entry,
-        deterministicEventId,
-        incomingEvent: {
-          type: FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE,
-          idempotency_key: idempotencyKey,
-          payload,
-        },
-      };
-    }
-    const payload: MdnAgentsMachineryReplannedPayload = {
-      schema_version: FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION,
-      source_system: FOUNDRY_SOURCE_SYSTEM,
-      event: 'machinery_replanned',
-      subscription: wake.subscription,
-      request_id: requestId,
-      conversation_id: conversationId,
-      commits: { after: wake.commits.after, through: wake.commits.through },
-      object: wake.object,
-      release: wake.release,
-      summary: summarizeWake(wake),
-    };
+    const incomingEvent = buildMdnAgentsWakeEvent(conversationId, entry);
+    const deterministicEventId = deriveMdnAgentsWakeEventId(sessionId, incomingEvent.idempotency_key);
+    return { entry, deterministicEventId, incomingEvent };
+  });
+}
+
+/** Pull readers and the session bridge share the exact same payload and idempotency key. */
+export function buildMdnAgentsWakeEvent(conversationId: string, entry: ParsedChangeWakeEntry): MdnAgentsIncomingEvent {
+  const { wake, requestId } = entry;
+  const common = {
+    schema_version: FOUNDRY_CHANGE_WAKE_SCHEMA_VERSION,
+    source_system: FOUNDRY_SOURCE_SYSTEM,
+    subscription: wake.subscription,
+    request_id: requestId,
+    conversation_id: conversationId,
+    commits: { after: wake.commits.after, through: wake.commits.through },
+    summary: summarizeWake(wake),
+  } as const;
+  const idempotency_key = deriveFoundryWakeIdempotencyKey({
+    subscription: wake.subscription, commits: wake.commits, requestId,
+  });
+  if (wake.event === 'ontology_changes') {
     return {
-      entry,
-      deterministicEventId,
-      incomingEvent: {
-        type: FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE,
-        idempotency_key: idempotencyKey,
-        payload,
+      type: FOUNDRY_ONTOLOGY_CHANGES_EVENT_TYPE, idempotency_key,
+      payload: {
+        ...common, event: wake.event, types: wake.types, links: wake.links,
+        ...(wake.geofenceTransitions?.length ? { geofence_transitions: wake.geofenceTransitions } : {}),
       },
     };
-  });
+  }
+  return {
+    type: FOUNDRY_MACHINERY_REPLANNED_EVENT_TYPE, idempotency_key,
+    payload: { ...common, event: wake.event, object: wake.object, release: wake.release },
+  };
 }
 
 function parseRetryAfterMs(headerValue: string | null, nowMs: number): number | undefined {

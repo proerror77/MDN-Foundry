@@ -8,6 +8,7 @@ import { Access, type Permission } from './access.js';
 import { isSharedScopeOwner } from './organizations.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
+import { eventPageSchema, readEventPage } from './foundry-event-page.js';
 import { Indexing, indexingStreamInputSchema } from './indexing.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
@@ -55,11 +56,15 @@ export const revokeInboundListenerSchema = z.strictObject({
   id: z.uuid(),
 });
 
-export const inboundDeliveriesQuerySchema = z.strictObject({
+const deliveryDiagnosticsSchema = z.strictObject({
   listenerId: z.uuid(),
   state: z.enum(['accepted', 'enqueued', 'rejected', 'dead_letter']).optional(),
   limit: z.number().int().min(1).max(100).default(50),
 });
+
+export const inboundDeliveriesQuerySchema = deliveryDiagnosticsSchema.extend({
+  eventPage: eventPageSchema.optional(),
+}).refine(input => !(input.eventPage && input.state), 'State filtering cannot be combined with event pages');
 
 export const streamBatchSchema = indexingStreamInputSchema.extend({
   batchId: z.string().trim().min(1).max(200),
@@ -143,6 +148,15 @@ export async function initializeInboundListeners(db: Database) {
       error text,
       received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
       PRIMARY KEY(listener_id, delivery_id));
+    -- Maintenance only: identity assigns a stable position even to old dead letters without offsets.
+    -- Check the catalog first to avoid ACCESS EXCLUSIVE on an already migrated receipt table.
+    DO $migration$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='${db.schema}.inbound_deliveries'::regclass
+          AND attname='delivery_seq' AND NOT attisdropped) THEN
+        ALTER TABLE ${db.schema}.inbound_deliveries ADD COLUMN IF NOT EXISTS delivery_seq bigint GENERATED ALWAYS AS IDENTITY;
+      END IF;
+    END $migration$;
+    CREATE UNIQUE INDEX IF NOT EXISTS inbound_deliveries_cursor ON ${db.schema}.inbound_deliveries(listener_id,delivery_seq);
     CREATE INDEX IF NOT EXISTS inbound_deliveries_recent ON ${db.schema}.inbound_deliveries(owner,listener_id,received_at DESC);
     CREATE TABLE IF NOT EXISTS ${db.schema}.inbound_stream_batches (
       owner text NOT NULL,
@@ -397,16 +411,52 @@ export class InboundListeners {
     return publicListener(row);
   }
 
-  async deliveries(access: Access, model: PublishedOntology, raw: unknown) {
-    const input = inboundDeliveriesQuerySchema.parse(raw);
-    await access.refresh();
+  private async ownedListener(access: Access, model: PublishedOntology, id: string, client?: Sql) {
+    await access.refresh(client);
     access.requireReadScope(access.principal.owner);
     const listener = (await this.db.query<ListenerRow>(
       `SELECT * FROM ${this.db.schema}.inbound_listeners WHERE id=$1 AND owner=$2 AND ontology=$3`,
-      [input.listenerId, access.principal.owner, model.document.id],
+      [id, access.principal.owner, model.document.id], client,
     )).rows[0];
     if (!listener) throw new NotFound('Inbound listener is unavailable');
     access.require(model.document.id, 'ingest_listener' as Permission, `${model.document.id}/listener/${listener.datasource}`);
+    return listener;
+  }
+
+  async eventPage(access: Access, model: PublishedOntology, raw: unknown) {
+    const { listenerId, limit, eventPage } = inboundDeliveriesQuerySchema.parse(raw);
+    if (!eventPage) throw new InvalidInput('Missing delivery event page');
+    return this.db.withOwner(access.actorOwner, () => this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
+      const listener = await this.ownedListener(access, model, listenerId, client);
+      this.assertActive(listener);
+      const s = this.db.schema;
+      const ready = await this.db.query(`SELECT 1 FROM pg_attribute
+        WHERE attrelid='${s}.inbound_deliveries'::regclass AND attname='delivery_seq'
+          AND attidentity='a' AND NOT attisdropped`, [], client);
+      if (!ready.rowCount) throw new Conflict('Delivery event pages require a maintenance storage upgrade');
+      return readEventPage('inbound_listeners', listener.id, limit, eventPage.cursor, async (from, count) =>
+        (await this.db.query<Omit<DeliveryRow, 'error'> & { event_position: string }>(
+          `SELECT delivery_seq::text AS event_position, listener_id, owner, delivery_id, payload_digest,
+                  index_transaction_id, offset_value::text, state, received_at
+             FROM ${s}.inbound_deliveries
+            WHERE owner=$1 AND listener_id=$2 AND delivery_seq >= $3::bigint
+            ORDER BY delivery_seq LIMIT $4`,
+          [listener.owner, listener.id, from, count], client)).rows,
+        row => ({
+          eventId: row.delivery_id, eventType: 'inbound_delivery',
+          payload: {
+            listenerId: row.listener_id, deliveryId: row.delivery_id, state: row.state,
+            payloadDigest: row.payload_digest, indexTransactionId: row.index_transaction_id,
+            offset: row.offset_value, receivedAt: row.received_at.toISOString(),
+          },
+        }));
+    }), { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id });
+  }
+
+  async deliveries(access: Access, model: PublishedOntology, raw: unknown) {
+    const input = deliveryDiagnosticsSchema.parse(raw);
+    await this.ownedListener(access, model, input.listenerId);
     return this.db.withOwner(access.actorOwner, async () => {
       const values: unknown[] = [access.principal.owner, input.listenerId];
       let filter = '';
@@ -548,25 +598,29 @@ export class InboundListeners {
       if (listener.secret_ref) requireListenerSecret(access, listener.ontology, listener.datasource, listener.auth_kind, listener.secret_ref);
       if (listener.normalizer_function) validateNormalizer(access, model, listener.normalizer_function);
 
-      // Fast-path idempotency check before invoking normalizer.
-      const existing = (await this.db.query<DeliveryRow>(
-        `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3`,
-        [listener.owner, listener.id, deliveryId],
-      )).rows[0];
-      if (existing) {
+      // Reuse the exact same receipt and digest check before normalization and
+      // under the listener lock, including when normalization failed.
+      const replay = async (client?: Sql) => {
+        const existing = (await this.db.query<DeliveryRow>(
+          `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3${client ? ' FOR UPDATE' : ''}`,
+          [listener.owner, listener.id, deliveryId], client,
+        )).rows[0];
+        if (!existing) return;
         if (existing.payload_digest !== payloadDigest) throw new Conflict('Delivery ID already exists with a different payload');
         return {
-          status: existing.state === 'dead_letter' ? 422 : 202,
+          status: existing.state === 'dead_letter' ? 422 as const : 202 as const,
           body: {
             deliveryId,
-            state: existing.state === 'dead_letter' ? 'dead_letter' : 'enqueued',
+            state: existing.state === 'dead_letter' ? 'dead_letter' as const : 'enqueued' as const,
             duplicate: true,
             indexTransactionId: existing.index_transaction_id,
             offset: existing.offset_value !== null ? Number(existing.offset_value) : null,
             ...(existing.error ? { error: existing.error } : {}),
           },
         };
-      }
+      };
+      const existing = await replay();
+      if (existing) return existing;
 
       let parsedRaw: unknown;
       try {
@@ -575,19 +629,35 @@ export class InboundListeners {
         throw new InvalidInput('Webhook body must be valid JSON');
       }
 
-      const deadLetter = async (reason: string) => {
+      // Both paths take this row lock BEFORE assigning the delivery identity. A later
+      // sequence for the same listener can never commit ahead of an earlier one.
+      const lockListener = async (client: Sql) => {
+        const current = (await this.db.query<ListenerRow>(
+          `SELECT * FROM ${this.db.schema}.inbound_listeners WHERE id=$1 FOR UPDATE`,
+          [listener.id], client,
+        )).rows[0];
+        if (!current) throw new Unauthorized('Inbound listener is unavailable');
+        this.assertActive(current);
+        if (!isDeepStrictEqual(current, listener)) throw new Unauthorized('Inbound listener configuration changed');
+        await access.refresh(client);
+        access.requireWriteScope(listener.owner);
+        return current;
+      };
+      const deadLetter = (reason: string) => this.db.transaction(async client => {
+        await lockListener(client);
+        const raced = await replay(client);
+        if (raced) return raced;
         const safeError = reason.slice(0, 500);
         await this.db.query(
           `INSERT INTO ${this.db.schema}.inbound_deliveries(listener_id,owner,delivery_id,payload_digest,state,error)
-            VALUES($1,$2,$3,$4,'dead_letter',$5)
-            ON CONFLICT (listener_id,delivery_id) DO NOTHING`,
-          [listener.id, listener.owner, deliveryId, payloadDigest, safeError],
+            VALUES($1,$2,$3,$4,'dead_letter',$5)`,
+          [listener.id, listener.owner, deliveryId, payloadDigest, safeError], client,
         );
         return {
           status: 422 as const,
           body: { deliveryId, state: 'dead_letter' as const, duplicate: false, error: safeError },
         };
-      };
+      });
 
       let normalized: z.output<typeof normalizedPayloadSchema>;
       try {
@@ -634,36 +704,9 @@ export class InboundListeners {
           ], client);
           // The revoke UPDATE conflicts with this lock until enqueue commits.
           // Never hold it during external secret resolution or normalization.
-          const current = (await this.db.query<ListenerRow>(
-            `SELECT * FROM ${this.db.schema}.inbound_listeners WHERE id=$1 FOR UPDATE`,
-            [listener.id], client,
-          )).rows[0];
-          if (!current) throw new Unauthorized('Inbound listener is unavailable');
-          this.assertActive(current);
-          if (!isDeepStrictEqual(current, listener)) throw new Unauthorized('Inbound listener configuration changed');
-          // Refresh all recorded requirements, including the exact secret binding.
-          await access.refresh(client);
-          access.requireWriteScope(listener.owner);
-          // Re-check inside transaction for concurrent duplicate delivery safety.
-          const raced = (await this.db.query<DeliveryRow>(
-            `SELECT * FROM ${this.db.schema}.inbound_deliveries WHERE owner=$1 AND listener_id=$2 AND delivery_id=$3 FOR UPDATE`,
-            [listener.owner, listener.id, deliveryId],
-            client,
-          )).rows[0];
-          if (raced) {
-            if (raced.payload_digest !== payloadDigest) throw new Conflict('Delivery ID already exists with a different payload');
-            return {
-              status: raced.state === 'dead_letter' ? (422 as const) : (202 as const),
-              body: {
-                deliveryId,
-                state: raced.state === 'dead_letter' ? ('dead_letter' as const) : ('enqueued' as const),
-                duplicate: true,
-                indexTransactionId: raced.index_transaction_id,
-                offset: raced.offset_value !== null ? Number(raced.offset_value) : null,
-                ...(raced.error ? { error: raced.error } : {}),
-              },
-            };
-          }
+          const current = await lockListener(client);
+          const raced = await replay(client);
+          if (raced) return raced;
           this.assertActive(current);
           const receipt = await this.indexing.submitNext(
             access,
