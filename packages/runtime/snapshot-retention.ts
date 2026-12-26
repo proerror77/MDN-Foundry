@@ -334,6 +334,7 @@ export async function pruneDeliveryArtifacts(db: Database, snapshotStorageRoot: 
   try {
     stagedSql = await new StagedOntologySqlService(db).reapExpired({
       now: run.now,
+      owner: run.owner,
       dryRun: run.dryRun,
       snapshotTtlMs: run.payloadDays * 86_400_000,
     });
@@ -377,16 +378,19 @@ export async function compactOperationalStorage(
   const supersededOutcomes = await compactSupersededPipelineOutcomes(db, {
     days: options.supersededOutcomeDays ?? 3,
     keepBuildsPerPipeline: options.keepBuildsPerPipeline ?? 5,
+    owner: options.owner,
     dryRun: options.dryRun,
     now: options.now,
   });
   const indexPayloads = await compactIndexTransactionPayloads(db, {
     days: options.indexPayloadDays ?? 7,
+    owner: options.owner,
     dryRun: options.dryRun,
     now: options.now,
   });
   const prunedFunctionInvocations = await new FunctionInvocations(db).prune({
     days: options.functionInvocationDays ?? 14,
+    owner: options.owner,
     dryRun: options.dryRun,
     now: options.now,
   });

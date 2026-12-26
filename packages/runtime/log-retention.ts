@@ -630,6 +630,7 @@ export interface IndexPayloadCompactionOptions {
   days?: number;
   batchSize?: number;
   maxBatches?: number;
+  owner?: string;
   dryRun?: boolean;
   now?: Date;
 }
@@ -655,6 +656,7 @@ export async function compactIndexTransactionPayloads(
   const batchSize = Math.max(50, Math.min(options.batchSize ?? 500, 5_000));
   const maxBatches = Math.max(1, options.maxBatches ?? 500);
   const dryRun = options.dryRun ?? false;
+  const owner = options.owner ?? null;
   const now = options.now ?? new Date();
   const cutoff = new Date(now.getTime() - days * 86_400_000);
   const s = db.schema;
@@ -665,8 +667,9 @@ export async function compactIndexTransactionPayloads(
          FROM ${s}.index_transactions
         WHERE state IN ('applied', 'canceled')
           AND coalesce(applied_at, submitted_at) < $1
+          AND ($2::text IS NULL OR owner = $2)
           AND NOT (input ? '_compacted')`,
-      [cutoff],
+      [cutoff, owner],
     );
     return {
       dryRun: true,
@@ -686,6 +689,7 @@ export async function compactIndexTransactionPayloads(
            FROM ${s}.index_transactions
           WHERE state IN ('applied', 'canceled')
             AND coalesce(applied_at, submitted_at) < $1
+            AND ($4::text IS NULL OR owner = $4)
             AND NOT (input ? '_compacted')
           ORDER BY submitted_at ASC, id ASC
           LIMIT $2
@@ -699,7 +703,7 @@ export async function compactIndexTransactionPayloads(
          RETURNING target.prev_bytes
        )
        SELECT prev_bytes FROM updated`,
-      [cutoff, batchSize, compactedAt],
+      [cutoff, batchSize, compactedAt, owner],
     );
     if (!rows.length) break;
     compactedTransactions += rows.length;
@@ -722,6 +726,7 @@ export interface SupersededOutcomeCompactionOptions {
   days?: number;
   batchSize?: number;
   maxBatches?: number;
+  owner?: string;
   dryRun?: boolean;
   now?: Date;
 }
@@ -751,6 +756,7 @@ export async function compactSupersededPipelineOutcomes(
   const batchSize = Math.max(500, Math.min(options.batchSize ?? 25_000, 100_000));
   const maxBatches = Math.max(1, options.maxBatches ?? 400);
   const dryRun = options.dryRun ?? false;
+  const owner = options.owner ?? null;
   const now = options.now ?? new Date();
   const cutoff = new Date(now.getTime() - days * 86_400_000);
   const s = db.schema;
@@ -762,12 +768,13 @@ export async function compactSupersededPipelineOutcomes(
          ROW_NUMBER() OVER (PARTITION BY owner, ontology, pipeline_id ORDER BY finished_at DESC NULLS LAST, started_at DESC, id DESC) AS rn
        FROM ${s}.pipeline_builds
        WHERE state = 'succeeded'
+         AND ($3::text IS NULL OR owner = $3)
      )
      SELECT id::text AS id
        FROM ranked_builds
       WHERE rn > $1
         AND coalesce(finished_at, now()) < $2`,
-    [keepBuildsPerPipeline, cutoff],
+    [keepBuildsPerPipeline, cutoff, owner],
   );
   const eligibleBuildIds = eligibleBuildRows.map(r => r.id);
   if (!eligibleBuildIds.length) {

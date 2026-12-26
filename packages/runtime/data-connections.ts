@@ -807,7 +807,7 @@ function normalizeJsonRowsToCsv(rows: Record<string, unknown>[]): { csvBuffer: B
   return { csvBuffer: encodeCsvSnapshot(headers, flatRows, ',', true), headers };
 }
 
-function compareWatermark(a: string, b: string, colType: ProbedColumnType | undefined): number {
+export function compareWatermark(a: string, b: string, colType: ProbedColumnType | undefined): number {
   if (colType === 'timestamp') {
     const ta = Date.parse(a);
     const tb = Date.parse(b);

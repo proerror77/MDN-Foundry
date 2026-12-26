@@ -187,6 +187,7 @@ export class FunctionInvocations {
     days?: number;
     batchSize?: number;
     maxBatches?: number;
+    owner?: string;
     dryRun?: boolean;
     now?: Date;
     functionNames?: readonly string[];
@@ -194,6 +195,7 @@ export class FunctionInvocations {
     const days = options?.days ?? 30;
     const batchSize = Math.max(100, Math.min(options?.batchSize ?? 25_000, 100_000));
     const maxBatches = Math.max(1, options?.maxBatches ?? 400);
+    const owner = options?.owner ?? null;
     const now = options?.now ?? new Date();
     const cutoff = new Date(now.getTime() - days * 86_400_000);
     const fnFilter = options?.functionNames?.length ? [...options.functionNames] : null;
@@ -201,8 +203,10 @@ export class FunctionInvocations {
     if (options?.dryRun) {
       const { rows: [row] } = await this.db.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM ${this.db.schema}.function_invocations
-          WHERE started_at < $1 AND ($2::text[] IS NULL OR function_name = ANY($2::text[]))`,
-        [cutoff, fnFilter],
+          WHERE started_at < $1
+            AND ($2::text[] IS NULL OR function_name = ANY($2::text[]))
+            AND ($3::text IS NULL OR owner = $3)`,
+        [cutoff, fnFilter, owner],
       );
       return row?.n ?? 0;
     }
@@ -212,14 +216,16 @@ export class FunctionInvocations {
       const res = await this.db.query(
         `WITH doomed AS (
            SELECT id FROM ${this.db.schema}.function_invocations
-            WHERE started_at < $1 AND ($2::text[] IS NULL OR function_name = ANY($2::text[]))
+            WHERE started_at < $1
+              AND ($2::text[] IS NULL OR function_name = ANY($2::text[]))
+              AND ($4::text IS NULL OR owner = $4)
             ORDER BY id ASC
             LIMIT $3
          )
          DELETE FROM ${this.db.schema}.function_invocations f
          USING doomed d
          WHERE f.id = d.id`,
-        [cutoff, fnFilter, batchSize],
+        [cutoff, fnFilter, batchSize, owner],
       );
       const count = res.rowCount ?? 0;
       totalDeleted += count;

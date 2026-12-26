@@ -250,11 +250,12 @@ function compileSingleRelationStep(
       let expr = exprByCol.get(rule.field)!;
       let colType: ProbedColumnType = typeByCol.get(rule.field) ?? 'unknown';
       if (rule.trim || rule.lowercase || rule.uppercase) {
-        expr = `CAST(${expr} AS VARCHAR)`;
-        if (rule.trim) expr = `TRIM(${expr})`;
-        if (rule.lowercase) expr = `LOWER(${expr})`;
-        if (rule.uppercase) expr = `UPPER(${expr})`;
-        colType = 'string';
+        if (colType === 'unknown') return null;
+        if (colType === 'string') {
+          if (rule.trim) expr = `TRIM(${expr})`;
+          if (rule.lowercase) expr = `LOWER(${expr})`;
+          if (rule.uppercase) expr = `UPPER(${expr})`;
+        }
       }
       if (rule.defaultValue !== undefined) {
         const withDef = compileTypedDefaultExpr(expr, colType, rule.defaultValue);
@@ -303,32 +304,40 @@ function compileSingleRelationStep(
       let expr = m.sourceField !== undefined ? quoteIdent(m.sourceField) : 'NULL';
       let colType: ProbedColumnType = m.sourceField !== undefined ? (upstream.colTypes.get(m.sourceField) ?? 'unknown') : 'unknown';
       if (m.trim || m.lowercase || m.uppercase) {
-        expr = `CAST(${expr} AS VARCHAR)`;
-        if (m.trim) expr = `TRIM(${expr})`;
-        if (m.lowercase) expr = `LOWER(${expr})`;
-        if (m.uppercase) expr = `UPPER(${expr})`;
-        colType = 'string';
+        if (expr !== 'NULL') {
+          if (colType === 'unknown') return null;
+          if (colType === 'string') {
+            if (m.trim) expr = `TRIM(${expr})`;
+            if (m.lowercase) expr = `LOWER(${expr})`;
+            if (m.uppercase) expr = `UPPER(${expr})`;
+          }
+        }
       }
       if (m.defaultValue !== undefined) {
         const withDef = compileTypedDefaultExpr(expr, colType, m.defaultValue, m.cast);
         if (!withDef) return null;
         expr = withDef.sql;
         colType = withDef.type;
-      } else if (m.cast === 'string') {
-        expr = `CAST(${expr} AS VARCHAR)`;
-        colType = 'string';
-      } else if (m.cast === 'integer') {
-        if (expr !== 'NULL' && colType !== 'integer') return null;
-        expr = `CAST(${expr} AS BIGINT)`;
-        colType = 'integer';
-      } else if (m.cast === 'number') {
-        if (expr !== 'NULL' && colType !== 'integer' && colType !== 'number') return null;
-        expr = `CAST(${expr} AS DOUBLE)`;
-        colType = 'number';
-      } else if (m.cast === 'boolean') {
-        if (expr !== 'NULL' && colType !== 'boolean') return null;
-        expr = `CAST(${expr} AS BOOLEAN)`;
-        colType = 'boolean';
+      } else {
+        if (expr !== 'NULL' && colType === 'string') {
+          expr = `NULLIF(${expr}, '')`;
+        }
+        if (m.cast === 'string') {
+          expr = `CAST(${expr} AS VARCHAR)`;
+          colType = 'string';
+        } else if (m.cast === 'integer') {
+          if (expr !== 'NULL' && colType !== 'integer') return null;
+          expr = `CAST(${expr} AS BIGINT)`;
+          colType = 'integer';
+        } else if (m.cast === 'number') {
+          if (expr !== 'NULL' && colType !== 'integer' && colType !== 'number') return null;
+          expr = `CAST(${expr} AS DOUBLE)`;
+          colType = 'number';
+        } else if (m.cast === 'boolean') {
+          if (expr !== 'NULL' && colType !== 'boolean') return null;
+          expr = `CAST(${expr} AS BOOLEAN)`;
+          colType = 'boolean';
+        }
       }
       nextCols.push(m.targetField);
       nextTypes.set(m.targetField, colType);

@@ -185,6 +185,7 @@ export interface StagedSqlRetentionOptions {
   jobRetentionMs?: number;
   /** Age threshold (ms) for reaping published/staged input snapshot directories. Default 3_600_000 (1h). */
   snapshotTtlMs?: number;
+  owner?: string;
   dryRun?: boolean;
 }
 
@@ -1148,6 +1149,7 @@ export class StagedOntologySqlService {
    */
   async reapExpired(options: StagedSqlRetentionOptions = {}): Promise<StagedSqlRetentionResult> {
     const dryRun = options.dryRun ?? false;
+    const owner = options.owner ?? null;
     const now = options.now ?? (await this.db.query<{ at: Date }>('SELECT clock_timestamp() AS at')).rows[0]!.at;
     const cutoffIso = now.toISOString();
     const jobCutoff = new Date(now.getTime() - Math.max(0, options.jobRetentionMs ?? 0)).toISOString();
@@ -1177,15 +1179,17 @@ export class StagedOntologySqlService {
         if (reg.has_results) {
           if (dryRun) {
             const { rows: [r] } = await this.db.query<{ n: number }>(
-              `SELECT count(*)::int AS n FROM ${s}.staged_query_results WHERE expires_at <= $1::timestamptz`,
-              [cutoffIso],
+              `SELECT count(*)::int AS n FROM ${s}.staged_query_results
+               WHERE expires_at <= $1::timestamptz AND ($2::text IS NULL OR data_owner = $2)`,
+              [cutoffIso, owner],
               client,
             );
             stagedQueryResults = r?.n ?? 0;
           } else {
             const res = await this.db.query(
-              `DELETE FROM ${s}.staged_query_results WHERE expires_at <= $1::timestamptz`,
-              [cutoffIso],
+              `DELETE FROM ${s}.staged_query_results
+               WHERE expires_at <= $1::timestamptz AND ($2::text IS NULL OR data_owner = $2)`,
+              [cutoffIso, owner],
               client,
             );
             stagedQueryResults = res.rowCount ?? 0;
@@ -1195,15 +1199,17 @@ export class StagedOntologySqlService {
         if (reg.has_ballista) {
           if (dryRun) {
             const { rows: [r] } = await this.db.query<{ n: number }>(
-              `SELECT count(*)::int AS n FROM ${s}.staged_ballista_jobs WHERE expires_at <= $1::timestamptz`,
-              [cutoffIso],
+              `SELECT count(*)::int AS n FROM ${s}.staged_ballista_jobs
+               WHERE expires_at <= $1::timestamptz AND ($2::text IS NULL OR data_owner = $2)`,
+              [cutoffIso, owner],
               client,
             );
             stagedBallistaJobs = r?.n ?? 0;
           } else {
             const res = await this.db.query(
-              `DELETE FROM ${s}.staged_ballista_jobs WHERE expires_at <= $1::timestamptz`,
-              [cutoffIso],
+              `DELETE FROM ${s}.staged_ballista_jobs
+               WHERE expires_at <= $1::timestamptz AND ($2::text IS NULL OR data_owner = $2)`,
+              [cutoffIso, owner],
               client,
             );
             stagedBallistaJobs = res.rowCount ?? 0;
@@ -1213,8 +1219,9 @@ export class StagedOntologySqlService {
         if (dryRun) {
           const { rows: [acc] } = await this.db.query<{ n: number }>(
             `SELECT count(*)::int AS n FROM ${s}.query_jobs
-             WHERE state = 'accepted' AND generation = 0 AND expires_at <= $1::timestamptz`,
-            [cutoffIso],
+             WHERE state = 'accepted' AND generation = 0 AND expires_at <= $1::timestamptz
+               AND ($2::text IS NULL OR data_owner = $2)`,
+            [cutoffIso, owner],
             client,
           );
           expiredAcceptedJobs = acc?.n ?? 0;
@@ -1222,8 +1229,9 @@ export class StagedOntologySqlService {
           const accRes = await this.db.query(
             `UPDATE ${s}.query_jobs
              SET state = 'expired'
-             WHERE state = 'accepted' AND generation = 0 AND expires_at <= $1::timestamptz`,
-            [cutoffIso],
+             WHERE state = 'accepted' AND generation = 0 AND expires_at <= $1::timestamptz
+               AND ($2::text IS NULL OR data_owner = $2)`,
+            [cutoffIso, owner],
             client,
           );
           expiredAcceptedJobs = accRes.rowCount ?? 0;
@@ -1233,8 +1241,9 @@ export class StagedOntologySqlService {
           `SELECT id::text AS id
            FROM ${s}.query_jobs
            WHERE state IN ('succeeded', 'failed', 'cancelled', 'expired')
-             AND COALESCE(result_expires_at, expires_at) <= $1::timestamptz`,
-          [jobCutoff],
+             AND COALESCE(result_expires_at, expires_at) <= $1::timestamptz
+             AND ($2::text IS NULL OR data_owner = $2)`,
+          [jobCutoff, owner],
           client,
         );
         const doomedIds = doomedRows.map(r => r.id);
@@ -1270,12 +1279,12 @@ export class StagedOntologySqlService {
     let releasedWorkerJobs = 0;
 
     if (!dryRun && this.ballista) {
-      if (options.now === undefined) {
+      if (options.now === undefined && owner === null) {
         for await (const count of this.ballista.results.reapExpired()) {
           resultPartitionBatches += count;
         }
       }
-      if (this.ballista.catalog.reapSnapshotsOlderThan) {
+      if (this.ballista.catalog.reapSnapshotsOlderThan && owner === null) {
         inputSnapshots = await this.ballista.catalog.reapSnapshotsOlderThan(snapshotCutoffMs);
       }
       const releaseFn = (this.ballista.transport as { releaseJob?: (jobId: string) => Promise<boolean> }).releaseJob;
