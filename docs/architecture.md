@@ -89,6 +89,9 @@ SDK 版本、业务定义摘要和安装的活动发布分别记录。同一业�
 | `FOUNDRY_METRICS_REQUIRE_AUTH` | `false` | 为 `true` 时将 `/metrics` 置于 Bearer 鉴权中间件之后 |
 | `FOUNDRY_METRICS_PATH` | `/metrics` | Gateway 挂载指标端点的自定义路径（须以 `/` 开头） |
 | `FOUNDRY_AIFDE_URL` | 空（未启用） | 工作台同源 AI FDE 代理（`/workbench/aifde/*`）指向的上游 MDN-Agents 服务基地址 |
+| `FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID` | 沿用 `FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID` | 可选的 AIP Evolve 专用 MCP 服务 UUID。固定演进运行的目标，聊天与提案仍使用原默认服务。显式空值或格式错误将阻止演进请求。 |
+| `FOUNDRY_AIFDE_EVOLVE_TOKEN` | 空 | 可选的独立 Bearer 令牌原值，仅用于演进运行和专用目录。必须与普通操作令牌及审批令牌不同。 |
+| `FOUNDRY_AIFDE_EVOLVE_CLIENT_ID` | 空 | 仅允许服务端已验证的对应客户端使用独立演进令牌。同一 owner 的其他客户端无权使用。两项须同时设置且指定有效的专用 MCP，否则演进不可用。设置任一配对项即禁止通过工作台的 `/eval/datasets` 和 `/packs` 读取原始列表。配对模式通过 `GET /api/evolve/catalog` 加载评估数据集与技能包摘要，无需向用户授予管理员权限。 |
 | `FOUNDRY_AIFDE_TOKEN` | 空 | 同源 AI FDE 代理调用上游操作端点的 Bearer 令牌（服务端注入，不暴露给浏览器） |
 | `FOUNDRY_AIFDE_REVIEWER_TOKEN` | 空 | 可选独立审阅人 Bearer 令牌，用于双身份审批闭环 |
 | `FOUNDRY_LICENSE_REQUIRED` | `false` | 为 `1`/`true` 时启用 fail-closed 离线 Ed25519 商业许可证门禁（可配合 `FOUNDRY_LICENSE_FILE` / `FOUNDRY_LICENSE_JSON`、`FOUNDRY_LICENSE_PUBLIC_KEY` / `FOUNDRY_LICENSE_KEYRING` 与 `FOUNDRY_LICENSE_STRICT_ENTITLEMENTS`） |

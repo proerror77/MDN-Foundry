@@ -155,6 +155,12 @@ export function computeEvolveBriefPreview(draft) {
 export const EVOLVE_ALLOWED_PROMPT_FIELDS = Object.freeze(['systemPrompt', 'goal']);
 
 export function buildEvolveRunPayload(draft, defaults = {}) {
+  const { evolveMcpServerId = defaults.mcpServerId } = defaults;
+  if (defaults.evolveAccess === 'forbidden') throw new Error('当前客户端未获授权使用演进。');
+  if (defaults.evolveAccess === 'invalid') throw new Error('演进专用配置无效。');
+  if (defaults.evolveMcpServerId === null) {
+    throw new Error('请修正 FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID。');
+  }
   const allowedModels = (Array.isArray(draft.allowedModels) ? draft.allowedModels : []).map((m) => ({
     provider: m.provider,
     name: m.name ?? m.model,
@@ -184,7 +190,7 @@ export function buildEvolveRunPayload(draft, defaults = {}) {
   return {
     title: String(draft.title || '').trim() || `${draft.workflowName || 'Workflow'} · ${GOAL_BY_ID.get(draft.goalKind)?.label ?? '演进'}`,
     target: {
-      ...(defaults.mcpServerId ? { mcp_server_id: defaults.mcpServerId } : {}),
+      ...(evolveMcpServerId ? { mcp_server_id: evolveMcpServerId } : {}),
       workflow_id: draft.workflowId,
       base_revision: String(draft.baseRevision),
       ...(draft.stepId ? { step_id: draft.stepId } : {}),
@@ -611,13 +617,15 @@ export async function renderAipEvolvePage(container, ctx) {
     if (!current()) return false;
     const readList = (label, path, keys) => read(label, () => aifdeFetch(path),
       (data) => normalizeArrayResponse(data, keys));
-    const [runs, datasets, packs] = status?.configured && status.healthy
-      ? await Promise.all([
-          readList('运行记录', '/evolve/runs', ['items', 'runs']),
-          readList('评估数据集', '/eval/datasets', ['items', 'datasets']),
-          readList('技能包', '/packs', ['items', 'installations', 'packs']),
-        ])
-      : [null, null, null];
+    const available = status?.configured && status.healthy && status.defaults?.evolveMcpServerId !== null;
+    const catalog = available && status.defaults?.evolveCatalog ? aifdeFetch('/evolve/catalog') : null;
+    const [runs, datasets, packs] = available ? await Promise.all([
+      readList('运行记录', '/evolve/runs', ['items', 'runs']),
+      catalog ? read('评估数据集', () => catalog, (data) => Array.isArray(data?.datasets) ? data.datasets : null)
+        : readList('评估数据集', '/eval/datasets', ['items', 'datasets']),
+      catalog ? read('技能包', () => catalog, (data) => Array.isArray(data?.packs) ? data.packs : null)
+        : readList('技能包', '/packs', ['items', 'installations', 'packs']),
+    ]) : [null, null, null];
 
     if (!current()) return false;
     ui.readErrors = errors;
@@ -749,7 +757,12 @@ export async function renderAipEvolvePage(container, ctx) {
     if (!status.healthy) return ['MDN-Agents 服务不可达，请检查上游服务后刷新。'];
     const blockers = [];
     if (ui.runsDenied) blockers.push(ui.readErrors['运行记录'] + '，请检查 MDN-Agents 身份与访问权限。');
-    if (!status.defaults?.mcpServerId) blockers.push('请配置 FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID 以指定目标 MCP 服务。');
+    if (status.defaults?.evolveAccess === 'forbidden') blockers.push('当前客户端未获授权使用演进。');
+    else if (status.defaults?.evolveAccess === 'invalid') blockers.push('演进专用配置无效，请检查 MCP、客户端和凭据。');
+    else if (status.defaults?.evolveMcpServerId === null) blockers.push('请修正 FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID。');
+    else if (!status.defaults?.evolveMcpServerId && !status.defaults?.mcpServerId) {
+      blockers.push('请配置 FOUNDRY_AIFDE_EVOLVE_MCP_SERVER_ID 或 FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID 以指定目标 MCP 服务。');
+    }
     if (!ui.workflows.some((w) => w?.proposal && w.publication?.revision)) {
       blockers.push(ui.readErrors['工作流'] ?? '当前列表中没有已发布且包含认知步骤的工作流。');
     }
@@ -1243,10 +1256,36 @@ export async function renderAipEvolvePage(container, ctx) {
     );
   };
 
+  // A stale baseline can stop the run before a proposal is created.
+  const resumeState = (run, proposal) => {
+    const paired = ui.aifdeStatus?.defaults?.evolveCatalog === true;
+    const staleBase = ui.lastApplyOutcome?.code === 'stale_base' || run.status === 'stale_base'
+      || (paired && ui.activeGraph?.status === 'stale_base');
+    const maxIterations = run.limits?.max_iterations ?? run.max_iterations ?? ui.activeGraph?.max_iterations;
+    const currentIteration = Math.max(run.current_iteration ?? 0, ui.activeGraph?.current_iteration ?? 0);
+    const exhausted = maxIterations > 0 && currentIteration >= maxIterations;
+    const finished = [run.status, ui.activeGraph?.status, proposal?.status].some(status =>
+      ['completed', 'completed_no_improvement', 'cancelled', 'applied'].includes(status));
+    if (paired && finished) return { paired, blocked: true, resumeAlert: null };
+    const blocked = paired && (staleBase || exhausted);
+    const showAlert = paired ? blocked : ui.view === 'proposal' && proposal && staleBase;
+    const resumeAlert = showAlert
+      ? element(
+          'div',
+          { class: 'evolve-banner evolve-banner-danger', role: 'alert' },
+          element('strong', {}, staleBase ? '基线版本已过期（stale_base）' : '已达到迭代次数上限'),
+          element('span', {}, paired ? '请基于工作流的最新已发布版本新建演进。'
+            : '：工作流已发布的基线版本已发生变化，发布已安全中止。请点击「Resume with instructions…」重新基于最新已发布版本验证。'),
+        )
+      : null;
+    return { paired, blocked, resumeAlert };
+  };
+
   const renderRunGraphView = () => {
     const detail = ui.activeRunDetail;
     const run = detail?.run ?? (detail?.id ? detail : {});
     const graph = ui.activeGraph ?? {};
+    const { blocked, resumeAlert } = resumeState(run, detail?.proposal);
     const status = formatEvolveStatus(run.status ?? graph.status);
     const nodesRaw = Array.isArray(graph.nodes) ? graph.nodes : Array.isArray(detail?.nodes) ? detail.nodes : [];
     const insights = Array.isArray(graph.insights) ? graph.insights : Array.isArray(detail?.insights) ? detail.insights : [];
@@ -1263,7 +1302,7 @@ export async function renderAipEvolvePage(container, ctx) {
         render();
       }),
       button('刷新进度', () => loadRunContext(ui.activeRunId, 'run')),
-      run.status === 'created'
+      run.status === 'created' && !blocked
         ? button('执行下一轮迭代', () => executeAndRefresh(ui.activeRunId))
         : null,
       hasProposal
@@ -1406,6 +1445,7 @@ export async function renderAipEvolvePage(container, ctx) {
       'div',
       { class: 'evolve-page', 'data-testid': 'aip-evolve-run' },
       header,
+      resumeAlert,
       progressStrip,
       renderEvolveRecommendations(run, ctx, ui, aifdeFetch),
       agentGraphSection,
@@ -1417,6 +1457,7 @@ export async function renderAipEvolvePage(container, ctx) {
     const detail = ui.activeRunDetail;
     const run = detail?.run ?? (detail?.id ? detail : {});
     const proposal = detail?.proposal ?? null;
+    const { paired, blocked, resumeAlert } = resumeState(run, proposal);
     const artifact = proposal?.artifact ?? {};
     const evolveResult = proposal?.evolve_result ?? {};
     const receipt = ui.activeReceipt;
@@ -1471,6 +1512,7 @@ export async function renderAipEvolvePage(container, ctx) {
         'div',
         { class: 'evolve-page', 'data-testid': 'aip-evolve-proposal' },
         header,
+        resumeAlert,
         surface(empty('本次演进运行尚未生成 workflow_revision 提案。')),
       );
     }
@@ -1802,12 +1844,14 @@ export async function renderAipEvolvePage(container, ctx) {
     if (perms.applyDisabledReason) applyBtn.title = perms.applyDisabledReason;
 
     const resumeBtn = button('Resume with instructions…（补充指令继续）', () => {
+      if (!perms.canResume || blocked) return;
       const instrInput = element('textarea', {
         rows: 4,
-        placeholder: '输入补充指导意见（例如：降低 systemPrompt 长度、修复边界 case 或基于新已发布版本重做评估）',
+        placeholder: paired ? '输入补充指导意见（例如：缩短系统提示词或修复边界用例）'
+          : '输入补充指导意见（例如：降低 systemPrompt 长度、修复边界 case 或基于新已发布版本重做评估）',
       });
       instrInput.value = ui.resumeInstructions;
-      const rebaseInput = element('input', {
+      const rebaseInput = paired ? null : element('input', {
         type: 'number',
         min: 1,
         placeholder: '若发生 stale_base，可指定新的已发布基线版本号（可选）',
@@ -1819,13 +1863,13 @@ export async function renderAipEvolvePage(container, ctx) {
           'div',
           {},
           field('补充指令', instrInput),
-          field('重新基于已发布版本（Rebase Revision，可选）', rebaseInput),
+          rebaseInput ? field('重新基于已发布版本（Rebase Revision，可选）', rebaseInput) : null,
           button(
             '提交并继续演进',
             async () => {
               const instructions = instrInput.value.trim();
               if (!instructions) throw new Error('请填写补充演进指令');
-              const rebaseNum = Number(rebaseInput.value);
+              const rebaseNum = rebaseInput ? Number(rebaseInput.value) : 0;
               await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/resume`, {
                 method: 'POST',
                 body: {
@@ -1845,17 +1889,7 @@ export async function renderAipEvolvePage(container, ctx) {
         ),
       );
     });
-    resumeBtn.disabled = !perms.canResume;
-
-    const staleBaseAlert =
-      ui.lastApplyOutcome?.code === 'stale_base' || run.status === 'stale_base'
-        ? element(
-            'div',
-            { class: 'evolve-banner evolve-banner-danger', role: 'alert' },
-            element('strong', {}, '基线版本已过期（stale_base）'),
-            element('span', {}, '：工作流已发布的基线版本已发生变化，发布已安全中止。请点击「Resume with instructions…」重新基于最新已发布版本验证。'),
-          )
-        : null;
+    resumeBtn.disabled = !perms.canResume || blocked;
 
     const governanceBar = surface(
       element('h3', {}, '四眼审批与受控发布（Approve → Apply: publish）'),
@@ -1867,7 +1901,7 @@ export async function renderAipEvolvePage(container, ctx) {
         element('span', {}, `批准人：${proposal.approved_by || '尚未批准'}`),
         element('span', {}, `产物摘要 (mdn-jcs-v1)：${String(proposal.artifact_digest || canonicalizeArtifactJson(artifact)).slice(0, 16)}…`),
       ),
-      staleBaseAlert,
+      resumeAlert,
       element('div', { class: 'evolve-grid-2' }, field('独立审阅人令牌（可选）', reviewerTokenInput), field('审阅 / 发布备注', commentInput)),
       element(
         'div',
