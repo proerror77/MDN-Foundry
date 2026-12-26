@@ -252,3 +252,158 @@ test('A verified publication enables explicit monitoring and immutable human jud
   await assert.rejects(click('确认验收通过'), /范围/);
   assert.equal(calls.length, 4);
 });
+
+async function evolveList(t: TestContext) {
+  const { renderAipEvolvePage } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/aip-evolve.js')).href);
+  const status = { configured: true, healthy: true, defaults: { mcpServerId: randomUUID() } };
+  const replies = new Map<string, unknown>([
+    ['/status', status],
+    ['/evolve/runs', { runs: [{ id: 'previous-run' }] }],
+    ['/eval/datasets', []],
+    ['/packs', { installations: [{ pack_id: 'aip-evolve', status: 'released' }] }],
+    ['workflows', { items: [{ id: target.workflow_id, proposal: { name: 'step' }, publication: { revision: 1 } }] }],
+    ['list_cleared_models', { allowedModels: [{ provider: 'local', model: 'approved' }] }],
+    ['list_sets', { items: [] }],
+  ]);
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const reply = await replies.get(url.replace('/workbench/aifde', ''));
+    if (reply instanceof Error) throw reply;
+    if (typeof reply === 'number') return Response.json({ error: 'private server detail' }, { status: reply });
+    return Response.json(reply);
+  });
+  const buttons = new Map<string, { action: () => Promise<void>; disabled?: boolean }>();
+  const element = (_tag: string, _attrs: unknown, ...children: unknown[]) => children.flat(Infinity).join(' ');
+  let content = '';
+  const state = { page: 'aipEvolve', organization: 'first', ontology: target.target_ontology };
+  const container = { replaceChildren(value: string) { content = value; } };
+  const mount = () => renderAipEvolvePage(container, {
+    state, element,
+    heading: (...children: unknown[]) => children.join(' '),
+    surface: (value: unknown, ...rest: unknown[]) => [value, ...rest].join(' '),
+    empty: (value: string) => value, table: (_headers: unknown, rows: unknown[]) => rows.flat(Infinity).join(' '),
+    button(label: string, action: () => Promise<void>) {
+      const button = { action };
+      buttons.set(label, button);
+      return button;
+    },
+    service: async (name: string) => {
+      const reply = replies.get(name);
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+  });
+  await mount();
+  return {
+    replies, status, state, mount, text: () => content, refresh: () => buttons.get('刷新')!.action(),
+    canCreate: () => !buttons.get('+ 新建演进')!.disabled,
+  };
+}
+
+test('Evolve distinguishes failed and invalid status reads from a disconnected or unconfigured bridge', async t => {
+  const page = await evolveList(t);
+  assert.match(page.text(), /previous-run/);
+  assert.equal(page.canCreate(), true);
+  for (const failure of [403, new Error('network'), { error: 'proxy' }]) {
+    page.replies.set('/status', failure);
+    await page.refresh();
+    assert.equal(page.canCreate(), false);
+    assert.match(page.text(), /桥接状态读取失败/);
+    if (failure === 403) assert.match(page.text(), /HTTP 403/);
+    assert.doesNotMatch(page.text(), /未配置|暂无 AIP Evolve|previous-run|技能包已安装|private server detail/);
+    assert.match(page.text(), /local\/approved/);
+  }
+  page.replies.set('/status', { configured: false, healthy: false });
+  await page.refresh();
+  assert.match(page.text(), /桥接未配置/);
+  assert.equal(page.canCreate(), false);
+  page.replies.set('/status', { configured: true, healthy: false });
+  await page.refresh();
+  assert.match(page.text(), /服务不可达/);
+  assert.equal(page.canCreate(), false);
+  page.replies.set('/status', page.status);
+  await page.refresh();
+  assert.equal(page.canCreate(), true);
+  assert.match(page.text(), /previous-run/);
+});
+
+test('Evolve shows partial outages, drops stale results and allows representative cases without a pack or dataset', async t => {
+  const page = await evolveList(t);
+  assert.match(page.text(), /技能包已安装/);
+  page.replies.set('/packs', [{ pack_id: 'aip-evolve', status: 'installed' }]);
+  await page.refresh();
+  assert.match(page.text(), /技能包已安装，尚未进入暂存或发布状态/);
+  assert.equal(page.canCreate(), true);
+  for (const status of [401, 403]) {
+    page.replies.set('/evolve/runs', status);
+    await page.refresh();
+    assert.match(page.text(), /身份与访问权限/);
+    assert.equal(page.canCreate(), false);
+  }
+  page.replies.set('/packs', 503);
+  page.replies.set('/eval/datasets', 403);
+  page.replies.set('/evolve/runs', { error: 'invalid' });
+  await page.refresh();
+  assert.match(page.text(), /技能包读取失败.*503/);
+  assert.match(page.text(), /评估数据集读取失败.*403/);
+  assert.match(page.text(), /运行记录读取失败/);
+  assert.doesNotMatch(page.text(), /技能包已安装|暂无 AIP Evolve|previous-run|private server detail/);
+  page.replies.set('/evolve/runs', []);
+  page.replies.set('/packs', [{ pack_id: 'aip-evolve', status: 'archived' }]);
+  await page.refresh();
+  assert.match(page.text(), /暂无 AIP Evolve/);
+  assert.match(page.text(), /未发现可用的 aip-evolve/);
+  assert.equal(page.canCreate(), true);
+});
+
+test('Evolve requires MCP routing, published cognitive workflows and approved models without hiding history', async t => {
+  const page = await evolveList(t);
+  for (const [key, reply, expected] of [
+    ['/status', { configured: true, healthy: true, defaults: {} }, /MCP/],
+    ['workflows', { items: [{ proposal: {} }] }, /已发布/],
+    ['workflows', new Error('network'), /工作流读取失败/],
+    ['list_cleared_models', { allowedModels: [] }, /核准/],
+    ['list_cleared_models', new Error('network'), /模型清单读取失败/],
+  ] as const) {
+    const original = page.replies.get(key);
+    page.replies.set(key, reply);
+    await page.refresh();
+    assert.equal(page.canCreate(), false, key);
+    assert.match(page.text(), expected);
+    if (reply instanceof Error) assert.doesNotMatch(page.text(), /当前账户没有/);
+    assert.match(page.text(), /previous-run/);
+    page.replies.set(key, original);
+  }
+});
+
+test('Evolve ignores late refreshes after navigation, organization or ontology changes', async t => {
+  const page = await evolveList(t);
+  for (const key of ['page', 'organization', 'ontology'] as const) {
+    const original = page.state[key];
+    let finish!: (reply: unknown) => void;
+    page.replies.set('workflows', new Promise(resolve => { finish = resolve; }));
+    const before = page.text();
+    const pending = page.refresh();
+    page.state[key] = 'another-scope';
+    finish({ items: [] });
+    await pending;
+    assert.equal(page.text(), before, key);
+    page.state[key] = original;
+  }
+});
+
+test('Evolve ignores late lists when a newer refresh or page mount already completed', async t => {
+  const page = await evolveList(t);
+  for (const newer of [page.refresh, page.mount]) {
+    let finish!: (reply: unknown) => void;
+    page.replies.set('/evolve/runs', new Promise(resolve => { finish = resolve; }));
+    const pending = page.refresh();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    page.replies.set('/evolve/runs', [{ id: 'current-run' }]);
+    await newer();
+    assert.match(page.text(), /current-run/);
+    finish([{ id: 'obsolete-run' }]);
+    await pending;
+    assert.match(page.text(), /current-run/);
+    assert.doesNotMatch(page.text(), /obsolete-run/);
+  }
+});

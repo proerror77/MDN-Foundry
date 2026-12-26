@@ -269,13 +269,8 @@ export function computeProposalPermissions({
 }
 
 function normalizeArrayResponse(data, keys = ['items', 'runs', 'datasets', 'packs']) {
-  if (Array.isArray(data)) return data;
-  if (data && typeof data === 'object') {
-    for (const k of keys) {
-      if (Array.isArray(data[k])) return data[k];
-    }
-  }
-  return [];
+  const rows = Array.isArray(data) ? data : keys.map((key) => data?.[key]).find(Array.isArray);
+  return rows?.every((row) => row && typeof row === 'object' && !Array.isArray(row)) ? rows : null;
 }
 
 function extractModelLabel(llmOrModel) {
@@ -482,14 +477,26 @@ export function renderEvolveRecommendations(run, ctx, ui, aifdeFetch) {
   );
 }
 
+// A new mount can reuse #main even when the workbench scope is unchanged.
+const evolveMounts = new WeakMap();
+
 export async function renderAipEvolvePage(container, ctx) {
   const { element, field, button, heading, surface, table, empty, notice, modal, select, request, service, state } = ctx;
 
+  if (state.page !== 'aipEvolve') return;
+  const { ontology, organization } = state;
+  const mount = Symbol();
+  evolveMounts.set(container, mount);
+  const isCurrentPage = () => evolveMounts.get(container) === mount && state.page === 'aipEvolve'
+    && state.ontology === ontology && state.organization === organization;
+  let refreshGeneration = 0;
+
   const ui = {
     view: 'list', // 'list' | 'new' | 'review' | 'run' | 'proposal'
-    loading: false,
+    readErrors: {},
     aifdeStatus: null,
-    evolvePackInstalled: null,
+    evolvePackState: null,
+    runsDenied: false,
     workflows: [],
     clearedModels: null,
     evalDatasets: [],
@@ -572,47 +579,74 @@ export async function renderAipEvolvePage(container, ctx) {
   };
 
   const loadBootstrapData = async () => {
-    const [statusRes, wfRes, clearedRes, setsRes] = await Promise.all([
-      aifdeFetch('/status').catch(() => ({ configured: false, healthy: false, mode: 'local_foundry_only' })),
-      safeService('workflows', {}, { items: [] }),
-      safeService('list_cleared_models', {}, { clearedModels: [], allowedModels: [], driverModels: [] }),
-      safeService('list_sets', {}, { items: [] }),
-    ]);
-    ui.aifdeStatus = statusRes;
-    ui.workflows = Array.isArray(wfRes?.items) ? wfRes.items : [];
-    ui.clearedModels = clearedRes;
-    ui.objectSets = Array.isArray(setsRes?.items) ? setsRes.items : [];
-
-    if (statusRes?.configured && statusRes?.healthy) {
-      const [runsRes, dsRes, packsRes] = await Promise.all([
-        aifdeFetch('/evolve/runs').catch(() => []),
-        aifdeFetch('/eval/datasets').catch(() => []),
-        aifdeFetch('/packs').catch(() => null),
-      ]);
-      ui.runs = normalizeArrayResponse(runsRes, ['items', 'runs']);
-      ui.evalDatasets = normalizeArrayResponse(dsRes, ['items', 'datasets']);
-      if (packsRes !== null) {
-        const packs = normalizeArrayResponse(packsRes, ['items', 'installations', 'packs']);
-        ui.evolvePackInstalled = packs.some((p) => {
-          const status = String(p?.status ?? '').trim().toLowerCase();
-          if (status === 'archived') return false;
-          const id = String(p?.pack_id ?? p?.id ?? p?.name ?? '').toLowerCase();
-          return id === 'aip-evolve' || id.includes('aip-evolve');
-        });
+    if (!isCurrentPage()) return false;
+    const generation = ++refreshGeneration;
+    const current = () => generation === refreshGeneration && isCurrentPage();
+    const errors = {};
+    let runsDenied = false;
+    // Never display raw upstream errors (which can include server or customer data).
+    const read = async (label, fetchValue, parse) => {
+      try {
+        const value = parse(await fetchValue());
+        if (value != null) return value;
+        errors[label] = label + '读取失败（响应格式异常）';
+      } catch (error) {
+        if (label === '运行记录' && [401, 403].includes(error?.status)) runsDenied = true;
+        const http = Number.isInteger(error?.status) ? `（HTTP ${error.status}）` : '';
+        errors[label] = label + '读取失败' + http;
       }
-    } else {
-      ui.runs = [];
-      ui.evalDatasets = [];
-    }
+      return null;
+    };
+    const readService = (label, op, parse) =>
+      read(label, () => service(op, {}, { bypassCache: true }), parse);
+    const items = (data) => normalizeArrayResponse(data, ['items']);
+    const [status, workflows, models, sets] = await Promise.all([
+      read('AI FDE 桥接状态', () => aifdeFetch('/status'), (data) =>
+        typeof data?.configured === 'boolean' && typeof data.healthy === 'boolean' ? data : null),
+      readService('工作流', 'workflows', items),
+      readService('模型清单', 'list_cleared_models', (data) => Array.isArray(data?.allowedModels) &&
+        data.allowedModels.every((m) => m?.provider && m.model) ? data : null),
+      readService('对象集合', 'list_sets', items),
+    ]);
+    if (!current()) return false;
+    const readList = (label, path, keys) => read(label, () => aifdeFetch(path),
+      (data) => normalizeArrayResponse(data, keys));
+    const [runs, datasets, packs] = status?.configured && status.healthy
+      ? await Promise.all([
+          readList('运行记录', '/evolve/runs', ['items', 'runs']),
+          readList('评估数据集', '/eval/datasets', ['items', 'datasets']),
+          readList('技能包', '/packs', ['items', 'installations', 'packs']),
+        ])
+      : [null, null, null];
 
-    // Seed default allowedModels from Foundry cleared & driver-supported intersection.
-    if (ui.draft.allowedModels.length === 0 && Array.isArray(ui.clearedModels?.allowedModels)) {
-      ui.draft.allowedModels = ui.clearedModels.allowedModels.map((m) => ({ provider: m.provider, name: m.model }));
-    }
-    if (!ui.draft.workflowId) {
-      const eligible = ui.workflows.find((w) => w?.proposal && w?.publication?.revision);
-      if (eligible) selectDraftWorkflow(eligible);
-    }
+    if (!current()) return false;
+    ui.readErrors = errors;
+    ui.aifdeStatus = status;
+    ui.workflows = workflows ?? [];
+    ui.clearedModels = models;
+    ui.objectSets = sets ?? [];
+    ui.runs = runs;
+    ui.runsDenied = runsDenied;
+    ui.evalDatasets = datasets ?? [];
+    const installations = packs?.filter((p) =>
+      p?.pack_id === 'aip-evolve' && !p.archived_at && p.status !== 'archived');
+    ui.evolvePackState = !installations ? null
+      : installations.some((p) => ['staged', 'released'].includes(p.status)) ? 'available'
+      : installations.some((p) => p.status === 'installed') ? 'installed' : 'unavailable';
+
+    // Reconcile draft selections against this refresh, including revoked model grants.
+    const draft = ui.draft;
+    const allowed = models?.allowedModels ?? [];
+    const stillAllowed = (m) => allowed.some((a) => a.provider === m.provider && a.model === m.name);
+    draft.allowedModels = draft.allowedModels.length
+      ? draft.allowedModels.filter(stillAllowed)
+      : allowed.map((m) => ({ provider: m.provider, name: m.model }));
+    if (draft.targetModel && !stillAllowed(draft.targetModel)) draft.targetModel = null;
+    if (!ui.evalDatasets.some((d) => d.id === draft.datasetId)) draft.datasetId = '';
+    if (!ui.objectSets.some((s) => s.id === draft.objectSetId)) draft.objectSetId = '';
+    const eligible = ui.workflows.filter((w) => w?.proposal && w.publication?.revision);
+    selectDraftWorkflow(eligible.find((w) => w.id === draft.workflowId) ?? eligible[0]);
+    return true;
   };
 
   const selectDraftWorkflow = (wf) => {
@@ -622,7 +656,7 @@ export async function renderAipEvolvePage(container, ctx) {
     ui.draft.baseRevision = wf.publication?.revision ?? wf.revision ?? null;
     ui.draft.stepId = wf.proposal?.name ?? '';
     ui.draft.targetType = wf.publication?.targetType ?? '';
-    ui.draft.ontology = state.ontology || '';
+    ui.draft.ontology = ontology || '';
   };
 
   const loadRunContext = async (runId, targetView = 'run') => {
@@ -693,8 +727,7 @@ export async function renderAipEvolvePage(container, ctx) {
   const executeAndRefresh = async (runId) => {
     const outcome = await executeEvolveOnce(aifdeFetch, runId);
     if (outcome.confirmed) {
-      await loadBootstrapData();
-      await loadRunContext(runId, 'run');
+      if (await loadBootstrapData()) await loadRunContext(runId, 'run');
       return;
     }
     ui.activeRunId = runId;
@@ -707,64 +740,62 @@ export async function renderAipEvolvePage(container, ctx) {
     notice('执行响应中断。原运行 ' + runId + ' 当前状态为' + formatEvolveStatus(run.status).label + '，请刷新进度。');
   };
 
-  const renderConnectionBanner = () => {
+  const launchBlockers = () => {
     const status = ui.aifdeStatus;
-    if (!status?.configured) {
-      return element(
-        'div',
-        { class: 'evolve-banner evolve-banner-warning', role: 'status' },
-        element('strong', {}, 'AI FDE 桥接未配置'),
-        element(
-          'span',
-          {},
-          '：当前工作台运行在本地只读模式（请配置 FOUNDRY_AIFDE_URL 与 MDN-Agents 服务以启动多专家 AIP Evolve 运行）。你仍可查看已核准模型与工作流修订版本。',
-        ),
-      );
+    if (!status) return [ui.readErrors['AI FDE 桥接状态'] + '，请检查登录状态与连接后刷新。'];
+    if (!status.configured) return [status.configError
+      ? 'AI FDE 桥接配置无效，请检查 FOUNDRY_AIFDE_URL。'
+      : 'AI FDE 桥接未配置，请设置 FOUNDRY_AIFDE_URL 并连接 MDN-Agents。'];
+    if (!status.healthy) return ['MDN-Agents 服务不可达，请检查上游服务后刷新。'];
+    const blockers = [];
+    if (ui.runsDenied) blockers.push(ui.readErrors['运行记录'] + '，请检查 MDN-Agents 身份与访问权限。');
+    if (!status.defaults?.mcpServerId) blockers.push('请配置 FOUNDRY_AIFDE_DEFAULT_MCP_SERVER_ID 以指定目标 MCP 服务。');
+    if (!ui.workflows.some((w) => w?.proposal && w.publication?.revision)) {
+      blockers.push(ui.readErrors['工作流'] ?? '当前列表中没有已发布且包含认知步骤的工作流。');
     }
-    if (!status?.healthy) {
-      return element(
-        'div',
-        { class: 'evolve-banner evolve-banner-danger', role: 'alert' },
-        element('strong', {}, 'MDN-Agents 服务不可达'),
-        element('span', {}, '：请检查 AI FDE 上游服务健康状态后重试。'),
-      );
+    if (!ui.clearedModels?.allowedModels.length) {
+      blockers.push(ui.readErrors['模型清单'] ?? '没有已核准且驱动支持的模型。');
     }
-    const allowedCount = ui.clearedModels?.allowedModels?.length ?? 0;
-    const packLabel =
-      ui.evolvePackInstalled === false
-        ? 'aip-evolve 技能包未安装到当前本体（仍可浏览已有记录）'
-        : ui.evolvePackInstalled === true
-          ? 'aip-evolve 技能包已安装'
-          : 'MDN-Agents 治理桥接已就绪';
+    return blockers;
+  };
+
+  const renderConnectionBanner = () => {
+    const blockers = launchBlockers();
+    const warnings = Object.values(ui.readErrors).filter((error) => !blockers.some((msg) => msg.startsWith(error)));
+    // MDN-Agents can resolve fleet agents without a workflow pack.
+    if (ui.evolvePackState === 'installed') warnings.push('aip-evolve 技能包已安装，尚未进入暂存或发布状态。');
+    if (ui.evolvePackState === 'unavailable') warnings.push('未发现可用的 aip-evolve 技能包。');
+    const issues = [...blockers, ...warnings];
+    const tone = issues.length ? 'warning' : 'info';
     return element(
       'div',
-      { class: 'evolve-banner evolve-banner-info', role: 'status' },
-      statusPill(element, packLabel, ui.evolvePackInstalled === false ? 'warning' : 'success'),
-      element('span', { class: 'subtle' }, `已核准且驱动支持的模型：${allowedCount} 个 · 本体：${state.ontology || '—'}`),
+      { class: 'evolve-banner evolve-banner-' + tone, role: issues.length ? 'alert' : 'status' },
+      blockers.length ? element('strong', {}, '暂时无法新建演进') : null,
+      issues.map((message) => element('span', {}, message)),
+      ui.evolvePackState === 'available' ? statusPill(element, 'aip-evolve 技能包已安装', 'success') : null,
+      element('span', { class: 'subtle' }, `本体：${state.ontology || '—'}`),
     );
   };
 
   const renderRunsListView = () => {
-    const canLaunch = Boolean(ui.aifdeStatus?.configured && ui.aifdeStatus?.healthy);
+    const create = button('+ 新建演进', () => {
+      if (launchBlockers().length) return;
+      ui.draft.specialistModel = null;
+      ui.view = 'new';
+      render();
+    }, 'primary');
+    create.disabled = launchBlockers().length > 0;
     const header = heading(
       'AIP Evolve',
       '协调多专家 AI FDE 团队在隔离 Scenario 中真实试验并演进已发布工作流的模型与提示词（New → Review → Evolve → Approve → Apply）。',
       button('刷新', async () => {
-        await loadBootstrapData();
-        render();
+        create.disabled = true;
+        if (await loadBootstrapData()) render();
       }),
-      button(
-        '+ 新建演进',
-        () => {
-          ui.draft.specialistModel = null;
-          ui.view = 'new';
-          render();
-        },
-        'primary',
-      ),
+      create,
     );
 
-    const rows = ui.runs.map((run) => {
+    const rows = (ui.runs ?? []).map((run) => {
       const st = formatEvolveStatus(run.status);
       const goalMeta = GOAL_BY_ID.get(run.goal?.kind);
       const wfName =
@@ -803,19 +834,13 @@ export async function renderAipEvolvePage(container, ctx) {
               statusPill(element, `${m.provider}/${m.model}`, 'success'),
             ),
           )
-        : empty('当前账户没有同时通过 model_clearances 核准且受已安装驱动支持的模型。'),
+        : empty(ui.readErrors['模型清单'] ?? '当前账户没有同时通过 model_clearances 核准且受已安装驱动支持的模型。'),
     );
 
     const listBody =
       rows.length > 0
         ? surface(table(['演进运行', '目标工作流', '目标', '状态', '进度 / 结果', '操作'], rows))
-        : surface(
-            empty(
-              canLaunch
-                ? '暂无 AIP Evolve 运行记录。点击右上角「+ 新建演进」选择已发布认知工作流启动演进。'
-                : '暂无 AIP Evolve 运行记录。配置并连接 MDN-Agents AI FDE 后即可启动演进。',
-            ),
-          );
+        : surface(empty(ui.runs === null ? '当前无法查看运行记录。' : '暂无 AIP Evolve 运行记录。'));
 
     return element('div', { class: 'evolve-page', 'data-testid': 'aip-evolve-list' }, header, renderConnectionBanner(), listBody, clearedSummary);
   };
@@ -1005,7 +1030,7 @@ export async function renderAipEvolvePage(container, ctx) {
                     ui.draft.brief = computeEvolveBriefPreview(ui.draft);
                   },
                 )
-              : empty('当前无可用评估数据集，可切换为「代表性测试用例」由 Test Creation 专家自动构建。'),
+              : empty(ui.readErrors['评估数据集'] ?? '当前无可用评估数据集，可切换为「代表性测试用例」由 Test Creation 专家自动构建。'),
           )
         : element(
             'div',
@@ -1170,9 +1195,8 @@ export async function renderAipEvolvePage(container, ctx) {
     const launchBtn = button(
       '启动 Evolve（打开多专家运行图谱）',
       async () => {
-        if (!ui.aifdeStatus?.configured || !ui.aifdeStatus?.healthy) {
-          throw new Error('MDN-Agents AI FDE 服务未连接，无法启动 Evolve 运行');
-        }
+        const blockers = launchBlockers();
+        if (blockers.length) throw new Error(blockers.join(' '));
         if (ui.draft.allowedModels.length === 0) {
           throw new Error('请至少选择一个已核准且受驱动支持的模型');
         }
@@ -1765,8 +1789,7 @@ export async function renderAipEvolvePage(container, ctx) {
           });
           ui.lastApplyOutcome = { ok: true, result };
           notice(`候选工作流版本已发布（rev ${result?.result?.publishedRevision ?? result?.result?.candidateRevision ?? ''}）`);
-          await loadBootstrapData();
-          await loadRunContext(ui.activeRunId, 'proposal');
+          if (await loadBootstrapData()) await loadRunContext(ui.activeRunId, 'proposal');
         } catch (err) {
           ui.lastApplyOutcome = { ok: false, code: err.code || err.data?.code, error: err.message };
           render();
@@ -1875,6 +1898,7 @@ export async function renderAipEvolvePage(container, ctx) {
   };
 
   const render = () => {
+    if (!isCurrentPage()) return;
     let viewNode;
     if (ui.view === 'new') viewNode = renderNewStepView();
     else if (ui.view === 'review') viewNode = renderReviewStepView();
@@ -1884,6 +1908,5 @@ export async function renderAipEvolvePage(container, ctx) {
     container.replaceChildren(viewNode);
   };
 
-  await loadBootstrapData();
-  render();
+  if (await loadBootstrapData()) render();
 }
