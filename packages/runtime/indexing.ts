@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { foundryEnv } from '../core/env-compat.js';
+import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import { Access, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
@@ -214,11 +214,36 @@ export function indexPartitionLeasesTableDdl(schema: string): string {
   `;
 }
 
+const MAX_STREAM_ROWS = 1000;
+const MAX_STREAM_PAYLOAD_BYTES = 2_000_000;
+const MAX_BULK_BATCH_ROWS = 10_000;
+const MAX_BULK_BATCH_PAYLOAD_BYTES = 16_000_000;
+const DEFAULT_MAX_COALESCED_BATCH_TXS = 32;
+const MAX_COALESCED_BATCH_ROWS = 50_000;
+const INGEST_SUBBATCH_ROWS = 5_000;
+
+function maxCoalescedBatchTxs(): number {
+  const raw = Number(foundryEnv('INDEX_BATCH_COALESCE_MAX') ?? DEFAULT_MAX_COALESCED_BATCH_TXS);
+  if (!Number.isFinite(raw)) return DEFAULT_MAX_COALESCED_BATCH_TXS;
+  return Math.max(1, Math.min(128, Math.floor(raw)));
+}
+
 export const indexingStreamInputSchema = z.strictObject({
   source: z.string().min(1).max(80), stream: z.string().min(1).max(128),
   mode: z.enum(['batch','stream']).default('stream'), observedAt: z.iso.datetime({offset:true}),
-  rows: z.array(z.record(z.string(),z.unknown())).max(1000),
-  deleted: z.array(z.string().min(1).max(200)).max(1000).default([]),
+  rows: z.array(z.record(z.string(),z.unknown())).max(MAX_STREAM_ROWS),
+  deleted: z.array(z.string().min(1).max(200)).max(MAX_STREAM_ROWS).default([]),
+  onRowError: z.enum(['fail', 'quarantine']).optional(),
+  upsertByUniqueKey: z.boolean().optional(),
+  uniqueKeyName: z.string().min(1).max(80).optional(),
+  uniqueKeyFields: z.array(z.string().min(1).max(80)).min(1).max(16).optional(),
+  onUnchanged: upsertOnUnchangedSchema.optional(),
+});
+export const bulkBatchIndexingStreamInputSchema = z.strictObject({
+  source: z.string().min(1).max(80), stream: z.string().min(1).max(128),
+  mode: z.literal('batch'), observedAt: z.iso.datetime({offset:true}),
+  rows: z.array(z.record(z.string(),z.unknown())).max(MAX_BULK_BATCH_ROWS),
+  deleted: z.array(z.string().min(1).max(200)).max(MAX_BULK_BATCH_ROWS).default([]),
   onRowError: z.enum(['fail', 'quarantine']).optional(),
   upsertByUniqueKey: z.boolean().optional(),
   uniqueKeyName: z.string().min(1).max(80).optional(),
@@ -229,9 +254,23 @@ export const indexingInputSchema = indexingStreamInputSchema.extend({
   offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   mode: z.enum(['batch','stream']),
 });
-// Only Pipelines may enqueue a reference to the transformed rows staged in its build transaction.
+// Only Pipelines may enqueue a reference to the transformed rows staged in its build transaction, or bulk batch chunks up to 10,000 rows.
 const replacementSchema = z.strictObject({ buildId: z.uuid(), fingerprint: z.string().regex(/^[a-f0-9]{64}$/) });
-const storedInputSchema = indexingInputSchema.extend({ replacement: replacementSchema.optional() });
+const storedInputSchema = z.strictObject({
+  source: z.string().min(1).max(80),
+  stream: z.string().min(1).max(128),
+  offset: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  mode: z.enum(['batch', 'stream']),
+  observedAt: z.iso.datetime({ offset: true }),
+  rows: z.array(z.record(z.string(), z.unknown())).max(MAX_BULK_BATCH_ROWS),
+  deleted: z.array(z.string().min(1).max(200)).max(MAX_BULK_BATCH_ROWS).default([]),
+  onRowError: z.enum(['fail', 'quarantine']).optional(),
+  upsertByUniqueKey: z.boolean().optional(),
+  uniqueKeyName: z.string().min(1).max(80).optional(),
+  uniqueKeyFields: z.array(z.string().min(1).max(80)).min(1).max(16).optional(),
+  onUnchanged: upsertOnUnchangedSchema.optional(),
+  replacement: replacementSchema.optional(),
+});
 type StoredInput = z.output<typeof storedInputSchema>;
 
 export type IndexingInput = z.input<typeof indexingInputSchema>;
@@ -370,7 +409,7 @@ function extractMappedProperties(
   );
 }
 
-function mapRows(model: PublishedOntology, input: z.output<typeof indexingInputSchema>) {
+function mapRows(model: PublishedOntology, input: Pick<StoredInput, 'source' | 'rows' | 'deleted'>) {
   const source = model.sources.get(input.source);
   if (!source) throw new NotFound('Datasource mapping is unavailable');
   const type = model.object(source.objectType);
@@ -760,10 +799,22 @@ export class Indexing {
     access: Access,
     model: PublishedOntology,
     raw: unknown,
-    options: { client?: Sql; provenance?: string; replacement?: z.output<typeof replacementSchema>; partitionHash?: number; partitionKey?: string; entityKeys?: readonly string[] } = {},
+    options: {
+      client?: Sql;
+      provenance?: string;
+      replacement?: z.output<typeof replacementSchema>;
+      bulkBatch?: boolean;
+      suppressNotify?: boolean;
+      partitionHash?: number;
+      partitionKey?: string;
+      entityKeys?: readonly string[];
+    } = {},
   ) {
-    const base = indexingStreamInputSchema.parse(raw);
-    if (JSON.stringify(base).length > 2_000_000) throw new Conflict('Source transaction exceeds the payload limit');
+    const base = options.bulkBatch
+      ? bulkBatchIndexingStreamInputSchema.parse(raw)
+      : indexingStreamInputSchema.parse(raw);
+    const maxBytes = options.bulkBatch ? MAX_BULK_BATCH_PAYLOAD_BYTES : MAX_STREAM_PAYLOAD_BYTES;
+    if (JSON.stringify(base).length > maxBytes) throw new Conflict('Source transaction exceeds the payload limit');
     if (model.scenario) throw new Conflict('Indexing requires a live publication');
     await access.refresh(options.client);
     const sourceDef = authorize(access, model, base.source);
@@ -830,7 +881,9 @@ export class Indexing {
         client,
       );
       await access.refresh(client);
-      await this.db.query("SELECT pg_notify('eigos_indexing','ready')", [], client);
+      if (!options.suppressNotify) {
+        await this.db.query("SELECT pg_notify('eigos_indexing','ready')", [], client);
+      }
       return { id, state: 'pending', offset, provenance: options.provenance ?? 'stream_proxy' };
     };
     return options.client ? run(options.client) : this.db.transaction(run);
@@ -1326,6 +1379,7 @@ export class Indexing {
 
   private async applyOne(profile: DatabaseProfile, options?: PartitionWorkerOptions): Promise<boolean> {
     let selected: string | undefined, source: string | undefined, objects: number | undefined, state = 'applied';
+    let coalescedCount = 1;
     let sqlState: string | undefined, retryMs: number | undefined, attempt = 0;
     const started = performance.now();
 
@@ -1560,18 +1614,91 @@ export class Indexing {
         const access=await Access.load(this.db,principalInput,client,[String(row.ontology)]);
         access.requireWriteScope(String(row.owner));
         const input=storedInputSchema.parse(row.input); authorize(access,model,input.source);
+
+        // Coalesce consecutive pending `mode='batch'` offsets on the exact same stream/release/actor into one commit
+        // so large batch pipeline builds advance `applied_offset` and emit a single `change_commits` + `pg_notify`!
+        type ClaimedBatch = { id: string; offset: number; input: StoredInput; entityKeys: string[] };
+        const headEntityKeys = Array.isArray(row.entity_keys) ? (row.entity_keys as string[]).filter(Boolean) : [];
+        let claimed: ClaimedBatch[] = [{ id: String(row.id), offset: input.offset, input, entityKeys: headEntityKeys }];
+        const headQuarantineInvalid = input.onRowError === 'quarantine' || options?.quarantineInvalidRows === true;
+        const headUseNaturalKeyUpsert = Boolean(input.upsertByUniqueKey || input.uniqueKeyName || input.uniqueKeyFields);
+        const maxCoalesce = maxCoalescedBatchTxs();
+        if (!partitioned && row.mode === 'batch' && !input.replacement && !headQuarantineInvalid && !headUseNaturalKeyUpsert && maxCoalesce > 1) {
+          const headScopesJson = JSON.stringify(row.scopes);
+          const { rows: extraRows } = await this.db.query<Record<string, unknown>>(
+            `SELECT t.*
+             FROM ${this.db.schema}.index_transactions t
+             WHERE t.owner=$1 AND t.ontology=$2 AND t.source=$3 AND t.stream=$4
+               AND t.offset_value > $5 AND t.offset_value <= $6
+               AND t.state='pending' AND t.mode='batch' AND t.release=$7
+               AND COALESCE(t.actor_owner, t.owner) = $8
+               AND (t.retry_at IS NULL OR t.retry_at <= now())
+             ORDER BY t.offset_value ASC
+             FOR UPDATE OF t SKIP LOCKED`,
+            [
+              row.owner,
+              row.ontology,
+              row.source,
+              row.stream,
+              row.offset_value,
+              Number(row.offset_value) + maxCoalesce - 1,
+              row.release,
+              actorOwner,
+            ],
+            client,
+          );
+          let expectedNext = Number(row.offset_value) + 1;
+          let accumulatedRows = input.rows.length + input.deleted.length;
+          for (const extra of extraRows) {
+            const extraOffset = Number(extra.offset_value);
+            if (extraOffset !== expectedNext) break;
+            if (JSON.stringify(extra.scopes) !== headScopesJson) break;
+            const parsedExtra = storedInputSchema.safeParse(extra.input);
+            if (
+              !parsedExtra.success ||
+              parsedExtra.data.replacement ||
+              parsedExtra.data.onRowError === 'quarantine' ||
+              parsedExtra.data.upsertByUniqueKey ||
+              parsedExtra.data.uniqueKeyName ||
+              parsedExtra.data.uniqueKeyFields
+            ) break;
+            const nextCount = accumulatedRows + parsedExtra.data.rows.length + parsedExtra.data.deleted.length;
+            if (nextCount > MAX_COALESCED_BATCH_ROWS) break;
+            const extraEntityKeys = Array.isArray(extra.entity_keys) ? (extra.entity_keys as string[]).filter(Boolean) : [];
+            claimed.push({ id: String(extra.id), offset: extraOffset, input: parsedExtra.data, entityKeys: extraEntityKeys });
+            accumulatedRows = nextCount;
+            expectedNext += 1;
+          }
+        }
+        coalescedCount = claimed.length;
+
+        const totalEstimatedMutations = claimed.reduce(
+          (acc, c) => acc + c.input.rows.length + c.input.deleted.length,
+          0,
+        );
+        // Replacement or bulk batches exceeding objectLockBudget escalate immediately before SAVEPOINT work
+        // to avoid an optimistic-lock rollback round-trip.
+        if (input.replacement) {
+          this.db.requireExclusive(client, 'authoritative datasource replacement');
+        } else if (totalEstimatedMutations > this.db.objectLockBudget) {
+          this.db.requireExclusive(client, 'bulk batch ingestion');
+        }
+
         const graph=new Objects(this.db,model,access,client,{requestId:String(row.id),executor:{kind:'indexer',id:'eigos-indexer'}});
-        // Replacement enumerates all current source-owned keys while ordinary object writes take the shared lock.
-        if (input.replacement) this.db.requireExclusive(client, 'authoritative datasource replacement');
         // Keep the queue claim across rollback, but undo every projection and cursor write.
         // The writer pool has a 10s statement budget. Never extend a shorter session lock timeout.
         await this.db.query(`SAVEPOINT index_apply;
           SELECT set_config('lock_timeout','2s',true)
           WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1ms' AND interval '2s'`,[],client);
-        try {
-          const rowEntityKeys = Array.isArray(row.entity_keys) ? (row.entity_keys as string[]).filter(Boolean) : [];
-          if (rowEntityKeys.length > 0) {
-            const sortedLockKeys = [...new Set(rowEntityKeys)]
+
+        const executeClaimed = async (batchList: readonly ClaimedBatch[]) => {
+          const allEntityKeys = batchList.flatMap(b => b.entityKeys);
+          if (allEntityKeys.length > 0 && this.db.sharesEditLocks(client)) {
+            const uniqueEntityKeys = [...new Set(allEntityKeys)];
+            if (uniqueEntityKeys.length > this.db.objectLockBudget) {
+              this.db.requireExclusive(client, 'index entity lock budget exceeded');
+            }
+            const sortedLockKeys = uniqueEntityKeys
               .sort()
               .map(ek => this.db.lockKey('index-entity', String(row.owner), String(row.ontology), ek));
             await this.db.query(
@@ -1589,30 +1716,134 @@ export class Indexing {
              WHERE owner=$1 AND ontology=$2 AND source=$3 AND replacement_at IS NOT NULL
              ORDER BY replacement_at DESC LIMIT 1`, [graph.owner, model.document.id, input.source], client,
           )).rows[0];
-          const observed = Date.parse(input.observedAt), watermark = latest?.replacement_at.getTime() ?? -Infinity;
-          if (latest && observed === watermark && input.replacement && latest.replacement_digest !== input.replacement.fingerprint)
-            throw new Conflict('One snapshot observation time contains different datasource outputs');
-          // Objects resolves source values with user edits and journals changes in this transaction.
-          const applyToProjection = observed > watermark;
-          const quarantineInvalid = input.onRowError === 'quarantine' || options?.quarantineInvalidRows === true;
-          const useNaturalKeyUpsert = Boolean(input.upsertByUniqueKey || input.uniqueKeyName || input.uniqueKeyFields);
-          if (applyToProjection) {
-            if (input.replacement) await this.applyReplacement(graph, input, input.replacement, String(row.id));
-            else if (useNaturalKeyUpsert) {
-              objects = await this.applyNaturalKeySourceIngest(graph, input, String(row.id), quarantineInvalid);
-            } else if (quarantineInvalid) {
-              objects = await this.applyWithRowQuarantine(graph, input, String(row.id));
-            } else {
-              const batch=mapRows(model,input); objects=batch.length;
-              await graph.ingestBatch(batch,input.source,input.observedAt);
+          const watermark = latest?.replacement_at.getTime() ?? -Infinity;
+
+          const single = batchList.length === 1 ? batchList[0]! : null;
+          const singleQuarantineInvalid = single
+            ? (single.input.onRowError === 'quarantine' || options?.quarantineInvalidRows === true)
+            : false;
+          const singleUseNaturalKeyUpsert = single
+            ? Boolean(single.input.upsertByUniqueKey || single.input.uniqueKeyName || single.input.uniqueKeyFields)
+            : false;
+
+          if (single && (single.input.replacement || singleUseNaturalKeyUpsert || singleQuarantineInvalid)) {
+            const observed = Date.parse(single.input.observedAt);
+            if (latest && observed === watermark && single.input.replacement && latest.replacement_digest !== single.input.replacement.fingerprint) {
+              throw new Conflict('One snapshot observation time contains different datasource outputs');
             }
+            const applyToProjection = observed > watermark;
+            if (applyToProjection) {
+              if (single.input.replacement) {
+                await this.applyReplacement(graph, single.input, single.input.replacement, single.id);
+              } else if (singleUseNaturalKeyUpsert) {
+                objects = await this.applyNaturalKeySourceIngest(graph, single.input, single.id, singleQuarantineInvalid);
+              } else {
+                objects = await this.applyWithRowQuarantine(graph, single.input, single.id);
+              }
+            }
+            await access.refresh(client, [String(row.ontology)]);
+            await this.db.query(
+              `UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,
+              [row.owner, row.ontology, row.source, row.stream, single.offset],
+              client,
+            );
+            await this.db.query(
+              `UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,retry_at=NULL,applied_at=now(),applied_to_projection=$2 WHERE id=$1`,
+              [single.id, applyToProjection],
+              client,
+            );
+            await assertLeaseStillValidForCommit();
+            return;
           }
-          await access.refresh(client,[String(row.ontology)]);
-          await this.db.query(`UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,[row.owner,row.ontology,row.source,row.stream,input.offset],client);
-          await this.db.query(`UPDATE ${this.db.schema}.index_transactions SET state='applied',attempts=attempts+1,error=NULL,retry_at=NULL,applied_at=now(),applied_to_projection=$2 WHERE id=$1`,[row.id,applyToProjection],client);
+
+          // Group consecutive items with identical (applyToProjection, observedAt) so last-write-wins merges into 1 ingestBatch
+          let totalObjects = 0;
+          const appliedIds: string[] = [];
+          const skippedIds: string[] = [];
+          let groupObservedAt: string | null = null;
+          let groupMerged = new Map<string, ReturnType<typeof mapRows>[number]>();
+
+          const flushGroup = async () => {
+            if (!groupObservedAt || groupMerged.size === 0) return;
+            const mergedArr = [...groupMerged.values()];
+            for (let offset = 0; offset < mergedArr.length; offset += INGEST_SUBBATCH_ROWS) {
+              await graph.ingestBatch(
+                mergedArr.slice(offset, offset + INGEST_SUBBATCH_ROWS),
+                input.source,
+                groupObservedAt,
+              );
+            }
+            totalObjects += mergedArr.length;
+            groupMerged = new Map();
+            groupObservedAt = null;
+          };
+
+          for (const item of batchList) {
+            const observed = Date.parse(item.input.observedAt);
+            const applyToProjection = observed > watermark;
+            if (!applyToProjection) {
+              await flushGroup();
+              skippedIds.push(item.id);
+              continue;
+            }
+            const mapped = mapRows(model, item.input);
+            if (groupObservedAt !== null && groupObservedAt !== item.input.observedAt) {
+              await flushGroup();
+            }
+            groupObservedAt = item.input.observedAt;
+            for (const entry of mapped) {
+              groupMerged.set(`${entry.ref.type}:${entry.ref.id}`, entry);
+            }
+            appliedIds.push(item.id);
+          }
+          await flushGroup();
+          objects = totalObjects;
+
+          await access.refresh(client, [String(row.ontology)]);
+          const finalOffset = batchList[batchList.length - 1]!.offset;
+          await this.db.query(
+            `UPDATE ${this.db.schema}.index_streams SET applied_offset=$5,updated_at=now() WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4`,
+            [row.owner, row.ontology, row.source, row.stream, finalOffset],
+            client,
+          );
+          if (appliedIds.length > 0) {
+            await this.db.query(
+              `UPDATE ${this.db.schema}.index_transactions
+               SET state='applied',attempts=attempts+1,error=NULL,retry_at=NULL,applied_at=now(),applied_to_projection=true
+               WHERE id = ANY($1::uuid[])`,
+              [appliedIds],
+              client,
+            );
+          }
+          if (skippedIds.length > 0) {
+            await this.db.query(
+              `UPDATE ${this.db.schema}.index_transactions
+               SET state='applied',attempts=attempts+1,error=NULL,retry_at=NULL,applied_at=now(),applied_to_projection=false
+               WHERE id = ANY($1::uuid[])`,
+              [skippedIds],
+              client,
+            );
+          }
           await assertLeaseStillValidForCommit();
+        };
+
+        try {
+          await executeClaimed(claimed);
           return true;
         } catch (error) {
+          // If a multi-transaction coalesced batch failed for a non-escalation application reason,
+          // roll back to `index_apply` and retry ONLY the head transaction so healthy prefix offsets succeed cleanly.
+          if (
+            claimed.length > 1 &&
+            !(error instanceof Error && error.name === 'ExclusiveScopeRequired') &&
+            (!(error instanceof pg.DatabaseError) || (error.code !== '55P03' && error.code !== '40P01' && error.code !== '57014'))
+          ) {
+            await this.db.query('ROLLBACK TO SAVEPOINT index_apply', [], client);
+            claimed = [claimed[0]!];
+            coalescedCount = 1;
+            await executeClaimed(claimed);
+            return true;
+          }
           // Never infer lock contention from cancellation (57014) or an ambiguous commit.
           // Database.objectScopedTransaction already handles deadlocks and scope escalation.
           if (!(error instanceof pg.DatabaseError) || error.code !== '55P03') throw error;
@@ -1642,7 +1873,7 @@ export class Indexing {
       return true;
     } finally {
       if (selected) console.info(JSON.stringify({
-        event: 'index_apply', transactionId: selected, source, objects, state, attempt, sqlState, retryMs,
+        event: 'index_apply', transactionId: selected, coalescedTransactions: coalescedCount, source, objects, state, attempt, sqlState, retryMs,
         ...(partitioned ? { partitionCount, partitionId } : {}),
         durationMs: Math.round(performance.now() - started), db: profileSummary(profile),
       }));

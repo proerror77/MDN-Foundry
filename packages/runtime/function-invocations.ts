@@ -130,7 +130,101 @@ export class FunctionInvocations {
     return { items, ...(rows.length > items.length ? { cursor: items.at(-1)!.id } : {}) };
   }
 
-  async prune() {
-    return (await this.db.query(`DELETE FROM ${this.db.schema}.function_invocations WHERE started_at<now()-interval '30 days'`)).rowCount;
+  /**
+   * Record one aggregated telemetry entry for a vectorized / batched pipeline row transform
+   * instead of firing one INSERT per row (eliminates 10,000x write amplification).
+   */
+  recordBatch(
+    model: PublishedOntology,
+    name: string,
+    version: string | undefined,
+    principal: Principal,
+    summary: {
+      startedAt: Date;
+      durationMs: number;
+      rowCount: number;
+      failedCount: number;
+      errorCode?: string | null;
+    },
+  ) {
+    if (summary.rowCount <= 0 && summary.failedCount <= 0) return;
+    const callbacks: Record<string, { count: number; durationMs: number }> = {
+      pipelineBatchRows: { count: summary.rowCount, durationMs: Math.max(0, Math.round(summary.durationMs)) },
+      ...(summary.failedCount > 0
+        ? { pipelineBatchFailures: { count: summary.failedCount, durationMs: 0 } }
+        : {}),
+    };
+    const write = this.db.query(
+      `INSERT INTO ${this.db.schema}.function_invocations
+        (owner,ontology,function_name,version,release,started_at,duration_ms,host_ms,fuel_used,callbacks,error_code,model_usage)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [
+        principal.owner,
+        model.document.id,
+        name,
+        version ?? null,
+        model.release,
+        summary.startedAt,
+        Math.max(0, Math.round(summary.durationMs)),
+        null,
+        null,
+        callbacks,
+        summary.errorCode ?? null,
+        null,
+      ],
+    ).then(() => {}).catch(() => { console.error('Could not record batched Function invocation'); });
+    let pending = pendingWrites.get(this.db);
+    if (!pending) {
+      pending = new Set();
+      pendingWrites.set(this.db, pending);
+    }
+    const batch = pending;
+    batch.add(write);
+    void write.then(() => batch.delete(write));
+  }
+
+  async prune(options?: {
+    days?: number;
+    batchSize?: number;
+    maxBatches?: number;
+    dryRun?: boolean;
+    now?: Date;
+    functionNames?: readonly string[];
+  }) {
+    const days = options?.days ?? 30;
+    const batchSize = Math.max(100, Math.min(options?.batchSize ?? 25_000, 100_000));
+    const maxBatches = Math.max(1, options?.maxBatches ?? 400);
+    const now = options?.now ?? new Date();
+    const cutoff = new Date(now.getTime() - days * 86_400_000);
+    const fnFilter = options?.functionNames?.length ? [...options.functionNames] : null;
+
+    if (options?.dryRun) {
+      const { rows: [row] } = await this.db.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM ${this.db.schema}.function_invocations
+          WHERE started_at < $1 AND ($2::text[] IS NULL OR function_name = ANY($2::text[]))`,
+        [cutoff, fnFilter],
+      );
+      return row?.n ?? 0;
+    }
+
+    let totalDeleted = 0;
+    for (let i = 0; i < maxBatches; i++) {
+      const res = await this.db.query(
+        `WITH doomed AS (
+           SELECT id FROM ${this.db.schema}.function_invocations
+            WHERE started_at < $1 AND ($2::text[] IS NULL OR function_name = ANY($2::text[]))
+            ORDER BY id ASC
+            LIMIT $3
+         )
+         DELETE FROM ${this.db.schema}.function_invocations f
+         USING doomed d
+         WHERE f.id = d.id`,
+        [cutoff, fnFilter, batchSize],
+      );
+      const count = res.rowCount ?? 0;
+      totalDeleted += count;
+      if (count < batchSize) break;
+    }
+    return totalDeleted;
   }
 }

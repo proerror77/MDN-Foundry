@@ -26,8 +26,8 @@ jobs:
         with:
           node-version: 22.22.3
       - run: npm ci --no-audit --no-fund
-      - run: cargo build --locked --manifest-path kernel/Cargo.toml --bin eigos-kernel --bin eigos-input-snapshot
+      - run: cargo build --locked --manifest-path kernel/Cargo.toml --bin eigos-kernel --bin eigos-input-snapshot --bin eigos-parquet-batch --bin eigos-ballista-worker
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
       - run: EIGOS_KERNEL_BIN="$GITHUB_WORKSPACE/kernel/target/debug/eigos-kernel" node --import tsx --test tests/e2e/kernel-frontiers.test.ts tests/73-ontology-sql-kernel-and-security.test.ts tests/74-ontology-sql-functions.test.ts tests/147-kernel-fts-ocpm-compute-modules.test.ts tests/148-wave2-integrated-wiring.test.ts
-      - run: EIGOS_INPUT_SNAPSHOT_BIN="$GITHUB_WORKSPACE/kernel/target/debug/eigos-input-snapshot" node --import tsx --test tests/query-input-snapshot.test.ts
+      - run: EIGOS_INPUT_SNAPSHOT_BIN="$GITHUB_WORKSPACE/kernel/target/debug/eigos-input-snapshot" node --import tsx --test tests/query-input-snapshot.test.ts tests/151-datafusion-batch-and-ballista-staged.test.ts

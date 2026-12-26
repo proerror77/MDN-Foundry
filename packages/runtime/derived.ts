@@ -1,9 +1,16 @@
 import { timeSeriesSchema, timeSeriesWindows } from '../ontology/time-series.js';
-import { Conflict, digest } from '../core/identity.js';
+import { canonical, Conflict, digest } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
-import type { DerivedExpression, ObjectData, ObjectRef } from '../ontology/schema.js';
+import {
+  collectDerivedWhereFields,
+  isDerivedFilterPredicate,
+  type DerivedExpression,
+  type DerivedFilterPredicate,
+  type ObjectData,
+  type ObjectRef,
+} from '../ontology/schema.js';
 import type { Objects } from './objects.js';
-import { nestedValue } from './query-filter.js';
+import { compareValues, nestedValue } from './query-filter.js';
 import { capturingDecisionReads } from './decision-evidence.js';
 
 /** Minimal graph surface required by `DerivedProperties` (implemented by `Objects` and historical `asOf` adapters). */
@@ -60,7 +67,22 @@ export class DerivedProperties {
           paths.set(key, entry);
         }
         if (expression.property) entry.fields.add(expression.property);
-      } else if ('left' in expression) { collect(type, expression.left); collect(type, expression.right); }
+        if (expression.where) {
+          for (const wField of collectDerivedWhereFields(expression.where)) entry.fields.add(wField);
+        }
+      } else if (expression.op === 'coalesce') {
+        collect(type, expression.value);
+        collect(type, expression.fallback);
+      } else if (expression.op === 'case') {
+        for (const branch of expression.branches) {
+          collect(type, branch.when);
+          collect(type, branch.then);
+        }
+        collect(type, expression.else);
+      } else if ('left' in expression) {
+        collect(type, expression.left);
+        collect(type, expression.right);
+      }
     };
     for (const type of new Set(pending.map(object => object.ref.type)))
       for (const [, property] of derivedOf(type)) collect(type, property.derived!);
@@ -181,13 +203,48 @@ export class DerivedProperties {
         }
         current = next;
       }
-      if (expression.property && queriedLastStep) {
-        this.graph.observeLinkedProperty(targetType, expression.property, [...current.values()]);
+      let targetItems = [...current.values()];
+      if (expression.where) {
+        const whereFields = collectDerivedWhereFields(expression.where);
+        if (whereFields.length > 0 && queriedLastStep) {
+          for (const wField of whereFields) {
+            this.graph.observeLinkedProperty(targetType, wField, targetItems);
+          }
+        }
+        if (isDerivedFilterPredicate(expression.where)) {
+          const filtered: ObjectData[] = [];
+          for (const object of targetItems) {
+            if (await this.matchesDerivedFilter(object.ref, expression.where, stack)) {
+              filtered.push(object);
+            }
+          }
+          targetItems = filtered;
+        } else {
+          const whereEntries = Object.entries(expression.where);
+          if (whereEntries.length > 0) {
+            const filtered: ObjectData[] = [];
+            for (const object of targetItems) {
+              let matches = true;
+              for (const [wField, expectedVal] of whereEntries) {
+                const actualVal = await this.field(object.ref, wField, stack);
+                if (canonical(actualVal ?? null) !== canonical(expectedVal)) {
+                  matches = false;
+                  break;
+                }
+              }
+              if (matches) filtered.push(object);
+            }
+            targetItems = filtered;
+          }
+        }
       }
-      if (expression.aggregate === 'count') return current.size;
+      if (expression.property && queriedLastStep) {
+        this.graph.observeLinkedProperty(targetType, expression.property, targetItems);
+      }
+      if (expression.aggregate === 'count') return targetItems.length;
       if (!expression.property) throw new Conflict('Linked value aggregation requires a property');
       const values = await Promise.all(
-        [...current.values()].map((object) => this.field(object.ref, expression.property!, stack)),
+        targetItems.map((object) => this.field(object.ref, expression.property!, stack)),
       );
       if (expression.aggregate === 'select') {
         if (values.length > 1) throw new Conflict('Derived select requires at most one linked object');
@@ -204,6 +261,45 @@ export class DerivedProperties {
       const result = expression.aggregate === 'avg' ? total / numbers.length : total;
       if (!Number.isFinite(result)) throw new Conflict('Derived aggregation overflow');
       return result;
+    }
+    if (expression.op === 'coalesce') {
+      const val = await this.calculate(ref, expression.value, stack, depth + 1);
+      if (val !== null && val !== undefined) return val;
+      return this.calculate(ref, expression.fallback, stack, depth + 1);
+    }
+    if (expression.op === 'compare') {
+      const [left, right] = await Promise.all([
+        this.calculate(ref, expression.left, stack, depth + 1),
+        this.calculate(ref, expression.right, stack, depth + 1),
+      ]);
+      const normLeft = left ?? null;
+      const normRight = right ?? null;
+      if (expression.comparator === 'eq') return canonical(normLeft) === canonical(normRight);
+      if (expression.comparator === 'ne') return canonical(normLeft) !== canonical(normRight);
+      if (normLeft === null || normRight === null) return null;
+      if (
+        typeof normLeft !== typeof normRight ||
+        (typeof normLeft !== 'number' && typeof normLeft !== 'string')
+      ) {
+        throw new Conflict('Derived ordered comparison requires matching numeric or string operands');
+      }
+      const cmp = compareValues(normLeft, normRight);
+      if (expression.comparator === 'gt') return cmp > 0;
+      if (expression.comparator === 'gte') return cmp >= 0;
+      if (expression.comparator === 'lt') return cmp < 0;
+      return cmp <= 0;
+    }
+    if (expression.op === 'case') {
+      for (const branch of expression.branches) {
+        const cond = await this.calculate(ref, branch.when, stack, depth + 1);
+        if (cond !== null && typeof cond !== 'boolean') {
+          throw new Conflict('Derived case condition must evaluate to a boolean');
+        }
+        if (cond === true) {
+          return this.calculate(ref, branch.then, stack, depth + 1);
+        }
+      }
+      return this.calculate(ref, expression.else, stack, depth + 1);
     }
     const [left, right] = await Promise.all([
       this.calculate(ref, expression.left, stack, depth + 1),
@@ -223,5 +319,48 @@ export class DerivedProperties {
             : left / right;
     if (!Number.isFinite(value)) throw new Conflict('Derived arithmetic overflow');
     return value;
+  }
+  private async matchesDerivedFilter(
+    ref: ObjectRef,
+    predicate: DerivedFilterPredicate,
+    stack: Set<string>,
+  ): Promise<boolean> {
+    this.consume();
+    if (predicate.op === 'all') {
+      for (const child of predicate.predicates) {
+        if (!(await this.matchesDerivedFilter(ref, child, stack))) return false;
+      }
+      return true;
+    }
+    if (predicate.op === 'any') {
+      for (const child of predicate.predicates) {
+        if (await this.matchesDerivedFilter(ref, child, stack)) return true;
+      }
+      return false;
+    }
+    if (predicate.op === 'not') {
+      return !(await this.matchesDerivedFilter(ref, predicate.predicate, stack));
+    }
+    const rawValue = await this.field(ref, predicate.field, stack);
+    const value = rawValue ?? null;
+    if (predicate.op === 'in') {
+      return predicate.values.some((candidate) => canonical(value) === canonical(candidate));
+    }
+    const expected = predicate.value;
+    if (predicate.op === 'eq') return canonical(value) === canonical(expected);
+    if (predicate.op === 'ne') return canonical(value) !== canonical(expected);
+    if (
+      value === null ||
+      expected === null ||
+      typeof value !== typeof expected ||
+      (typeof value !== 'number' && typeof value !== 'string')
+    ) {
+      return false;
+    }
+    const compared = compareValues(value, expected);
+    if (predicate.op === 'gt') return compared > 0;
+    if (predicate.op === 'gte') return compared >= 0;
+    if (predicate.op === 'lt') return compared < 0;
+    return compared <= 0;
   }
 }

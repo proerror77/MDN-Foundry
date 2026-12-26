@@ -996,8 +996,8 @@ test('5. Compiled dist/engine online upgrade from pre-F5-closeout schema with FO
     SemanticIndexer: typeof SemanticIndexer;
   };
 
-  // Bare /mcp agent-core tool budget remains strictly preserved at 17 tools.
-  assert.equal(MCP_AGENT_CORE_TOOLS.size, 17, 'Bare /mcp agent-core tool budget must remain 17');
+  // Bare /mcp agent-core tool budget remains strictly preserved at 21 tools (17 base + 4 OSv2, no admin/egress bleed).
+  assert.equal(MCP_AGENT_CORE_TOOLS.size, 21, 'Bare /mcp agent-core tool budget must remain 21 (17 base + 4 OSv2)');
 
   const f = await createRlsFixture();
   try {

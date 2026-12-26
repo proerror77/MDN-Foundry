@@ -3,7 +3,15 @@ import { lstat, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Database, Sql } from './database.js';
 import { lockPayload, pendingPayload, reconcilePayload } from './snapshot-payload.js';
-import { DeliveryArtifactRetention } from './log-retention.js';
+import {
+  DeliveryArtifactRetention,
+  compactIndexTransactionPayloads,
+  compactSupersededPipelineOutcomes,
+  type IndexPayloadCompactionResult,
+  type SupersededOutcomeCompactionResult,
+} from './log-retention.js';
+import { FunctionInvocations } from './function-invocations.js';
+import { StagedOntologySqlService, type StagedSqlRetentionResult } from './query-execution/staged-sql.js';
 
 export interface SnapshotPayloadRetentionOptions {
   /** Days a snapshot payload stays on disk after its last capture. */
@@ -322,5 +330,70 @@ export async function pruneDeliveryArtifacts(db: Database, snapshotStorageRoot: 
       days: run.payloadDays, now: run.now, owner: run.owner, dryRun: run.dryRun, uploadTtlMs: run.uploadTtlMs,
     })
     : null;
-  return { artifacts, payloads };
+  let stagedSql: StagedSqlRetentionResult | null = null;
+  try {
+    stagedSql = await new StagedOntologySqlService(db).reapExpired({
+      now: run.now,
+      dryRun: run.dryRun,
+      snapshotTtlMs: run.payloadDays * 86_400_000,
+    });
+  } catch {
+    // Optional if Ballista binaries are unconfigured in minimal CLI environments
+  }
+  return { artifacts, payloads, stagedSql };
+}
+
+export interface OperationalStorageCompactionOptions extends DeliveryRetentionRun {
+  /** Days `index_transactions.input` JSONB payloads are retained after apply/cancel (default: 7). */
+  indexPayloadDays?: number;
+  /** Days `function_invocations` telemetry rows are retained (default: 14). */
+  functionInvocationDays?: number;
+  /** Minimum age in days before superseded `emitted` pipeline row outcomes are compacted (default: 3). */
+  supersededOutcomeDays?: number;
+  /** Latest succeeded builds per pipeline whose emitted outcomes are always retained (default: 5). */
+  keepBuildsPerPipeline?: number;
+}
+
+export interface OperationalStorageCompactionResult {
+  delivery: Awaited<ReturnType<typeof pruneDeliveryArtifacts>>;
+  supersededOutcomes: SupersededOutcomeCompactionResult;
+  indexPayloads: IndexPayloadCompactionResult;
+  prunedFunctionInvocations: number;
+}
+
+/**
+ * Full online operational storage lifecycle & compaction sweep:
+ * 1. Prunes expired pipeline builds, snapshot payloads, and expired staged SQL snapshots (`pruneDeliveryArtifacts`).
+ * 2. Compacts superseded `emitted` `pipeline_row_outcomes` in lock-safe batches while preserving latest object lineage & quarantined rows.
+ * 3. Strips bulky JSONB `input` payloads from applied/canceled `index_transactions` past `indexPayloadDays` while keeping digests & watermarks.
+ * 4. Prunes expired `function_invocations` rows in bounded batches past `functionInvocationDays`.
+ */
+export async function compactOperationalStorage(
+  db: Database,
+  snapshotStorageRoot: string | undefined,
+  options: OperationalStorageCompactionOptions,
+): Promise<OperationalStorageCompactionResult> {
+  const delivery = await pruneDeliveryArtifacts(db, snapshotStorageRoot, options);
+  const supersededOutcomes = await compactSupersededPipelineOutcomes(db, {
+    days: options.supersededOutcomeDays ?? 3,
+    keepBuildsPerPipeline: options.keepBuildsPerPipeline ?? 5,
+    dryRun: options.dryRun,
+    now: options.now,
+  });
+  const indexPayloads = await compactIndexTransactionPayloads(db, {
+    days: options.indexPayloadDays ?? 7,
+    dryRun: options.dryRun,
+    now: options.now,
+  });
+  const prunedFunctionInvocations = await new FunctionInvocations(db).prune({
+    days: options.functionInvocationDays ?? 14,
+    dryRun: options.dryRun,
+    now: options.now,
+  });
+  return {
+    delivery,
+    supersededOutcomes,
+    indexPayloads,
+    prunedFunctionInvocations,
+  };
 }

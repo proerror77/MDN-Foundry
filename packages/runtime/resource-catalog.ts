@@ -635,7 +635,16 @@ export class ResourceCatalog {
               } else if (curType && knownObjectTypes.has(curType)) {
                 propDeps.push(foundryObjectTypeRid(ontologyId, curType));
               }
-            } else if (expr.op === 'add' || expr.op === 'subtract' || expr.op === 'multiply' || expr.op === 'divide') {
+            } else if (expr.op === 'coalesce') {
+              walkDerived(expr.value);
+              walkDerived(expr.fallback);
+            } else if (expr.op === 'case') {
+              for (const b of expr.branches) {
+                walkDerived(b.when);
+                walkDerived(b.then);
+              }
+              walkDerived(expr.else);
+            } else if (expr.op === 'compare' || expr.op === 'add' || expr.op === 'subtract' || expr.op === 'multiply' || expr.op === 'divide') {
               walkDerived(expr.left);
               walkDerived(expr.right);
             }

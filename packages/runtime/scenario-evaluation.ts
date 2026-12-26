@@ -12,9 +12,24 @@ import { ObjectSets, aggregateSetSchema } from './object-sets.js';
 import { Objects } from './objects.js';
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';
+import { computeScenarioImpactInTx } from './scenario-impact.js';
 import { CandidateBundles } from './candidate-bundles.js';
 import { getSolutionInstallation } from './solution-packages.js';
 import { evaluationActor, evaluationSuiteRef, readPinnedSolutionSuite, recordSolutionEvidence, solutionEvaluationMembers, staleEvidence } from './solution-evaluation-evidence.js';
+
+const DEFAULT_SCENARIO_EVAL_TIMEOUT_MS = 45_000;
+const MIN_SCENARIO_EVAL_TIMEOUT_MS = 1_000;
+const MAX_SCENARIO_EVAL_TIMEOUT_MS = 300_000;
+
+export function scenarioEvaluationTimeoutMs(): number {
+  const raw = process.env.EIGOS_SCENARIO_EVAL_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_SCENARIO_EVAL_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < MIN_SCENARIO_EVAL_TIMEOUT_MS) {
+    return DEFAULT_SCENARIO_EVAL_TIMEOUT_MS;
+  }
+  return Math.min(Math.floor(parsed), MAX_SCENARIO_EVAL_TIMEOUT_MS);
+}
 
 const name = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,79}$/);
 const revision = z.number().int().positive();
@@ -33,10 +48,12 @@ const metric = resultFunction.extend({ name, input: boundInput });
 const distinct = (values: string[]) => new Set(values).size === values.length;
 
 export const compareScenariosSchema = z.strictObject({
-  scenarios: z.array(scenarioRef).min(2).max(6).refine(items => distinct(items.map(item => item.id)), 'Select distinct Scenarios'),
+  scenarios: z.array(scenarioRef).min(1).max(6).refine(items => distinct(items.map(item => item.id)), 'Select distinct Scenarios'),
   aggregates: z.array(aggregateSetSchema).max(4).default([]),
   metrics: z.array(resultFunction.extend({ name, input: z.record(name, z.unknown()) })).max(12).default([])
     .refine(items => distinct(items.map(item => item.name)), 'Metric names must be distinct'),
+  includeDerivedImpact: z.boolean().default(true),
+  maxAffectedObjects: z.number().int().min(1).max(500).default(200),
 });
 
 const step = z.discriminatedUnion('kind', [
@@ -148,7 +165,7 @@ export class ScenarioEvaluations {
       await lockEdits(this.db, scoped, access.principal.owner, client);
       await access.refresh(client);
       const at = (await this.db.query<{ at: Date }>('SELECT clock_timestamp() AS at', [], client)).rows[0]!.at;
-      const signal = AbortSignal.timeout(15_000);
+      const signal = AbortSignal.timeout(scenarioEvaluationTimeoutMs());
       const result = await evaluate(client,at,signal,scoped);
       signal.throwIfAborted();
       await access.refresh(client);
@@ -201,7 +218,7 @@ export class ScenarioEvaluations {
       }
       await access.refresh(client);
       const at = (await this.db.query<{ at: Date }>('SELECT clock_timestamp() AS at', [], client)).rows[0]!.at;
-      const signal = AbortSignal.timeout(15_000);
+      const signal = AbortSignal.timeout(scenarioEvaluationTimeoutMs());
       const evaluated = await evaluate(client, at, signal, scoped);
       signal.throwIfAborted();
       await access.refresh(client);
@@ -252,7 +269,26 @@ export class ScenarioEvaluations {
         access.recordScenarioRead(view, selected.id, model.release);
         const diff = await this.scenarios.inspect(access, model, selected.id, client);
         if (diff.revision !== selected.revision) throw new Conflict('Scenario revision changed; reload the selection');
-        scenarios.push({ id: diff.id, name: diff.name, revision: diff.revision, changes: changes(diff), preview: { objects: diff.objects.slice(0, 50), links: diff.links.slice(0, 50) }, ...(await read(view)) });
+        const impact = input.includeDerivedImpact
+          ? await computeScenarioImpactInTx(
+              this.db,
+              access,
+              model,
+              view,
+              diff,
+              { maxAffectedObjects: input.maxAffectedObjects },
+              client,
+            )
+          : undefined;
+        scenarios.push({
+          id: diff.id,
+          name: diff.name,
+          revision: diff.revision,
+          changes: changes(diff),
+          ...(impact ? { impact } : {}),
+          preview: { objects: diff.objects.slice(0, 50), links: diff.links.slice(0, 50) },
+          ...(await read(view)),
+        });
       }
       return { release: model.release, evaluatedAt: at.toISOString(), baseline, scenarios };
     });

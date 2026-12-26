@@ -1,4 +1,6 @@
 import { adjudicatePublishedRunSchema, inspectWorkflowEvidenceSchema, workflowEvidence } from './workflow-evidence.js';
+import { executeInterfaceActionSchema } from './actions.js';
+import { analyzeScenarioImpact, analyzeScenarioImpactSchema } from './scenario-impact.js';
 import { promoteWorkflowGraphSchema } from './workflow-graph-policy.js';
 import { evolveBranchSchema, prepareEvolveBranch } from './evolve-ontology-branch.js';
 import {
@@ -1243,10 +1245,17 @@ export function ontologyServices(
   );
   register(
     'apply_action_batch',
-    'Atomically submit up to 20 live declarative Actions without declared effects or Scenario merges, each with its own request ID.',
+    'Atomically submit up to 200 live declarative Actions (including polymorphic Interface Actions) without declared effects or Scenario merges, each with its own request ID.',
     actionBatchSchema,
     true,
     async (a, input) => actions.applyBatch(a, await active(), input),
+  );
+  register(
+    'execute_interface_action',
+    'Polymorphically execute an Interface Action across a single object, a list of objects, or a matched Object Set (either live or staged in a Scenario).',
+    executeInterfaceActionSchema,
+    true,
+    async (a, input) => actions.executeInterfaceAction(a, await view(a, input.scenarioId), sets, input),
   );
   register(
     'list_action_log',
@@ -1558,10 +1567,18 @@ export function ontologyServices(
   );
   register(
     'compare_scenarios',
-    'Compare exact Scenario revisions and shared metrics against one current Ontology baseline.',
+    'Compare exact Scenario revisions, cross-link Derived Property ripple impacts, Machinery state transitions, and shared metrics against one current Ontology baseline.',
     compareScenariosSchema,
     false,
     async (access, input) => evaluations.compare(access, await active(), input),
+  );
+  register(
+    'analyze_scenario_impact',
+    'Analyze a Scenario What-If impact against the live Ontology baseline, computing upstream/downstream Derived Property deltas across relationships and Machinery process state transitions.',
+    analyzeScenarioImpactSchema,
+    false,
+    async (access, input) => analyzeScenarioImpact(db, access, await active(), new Scenarios(db, bindings.scenarioDecisions), input),
+    { mcpOperatorRead: true },
   );
   register(
     'trial_scenarios',

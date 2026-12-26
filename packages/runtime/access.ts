@@ -1451,15 +1451,42 @@ export class Access {
     const dependencies = requirements.filter((requirement): requirement is Requirement & { row: RowRequirement } => Boolean(requirement.row));
     if (!dependencies.length) return true;
     const scopes = this.readableScopes;
-    const rows = await this.db.query(`SELECT input.ordinal,
+    const rows = await this.db.query(`
+      WITH RECURSIVE active_lineage AS (
+        SELECT current.id AS ontology, r.digest, r.prepared_from, r.projection
+          FROM ${this.db.schema}.ontology current
+          JOIN ${this.db.schema}.releases r ON r.digest = current.release
+        UNION ALL
+        SELECT al.ontology, prev.digest, prev.prepared_from, prev.projection
+          FROM active_lineage al
+          JOIN ${this.db.schema}.releases prev
+            ON prev.digest = al.prepared_from
+           AND prev.state = 'retired'
+           AND prev.projection = al.projection
+           AND prev.body->>'id' = al.ontology
+      )
+      SELECT input.ordinal,
       CASE
         WHEN input.type='OntologyScenario' THEN jsonb_build_object('id',meta.id::text,'name',meta.name,'owner',meta.owner,'state',meta.state,'release',meta.release,'revision',meta.revision,'expiresAt',to_char(meta.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'kind',meta.kind,'description',meta.description)
         WHEN delta.found IS TRUE THEN delta.properties
         ELSE object.properties
       END AS properties,
       CASE
-        WHEN input.type='OntologyScenario' THEN meta.id IS NOT NULL AND meta.kind='persisted' AND meta.release=active.release AND meta.expires_at>now() AND (meta.owner=$1 OR meta.owner=ANY($2::text[]) OR ((meta.readers ? $1 OR meta.reviewers ? $1) AND (meta.owner NOT LIKE 'org:%' OR meta.owner=ANY($2::text[]))))
-        ELSE input.scenario IS NULL OR (scenario.id IS NOT NULL AND scenario.state='open' AND scenario.release=active.release AND scenario.expires_at>now() AND (scenario.session_id IS NULL OR (session.id IS NOT NULL AND session.closed_at IS NULL AND session.expires_at>now())))
+        WHEN input.type='OntologyScenario' THEN meta.id IS NOT NULL AND meta.kind='persisted'
+          AND (
+            meta.release=active.release
+            OR ((meta.workflow_run_id IS NOT NULL OR jsonb_array_length(meta.reviewers) > 0)
+                AND EXISTS (SELECT 1 FROM active_lineage al WHERE al.ontology = input.ontology AND al.digest = meta.release))
+          )
+          AND meta.expires_at>now() AND (meta.owner=$1 OR meta.owner=ANY($2::text[]) OR ((meta.readers ? $1 OR meta.reviewers ? $1) AND (meta.owner NOT LIKE 'org:%' OR meta.owner=ANY($2::text[]))))
+        ELSE input.scenario IS NULL OR (scenario.id IS NOT NULL AND scenario.state='open'
+          AND (
+            scenario.release=active.release
+            OR (scenario.kind='persisted'
+                AND (scenario.workflow_run_id IS NOT NULL OR jsonb_array_length(scenario.reviewers) > 0)
+                AND EXISTS (SELECT 1 FROM active_lineage al WHERE al.ontology = input.ontology AND al.digest = scenario.release))
+          )
+          AND scenario.expires_at>now() AND (scenario.session_id IS NULL OR (session.id IS NOT NULL AND session.closed_at IS NULL AND session.expires_at>now())))
       END AS current
       FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer,ontology text,projection text,type text,id text,scenario uuid)
       LEFT JOIN ${this.db.schema}.ontology active ON active.id=input.ontology
@@ -1719,11 +1746,34 @@ export class Access {
       : []);
     if (!views.length) return { expected: 0, rows: [] };
     const available = await this.db.query<{ ordinal: number }>(`
+      WITH RECURSIVE active_lineage AS (
+        SELECT current.id AS ontology, r.digest, r.prepared_from, r.projection
+          FROM ${this.db.schema}.ontology current
+          JOIN ${this.db.schema}.releases r ON r.digest = current.release
+        UNION ALL
+        SELECT al.ontology, prev.digest, prev.prepared_from, prev.projection
+          FROM active_lineage al
+          JOIN ${this.db.schema}.releases prev
+            ON prev.digest = al.prepared_from
+           AND prev.state = 'retired'
+           AND prev.projection = al.projection
+           AND prev.body->>'id' = al.ontology
+      )
       SELECT input.ordinal FROM jsonb_to_recordset($3::jsonb) AS input(ordinal integer, id uuid, release text, ontology text, state text)
-      JOIN ${this.db.schema}.ontology current ON current.id=input.ontology AND current.release=input.release
-      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.id AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[])))) AND scenario.release=input.release
+      JOIN ${this.db.schema}.ontology current ON current.id=input.ontology
+      JOIN ${this.db.schema}.scenarios scenario ON scenario.id=input.id AND (scenario.owner=$1 OR scenario.owner=ANY($2::text[]) OR ((scenario.readers ? $1 OR scenario.reviewers ? $1) AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($2::text[]))))
       LEFT JOIN ${this.db.schema}.scenario_sessions session ON session.id=scenario.session_id AND session.owner=scenario.owner
-      WHERE scenario.state=input.state AND (input.state='merged' OR (scenario.expires_at>now()
+      WHERE (
+        (scenario.release = input.release AND current.release = input.release)
+        OR (
+          scenario.kind = 'persisted'
+          AND (scenario.workflow_run_id IS NOT NULL OR jsonb_array_length(scenario.reviewers) > 0)
+          AND (scenario.release = input.release OR current.release = input.release)
+          AND EXISTS (SELECT 1 FROM active_lineage al WHERE al.ontology = input.ontology AND al.digest = scenario.release)
+          AND EXISTS (SELECT 1 FROM active_lineage al WHERE al.ontology = input.ontology AND al.digest = input.release)
+        )
+      )
+      AND scenario.state=input.state AND (input.state='merged' OR (scenario.expires_at>now()
         AND (scenario.session_id IS NULL OR (session.closed_at IS NULL AND session.expires_at>now()))))`,
       [this.actorOwner, this.readableScopes, JSON.stringify(views)], client);
     return { expected: views.length, rows: available.rows };

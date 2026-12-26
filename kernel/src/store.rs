@@ -42,6 +42,13 @@ pub fn max_bytes() -> Option<usize> {
     .filter(|&v| v > 0)
 }
 
+/// True when `FOUNDRY_KERNEL_LAZY_OWNERS` (`1` / `true`) enables demand-paged owner loading on `/load`
+/// so multi-tenant deployments whose total DB exceeds `FOUNDRY_KERNEL_MAX_BYTES` page hot owners in/out via LRU.
+pub fn lazy_owners_enabled() -> bool {
+  kernel_env("LAZY_OWNERS")
+    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 /// Checks whether `table` in `schema_quoted` has a non-dropped column named `col`.
 pub async fn table_has_column(
   tx: &tokio_postgres::Transaction<'_>,
@@ -410,14 +417,23 @@ pub struct Snapshot {
   pub storage_identity: Option<String>,
   /// True when PostgreSQL Row-Level Security was active on `objects` during initial `/load`, requiring lazy per-scope loads.
   pub rls_restricted: bool,
-  /// Owner/organization/shared scopes whose initial state has been loaded when `rls_restricted` is true.
+  /// True when demand-paged owner tiering (`FOUNDRY_KERNEL_LAZY_OWNERS=1`) deferred bulk owner ingestion at `/load`.
+  pub lazy_tiering: bool,
+  /// Owner/organization/shared scopes whose current state is resident in memory.
   pub loaded_scopes: HashSet<String>,
+  /// Cold scopes previously resident in memory that were evicted under `FOUNDRY_KERNEL_MAX_BYTES` pressure.
+  pub evicted_scopes: HashSet<String>,
   pub objects: usize,
   pub edge_count: usize,
   pub bytes: usize,
 }
 
 impl Snapshot {
+  /// True when `scope` is currently not resident in memory and must be fetched on demand before querying.
+  pub fn scope_needs_load(&self, scope: &str) -> bool {
+    self.evicted_scopes.contains(scope)
+      || ((self.rls_restricted || self.lazy_tiering) && !self.loaded_scopes.contains(scope))
+  }
   /// Returns ONE owner's current rows of `kind`, directly addressing that owner's partition with zero cross-tenant scanning.
   pub fn object_rows_for(&self, kind: &str, owner: &str) -> Result<DataFrame, Failure> {
     let store = self.types.get(kind).ok_or_else(|| invalid(format!("Type {kind} is not loaded")))?;
@@ -540,6 +556,72 @@ impl Snapshot {
     let link_changes: usize = self.edges.values().flat_map(|l| l.owners.values()).map(|o| o.changed.len()).sum();
     type_changes + link_changes
   }
+}
+
+/// Evicts the least-recently-used unpinned owner/org scopes from `snapshot` until `snapshot.bytes <= target_max_bytes`
+/// or no unpinned resident scopes remain. Evicted scopes are recorded in `snapshot.evicted_scopes` and transparently
+/// reloaded from PostgreSQL on their next query via `ensure_scopes_loaded`.
+pub fn evict_cold_scopes(
+  snapshot: &mut Snapshot,
+  lru_ticks: &HashMap<String, u64>,
+  target_max_bytes: usize,
+  pinned_scopes: &HashSet<String>,
+) -> usize {
+  if snapshot.bytes <= target_max_bytes {
+    return 0;
+  }
+  let mut candidates_set: HashSet<String> = snapshot.loaded_scopes.iter().cloned().collect();
+  for store in snapshot.types.values() {
+    for owner in store.owners.keys() {
+      candidates_set.insert(owner.clone());
+    }
+  }
+  for store in snapshot.edges.values() {
+    for owner in store.owners.keys() {
+      candidates_set.insert(owner.clone());
+    }
+  }
+  let mut candidates: Vec<(u64, String)> = candidates_set
+    .into_iter()
+    .filter(|scope| !pinned_scopes.contains(scope))
+    .map(|scope| (lru_ticks.get(&scope).copied().unwrap_or(0), scope))
+    .collect();
+  candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+  let mut evicted = 0usize;
+  for (_, scope) in candidates {
+    if snapshot.bytes <= target_max_bytes {
+      break;
+    }
+    let mut removed_any = false;
+    for store_arc in snapshot.types.values_mut() {
+      if store_arc.owners.contains_key(&scope) {
+        let store = Arc::make_mut(store_arc);
+        if let Some(prev) = store.owners.remove(&scope) {
+          snapshot.objects = snapshot.objects.saturating_sub(prev.base_rows);
+          snapshot.bytes = snapshot.bytes.saturating_sub(prev.bytes());
+          removed_any = true;
+        }
+      }
+    }
+    for store_arc in snapshot.edges.values_mut() {
+      if store_arc.owners.contains_key(&scope) {
+        let store = Arc::make_mut(store_arc);
+        if let Some(prev) = store.owners.remove(&scope) {
+          snapshot.edge_count = snapshot.edge_count.saturating_sub(prev.base_rows);
+          snapshot.bytes = snapshot.bytes.saturating_sub(prev.bytes());
+          removed_any = true;
+        }
+      }
+    }
+    let was_loaded = snapshot.loaded_scopes.remove(&scope);
+    snapshot.applied.remove(&scope);
+    if removed_any || was_loaded {
+      snapshot.evicted_scopes.insert(scope);
+      evicted += 1;
+    }
+  }
+  evicted
 }
 
 /// Folds ONLY ONE owner's changed rows for `kind` into that owner's base rows once they pass the threshold (or `force` is set).
@@ -957,6 +1039,7 @@ pub async fn resolve_process_logs(
 /// bucketing rows directly into per-owner partitions.
 pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, Failure> {
   let budget = max_bytes();
+  let lazy = lazy_owners_enabled();
   let request = Arc::new(request);
   let req = request.clone();
   pool
@@ -998,57 +1081,59 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
         for def in &req.types {
           let table = object_schema(def);
           let mut acc = ObjectLoadAccumulator::new(def, table.clone());
-          if let Some((pl, ancestor_list)) = process_log_by_name.get(&def.name) {
-            let sql = format!(
-              "SELECT h.owner, lpad(h.sequence::text,20,'0') AS id, h.id AS process_id,
-                jsonb_build_object(
-                  'id', lpad(h.sequence::text,20,'0'),
-                  'name', $2::text||'.'||$3::text||' · '||h.sequence,
-                  'processId', h.id,
-                  'property', $3::text,
-                  'oldState', h.before_values->$3::text,
-                  'newState', h.after_values->$3::text,
-                  'timestamp', coalesce(h.observed_at,h.happened_at),
-                  'recordedAt', h.happened_at,
-                  'sequence', h.sequence::text,
-                  'action', h.action,
-                  'requestId', h.request_id,
-                  'taskId', h.task_id,
-                  'source', h.source,
-                  'actor', h.actor,
-                  'release', h.release
-                )::text AS properties
-              FROM {schema}.edit_history h
-              WHERE h.release=ANY($1::text[]) AND h.type=$2
-                AND h.operation <> 'bitemporal_backfill'
-                AND (h.before_values->$3::text) IS DISTINCT FROM (h.after_values->$3::text)
-                AND (h.before_values->$3::text IS NULL OR jsonb_typeof(h.before_values->$3::text) IN ('string','null'))
-                AND (h.after_values->$3::text IS NULL OR jsonb_typeof(h.after_values->$3::text) IN ('string','null'))"
-            );
-            let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![ancestor_list, &pl.object_type, &pl.property];
-            let rows = tx.query_raw(sql.as_str(), params).await?;
-            pin_mut!(rows);
-            while let Some(row) = rows.try_next().await? {
-              let row_owner: &str = row.get(0);
-              let row_id: &str = row.get(1);
-              let process_id: &str = row.get(2);
-              let raw_str: &str = row.get(3);
-              let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
-              acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
-              link_acc.push(&pl.link, row_owner, row_id, process_id, row_owner, row_owner, &mut bytes, budget)?;
-            }
-          } else {
-            let sql = format!("SELECT owner, id, revision, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
-            let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &def.name];
-            let rows = tx.query_raw(sql.as_str(), params).await?;
-            pin_mut!(rows);
-            while let Some(row) = rows.try_next().await? {
-              let owner: &str = row.get(0);
-              let id: &str = row.get(1);
-              let revision: i64 = row.get(2);
-              let raw_str: &str = row.get(3);
-              let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
-              acc.push_with_raw(owner, id, revision, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
+          if !lazy {
+            if let Some((pl, ancestor_list)) = process_log_by_name.get(&def.name) {
+              let sql = format!(
+                "SELECT h.owner, lpad(h.sequence::text,20,'0') AS id, h.id AS process_id,
+                  jsonb_build_object(
+                    'id', lpad(h.sequence::text,20,'0'),
+                    'name', $2::text||'.'||$3::text||' · '||h.sequence,
+                    'processId', h.id,
+                    'property', $3::text,
+                    'oldState', h.before_values->$3::text,
+                    'newState', h.after_values->$3::text,
+                    'timestamp', coalesce(h.observed_at,h.happened_at),
+                    'recordedAt', h.happened_at,
+                    'sequence', h.sequence::text,
+                    'action', h.action,
+                    'requestId', h.request_id,
+                    'taskId', h.task_id,
+                    'source', h.source,
+                    'actor', h.actor,
+                    'release', h.release
+                  )::text AS properties
+                FROM {schema}.edit_history h
+                WHERE h.release=ANY($1::text[]) AND h.type=$2
+                  AND h.operation <> 'bitemporal_backfill'
+                  AND (h.before_values->$3::text) IS DISTINCT FROM (h.after_values->$3::text)
+                  AND (h.before_values->$3::text IS NULL OR jsonb_typeof(h.before_values->$3::text) IN ('string','null'))
+                  AND (h.after_values->$3::text IS NULL OR jsonb_typeof(h.after_values->$3::text) IN ('string','null'))"
+              );
+              let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![ancestor_list, &pl.object_type, &pl.property];
+              let rows = tx.query_raw(sql.as_str(), params).await?;
+              pin_mut!(rows);
+              while let Some(row) = rows.try_next().await? {
+                let row_owner: &str = row.get(0);
+                let row_id: &str = row.get(1);
+                let process_id: &str = row.get(2);
+                let raw_str: &str = row.get(3);
+                let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
+                acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
+                link_acc.push(&pl.link, row_owner, row_id, process_id, row_owner, row_owner, &mut bytes, budget)?;
+              }
+            } else {
+              let sql = format!("SELECT owner, id, revision, properties::text FROM {schema}.objects WHERE projection::text=$1 AND type=$2");
+              let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection, &def.name];
+              let rows = tx.query_raw(sql.as_str(), params).await?;
+              pin_mut!(rows);
+              while let Some(row) = rows.try_next().await? {
+                let owner: &str = row.get(0);
+                let id: &str = row.get(1);
+                let revision: i64 = row.get(2);
+                let raw_str: &str = row.get(3);
+                let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
+                acc.push_with_raw(owner, id, revision, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
+              }
             }
           }
           objects += acc.rows;
@@ -1067,24 +1152,26 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           );
         }
 
-        let has_link_scopes = table_has_column(&tx, &schema, "links", "from_scope").await?
-          && table_has_column(&tx, &schema, "links", "to_scope").await?;
-        let sql = if has_link_scopes {
-          format!("SELECT owner, type, from_id, to_id, COALESCE(from_scope, owner), COALESCE(to_scope, owner) FROM {schema}.links WHERE projection::text=$1")
-        } else {
-          format!("SELECT owner, type, from_id, to_id, owner, owner FROM {schema}.links WHERE projection::text=$1")
-        };
-        let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection];
-        let rows = tx.query_raw(sql.as_str(), params).await?;
-        pin_mut!(rows);
-        while let Some(row) = rows.try_next().await? {
-          let owner: &str = row.get(0);
-          let link: &str = row.get(1);
-          let from_id: &str = row.get(2);
-          let to_id: &str = row.get(3);
-          let from_scope: &str = row.get(4);
-          let to_scope: &str = row.get(5);
-          link_acc.push(link, owner, from_id, to_id, from_scope, to_scope, &mut bytes, budget)?;
+        if !lazy {
+          let has_link_scopes = table_has_column(&tx, &schema, "links", "from_scope").await?
+            && table_has_column(&tx, &schema, "links", "to_scope").await?;
+          let sql = if has_link_scopes {
+            format!("SELECT owner, type, from_id, to_id, COALESCE(from_scope, owner), COALESCE(to_scope, owner) FROM {schema}.links WHERE projection::text=$1")
+          } else {
+            format!("SELECT owner, type, from_id, to_id, owner, owner FROM {schema}.links WHERE projection::text=$1")
+          };
+          let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&req.projection];
+          let rows = tx.query_raw(sql.as_str(), params).await?;
+          pin_mut!(rows);
+          while let Some(row) = rows.try_next().await? {
+            let owner: &str = row.get(0);
+            let link: &str = row.get(1);
+            let from_id: &str = row.get(2);
+            let to_id: &str = row.get(3);
+            let from_scope: &str = row.get(4);
+            let to_scope: &str = row.get(5);
+            link_acc.push(link, owner, from_id, to_id, from_scope, to_scope, &mut bytes, budget)?;
+          }
         }
         let edge_count = link_acc.edges;
         let edges = link_acc.finish(&mut bytes, budget)?;
@@ -1098,16 +1185,34 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           .query_one("SELECT pg_catalog.row_security_active(pg_catalog.to_regclass($1::text))", &[&objects_rel])
           .await?
           .get(0);
-        let positions = tx
-          .query(format!("SELECT owner, max(commit_seq) FROM {schema}.change_commits GROUP BY owner").as_str(), &[])
-          .await?;
-        let applied = positions.iter().map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1))).collect();
+        let applied: HashMap<String, i64> = if lazy {
+          HashMap::new()
+        } else {
+          let positions = tx
+            .query(format!("SELECT owner, max(commit_seq) FROM {schema}.change_commits GROUP BY owner").as_str(), &[])
+            .await?;
+          positions.iter().map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1))).collect()
+        };
         tx.commit().await?;
         let links = req.links.clone();
-        // Under active PostgreSQL RLS, `load()` runs without an `eigos.owner` actor context, so `rls_can_read_scope`
-        // rejects even `shared:public`. Leave `loaded_scopes` empty so `ensure_scopes_loaded()` lazily fetches every
-        // authorized scope (including `shared:public`) once a query supplies an actor context.
-        let loaded_scopes = HashSet::new();
+        // Under active PostgreSQL RLS or lazy owner tiering, leave `loaded_scopes` empty so `ensure_scopes_loaded()`
+        // fetches authorized scopes on demand. Under eager non-RLS load, populate resident owners for LRU tracking.
+        let mut loaded_scopes = HashSet::new();
+        if !rls_restricted && !lazy {
+          for store in types.values() {
+            for owner in store.owners.keys() {
+              loaded_scopes.insert(owner.clone());
+            }
+          }
+          for store in edges.values() {
+            for owner in store.owners.keys() {
+              loaded_scopes.insert(owner.clone());
+            }
+          }
+          for owner in applied.keys() {
+            loaded_scopes.insert(owner.clone());
+          }
+        }
         Ok::<_, PgOpError>(Snapshot {
           ctx,
           request: req,
@@ -1121,7 +1226,9 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
           applied,
           storage_identity,
           rls_restricted,
+          lazy_tiering: lazy,
           loaded_scopes,
+          evicted_scopes: HashSet::new(),
           objects,
           edge_count,
           bytes,
@@ -1131,27 +1238,24 @@ pub async fn load(pool: &Arc<PgPool>, request: LoadRequest) -> Result<Snapshot, 
     .await
 }
 
-/// Lazily loads any unloaded owner/organization scopes on demand when PostgreSQL Row-Level Security was active during
-/// initial `/load` (`snapshot.rls_restricted == true`), setting `eigos.owner = actor_owner` inside a read-only transaction.
+/// Lazily loads any unloaded or LRU-evicted owner/organization scopes on demand, evicting cold unpinned
+/// scopes first if needed to stay within `FOUNDRY_KERNEL_MAX_BYTES`.
 pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &[String]) -> Result<(), Failure> {
   if actor_owner.is_empty() {
     return Ok(());
   }
   {
     let Some(current) = state.snapshot.read().await.clone() else { return Ok(()) };
-    if !current.rls_restricted || scopes.iter().all(|s| current.loaded_scopes.contains(s)) {
+    if !scopes.iter().any(|s| current.scope_needs_load(s)) {
       return Ok(());
     }
   }
 
   let _writer = state.writer.lock().await;
   let Some(current) = state.snapshot.read().await.clone() else { return Ok(()) };
-  if !current.rls_restricted {
-    return Ok(());
-  }
   let mut missing: Vec<String> = Vec::new();
   for scope in scopes {
-    if !current.loaded_scopes.contains(scope) && !missing.contains(scope) {
+    if current.scope_needs_load(scope) && !missing.contains(scope) {
       missing.push(scope.clone());
     }
   }
@@ -1164,7 +1268,6 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
   let db_url = req.database.clone();
   let process_logs = current.process_logs.clone();
   let actor_owned = actor_owner.to_string();
-  let base_bytes = current.bytes;
 
   let loaded = state
     .pool
@@ -1222,7 +1325,7 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
           process_log_by_name.insert(pl.name.clone(), (pl.clone(), ancestors.iter().cloned().collect()));
         }
 
-        let mut bytes = base_bytes;
+        let mut delta_bytes = 0usize;
         let mut added_objects = 0usize;
         let mut loaded_types: HashMap<String, HashMap<String, OwnerTypeStore>> = HashMap::new();
         let e_schema = edge_schema();
@@ -1268,8 +1371,8 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
               let process_id: &str = row.get(2);
               let raw_str: &str = row.get(3);
               let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
-              acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
-              link_acc.push(&pl.link, row_owner, row_id, process_id, row_owner, row_owner, &mut bytes, budget)?;
+              acc.push_with_raw(row_owner, row_id, 1, &properties, Some(raw_str), &req.ranks, &mut delta_bytes, budget)?;
+              link_acc.push(&pl.link, row_owner, row_id, process_id, row_owner, row_owner, &mut delta_bytes, budget)?;
             }
           } else {
             let sql = format!(
@@ -1285,11 +1388,11 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
               let revision: i64 = row.get(2);
               let raw_str: &str = row.get(3);
               let properties: Value = serde_json::from_str(raw_str).map_err(internal)?;
-              acc.push_with_raw(owner, id, revision, &properties, Some(raw_str), &req.ranks, &mut bytes, budget)?;
+              acc.push_with_raw(owner, id, revision, &properties, Some(raw_str), &req.ranks, &mut delta_bytes, budget)?;
             }
           }
           added_objects += acc.rows;
-          let stores = acc.finish(&mut bytes, budget)?;
+          let stores = acc.finish(&mut delta_bytes, budget)?;
           if !stores.is_empty() {
             loaded_types.insert(def.name.clone(), stores);
           }
@@ -1318,10 +1421,10 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
           let to_id: &str = row.get(3);
           let from_scope: &str = row.get(4);
           let to_scope: &str = row.get(5);
-          link_acc.push(link, owner, from_id, to_id, from_scope, to_scope, &mut bytes, budget)?;
+          link_acc.push(link, owner, from_id, to_id, from_scope, to_scope, &mut delta_bytes, budget)?;
         }
         let added_edges = link_acc.edges;
-        let loaded_edges = link_acc.finish(&mut bytes, budget)?;
+        let loaded_edges = link_acc.finish(&mut delta_bytes, budget)?;
 
         let positions = tx
           .query(
@@ -1331,12 +1434,12 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
           .await?;
         let applied: Vec<(String, i64)> = positions.iter().map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1))).collect();
         tx.commit().await?;
-        Ok::<_, PgOpError>(Some((authorized, loaded_types, loaded_edges, applied, added_objects, added_edges, bytes)))
+        Ok::<_, PgOpError>(Some((authorized, loaded_types, loaded_edges, applied, added_objects, added_edges, delta_bytes)))
       })
     })
     .await;
 
-  let Some((authorized, loaded_types, loaded_edges, applied, _added_objects, _added_edges, _total_bytes)) = (match loaded {
+  let Some((authorized, loaded_types, loaded_edges, applied, _added_objects, _added_edges, delta_bytes)) = (match loaded {
     Ok(v) => v,
     Err(err) => {
       if err.0 == axum::http::StatusCode::INSUFFICIENT_STORAGE {
@@ -1349,14 +1452,56 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
   };
 
   let mut next = (*current).clone();
+
+  // Clear any residual partitions for `authorized` first before measuring room needed for incoming partitions.
+  for scope in &authorized {
+    for store_arc in next.types.values_mut() {
+      if store_arc.owners.contains_key(scope) {
+        let store = Arc::make_mut(store_arc);
+        if let Some(prev) = store.owners.remove(scope) {
+          next.objects = next.objects.saturating_sub(prev.base_rows);
+          next.bytes = next.bytes.saturating_sub(prev.bytes());
+        }
+      }
+    }
+    for store_arc in next.edges.values_mut() {
+      if store_arc.owners.contains_key(scope) {
+        let store = Arc::make_mut(store_arc);
+        if let Some(prev) = store.owners.remove(scope) {
+          next.edge_count = next.edge_count.saturating_sub(prev.base_rows);
+          next.bytes = next.bytes.saturating_sub(prev.bytes());
+        }
+      }
+    }
+  }
+
+  // If merging `delta_bytes` would exceed `FOUNDRY_KERNEL_MAX_BYTES`, evict coldest unpinned scopes via LRU!
+  if let Some(limit) = budget
+    && next.bytes.saturating_add(delta_bytes) > limit
+  {
+    state.overlays.lock().await.clear();
+    let mut pinned: HashSet<String> = scopes.iter().cloned().collect();
+    for s in &authorized {
+      pinned.insert(s.clone());
+    }
+    let lru_snapshot = state.scope_lru.lock().await.clone();
+    let evicted = evict_cold_scopes(&mut next, &lru_snapshot, limit.saturating_sub(delta_bytes), &pinned);
+    if evicted > 0 {
+      state.metrics.evictions.fetch_add(evicted as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    if next.bytes.saturating_add(delta_bytes) > limit {
+      state.metrics.over_budget.store(true, std::sync::atomic::Ordering::Relaxed);
+      return Err(over_budget(&format!(
+        "active scopes require {} bytes which exceeds EIGOS_KERNEL_MAX_BYTES ({limit})",
+        next.bytes.saturating_add(delta_bytes)
+      )));
+    }
+  }
+
   for (kind, owner_map) in loaded_types {
     if let Some(store_arc) = next.types.get_mut(&kind) {
       let store = Arc::make_mut(store_arc);
       for (owner, new_store) in owner_map {
-        if let Some(prev) = store.owners.remove(&owner) {
-          next.objects = next.objects.saturating_sub(prev.base_rows);
-          next.bytes = next.bytes.saturating_sub(prev.bytes());
-        }
         next.objects = next.objects.saturating_add(new_store.base_rows);
         next.bytes = next.bytes.saturating_add(new_store.bytes());
         store.owners.insert(owner, new_store);
@@ -1367,10 +1512,6 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
     if let Some(store_arc) = next.edges.get_mut(&link) {
       let store = Arc::make_mut(store_arc);
       for (owner, new_store) in link_store_arc.owners.clone() {
-        if let Some(prev) = store.owners.remove(&owner) {
-          next.edge_count = next.edge_count.saturating_sub(prev.base_rows);
-          next.bytes = next.bytes.saturating_sub(prev.bytes());
-        }
         next.edge_count = next.edge_count.saturating_add(new_store.base_rows);
         next.bytes = next.bytes.saturating_add(new_store.bytes());
         store.owners.insert(owner, new_store);
@@ -1379,11 +1520,13 @@ pub async fn ensure_scopes_loaded(state: &AppState, actor_owner: &str, scopes: &
   }
   for scope in &authorized {
     next.applied.remove(scope);
+    next.evicted_scopes.remove(scope);
     next.loaded_scopes.insert(scope.clone());
   }
   for (owner, seq) in applied {
     next.applied.insert(owner, seq);
   }
+  state.touch_scopes(&authorized).await;
   state.metrics.over_budget.store(false, std::sync::atomic::Ordering::Relaxed);
   *state.snapshot.write().await = Some(Arc::new(next));
   Ok(())

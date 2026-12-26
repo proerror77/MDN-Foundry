@@ -1341,7 +1341,13 @@ export class Metadata {
 
   // The publication lock prevents new admissions. Lock the existing queue against
   // claims too: a Worker must see either the old live release or the new one.
-  private async advanceOnlineQueue(db: Database, client: Sql, live: PublishedOntology, next: PublishedOntology) {
+  private async advanceOnlineQueue(
+    db: Database,
+    client: Sql,
+    live: PublishedOntology,
+    next: PublishedOntology,
+    allowLiveApprovals = false,
+  ) {
     const ontology = live.document.id;
     const { rows: [visibility] } = await db.query<{ restricted: boolean }>(
       'SELECT row_security_active($1::regclass) OR row_security_active($2::regclass) AS restricted',
@@ -1354,14 +1360,17 @@ export class Metadata {
         (state='waiting-approval' AND jsonb_typeof(body->'proposal')='object'
           AND proposal_task IS NOT NULL AND proposal_scenario IS NOT NULL AND proposal_deadline IS NOT NULL
           AND token IS NULL AND lease_until IS NULL AND error IS NULL
-          AND EXISTS (SELECT 1 FROM ${db.schema}.releases prior
-            WHERE prior.digest=workflow_runs.release AND prior.state='retired')) IS TRUE AS "awaitingReview",
+          AND (
+            ($2::boolean IS TRUE AND workflow_runs.release = $3)
+            OR EXISTS (SELECT 1 FROM ${db.schema}.releases prior
+              WHERE prior.digest=workflow_runs.release AND prior.state='retired')
+          )) IS TRUE AS "awaitingReview",
         (state='pending' AND attempts=0 AND step=0 AND results='[]'::jsonb
           AND token IS NULL AND lease_until IS NULL AND error IS NULL AND workflow_llm_digest IS NULL
           AND proposal_task IS NULL AND proposal_scenario IS NULL AND proposal_deadline IS NULL) AS untouched
       FROM ${db.schema}.workflow_runs
       WHERE ontology=$1 AND state IN ('pending','working','waiting-proposal','waiting-approval','failed')
-      ORDER BY id FOR UPDATE NOWAIT`, [ontology], client).catch(error => {
+      ORDER BY id FOR UPDATE NOWAIT`, [ontology, allowLiveApprovals, live.release], client).catch(error => {
       if (error?.code === '55P03') throw new Conflict('Drain busy Workflow claims before online activation');
       throw error;
     });
@@ -1371,16 +1380,48 @@ export class Metadata {
     if (locked.some(row => isClockRun(row.request_id)))
       throw new Conflict('Quiesce incoming changes and drain due-time workflows on the current release before online activation or rollback');
     const blocked = () => new Conflict('Complete or cancel unfinished workflows before changing their publication; drain incompatible or started runs before online activation');
-    // Review APIs are scoped to the live release. Never strand a current approval.
+    // Review APIs support compatible same-projection ancestor releases when allowLiveApprovals is enabled.
     // migrateCompatibleTasksAndWorkflows checks their dependencies in this transaction.
     const rows = locked.filter(row => !row.awaitingReview);
-    if (rows.length !== locked.length && (live.runtimeId === next.runtimeId || live.digest !== next.digest
-      || live.projection !== next.projection
-      || locked.some(row => row.awaitingReview && (row.release === live.release || row.release === next.release))))
-      throw blocked();
+    if (rows.length !== locked.length) {
+      if (allowLiveApprovals) {
+        if (
+          live.projection !== next.projection ||
+          locked.some(row => row.awaitingReview && row.release === next.release)
+        ) {
+          throw blocked();
+        }
+      } else if (
+        live.runtimeId === next.runtimeId ||
+        live.digest !== next.digest ||
+        live.projection !== next.projection ||
+        locked.some(row => row.awaitingReview && (row.release === live.release || row.release === next.release))
+      ) {
+        throw blocked();
+      }
+    }
     // Even an unversioned Function or webhook can change behavior. This path
-    // never repins a queued request to a different implementation manifest.
-    if (digest(live.bindings) !== digest(next.bindings) || rows.some(row => !row.untouched)) throw blocked();
+    // never repins a queued request to a different implementation manifest, except
+    // for strictly additive declarative bindings (e.g. new `ontology_sql` functions)
+    // when the runtime implementation digest itself is unchanged.
+    const sameBindings = digest(live.bindings) === digest(next.bindings);
+    const strictlyAdditiveDeclarativeBindings =
+      !sameBindings &&
+      live.runtimeId === next.runtimeId &&
+      (['functions', 'sources', 'webhooks'] as const).every(section => {
+        const prevMap = (live.bindings[section] ?? {}) as Record<string, unknown>;
+        const nextMap = (next.bindings[section] ?? {}) as Record<string, unknown>;
+        return Object.entries(prevMap).every(([k, v]) => {
+          if (!Object.hasOwn(nextMap, k)) return false;
+          if (digest(nextMap[k]) === digest(v)) return true;
+          return (
+            section === 'functions' &&
+            live.functions.get(k)?.implementation?.kind === 'ontology_sql' &&
+            next.functions.get(k)?.implementation?.kind === 'ontology_sql'
+          );
+        });
+      });
+    if ((!sameBindings && !strictlyAdditiveDeclarativeBindings) || rows.some(row => !row.untouched)) throw blocked();
     if (!rows.length) return;
     const ids = rows.map(row => row.id);
     // A retry can have a reset cursor but still own frozen input or an Action receipt.
@@ -1451,6 +1492,7 @@ export class Metadata {
     client: Sql,
     online: boolean,
     preserveWaitingRuns = online,
+    allowLiveApprovals = false,
   ) {
     const s = db.schema;
     const taskStates = online ? ['input-required', 'submitted'] : ['input-required'];
@@ -1587,6 +1629,7 @@ export class Metadata {
         Array.isArray(proposal?.linkTypes) ? proposal.linkTypes.map(String) : [],
       );
 
+      let scenarioReleaseModel: PublishedOntology | undefined;
       if (run.proposal_scenario) {
         const scen = (
           await db.query<{ review_status: string | null; state: string; workflow_run_id: string | null; release: string }>(
@@ -1595,9 +1638,26 @@ export class Metadata {
             client,
           )
         ).rows[0];
-        if (!scen || scen.review_status === 'approved' || (online &&
-          (scen.release !== run.release || scen.state !== 'open' || scen.review_status !== null || scen.workflow_run_id !== run.id))) {
+        if (!scen) {
           throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+        }
+        if (!allowLiveApprovals) {
+          if (
+            scen.review_status === 'approved' ||
+            (online && (scen.release !== run.release || scen.state !== 'open' || scen.review_status !== null || scen.workflow_run_id !== run.id))
+          ) {
+            throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+          }
+        } else {
+          if (scen.state !== 'open' || scen.workflow_run_id !== run.id || scen.review_status === 'rejected') {
+            throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+          }
+          if (scen.release !== run.release) {
+            scenarioReleaseModel = await this.get(scen.release, client);
+            if (scenarioReleaseModel.document.id !== model.document.id || scenarioReleaseModel.projection !== model.projection) {
+              throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
+            }
+          }
         }
         const stagedActions = (
           await db.query<{ action: string }>(
@@ -1617,7 +1677,11 @@ export class Metadata {
             client,
           )
         ).rows[0];
-        if (pTask?.cognitive_context?.evidenceVersion || (online && (pTask?.state !== 'completed' || pTask.release !== run.release))) {
+        if (
+          pTask?.cognitive_context?.evidenceVersion ||
+          (online && !allowLiveApprovals && (pTask?.state !== 'completed' || pTask.release !== run.release)) ||
+          (online && allowLiveApprovals && pTask?.state !== 'completed')
+        ) {
           throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
         }
       }
@@ -1630,6 +1694,9 @@ export class Metadata {
       };
       try {
         checkWorkflowDependencies(previous, model, roots, new Set());
+        if (scenarioReleaseModel) {
+          checkWorkflowDependencies(scenarioReleaseModel, model, roots, new Set());
+        }
       } catch {
         throw new Conflict('Complete or cancel unfinished workflows before changing their publication');
       }
@@ -1664,6 +1731,7 @@ export class Metadata {
       requiredComponent?: RequiredComponentBinding;
       additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[];
       online?: boolean;
+      allowLiveApprovals?: boolean;
       lockTimeoutMs?: number;
     },
   ) {
@@ -1673,6 +1741,7 @@ export class Metadata {
     this.checkBindings(model, bindings);
     const targetDb = transaction ? this.db : this.adminDb;
     const online = Boolean(options?.online);
+    const allowLiveApprovals = Boolean(options?.allowLiveApprovals);
     const lockTimeoutMs = options?.lockTimeoutMs ?? 5000;
     let activatedInPlace = false;
     const activate = async (client: Sql) => {
@@ -1760,7 +1829,7 @@ export class Metadata {
           throw new Conflict('Reviewed dwell continuity requires a prepared in-place Solution upgrade');
         advanced = await advanceReviewedDwellQueue(targetDb, client, live, model, review);
       }
-      if (online && live) await this.advanceOnlineQueue(targetDb, client, live, model);
+      if (online && live) await this.advanceOnlineQueue(targetDb, client, live, model, allowLiveApprovals);
       const blockingWorkflowStates = online
         ? ['failed']
         : inPlace
@@ -1816,7 +1885,15 @@ export class Metadata {
       );
 
       if (inPlace && live) {
-        await this.migrateCompatibleTasksAndWorkflows(targetDb, model, release, client, online, Boolean(online || review));
+        await this.migrateCompatibleTasksAndWorkflows(
+          targetDb,
+          model,
+          release,
+          client,
+          online,
+          Boolean(online || review),
+          allowLiveApprovals,
+        );
         const knownOwners = rls.restricted
           ? await collectKnownSemanticOwners(targetDb, client, access.actorOwner)
           : undefined;
@@ -2624,11 +2701,12 @@ export class Metadata {
     bindings: Bindings,
     access: Access,
     transform?: ProjectionTransform,
-    options?: PrepareOptions & { online?: boolean; lockTimeoutMs?: number },
+    options?: PrepareOptions & { online?: boolean; allowLiveApprovals?: boolean; lockTimeoutMs?: number },
   ) {
     const prepared = await this.prepare(input, bindings, access, transform, undefined, options);
     return this.activate(prepared.release, bindings, access, undefined, {
       online: options?.online,
+      allowLiveApprovals: options?.allowLiveApprovals,
       lockTimeoutMs: options?.lockTimeoutMs,
     });
   }

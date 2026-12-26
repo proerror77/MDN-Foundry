@@ -19,6 +19,7 @@ mod spatial;
 mod store;
 mod timeseries;
 mod types;
+mod vector;
 
 #[cfg(test)]
 mod tests;
