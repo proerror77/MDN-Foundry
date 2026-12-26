@@ -1,5 +1,5 @@
 import type { Ontology } from '../ontology/model.js';
-import type { DerivedExpression, ObjectRef } from '../ontology/schema.js';
+import { collectDerivedWhereFields, type DerivedExpression, type ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
 import { queryFields } from './objects.js';
 
@@ -58,7 +58,25 @@ export function queryFootprint(model: Ontology, query: FootprintQuery, watches: 
         target = navigation.target;
         types.add(target);
       }
+      if (node.where) {
+        for (const field of collectDerivedWhereFields(node.where)) {
+          property(target, field.split('.')[0]!);
+        }
+      }
       if (node.property) property(target, node.property.split('.')[0]!);
+      return;
+    }
+    if (node.op === 'coalesce') {
+      expression(type, node.value);
+      expression(type, node.fallback);
+      return;
+    }
+    if (node.op === 'case') {
+      for (const b of node.branches) {
+        expression(type, b.when);
+        expression(type, b.then);
+      }
+      expression(type, node.else);
       return;
     }
     expression(type, node.left);

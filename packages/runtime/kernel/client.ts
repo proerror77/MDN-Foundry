@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { Conflict, digest, InvalidInput, NotFound, PermissionDenied, ServiceUnavailable } from '../../core/identity.js';
+import { canonical, Conflict, digest, InvalidInput, NotFound, PermissionDenied, ServiceUnavailable } from '../../core/identity.js';
 import { foundryEnv } from '../../core/env-compat.js';
 import { combineClassification, marksClassification, sensitivityRank, type Classification } from '../../ontology/classification.js';
 import { documentChunkType } from '../../ontology/documents.js';
@@ -15,12 +15,12 @@ import type { PublishedOntology } from '../metadata.js';
 import { projectView } from '../object-view.js';
 import type { Objects } from '../objects.js';
 import type { z } from 'zod';
-import { nestedValue } from '../query-filter.js';
+import { compareValues, nestedValue } from '../query-filter.js';
 import type { querySchema } from '../objects.js';
 import { scenarioMetadataType } from '../scenario-metadata.js';
 import {
   compileAggregate, compileFollow, compileQueryOrder, compileSet, loadedColumns, showsType, storedPushdown,
-  type KernelDerived, type KernelPlan,
+  type KernelDerived, type KernelPlan, type KernelPredicate,
 } from './plan.js';
 
 type ParentRead = { type: string; count: number; rank?: number | null; compartments?: string[]; ids?: string[]; overLimit?: true; markings?: string[] };
@@ -194,6 +194,7 @@ export class KernelClient {
   private protocol?: Promise<number>;
   private hydrateCapable?: Promise<boolean>;
   private sqlCapable?: Promise<boolean>;
+  private vectorCapable?: Promise<boolean>;
   private authHeaders(): Record<string, string> {
     return this.authToken ? { authorization: `Bearer ${this.authToken}` } : {};
   }
@@ -215,6 +216,11 @@ export class KernelClient {
   async supportsSql() {
     this.sqlCapable ??= this.health().then(health => Boolean(health.sql), () => false);
     return await this.sqlCapable;
+  }
+  /** Whether `/vector/search` in-memory SIMD vector acceleration is supported by this kernel. */
+  async supportsVector() {
+    this.vectorCapable ??= this.health().then(health => Boolean(health.vector), () => false);
+    return await this.vectorCapable;
   }
   /** The kernel process ID, when this client started it. */
   get pid() { return this.child?.pid; }
@@ -348,14 +354,38 @@ export class KernelClient {
     }
     return value;
   }
+  async vectorSearch(request: {
+    ontology: string;
+    release: string;
+    name: string;
+    binding: string;
+    dimensions: number;
+    scopes: string[];
+    query: number[];
+    limit: number;
+    scenario?: boolean;
+    candidates: { owner: string; type: string; id: string; revision: number; textDigest: string }[];
+  }) {
+    if (!await this.supportsVector()) return undefined;
+    return this.post<{
+      items: { owner: string; type: string; id: string; score: number }[];
+      vectorCacheHit: boolean;
+      candidateCount: number;
+      matchedCount: number;
+      elapsedMs: number;
+    }>('/vector/search', request);
+  }
   async health() {
     const response = await fetch(this.url + '/health', { headers: this.authHeaders() });
     if (!response.ok) throw new KernelFailed(`Kernel /health failed with ${response.status}`, response.status === 503);
     return await response.json() as {
-      status?: string; loaded: boolean; protocol?: number; hydrate?: boolean; sql?: boolean; loads?: number; projection?: string;
+      status?: string; loaded: boolean; protocol?: number; hydrate?: boolean; sql?: boolean;
+      vector?: boolean; vectorIndexes?: number; vectorBytes?: number;
+      loads?: number; projection?: string;
       release?: string | null; definitionDigest?: string | null;
       objects?: number; edges?: number; changed?: number;
-      owners?: number; bytes?: number; overlayBytes?: number; maxBytes?: number | null; overBudget?: boolean;
+      owners?: number; evictedOwners?: number; evictions?: number; lazyTiering?: boolean;
+      bytes?: number; overlayBytes?: number; maxBytes?: number | null; overBudget?: boolean;
       queries?: number; fallbacks?: number; stale?: number; overlays?: number; poolIdle?: number;
     };
   }
@@ -449,16 +479,136 @@ export async function evaluateWithKernel(kernel: KernelClient, model: PublishedO
   return { items, total: response.total, membership: response.membership, commit: response.commit, elapsedMs: response.elapsedMs };
 }
 
+function evalLocalKernelDerived(
+  plan: KernelPlan,
+  type: string,
+  expr: KernelDerived,
+  rowProps: Record<string, unknown>,
+  rowDerived: Record<string, unknown> | undefined,
+): { ok: true; value: unknown } | { ok: false } {
+  switch (expr.op) {
+    case 'literal':
+      return { ok: true, value: expr.value };
+    case 'scalarLiteral':
+      return { ok: true, value: expr.value };
+    case 'field':
+      if (expr.hidden || expr.policy) return { ok: false };
+      return { ok: true, value: rowProps[expr.column] ?? null };
+    case 'derived': {
+      const spec = plan.derived[type]?.find(item => item.column === expr.column);
+      if (!spec || spec.hidden || spec.policy) return { ok: false };
+      if (rowDerived && Object.hasOwn(rowDerived, expr.column)) {
+        return { ok: true, value: rowDerived[expr.column] ?? null };
+      }
+      return evalLocalKernelDerived(plan, type, spec.expr, rowProps, rowDerived);
+    }
+    case 'arith': {
+      const l = evalLocalKernelDerived(plan, type, expr.left, rowProps, rowDerived);
+      const r = evalLocalKernelDerived(plan, type, expr.right, rowProps, rowDerived);
+      if (!l.ok || !r.ok) return { ok: false };
+      if (l.value === null || r.value === null) return { ok: true, value: null };
+      if (typeof l.value !== 'number' || typeof r.value !== 'number') return { ok: false };
+      if (expr.kind === 'add') return { ok: true, value: l.value + r.value };
+      if (expr.kind === 'subtract') return { ok: true, value: l.value - r.value };
+      if (expr.kind === 'multiply') return { ok: true, value: l.value * r.value };
+      if (r.value === 0) return { ok: false };
+      return { ok: true, value: l.value / r.value };
+    }
+    case 'compare': {
+      const l = evalLocalKernelDerived(plan, type, expr.left, rowProps, rowDerived);
+      const r = evalLocalKernelDerived(plan, type, expr.right, rowProps, rowDerived);
+      if (!l.ok || !r.ok) return { ok: false };
+      const lv = l.value ?? null;
+      const rv = r.value ?? null;
+      if (expr.comparator === 'eq') return { ok: true, value: canonical(lv) === canonical(rv) };
+      if (expr.comparator === 'ne') return { ok: true, value: canonical(lv) !== canonical(rv) };
+      if (lv === null || rv === null || typeof lv !== typeof rv) return { ok: true, value: null };
+      const cmp = compareValues(lv as string | number, rv as string | number);
+      if (expr.comparator === 'gt') return { ok: true, value: cmp > 0 };
+      if (expr.comparator === 'gte') return { ok: true, value: cmp >= 0 };
+      if (expr.comparator === 'lt') return { ok: true, value: cmp < 0 };
+      return { ok: true, value: cmp <= 0 };
+    }
+    case 'coalesce': {
+      const v = evalLocalKernelDerived(plan, type, expr.value, rowProps, rowDerived);
+      if (!v.ok) return { ok: false };
+      if (v.value !== null && v.value !== undefined) return { ok: true, value: v.value };
+      return evalLocalKernelDerived(plan, type, expr.fallback, rowProps, rowDerived);
+    }
+    case 'case': {
+      for (const b of expr.branches) {
+        const w = evalLocalKernelDerived(plan, type, b.when, rowProps, rowDerived);
+        if (!w.ok) return { ok: false };
+        if (w.value === true) return evalLocalKernelDerived(plan, type, b.then, rowProps, rowDerived);
+      }
+      return evalLocalKernelDerived(plan, type, expr.elseExpr, rowProps, rowDerived);
+    }
+    case 'linked':
+      return { ok: false };
+  }
+}
+
+function exprHasLocalOnlyShortCircuit(
+  model: PublishedOntology,
+  access: Access,
+  plan: KernelPlan,
+  type: string,
+  expr: KernelDerived,
+  seen = new Set<string>(),
+): boolean {
+  switch (expr.op) {
+    case 'literal':
+    case 'scalarLiteral':
+      return true;
+    case 'field':
+      return !expr.hidden && !expr.policy;
+    case 'derived': {
+      const key = `${type}.${expr.column}`;
+      if (seen.has(key)) return true;
+      seen.add(key);
+      const spec = plan.derived[type]?.find(item => item.column === expr.column);
+      if (!spec || spec.hidden || spec.policy) return false;
+      // If `spec.expr` is already computed and materialized in `raw.derived`, we can read its value directly
+      // when evaluating `case`/`coalesce` conditions without hitting PG, as long as its own fields need no readback.
+      return !needsLinkedReadback(model, access, plan, type, spec.expr, true, false, new Set(seen));
+    }
+    case 'arith':
+    case 'compare':
+      return (
+        exprHasLocalOnlyShortCircuit(model, access, plan, type, expr.left, seen) &&
+        exprHasLocalOnlyShortCircuit(model, access, plan, type, expr.right, seen)
+      );
+    case 'coalesce':
+      return (
+        exprHasLocalOnlyShortCircuit(model, access, plan, type, expr.value, seen) &&
+        exprHasLocalOnlyShortCircuit(model, access, plan, type, expr.fallback, seen)
+      );
+    case 'case':
+      return (
+        expr.branches.every(
+          b =>
+            exprHasLocalOnlyShortCircuit(model, access, plan, type, b.when, seen) &&
+            exprHasLocalOnlyShortCircuit(model, access, plan, type, b.then, seen),
+        ) && exprHasLocalOnlyShortCircuit(model, access, plan, type, expr.elseExpr, seen)
+      );
+    case 'linked':
+      return false;
+  }
+}
+
 function recordDerivedExprFields(
   access: Access,
   model: PublishedOntology,
   plan: KernelPlan,
   type: string,
   expr: KernelDerived,
+  rowProps?: Record<string, unknown>,
+  rowDerived?: Record<string, unknown>,
   seen = new Set<string>(),
 ) {
   switch (expr.op) {
     case 'literal':
+    case 'scalarLiteral':
       return;
     case 'field':
       access.property(model, type, expr.column);
@@ -468,23 +618,88 @@ function recordDerivedExprFields(
       if (seen.has(key)) return;
       seen.add(key);
       const spec = plan.derived[type]?.find(item => item.column === expr.column);
-      if (spec && !spec.hidden) recordDerivedExprFields(access, model, plan, type, spec.expr, seen);
+      if (spec && !spec.hidden) recordDerivedExprFields(access, model, plan, type, spec.expr, rowProps, rowDerived, seen);
       return;
     }
     case 'arith':
-      recordDerivedExprFields(access, model, plan, type, expr.left, seen);
-      recordDerivedExprFields(access, model, plan, type, expr.right, seen);
+    case 'compare':
+      recordDerivedExprFields(access, model, plan, type, expr.left, rowProps, rowDerived, seen);
+      recordDerivedExprFields(access, model, plan, type, expr.right, rowProps, rowDerived, seen);
       return;
+    case 'coalesce': {
+      recordDerivedExprFields(access, model, plan, type, expr.value, rowProps, rowDerived, seen);
+      if (rowProps) {
+        const v = evalLocalKernelDerived(plan, type, expr.value, rowProps, rowDerived);
+        if (v.ok && v.value !== null && v.value !== undefined) return;
+      }
+      recordDerivedExprFields(access, model, plan, type, expr.fallback, rowProps, rowDerived, seen);
+      return;
+    }
+    case 'case': {
+      if (rowProps) {
+        for (const b of expr.branches) {
+          recordDerivedExprFields(access, model, plan, type, b.when, rowProps, rowDerived, seen);
+          const w = evalLocalKernelDerived(plan, type, b.when, rowProps, rowDerived);
+          if (w.ok && w.value === true) {
+            recordDerivedExprFields(access, model, plan, type, b.then, rowProps, rowDerived, seen);
+            return;
+          }
+        }
+        recordDerivedExprFields(access, model, plan, type, expr.elseExpr, rowProps, rowDerived, seen);
+        return;
+      }
+      for (const b of expr.branches) {
+        recordDerivedExprFields(access, model, plan, type, b.when, rowProps, rowDerived, seen);
+        recordDerivedExprFields(access, model, plan, type, b.then, rowProps, rowDerived, seen);
+      }
+      recordDerivedExprFields(access, model, plan, type, expr.elseExpr, rowProps, rowDerived, seen);
+      return;
+    }
     case 'linked': {
-      if (!expr.value || expr.steps.some(step => step.visible === false)) return;
+      if (expr.steps.some(step => step.visible === false)) return;
       const target = expr.steps.at(-1)?.target;
-      if (target) recordDerivedExprFields(access, model, plan, target, expr.value, seen);
+      if (target && expr.filter) {
+        const recordPred = (pred: KernelPredicate): void => {
+          if (pred.op === 'all' || pred.op === 'any') {
+            for (const c of pred.predicates) recordPred(c);
+          } else if (pred.op === 'not') {
+            recordPred(pred.predicate);
+          } else if ('column' in pred && typeof pred.column === 'string' && !pred.column.startsWith('$')) {
+            access.property(model, target, pred.column);
+          }
+        };
+        recordPred(expr.filter);
+      }
+      if (target && expr.value) recordDerivedExprFields(access, model, plan, target, expr.value, undefined, undefined, seen);
       return;
     }
   }
 }
 
+function predicateNeedsLinkedReadback(
+  model: PublishedOntology,
+  access: Access,
+  target: string,
+  pred: KernelPredicate,
+): boolean {
+  if (pred.op === 'all' || pred.op === 'any') {
+    return pred.predicates.some(c => predicateNeedsLinkedReadback(model, access, target, c));
+  }
+  if (pred.op === 'not') {
+    return predicateNeedsLinkedReadback(model, access, target, pred.predicate);
+  }
+  if ('column' in pred && typeof pred.column === 'string' && !pred.column.startsWith('$')) {
+    const def = model.object(target).properties[pred.column];
+    if (def?.classification) return true;
+    const vis = access.cellVisibility(model, target, pred.column);
+    return !vis.visible || Boolean(vis.policy);
+  }
+  return false;
+}
+
 function needsLinkedReadback(
+  model: PublishedOntology,
+  access: Access,
   plan: KernelPlan,
   type: string,
   expr: KernelDerived,
@@ -494,27 +709,48 @@ function needsLinkedReadback(
 ): boolean {
   switch (expr.op) {
     case 'literal':
+    case 'scalarLiteral':
       return false;
     case 'field':
-      return crossedLink && Boolean(expr.policy);
+      return crossedLink && (Boolean(expr.policy) || Boolean(model.object(type).properties[expr.column]?.classification));
     case 'derived': {
       const key = `${type}.${expr.column}:${crossedLink ? 1 : 0}`;
       if (seen.has(key)) return false;
       seen.add(key);
       const spec = plan.derived[type]?.find(item => item.column === expr.column);
-      return Boolean(spec && ((crossedLink && Boolean(spec.policy)) || needsLinkedReadback(plan, type, spec.expr, hasResultValue, crossedLink, seen)));
+      return Boolean(spec && ((crossedLink && Boolean(spec.policy)) || needsLinkedReadback(model, access, plan, type, spec.expr, hasResultValue, crossedLink, seen)));
     }
     case 'arith':
+    case 'compare':
       return (
-        needsLinkedReadback(plan, type, expr.left, hasResultValue, crossedLink, seen) ||
-        needsLinkedReadback(plan, type, expr.right, hasResultValue, crossedLink, seen)
+        needsLinkedReadback(model, access, plan, type, expr.left, hasResultValue, crossedLink, seen) ||
+        needsLinkedReadback(model, access, plan, type, expr.right, hasResultValue, crossedLink, seen)
+      );
+    case 'coalesce':
+      if (!crossedLink && exprHasLocalOnlyShortCircuit(model, access, plan, type, expr)) return false;
+      return (
+        needsLinkedReadback(model, access, plan, type, expr.value, false, crossedLink, seen) ||
+        needsLinkedReadback(model, access, plan, type, expr.fallback, false, crossedLink, seen)
+      );
+    case 'case':
+      if (!crossedLink && exprHasLocalOnlyShortCircuit(model, access, plan, type, expr)) return false;
+      return (
+        expr.branches.some(
+          b =>
+            needsLinkedReadback(model, access, plan, type, b.when, false, crossedLink, seen) ||
+            needsLinkedReadback(model, access, plan, type, b.then, false, crossedLink, seen),
+        ) || needsLinkedReadback(model, access, plan, type, expr.elseExpr, false, crossedLink, seen)
       );
     case 'linked': {
       const target = expr.steps.at(-1)?.target;
-      if (!target || !expr.value) return false;
-      // NULL can mean an empty frontier or a target with a null/masked value. Only the
-      // reference readback can distinguish these and record the fields actually read.
-      return !hasResultValue || needsLinkedReadback(plan, target, expr.value, hasResultValue, true, seen);
+      if (!target) return false;
+      if (expr.filter) {
+        if (!hasResultValue || predicateNeedsLinkedReadback(model, access, target, expr.filter)) return true;
+      }
+      if (!expr.value) return false;
+      // NULL can mean an empty frontier or a target with an absent/null/masked value.
+      // Reference readback is required on NULL so dataRequirements() records only fields actually present on linked targets.
+      return !hasResultValue || needsLinkedReadback(model, access, plan, target, expr.value, hasResultValue, true, seen);
     }
   }
 }
@@ -537,7 +773,12 @@ function hydrateFromKernel(
       return undefined;
     }
     for (const spec of plan.derived[r.type] ?? []) {
-      if (!spec.hidden && needsLinkedReadback(plan, r.type, spec.expr, r.derived?.[spec.column] != null)) return undefined;
+      const val = r.derived?.[spec.column];
+      const hasNonEmptyResult =
+        spec.expr.op === 'linked' && spec.expr.aggregate === 'count' && spec.expr.filter
+          ? typeof val === 'number' && val > 0
+          : val != null;
+      if (!spec.hidden && needsLinkedReadback(model, access, plan, r.type, spec.expr, hasNonEmptyResult)) return undefined;
     }
   }
   const out: ObjectData[] = [];
@@ -552,7 +793,7 @@ function hydrateFromKernel(
       const allowed = access.cell(model, ref.type, name, parsed);
       if (allowed) {
         const spec = plan.derived[ref.type]?.find(item => item.column === name);
-        if (spec && !spec.hidden) recordDerivedExprFields(access, model, plan, ref.type, spec.expr);
+        if (spec && !spec.hidden) recordDerivedExprFields(access, model, plan, ref.type, spec.expr, parsed, raw.derived);
       }
       const rawVal = allowed && raw.derived && Object.hasOwn(raw.derived, name) ? raw.derived[name] ?? null : null;
       masked[name] = rawVal === null ? null : validator(definition.schema).parse(rawVal);

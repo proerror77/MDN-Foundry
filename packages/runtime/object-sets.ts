@@ -412,7 +412,19 @@ export class ObjectSets {
         }
         case 'traverse': {
           let current = await visit(node.set, savedIds, depth + 1, currentScopes);
-          for (const step of node.path) {
+          const rootInterfaceHint =
+            node.set.op === 'query' && model.interfaces.has(node.set.query.type)
+              ? node.set.query.type
+              : undefined;
+          for (let stepIdx = 0; stepIdx < node.path.length; stepIdx++) {
+            const step = node.path[stepIdx]!;
+            if (step.as !== undefined) {
+              if (model.interfaces.has(step.as)) {
+                access.definition(model, 'interface', step.as);
+              } else if (!model.objects.has(step.as)) {
+                throw new NotFound(`Unknown ontology resource ${step.as}`);
+              }
+            }
             const next = new Map<string, ObjectData>();
             const byType = new Map<string, string[]>();
             for (const { ref } of current.values()) {
@@ -429,18 +441,23 @@ export class ObjectSets {
               bounded(next);
             };
             for (const [type, ids] of byType) {
+              let effectiveAs = step.as;
+              if (!effectiveAs && stepIdx === 0 && rootInterfaceHint && model.implements(type, rootInterfaceHint)) {
+                const ifaceHasLink = Boolean(model.interfaces.get(rootInterfaceHint)?.links[step.link]);
+                if (ifaceHasLink) effectiveAs = rootInterfaceHint;
+              }
               count();
-              const batch = await objects.followSet(type, ids, step.link, step.as, Math.min(this.maximumObjects, node.frontierLimit ?? this.maximumObjects), node.frontierLimit !== undefined);
+              const batch = await objects.followSet(type, ids, step.link, effectiveAs, Math.min(this.maximumObjects, node.frontierLimit ?? this.maximumObjects), node.frontierLimit !== undefined);
               if (batch) {
                 for (const target of batch) accept(target);
                 continue;
               }
-              const navigation = model.navigation(type, step.link, step.as);
+              const navigation = model.navigation(type, step.link, effectiveAs);
               for (const id of ids) {
                 let cursor: string | undefined;
                 do {
                   count();
-                  const page = await objects.query({ type: navigation.target, from: { object: { type, id }, link: step.link, as: step.as }, limit: 100, cursor });
+                  const page = await objects.query({ type: navigation.target, from: { object: { type, id }, link: step.link, as: effectiveAs }, limit: 100, cursor });
                   for (const target of page.items) accept(target);
                   cursor = page.cursor;
                 } while (cursor);
@@ -533,7 +550,11 @@ export class ObjectSets {
     let node = set;
     let path: Extract<SetExpression, { op: 'traverse' }>['path'] = [];
     for (let depth = 0; depth <= 16; depth++) {
-      if (node.op === 'query') return { query: node.query, path };
+      if (node.op === 'query') {
+        if (!model.objects.has(node.query.type)) return undefined;
+        if (path.some(step => Boolean(step.as && model.interfaces.has(step.as)))) return undefined;
+        return { query: node.query, path };
+      }
       if (node.op === 'traverse') {
         if (node.frontierLimit !== undefined || node.path.length + path.length > 8) return undefined;
         path = [...node.path, ...path];

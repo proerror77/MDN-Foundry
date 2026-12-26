@@ -624,3 +624,209 @@ function supersededOutcome(schema: string) {
     WHERE n.owner = o.owner AND n.ontology = o.ontology AND n.object_type = o.object_type AND n.object_id = o.object_id
       AND n.build_id <> o.build_id AND (n.created_at, n.id) > (o.created_at, o.id)))`;
 }
+
+export interface IndexPayloadCompactionOptions {
+  /** Days applied/canceled `index_transactions.input` JSONB payloads are kept intact before compaction (default: 7). */
+  days?: number;
+  batchSize?: number;
+  maxBatches?: number;
+  owner?: string;
+  dryRun?: boolean;
+  now?: Date;
+}
+
+export interface IndexPayloadCompactionResult {
+  dryRun: boolean;
+  cutoff: string;
+  compactedTransactions: number;
+  reclaimedPayloadBytes: number;
+}
+
+/**
+ * Strips bulky raw JSONB `input` payloads from already-applied or canceled `index_transactions`
+ * past the retention window while preserving `id`, `digest`, `source`, `stream`, `offset_value`,
+ * `applied_at`, and `applied_to_projection` for idempotency and audit continuity.
+ */
+export async function compactIndexTransactionPayloads(
+  db: Database,
+  options: IndexPayloadCompactionOptions = {},
+): Promise<IndexPayloadCompactionResult> {
+  const days = options.days ?? 7;
+  if (!Number.isInteger(days) || days < 0) throw new Error('indexPayloadDays must be a non-negative integer');
+  const batchSize = Math.max(50, Math.min(options.batchSize ?? 500, 5_000));
+  const maxBatches = Math.max(1, options.maxBatches ?? 500);
+  const dryRun = options.dryRun ?? false;
+  const owner = options.owner ?? null;
+  const now = options.now ?? new Date();
+  const cutoff = new Date(now.getTime() - days * 86_400_000);
+  const s = db.schema;
+
+  if (dryRun) {
+    const { rows: [row] } = await db.query<{ n: number; bytes: string }>(
+      `SELECT count(*)::int AS n, coalesce(sum(pg_column_size(input)), 0)::text AS bytes
+         FROM ${s}.index_transactions
+        WHERE state IN ('applied', 'canceled')
+          AND coalesce(applied_at, submitted_at) < $1
+          AND ($2::text IS NULL OR owner = $2)
+          AND NOT (input ? '_compacted')`,
+      [cutoff, owner],
+    );
+    return {
+      dryRun: true,
+      cutoff: cutoff.toISOString(),
+      compactedTransactions: row?.n ?? 0,
+      reclaimedPayloadBytes: Number(row?.bytes ?? 0),
+    };
+  }
+
+  let compactedTransactions = 0;
+  let reclaimedPayloadBytes = 0;
+  const compactedAt = now.toISOString();
+  for (let i = 0; i < maxBatches; i++) {
+    const { rows } = await db.query<{ prev_bytes: number }>(
+      `WITH target AS (
+         SELECT id, pg_column_size(input) AS prev_bytes
+           FROM ${s}.index_transactions
+          WHERE state IN ('applied', 'canceled')
+            AND coalesce(applied_at, submitted_at) < $1
+            AND ($4::text IS NULL OR owner = $4)
+            AND NOT (input ? '_compacted')
+          ORDER BY submitted_at ASC, id ASC
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
+       ),
+       updated AS (
+         UPDATE ${s}.index_transactions t
+            SET input = jsonb_build_object('_compacted', true, 'compactedAt', $3::text, 'originalBytes', target.prev_bytes)
+           FROM target
+          WHERE t.id = target.id
+         RETURNING target.prev_bytes
+       )
+       SELECT prev_bytes FROM updated`,
+      [cutoff, batchSize, compactedAt, owner],
+    );
+    if (!rows.length) break;
+    compactedTransactions += rows.length;
+    for (const r of rows) reclaimedPayloadBytes += Number(r.prev_bytes ?? 0);
+    if (rows.length < batchSize) break;
+  }
+
+  return {
+    dryRun: false,
+    cutoff: cutoff.toISOString(),
+    compactedTransactions,
+    reclaimedPayloadBytes,
+  };
+}
+
+export interface SupersededOutcomeCompactionOptions {
+  /** Number of most recent succeeded builds per pipeline whose emitted outcomes are always retained (default: 5). */
+  keepBuildsPerPipeline?: number;
+  /** Minimum age in days before superseded emitted outcomes may be compacted (default: 3). */
+  days?: number;
+  batchSize?: number;
+  maxBatches?: number;
+  owner?: string;
+  dryRun?: boolean;
+  now?: Date;
+}
+
+export interface SupersededOutcomeCompactionResult {
+  dryRun: boolean;
+  cutoff: string;
+  keepBuildsPerPipeline: number;
+  deletedOutcomes: number;
+}
+
+/**
+ * Lock-safe batched compaction of superseded `emitted` `pipeline_row_outcomes` rows.
+ * Always preserves:
+ * - all `quarantined`, `dropped`, and `merged` outcomes;
+ * - all rows of the latest `keepBuildsPerPipeline` succeeded builds of each pipeline;
+ * - the single latest outcome for every `(owner, ontology, object_type, object_id)` so object lineage stays intact;
+ * - any row with non-null `index_payload` or belonging to a non-succeeded build.
+ */
+export async function compactSupersededPipelineOutcomes(
+  db: Database,
+  options: SupersededOutcomeCompactionOptions = {},
+): Promise<SupersededOutcomeCompactionResult> {
+  const keepBuildsPerPipeline = Math.max(1, options.keepBuildsPerPipeline ?? 5);
+  const days = options.days ?? 3;
+  if (!Number.isInteger(days) || days < 0) throw new Error('days must be a non-negative integer');
+  const batchSize = Math.max(500, Math.min(options.batchSize ?? 25_000, 100_000));
+  const maxBatches = Math.max(1, options.maxBatches ?? 400);
+  const dryRun = options.dryRun ?? false;
+  const owner = options.owner ?? null;
+  const now = options.now ?? new Date();
+  const cutoff = new Date(now.getTime() - days * 86_400_000);
+  const s = db.schema;
+
+  // Identify eligible old succeeded builds beyond the latest keepBuildsPerPipeline per pipeline
+  const { rows: eligibleBuildRows } = await db.query<{ id: string }>(
+    `WITH ranked_builds AS (
+       SELECT id, pipeline_id, finished_at,
+         ROW_NUMBER() OVER (PARTITION BY owner, ontology, pipeline_id ORDER BY finished_at DESC NULLS LAST, started_at DESC, id DESC) AS rn
+       FROM ${s}.pipeline_builds
+       WHERE state = 'succeeded'
+         AND ($3::text IS NULL OR owner = $3)
+     )
+     SELECT id::text AS id
+       FROM ranked_builds
+      WHERE rn > $1
+        AND coalesce(finished_at, now()) < $2`,
+    [keepBuildsPerPipeline, cutoff, owner],
+  );
+  const eligibleBuildIds = eligibleBuildRows.map(r => r.id);
+  if (!eligibleBuildIds.length) {
+    return { dryRun, cutoff: cutoff.toISOString(), keepBuildsPerPipeline, deletedOutcomes: 0 };
+  }
+
+  if (dryRun) {
+    const { rows: [row] } = await db.query<{ n: number }>(
+      `SELECT count(*)::int AS n
+         FROM ${s}.pipeline_row_outcomes o
+        WHERE o.build_id = ANY($1::uuid[])
+          AND o.outcome = 'emitted'
+          AND o.quarantined_row_id IS NULL
+          AND o.index_payload IS NULL
+          AND ${supersededOutcome(s)}`,
+      [eligibleBuildIds],
+    );
+    return {
+      dryRun: true,
+      cutoff: cutoff.toISOString(),
+      keepBuildsPerPipeline,
+      deletedOutcomes: row?.n ?? 0,
+    };
+  }
+
+  let deletedOutcomes = 0;
+  for (let i = 0; i < maxBatches; i++) {
+    const res = await db.query(
+      `WITH doomed AS (
+         SELECT o.id
+           FROM ${s}.pipeline_row_outcomes o
+          WHERE o.build_id = ANY($1::uuid[])
+            AND o.outcome = 'emitted'
+            AND o.quarantined_row_id IS NULL
+            AND o.index_payload IS NULL
+            AND ${supersededOutcome(s)}
+          LIMIT $2
+       )
+       DELETE FROM ${s}.pipeline_row_outcomes target
+       USING doomed
+       WHERE target.id = doomed.id`,
+      [eligibleBuildIds, batchSize],
+    );
+    const count = res.rowCount ?? 0;
+    deletedOutcomes += count;
+    if (count < batchSize) break;
+  }
+
+  return {
+    dryRun: false,
+    cutoff: cutoff.toISOString(),
+    keepBuildsPerPipeline,
+    deletedOutcomes,
+  };
+}

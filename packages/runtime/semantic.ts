@@ -8,6 +8,7 @@ import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/sc
 import { Access } from './access.js';
 import { latestCommit } from './change-feed.js';
 import type { Database, Sql } from './database.js';
+import { DerivedProperties } from './derived.js';
 import type { PublishedOntology } from './metadata.js';
 import { Functions, type FunctionComputeBridge } from './functions.js';
 import { Objects, querySchema, scopedViewTables } from './objects.js';
@@ -27,7 +28,7 @@ import {
   semanticIndexBinding,
   semanticIndexName as indexName,
 } from './semantic-publication.js';
-import { nestedValue, propertyPathSchema } from './query-filter.js';
+import { regexMatches, matchesPredicate, nestedValue, predicateFields, propertyPathSchema, type Predicate } from './query-filter.js';
 export const semanticConfigureSchema = z.strictObject({
   name: indexName,
   type: z.string().min(1),
@@ -43,6 +44,7 @@ export const semanticSearchSchema = z.strictObject({
   name: indexName,
   text: z.string().min(1).max(32000),
   from: querySchema.shape.from,
+  filter: querySchema.shape.filter,
   limit: z.number().int().min(1).max(100).default(10),
 });
 export const semanticSearchViewSchema = semanticSearchSchema.extend({ scenarioId: z.uuid().optional() });
@@ -808,7 +810,7 @@ export class SemanticSearch {
     return chunks.filter(chunk => typeof chunk.properties.documentId === 'string' && approved.has(chunk.properties.documentId));
   }
   private async withCandidates<T>(access: Access, model: PublishedOntology, configuration: Configuration,
-    read: (snapshot: CandidateSnapshot) => Promise<T>, from?: DocumentScope) {
+    read: (snapshot: CandidateSnapshot) => Promise<T>, from?: DocumentScope, filter?: Predicate) {
     return this.db.withOwner(access.actorOwner, () => this.db.transaction(async (client) => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
       await access.refresh(client);
@@ -846,8 +848,34 @@ export class SemanticSearch {
           candidates.push({ object, citation, textDigest: digest(text), tie: digest(object.ref) });
         }
       };
-      if (from) accept(await this.documentChunks(graph, from));
-      else {
+      if (from) {
+        if (filter) {
+          for (const field of predicateFields(filter)) {
+            model.propertyPath(configuration.type, field);
+            access.property(model, configuration.type, field.split('.')[0]!);
+          }
+        }
+        let chunks = await this.documentChunks(graph, from);
+        if (filter && chunks.length) {
+          if (Object.values(model.object(configuration.type).properties).some(prop => prop.derived)) {
+            const derived = new DerivedProperties(graph);
+            await derived.prefetch(chunks);
+            const enriched: ObjectData[] = [];
+            for (const chunk of chunks) enriched.push(await derived.enrich(chunk));
+            chunks = enriched;
+          }
+          const regex = await regexMatches(filter, chunks);
+          chunks = chunks.filter(chunk => matchesPredicate(filter, chunk.properties, regex));
+        }
+        accept(chunks);
+      } else if (filter) {
+        let cursor: string | undefined;
+        do {
+          const page = await graph.query({ type: configuration.type, filter, limit: 100, cursor });
+          accept(page.items);
+          cursor = page.cursor;
+        } while (cursor);
+      } else {
         let cursor: string | undefined;
         do {
           const page = await graph.queryStored({ type: configuration.type, limit: 100, cursor });
@@ -950,11 +978,7 @@ export class SemanticSearch {
     const readScopes = [...graph.readScopesForTypes([configuration.type])];
     if (!readScopes.length) return null;
     const vectorScopes = [...new Set([...readScopes, ...graph.effectiveReadScopes])];
-    const values: unknown[] = [
-      model.projection, readScopes, model.document.id, model.release,
-      configuration.name, configuration.type, configuration.binding, configuration.dimensions,
-      vectorScopes,
-    ];
+    const values: unknown[] = [model.projection, readScopes, configuration.type];
     const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
     const tables = scopedViewTables(this.db, model, scenarioOwner ?? graph.scenarioOwner, readScopes, values, [configuration.type]);
     const rowSql = access.rowSql(model, configuration.type, values, 'o.properties');
@@ -978,38 +1002,61 @@ export class SemanticSearch {
       SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
         o.projection, o.owner, o.type, o.id, o.revision, o.properties
       FROM ${tables.objects} o
-      WHERE o.projection=$1 AND o.owner=ANY($2::text[]) AND o.type=$6
+      WHERE o.projection=$1 AND o.owner=ANY($2::text[]) AND o.type=$3
         AND ${rowSql} AND ${cellSql}
         AND jsonb_typeof(${propExpr})='string'
         ${extraClauses.length ? 'AND ' + extraClauses.join(' AND ') : ''}
       ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($2::text[], o.owner)
     ) `;
+    const visibleValues = [...values];
+    const textDigestExpr = `encode(sha256(convert_to(to_json((${propExpr}#>>'{}'))::text,'UTF8')),'hex')`;
+    const ontologyParam = bind(model.document.id);
+    const releaseParam = bind(model.release);
+    const nameParam = bind(configuration.name);
+    const bindingParam = bind(configuration.binding);
+    const dimsParam = bind(configuration.dimensions);
+    const vectorScopesParam = bind(vectorScopes);
     const revisionMatch = model.scenario ? '' : 'AND v.revision=o.revision';
     const fromWhere = `FROM visible_objects o
       JOIN LATERAL (
         SELECT v.vector, v.owner AS vector_owner
         FROM ${this.db.schema}.semantic_vectors v
-        WHERE v.ontology=$3 AND v.release=$4 AND v.name=$5
-          AND v.owner=ANY($9::text[]) AND v.type=o.type AND v.id=o.id
+        WHERE v.ontology=${ontologyParam} AND v.release=${releaseParam} AND v.name=${nameParam}
+          AND v.owner=ANY(${vectorScopesParam}::text[]) AND v.type=o.type AND v.id=o.id
           ${revisionMatch}
-          AND v.binding=$7 AND v.dimensions=$8
-          AND v.text_digest=encode(sha256(convert_to(to_json((${propExpr}#>>'{}'))::text,'UTF8')),'hex')
-        ORDER BY CASE WHEN v.owner=o.owner THEN 0 ELSE 1 END, array_position($9::text[], v.owner)
+          AND v.binding=${bindingParam} AND v.dimensions=${dimsParam}
+          AND v.text_digest=${textDigestExpr}
+        ORDER BY CASE WHEN v.owner=o.owner THEN 0 ELSE 1 END, array_position(${vectorScopesParam}::text[], v.owner)
         LIMIT 1
       ) v ON true`;
     const fromWherePgvector = `FROM visible_objects o
       JOIN LATERAL (
         SELECT v.pg_embedding, v.owner AS vector_owner
         FROM ${this.db.schema}.semantic_vectors v
-        WHERE v.ontology=$3 AND v.release=$4 AND v.name=$5
-          AND v.owner=ANY($9::text[]) AND v.type=o.type AND v.id=o.id
+        WHERE v.ontology=${ontologyParam} AND v.release=${releaseParam} AND v.name=${nameParam}
+          AND v.owner=ANY(${vectorScopesParam}::text[]) AND v.type=o.type AND v.id=o.id
           ${revisionMatch}
-          AND v.binding=$7 AND v.dimensions=$8
-          AND v.text_digest=encode(sha256(convert_to(to_json((${propExpr}#>>'{}'))::text,'UTF8')),'hex')
-        ORDER BY CASE WHEN v.owner=o.owner THEN 0 ELSE 1 END, array_position($9::text[], v.owner)
+          AND v.binding=${bindingParam} AND v.dimensions=${dimsParam}
+          AND v.text_digest=${textDigestExpr}
+        ORDER BY CASE WHEN v.owner=o.owner THEN 0 ELSE 1 END, array_position(${vectorScopesParam}::text[], v.owner)
         LIMIT 1
       ) v ON true`;
-    return { prefix: visibleCte, objectsTable: tables.objects, fromWhere, fromWherePgvector, values, bind, readScopes };
+    return { prefix: visibleCte, objectsTable: tables.objects, fromWhere, fromWherePgvector, textDigestExpr, values, visibleValues, bind, readScopes, vectorScopes };
+  }
+  private canPushFilterToKernel(model: PublishedOntology, type: string, filter?: Predicate): boolean {
+    if (!filter) return true;
+    const hasRegex = (p: Predicate): boolean => {
+      if (p.op === 'all' || p.op === 'any') return p.predicates.some(hasRegex);
+      if (p.op === 'not') return hasRegex(p.predicate);
+      return p.op === 'regex';
+    };
+    if (hasRegex(filter)) return false;
+    const defs = model.object(type).properties;
+    for (const field of predicateFields(filter)) {
+      const root = field.split('.')[0]!;
+      if (!defs[root] || defs[root]!.derived) return false;
+    }
+    return true;
   }
   async search(access: Access, model: PublishedOntology, raw: unknown) {
     const input = semanticSearchSchema.parse(raw),
@@ -1017,9 +1064,13 @@ export class SemanticSearch {
     if (input.from && configuration.type !== documentChunkType) throw new Conflict('Search from an object requires a document chunk index');
     const query = await this.embed(access, model, configuration, input.text);
     let backend: Backend;
+    let accelerator: 'kernel_simd' | undefined;
+    let vectorCacheHit: boolean | undefined;
     let vectorIndexBackend: VectorIndexBackend;
     let items: { object: ObjectData; citation?: ReturnType<typeof chunkCitation>; score: number }[];
-    if (this.canPushSql(model, configuration, input.from)) {
+    const canPushWithFilter = this.canPushSql(model, configuration, input.from)
+      && (!input.filter || this.canPushFilterToKernel(model, configuration.type, input.filter));
+    if (canPushWithFilter) {
       const outcome = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async (client) => {
         await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
         await access.refresh(client, [model.document.id]);
@@ -1034,8 +1085,16 @@ export class SemanticSearch {
         const resolvedBackend: Backend = namespace ? 'pgvector' : 'jsonb';
         const graph = new Objects(this.db, model, access, client);
         const scope = this.buildSqlScope(access, model, configuration, graph, scenarioOwner);
-        if (!scope) return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: [] };
-        if (namespace) {
+        if (!scope) {
+          return {
+            backend: resolvedBackend,
+            vectorIndexBackend: cap.vectorIndexBackend,
+            items: [] as { object: ObjectData; citation?: ReturnType<typeof chunkCitation>; score: number }[],
+            accelerator: undefined as 'kernel_simd' | undefined,
+            vectorCacheHit: undefined as boolean | undefined,
+          };
+        }
+        if (namespace && !input.filter) {
           if (cap.vectorIndexBackend === 'pgvector_hnsw') {
             await applyPgvectorHnswEfSearch(this.db, client, this.hnswEfSearch);
           }
@@ -1057,21 +1116,122 @@ export class SemanticSearch {
             const citation = object.ref.type === documentChunkType ? chunkCitation(object) : undefined;
             return { object, ...(citation ? { citation } : {}), score: Number(allowedRows[index]!.score) };
           });
-          return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: mapped };
+          return {
+            backend: resolvedBackend,
+            vectorIndexBackend: cap.vectorIndexBackend,
+            items: mapped,
+            accelerator: undefined as 'kernel_simd' | undefined,
+            vectorCacheHit: undefined as boolean | undefined,
+          };
         }
-        const vectorRows = await this.db.readQuery<{ owner: string; type: string; id: string; vector: unknown }>(
-          `${scope.prefix}SELECT o.owner,o.type,o.id,v.vector ${scope.fromWhere}`,
-          scope.values, client,
-        );
-        const topHeap: KeyedScore[] = [];
-        for (const { owner, type, id, vector } of vectorRows.rows) {
-          const score = cosineScore(vector, query);
-          if (topHeap.length < input.limit || score >= topHeap[0]!.score) {
-            pushTopK(topHeap, input.limit, { owner, type, id, score }, compareKeyedScore);
+        let top: KeyedScore[] | undefined;
+        let usedAccelerator: 'kernel_simd' | undefined;
+        let usedCacheHit: boolean | undefined;
+        const activeKernels = Objects.kernels();
+        if (!namespace && activeKernels.mode !== 'off') {
+          let kernel = undefined as Awaited<ReturnType<typeof activeKernels.registry.kernelFor>>;
+          let kernelReady = false;
+          try {
+            kernel = await activeKernels.registry.kernelFor(this.db, model, true);
+            kernelReady = Boolean(kernel && await kernel.supportsVector());
+          } catch {
+            kernelReady = false;
+          }
+          if (kernel && kernelReady) {
+            let candidates: { owner: string; type: string; id: string; revision: number; textDigest: string }[];
+            if (input.filter) {
+              for (const field of predicateFields(input.filter)) {
+                model.propertyPath(configuration.type, field);
+                access.property(model, configuration.type, field.split('.')[0]!);
+              }
+              const candRows = await this.db.readQuery<{ owner: string; type: string; id: string; revision: string; properties: Record<string, unknown>; text_digest: string }>(
+                `${scope.prefix}SELECT o.owner,o.type,o.id,o.revision::text AS revision,o.properties,${scope.textDigestExpr} AS text_digest FROM visible_objects o`,
+                scope.visibleValues, client,
+              );
+              const emptyRegex = new Map<string, boolean>();
+              candidates = [];
+              for (const r of candRows.rows) {
+                const ref = { type: r.type, id: r.id };
+                const parsed = model.parseObject(ref, r.properties);
+                const masked = graph.maskSnapshot(ref, parsed);
+                if (!masked) continue;
+                if (!matchesPredicate(input.filter, masked, emptyRegex)) continue;
+                candidates.push({
+                  owner: r.owner,
+                  type: r.type,
+                  id: r.id,
+                  revision: Number(r.revision),
+                  textDigest: r.text_digest,
+                });
+              }
+            } else {
+              // Lightweight metadata-only pre-filter query: ZERO JSONB vectors cross the PostgreSQL wire!
+              const candRows = await this.db.readQuery<{ owner: string; type: string; id: string; revision: string; text_digest: string }>(
+                `${scope.prefix}SELECT o.owner,o.type,o.id,o.revision::text AS revision,${scope.textDigestExpr} AS text_digest FROM visible_objects o`,
+                scope.visibleValues, client,
+              );
+              candidates = candRows.rows.map(r => ({
+                owner: r.owner,
+                type: r.type,
+                id: r.id,
+                revision: Number(r.revision),
+                textDigest: r.text_digest,
+              }));
+            }
+            try {
+              const kRes = await kernel.vectorSearch({
+                ontology: model.document.id,
+                release: model.release,
+                name: configuration.name,
+                binding: configuration.binding,
+                dimensions: configuration.dimensions,
+                scopes: scope.vectorScopes,
+                query,
+                limit: input.limit,
+                scenario: Boolean(model.scenario),
+                candidates,
+              });
+              if (kRes) {
+                top = kRes.items.map(hit => ({
+                  owner: hit.owner,
+                  type: hit.type,
+                  id: hit.id,
+                  score: hit.score,
+                }));
+                usedAccelerator = 'kernel_simd';
+                usedCacheHit = kRes.vectorCacheHit;
+              }
+            } catch {
+              // Gracefully fall back to PostgreSQL JSONB scan if kernel RPC fails
+            }
           }
         }
-        const top = topHeap.sort(compareKeyedScore);
-        if (!top.length) return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: [] };
+        if (!top) {
+          if (input.filter) {
+            return null;
+          }
+          const vectorRows = await this.db.readQuery<{ owner: string; type: string; id: string; vector: unknown }>(
+            `${scope.prefix}SELECT o.owner,o.type,o.id,v.vector ${scope.fromWhere}`,
+            scope.values, client,
+          );
+          const topHeap: KeyedScore[] = [];
+          for (const { owner, type, id, vector } of vectorRows.rows) {
+            const score = cosineScore(vector, query);
+            if (topHeap.length < input.limit || score >= topHeap[0]!.score) {
+              pushTopK(topHeap, input.limit, { owner, type, id, score }, compareKeyedScore);
+            }
+          }
+          top = topHeap.sort(compareKeyedScore);
+        }
+        if (!top.length) {
+          return {
+            backend: resolvedBackend,
+            vectorIndexBackend: cap.vectorIndexBackend,
+            items: [],
+            accelerator: usedAccelerator,
+            vectorCacheHit: usedCacheHit,
+          };
+        }
         const hydrateValues: unknown[] = [
           model.projection, scope.readScopes,
           JSON.stringify(top.map((item, ordinal) => ({ owner: item.owner, type: item.type, id: item.id, ordinal }))),
@@ -1095,17 +1255,36 @@ export class SemanticSearch {
           const ordinal = Number(allowedRows[index]!.ordinal);
           return { object, ...(citation ? { citation } : {}), score: top[ordinal]!.score };
         });
-        return { backend: resolvedBackend, vectorIndexBackend: cap.vectorIndexBackend, items: mapped };
+        return {
+          backend: resolvedBackend,
+          vectorIndexBackend: cap.vectorIndexBackend,
+          items: mapped,
+          accelerator: usedAccelerator,
+          vectorCacheHit: usedCacheHit,
+        };
       }));
-      backend = outcome.backend;
-      vectorIndexBackend = outcome.vectorIndexBackend;
-      items = outcome.items;
+      if (outcome) {
+        backend = outcome.backend;
+        vectorIndexBackend = outcome.vectorIndexBackend;
+        items = outcome.items;
+        accelerator = outcome.accelerator;
+        vectorCacheHit = outcome.vectorCacheHit;
+      } else {
+        const fallback = await this.withCandidates(access, model, configuration, async snapshot =>
+          (await this.rank(snapshot, query, input.limit)).map(({ ordinal, score }) => {
+            const { object, citation } = snapshot.candidates[ordinal]!;
+            return { object, ...(citation ? { citation } : {}), score };
+          }), input.from, input.filter);
+        backend = fallback.backend;
+        vectorIndexBackend = fallback.vectorIndexBackend;
+        items = fallback.value;
+      }
     } else {
       const outcome = await this.withCandidates(access, model, configuration, async snapshot =>
         (await this.rank(snapshot, query, input.limit)).map(({ ordinal, score }) => {
           const { object, citation } = snapshot.candidates[ordinal]!;
           return { object, ...(citation ? { citation } : {}), score };
-        }), input.from);
+        }), input.from, input.filter);
       backend = outcome.backend;
       vectorIndexBackend = outcome.vectorIndexBackend;
       items = outcome.value;
@@ -1121,6 +1300,8 @@ export class SemanticSearch {
       search: 'exact_cosine',
       backend,
       vectorIndexBackend,
+      ...(accelerator ? { accelerator } : {}),
+      ...(vectorCacheHit !== undefined ? { vectorCacheHit } : {}),
     };
   }
   async status(access: Access, model: PublishedOntology, name: string) {

@@ -13,13 +13,14 @@ import { validator } from '../ontology/model.js';
 import { actionBatchSchema, type ActionCall, type ActionResultRead } from '../ontology/invocation.js';
 import { PublishedOntology } from './metadata.js';
 import { Access, type ScopedPrincipal } from './access.js';
-import { objectRefSchema, type ObjectRef, type ScenarioReviewRule, type Value } from '../ontology/schema.js';
+import { objectRefSchema, ontologyName, type ObjectRef, type ScenarioReviewRule, type Value } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
 import { resolveRuntimeId } from './runtime-id.js';
 import { Objects } from './objects.js';
 import { Functions, type FunctionContext, type ScenarioEvaluation } from './functions.js';
 import { Effects, type ActionEffect } from './effects.js';
 import { Scenarios, type ScenarioDecisionSupport } from './scenarios.js';
+import { setExpressionSchema, type ObjectSets } from './object-sets.js';
 import { checkScenario, lockEdits, recordScenarioAction, type ScenarioMutation } from './scenario-store.js';
 import { JournalObjects, compensate, type ObjectChange, type LinkChange } from './action-journal.js';
 
@@ -118,10 +119,20 @@ export class Actions {
     const target = call.interface;
     if (!target) return { action: call.action!, input: call.input };
     access.definition(model, 'interface', target.type);
-    access.definition(model, 'object', target.implementation ?? target.object!.type);
-    return target.object
-      ? model.resolveAction(target.object, target.type, target.action, call.input)
-      : model.resolveTypeAction(target.implementation!, target.type, target.action, call.input);
+    if (target.object) {
+      access.definition(model, 'object', target.object.type);
+      return model.resolveAction(target.object, target.type, target.action, call.input);
+    }
+    if (target.implementation) {
+      access.definition(model, 'object', target.implementation);
+      return model.resolveTypeAction(target.implementation, target.type, target.action, call.input);
+    }
+    const inferred = model.inferInterfaceActionTarget(target.type, target.action, call.input);
+    if (!inferred) {
+      throw new InvalidInput('Select an existing object or an implementing Object Type');
+    }
+    access.definition(model, 'object', inferred.type);
+    return model.resolveAction(inferred, target.type, target.action, call.input);
   }
   private assertCurrentRuntime(model: PublishedOntology) {
     if (model.runtimeId !== resolveRuntimeId(this.db, model.document.id)) {
@@ -252,6 +263,200 @@ export class Actions {
       return committed;
     });
     return { release: model.release, items };
+  }
+
+  async executeInterfaceAction(
+    access: Access,
+    model: PublishedOntology,
+    sets: ObjectSets,
+    raw: unknown,
+    signal = AbortSignal.timeout(120_000),
+  ) {
+    const parsed = executeInterfaceActionSchema.parse(raw);
+    requireScope(access.principal, 'ontology:write');
+    access.definition(model, 'interface', parsed.interface);
+    const ifaceDef = model.interfaces.get(parsed.interface);
+    if (!ifaceDef || !ifaceDef.actions[parsed.action]) {
+      throw new NotFound('Interface action is unavailable');
+    }
+
+    const targets: ObjectRef[] = [];
+    const seen = new Set<string>();
+    const pushTarget = (ref: ObjectRef) => {
+      const key = canonical(ref);
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push(ref);
+    };
+
+    if (parsed.object) {
+      pushTarget(parsed.object);
+    } else if (parsed.objects) {
+      for (const ref of parsed.objects) pushTarget(ref);
+    } else if (parsed.set) {
+      const selectionKey =
+        'interface-action-set:' +
+        digest([model.document.id, model.release, model.scenario ?? null, parsed.requestId]);
+      const requestDigest = digest({
+        interface: parsed.interface,
+        action: parsed.action,
+        set: parsed.set,
+        maxObjects: parsed.maxObjects,
+        parameters: parsed.parameters,
+        scenarioId: model.scenario ?? null,
+      });
+      const existingSelection = await this.db.withOwner(access.principal.owner, async () =>
+        (
+          await this.db.query<{ scope_digest: string; result: ObjectRef[] | null }>(
+            `SELECT scope_digest, result FROM ${this.db.schema}.external_operations WHERE owner = $1 AND operation_key = $2`,
+            [access.principal.owner, selectionKey],
+          )
+        ).rows[0],
+      );
+      if (existingSelection) {
+        if (existingSelection.scope_digest !== requestDigest) {
+          throw new Conflict('Request ID already used by another Interface Action');
+        }
+        for (const ref of existingSelection.result ?? []) pushTarget(objectRefSchema.parse(ref));
+      } else {
+        let cursor: string | undefined;
+        do {
+          signal.throwIfAborted();
+          const page = await sets.evaluate(access, model, {
+            set: parsed.set,
+            view: parsed.interface,
+            limit: Math.min(100, parsed.maxObjects),
+            ...(cursor ? { cursor } : {}),
+          });
+          for (const item of page.items) {
+            pushTarget(item.ref);
+            if (targets.length > parsed.maxObjects) {
+              throw new LimitExceededError(
+                `Interface action ObjectSet matched more than maxObjects (${parsed.maxObjects})`,
+                { details: { limit: parsed.maxObjects } },
+              );
+            }
+          }
+          cursor = page.cursor;
+        } while (cursor);
+        const persisted = await this.db.withOwner(access.principal.owner, async () => {
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.external_operations(owner, operation_key, scope_digest, state, result)
+             VALUES ($1, $2, $3, 'confirmed', $4::jsonb)
+             ON CONFLICT (owner, operation_key) DO NOTHING`,
+            [access.principal.owner, selectionKey, requestDigest, JSON.stringify(targets)],
+          );
+          return (
+            await this.db.query<{ scope_digest: string; result: ObjectRef[] | null }>(
+              `SELECT scope_digest, result FROM ${this.db.schema}.external_operations WHERE owner = $1 AND operation_key = $2`,
+              [access.principal.owner, selectionKey],
+            )
+          ).rows[0];
+        });
+        if (persisted) {
+          if (persisted.scope_digest !== requestDigest) {
+            throw new Conflict('Request ID already used by another Interface Action');
+          }
+          targets.length = 0;
+          seen.clear();
+          for (const ref of persisted.result ?? []) pushTarget(objectRefSchema.parse(ref));
+        }
+      }
+    }
+
+    if (targets.length === 0) {
+      return {
+        release: model.release,
+        interface: parsed.interface,
+        action: parsed.action,
+        scenarioId: model.scenario ?? null,
+        count: 0,
+        items: [] as { target: ObjectRef; resolvedAction: string; requestId: string; result: ObjectRef }[],
+      };
+    }
+
+    const prepared = targets.map(target => {
+      const itemRequestId =
+        targets.length === 1 && parsed.object
+          ? parsed.requestId
+          : `${parsed.requestId}:${digest([target.type, target.id]).slice(0, 11)}`;
+      const resolved = this.resolve(access, model, {
+        interface: { type: parsed.interface, action: parsed.action, object: target },
+        input: parsed.parameters,
+      });
+      return { target, itemRequestId, resolvedAction: resolved.action, resolvedInput: resolved.input };
+    });
+
+    const canAtomicLiveBatch =
+      !model.scenario
+      && prepared.length > 1
+      && prepared.every(({ resolvedAction }) => {
+        const def = model.actions.get(resolvedAction);
+        return Boolean(
+          def
+          && !def.function
+          && !def.effects?.length
+          && !def.rules?.some(rule => rule.op === 'applyScenario' || rule.op === 'reviewScenario'),
+        );
+      });
+
+    if (canAtomicLiveBatch) {
+      const batchResult = await this.applyBatch(
+        access,
+        model,
+        {
+          actions: prepared.map(item => ({
+            action: item.resolvedAction,
+            input: item.resolvedInput,
+            requestId: item.itemRequestId,
+          })),
+        },
+        signal,
+      );
+      const resultByReq = new Map(batchResult.items.map(item => [item.requestId, item.result]));
+      return {
+        release: model.release,
+        interface: parsed.interface,
+        action: parsed.action,
+        scenarioId: null,
+        count: prepared.length,
+        items: prepared.map(item => ({
+          target: item.target,
+          resolvedAction: item.resolvedAction,
+          requestId: item.itemRequestId,
+          result: resultByReq.get(item.itemRequestId)!,
+        })),
+      };
+    }
+
+    const items: { target: ObjectRef; resolvedAction: string; requestId: string; result: ObjectRef }[] = [];
+    for (const item of prepared) {
+      signal.throwIfAborted();
+      const result = await this.apply(
+        access,
+        model,
+        item.resolvedAction,
+        item.resolvedInput,
+        item.itemRequestId,
+        undefined,
+        undefined,
+        signal,
+      );
+      items.push({
+        target: item.target,
+        resolvedAction: item.resolvedAction,
+        requestId: item.itemRequestId,
+        result,
+      });
+    }
+    return {
+      release: model.release,
+      interface: parsed.interface,
+      action: parsed.action,
+      scenarioId: model.scenario ?? null,
+      count: items.length,
+      items,
+    };
   }
   apply(access: Access, model: PublishedOntology, actionName: string, raw: Record<string, unknown>, requestId: string, beforeCommit?: (client: Sql) => Promise<void>, execution?: FunctionContext['execution'], signal = AbortSignal.timeout(120000), executor?: ExecutionActor, scenarioEvaluation?: ScenarioEvaluation, hints?: { accessFresh?: boolean; modelFresh?: boolean }) {
     const run = (client?: Sql, prior?: PriorEdits) => withActionWriteBudget(model.document.id,actionName,
@@ -856,3 +1061,20 @@ export class Actions {
     });
   }
 }
+
+export const executeInterfaceActionSchema = z
+  .strictObject({
+    interface: ontologyName,
+    action: ontologyName,
+    object: objectRefSchema.optional(),
+    objects: z.array(objectRefSchema).min(1).max(200).optional(),
+    set: setExpressionSchema.optional(),
+    maxObjects: z.number().int().min(1).max(200).default(100),
+    parameters: z.record(z.string(), z.unknown()).default({}),
+    requestId: z.string().min(1).max(116),
+    scenarioId: z.uuid().optional(),
+  })
+  .refine(
+    value => Number(Boolean(value.object)) + Number(Boolean(value.objects)) + Number(Boolean(value.set)) === 1,
+    'Select exactly one target selector: object, objects, or set',
+  );

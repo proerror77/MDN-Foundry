@@ -181,6 +181,30 @@ export class QueryResultService {
     throw new InvalidInput('Invalid query result cursor');
   }
 
+  async readSchema(context: Context, rawJobId: string, rawResultId: string): Promise<unknown> {
+    const jobId = queryUuid.parse(rawJobId);
+    const resultId = queryUuid.parse(rawResultId);
+    const { checksum, ...manifest } = resultManifestSchema.parse(await this.store.getResult(context, jobId, resultId));
+    if (
+      !manifest.complete ||
+      manifest.partitions.length > resultLimits.partitions ||
+      manifest.rows > resultLimits.totalRows ||
+      manifest.bytes > resultLimits.totalBytes ||
+      this.checksum(jobId, manifest) !== checksum
+    ) {
+      throw new Conflict('Invalid query result binding');
+    }
+    const [batch, filename, extra] = manifest.schema.ref.split('/');
+    if (!batch || filename !== 'schema' || extra !== undefined || !batch.startsWith(`${Date.parse(manifest.expiresAt)}-`)) {
+      throw new Conflict('Invalid query result schema reference');
+    }
+    const files = await this.files();
+    const rawBytes = await files.read(batch, 'schema', manifest.schema.sha256, resultLimits.schemaBytes);
+    const current = await this.store.getResult(context, jobId, resultId);
+    if (current.checksum !== checksum) throw new Conflict('Query result binding changed during the read');
+    return JSON.parse(rawBytes.toString('utf8'));
+  }
+
   async readPage(context: Context, rawJobId: string, rawResultId: string,
     options: z.input<typeof pageRequest> = {}): Promise<QueryResultPage> {
     const jobId = queryUuid.parse(rawJobId);

@@ -31,9 +31,22 @@ import type { PublishedOntology } from './metadata.js';
 import { Access, resource } from './access.js';
 import { ComponentSourceSecrets, configuredComponentSourceSecrets } from './component-source-secrets.js';
 import type { Database, Sql } from './database.js';
-import { lockPayload, publishPayload, reconcilePayload } from './snapshot-payload.js';
-import { probeParquetBuffer, probeParquetFile, readParquetFile, readParquetRows } from './parquet-input.js';
-export { probeParquetBuffer, probeParquetFile } from './parquet-input.js';
+import {
+  hashFileStreaming,
+  lockPayload,
+  publishPayload,
+  publishStagedPayload,
+  reconcilePayload,
+  stageAndHashFileStreaming,
+} from './snapshot-payload.js';
+import {
+  parquetMaxFileBytes,
+  probeParquetBuffer,
+  probeParquetFile,
+  readNdjsonRowsFromFile,
+  scanParquetFile,
+} from './parquet-input.js';
+export { probeParquetBuffer, probeParquetFile, scanParquetFile } from './parquet-input.js';
 
 /**
  * Palantir Data Connection aligned source registry, schema probing, and immutable input snapshots (D1 PR-1).
@@ -145,7 +158,7 @@ export const captureInputSnapshotSchema = z.strictObject({
   watermarkInclusive: z.boolean().optional(),
   includeNullWatermarks: z.boolean().optional(),
   classification: classificationSchema.optional(),
-  maxRows: z.number().int().min(1).max(100_000).default(50_000),
+  maxRows: z.number().int().min(1).max(5_000_000).default(500_000),
 });
 
 export const previewInputSnapshotSchema = z.strictObject({
@@ -794,7 +807,7 @@ function normalizeJsonRowsToCsv(rows: Record<string, unknown>[]): { csvBuffer: B
   return { csvBuffer: encodeCsvSnapshot(headers, flatRows, ',', true), headers };
 }
 
-function compareWatermark(a: string, b: string, colType: ProbedColumnType | undefined): number {
+export function compareWatermark(a: string, b: string, colType: ProbedColumnType | undefined): number {
   if (colType === 'timestamp') {
     const ta = Date.parse(a);
     const tb = Date.parse(b);
@@ -2636,13 +2649,12 @@ export class DataConnections {
     if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
-      const bytes = await readParquetFile(resolvedPath);
-      const probed = probeParquetBuffer(bytes);
+      const probed = await probeParquetFile(resolvedPath, 0);
       if (probed.rowCount > maxRows) {
         throw new Conflict(`Preview exceeds maxRows limit (${maxRows})`);
       }
-      const rows = await readParquetRows(bytes, maxRows);
-      return { connection, schema: probed.schema, rows, classification: connection.classification };
+      const scanned = await scanParquetFile(resolvedPath, { limit: maxRows, maxRows });
+      return { connection, schema: probed.schema, rows: scanned.rows, classification: connection.classification };
     }
     if (connection.kind === 'http_json') {
       const config = httpJsonConfigSchema.parse(connection.config);
@@ -2881,10 +2893,8 @@ export class DataConnections {
     if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, scope);
-      const bytes = await readParquetFile(resolvedPath);
-      const { schema, rowCount } = probeParquetBuffer(bytes);
-      const sample = await readParquetRows(bytes, 10);
-      return { connection, schema, rowCount, sampleRows: sample.map(r => r.data) };
+      const { schema, rowCount, sampleRows } = await probeParquetFile(resolvedPath, 10);
+      return { connection, schema, rowCount, sampleRows: sampleRows ?? [] };
     }
     if (connection.kind === 'http_json') {
       const config = httpJsonConfigSchema.parse(connection.config);
@@ -2982,10 +2992,12 @@ export class InputSnapshots {
     let snapshotDigest: string;
     let schema: ProbedSchema;
     let rowCount: number;
-    let artifact: { extension: string; bytes: Buffer };
+    let artifact: { extension: string; bytes?: Buffer; stagedPath?: string };
     let captureOptions: SnapshotCaptureOptions;
     let watermarkFrom: string | null = input.watermarkFrom ?? null;
     let watermarkTo: string | null = input.watermarkTo ?? null;
+    const ownerDir = createHash('sha256').update(scopeOwner).digest('hex').slice(0, 24);
+    const dir = join(this.snapshotStorageRoot, ownerDir);
     const fileScope: FileContainmentScope = {
       snapshotStorageRoot: this.snapshotStorageRoot,
       owner: scopeOwner,
@@ -3062,42 +3074,65 @@ export class InputSnapshots {
     } else if (connection.kind === 'file_parquet') {
       const config = fileParquetConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, fileScope);
-      const bytes = await readParquetFile(resolvedPath);
-      const probed = probeParquetBuffer(bytes);
-      schema = probed.schema;
-      rowCount = probed.rowCount;
-      captureOptions = { storageFormat: 'parquet' };
-      let payload: Buffer = bytes;
-      let extension = '.parquet';
-      if (connection.watermarkColumn) {
-        const key = connection.watermarkColumn;
-        const column = schema.columns.find(col => col.name === key);
-        if (!column) throw new InvalidInput('Missing Parquet watermark column: ' + key);
-        const rows = await readParquetRows(bytes);
-        const bounded = connection.syncMode === 'incremental' && (watermarkFrom !== null || watermarkTo !== null);
-        const selected = bounded ? rows.filter(({ data }) => {
-          if (data[key] == null) return false;
-          const value = String(data[key]);
-          return (watermarkFrom === null || compareWatermark(value, watermarkFrom, column.type) > 0)
-            && (watermarkTo === null || compareWatermark(value, watermarkTo, column.type) <= 0);
-        }) : rows;
-        if (bounded) {
-          // Persist the exact selection and original physical row locators, independent of future connection changes.
-          payload = Buffer.from(selected.map(row => JSON.stringify(row)).join('\n'));
-          extension = '.ndjson';
-          captureOptions = { storageFormat: 'ndjson', parquetLocators: true };
+      const stageToken = randomUUID();
+      const rawStagePath = join(dir, `.stage-parquet-${stageToken}.tmp`);
+      let filteredStagePath: string | undefined;
+      try {
+        const rawStaged = await stageAndHashFileStreaming(resolvedPath, rawStagePath, parquetMaxFileBytes());
+        const probed = await probeParquetFile(rawStagePath, 0);
+        schema = probed.schema;
+        rowCount = probed.rowCount;
+        captureOptions = { storageFormat: 'parquet' };
+        let extension = '.parquet';
+        let finalStagedPath = rawStagePath;
+        snapshotDigest = rawStaged.sha256;
+
+        if (connection.watermarkColumn) {
+          const key = connection.watermarkColumn;
+          const column = schema.columns.find(col => col.name === key);
+          if (!column) throw new InvalidInput('Missing Parquet watermark column: ' + key);
+          const bounded = connection.syncMode === 'incremental' && (watermarkFrom !== null || watermarkTo !== null);
+          if (bounded) {
+            filteredStagePath = join(dir, `.stage-ndjson-${stageToken}.tmp`);
+          }
+          const scanned = await scanParquetFile(rawStagePath, {
+            maxRows: input.maxRows,
+            emitRows: bounded,
+            outputNdjsonPath: filteredStagePath,
+            watermark: {
+              column: key,
+              columnType: column.type,
+              from: watermarkFrom,
+              to: watermarkTo,
+              inclusive: Boolean(input.watermarkInclusive),
+              bounded,
+            },
+          });
+          rowCount = scanned.selectedRows;
+          if (scanned.watermarkFrom !== null) {
+            watermarkFrom ??= scanned.watermarkFrom;
+          }
+          if (scanned.watermarkTo !== null) {
+            watermarkTo ??= scanned.watermarkTo;
+          }
+          if (bounded && filteredStagePath) {
+            await unlink(rawStagePath).catch(() => {});
+            const filteredHash = await hashFileStreaming(filteredStagePath);
+            snapshotDigest = filteredHash.sha256;
+            extension = '.ndjson';
+            captureOptions = { storageFormat: 'ndjson', parquetLocators: true };
+            finalStagedPath = filteredStagePath;
+            filteredStagePath = undefined;
+          }
+        } else if (rowCount > input.maxRows) {
+          throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
         }
-        rowCount = selected.length;
-        const marks = selected.filter(({ data }) => data[key] != null).map(({ data }) => String(data[key]))
-          .sort((a, b) => compareWatermark(a, b, column.type));
-        if (marks.length) {
-          watermarkFrom ??= marks[0]!;
-          watermarkTo ??= marks[marks.length - 1]!;
-        }
+        artifact = { extension, stagedPath: finalStagedPath };
+      } catch (error) {
+        await unlink(rawStagePath).catch(() => {});
+        if (filteredStagePath) await unlink(filteredStagePath).catch(() => {});
+        throw error;
       }
-      if (rowCount > input.maxRows) throw new Conflict(`Snapshot exceeds maxRows limit (${input.maxRows})`);
-      snapshotDigest = createHash('sha256').update(payload).digest('hex');
-      artifact = { extension, bytes: payload };
     } else if (connection.kind === 'http_json') {
       const config = httpJsonConfigSchema.parse(connection.config);
       const fetched = await fetchHttpJsonRows(config, connection.secretRef, this.secrets, {
@@ -3269,8 +3304,6 @@ export class InputSnapshots {
     const completeInput = connection.syncMode === 'snapshot' && input.watermarkFrom === undefined && input.watermarkTo === undefined
       && (connection.kind !== 'http_json' || (captureOptions.storageFormat === 'ndjson' && captureOptions.verifiedHttpRows === rowCount));
     const id = randomUUID();
-    const ownerDir = createHash('sha256').update(scopeOwner).digest('hex').slice(0, 24);
-    const dir = join(this.snapshotStorageRoot, ownerDir);
     const name = snapshotDigest + artifact.extension;
     const storageUri = join(dir, name);
     const pending = join(dir, `.${name}.${id}.pending`);
@@ -3325,13 +3358,21 @@ export class InputSnapshots {
         await lockSchedule?.(tx);
         const snapshot = await save(tx);
         await lockSchedule?.(tx);
-        published = await publishPayload(storageUri, pending, artifact.bytes);
+        published = artifact.stagedPath
+          ? await publishStagedPayload(storageUri, pending, artifact.stagedPath)
+          : await publishPayload(storageUri, pending, artifact.bytes!);
         await lockSchedule?.(tx);
         return snapshot;
       };
       // A caller-owned transaction may still roll back. Leave its pending
       // link for reconciliation after the transaction releases its lock.
-      if (client) return capture(client);
+      if (client) {
+        try {
+          return await capture(client);
+        } finally {
+          if (artifact.stagedPath) await unlink(artifact.stagedPath).catch(() => {});
+        }
+      }
       try {
         const snapshot = await this.db.transaction(capture);
         if (published) await unlink(pending).catch(() => {});
@@ -3340,6 +3381,8 @@ export class InputSnapshots {
         // If cleanup itself fails, the pending name survives for the next sweep.
         await reconcilePayload(this.db, pending, false, scopeOwner).catch(() => {});
         throw error;
+      } finally {
+        if (artifact.stagedPath) await unlink(artifact.stagedPath).catch(() => {});
       }
     });
   }
@@ -3402,6 +3445,44 @@ export class InputSnapshots {
     return visible;
   }
 
+  async resolveVerifiedPushdownInput(
+    access: Access,
+    model: PublishedOntology,
+    snapshotId: string,
+    client?: Sql,
+  ): Promise<{
+    snapshot: InputSnapshotRecord;
+    storageUri: string;
+    storageFormat: 'parquet' | 'ndjson';
+    hasRowLocator: boolean;
+  } | null> {
+    const { snapshot, row: metaRow } = await this.loadSnapshot(access, model, snapshotId, client);
+    this.requireActivePayload(snapshot.id, metaRow.payload_expired_at);
+    const opts = snapshotCaptureOptionsSchema.parse(metaRow.capture_options);
+    if (opts.storageFormat !== 'parquet' && opts.storageFormat !== 'ndjson') {
+      return null;
+    }
+    let hashed: { sha256: string; byteLength: number };
+    try {
+      hashed = await hashFileStreaming(
+        snapshot.storageUri,
+        opts.storageFormat === 'parquet' ? parquetMaxFileBytes() : undefined,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      throw await this.missingPayload(access, snapshot.id, client);
+    }
+    if (hashed.sha256 !== snapshot.snapshotDigest) {
+      throw new Conflict('Input snapshot digest mismatch');
+    }
+    return {
+      snapshot,
+      storageUri: snapshot.storageUri,
+      storageFormat: opts.storageFormat,
+      hasRowLocator: opts.storageFormat === 'ndjson' && Boolean(opts.parquetLocators),
+    };
+  }
+
   async readAllRows(access: Access, model: PublishedOntology, snapshotId: string, client?: Sql) {
     return this.readRows(access, model, snapshotId, client);
   }
@@ -3414,15 +3495,37 @@ export class InputSnapshots {
     // A newer observation can legitimately put the same bytes back at this path.
     this.requireActivePayload(snapshot.id, metaRow.payload_expired_at);
     const opts = snapshotCaptureOptionsSchema.parse(metaRow.capture_options);
+    if (opts.storageFormat === 'parquet') {
+      let hashed: { sha256: string; byteLength: number };
+      try {
+        hashed = await hashFileStreaming(snapshot.storageUri, parquetMaxFileBytes());
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        throw await this.missingPayload(access, snapshot.id, client);
+      }
+      if (hashed.sha256 !== snapshot.snapshotDigest) throw new Conflict('Input snapshot digest mismatch');
+      const scanned = await scanParquetFile(snapshot.storageUri, { limit });
+      return { snapshot, rows: scanned.rows };
+    }
+    if (opts.storageFormat === 'ndjson' && opts.parquetLocators) {
+      let hashed: { sha256: string; byteLength: number };
+      try {
+        hashed = await hashFileStreaming(snapshot.storageUri);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        throw await this.missingPayload(access, snapshot.id, client);
+      }
+      if (hashed.sha256 !== snapshot.snapshotDigest) throw new Conflict('Input snapshot digest mismatch');
+      return { snapshot, rows: await readNdjsonRowsFromFile(snapshot.storageUri, limit) };
+    }
     let bytes: Buffer<ArrayBuffer>;
     try {
-      bytes = opts.storageFormat === 'parquet' ? await readParquetFile(snapshot.storageUri) : await readFile(snapshot.storageUri);
+      bytes = await readFile(snapshot.storageUri);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       throw await this.missingPayload(access, snapshot.id, client);
     }
     if (createHash('sha256').update(bytes).digest('hex') !== snapshot.snapshotDigest) throw new Conflict('Input snapshot digest mismatch');
-    if (opts.storageFormat === 'parquet') return { snapshot, rows: await readParquetRows(bytes, limit) };
     const content = bytes.toString(opts.storageFormat === 'csv' ? opts.encoding : 'utf8');
     if (opts.storageFormat === 'csv') {
       const { rows, lineNumbers } = probeCsvContent(content, opts.delimiter, opts.hasHeader);
@@ -3432,7 +3535,6 @@ export class InputSnapshots {
       };
     }
     const lines = content.split('\n').filter(Boolean).slice(0, limit);
-    if (opts.parquetLocators) return { snapshot, rows: lines.map(line => JSON.parse(line)) };
     return {
       snapshot,
       rows: lines.map((line, idx) => ({

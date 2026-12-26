@@ -5,8 +5,16 @@ import type { Access } from '../access.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import { ontologySqlParamSchema } from '../ontology-sql.js';
-import { queryIdentity, queryScopeSchema, queryUuid } from './contracts.js';
-import { snapshotCatalogId, verifyInputSnapshot, verifySnapshotFile, type InputSnapshotCatalog } from './input-snapshot-catalog.js';
+import { queryIdentity, queryScopeSchema, queryUuid, type QueryUsage } from './contracts.js';
+import {
+  snapshotCaps,
+  snapshotCatalogId,
+  snapshotCellType,
+  verifyInputSnapshot,
+  verifySnapshotFile,
+  type InputSnapshotCatalog,
+  type SnapshotSection,
+} from './input-snapshot-catalog.js';
 import type { InputSnapshotParquetCodec } from './input-snapshot-parquet.js';
 import { QueryResultService, type QueryResultOutput } from './result-service.js';
 import { ballistaStatus, QueryExecutionStore, type BallistaDispatchControl, type BallistaStatus } from './store.js';
@@ -20,10 +28,14 @@ export const ballistaStagedPlanDigest = digest({
 export function stagedOntologySqlPlanDigest(
   sql: string,
   parameters: Record<string, SqlParamValue> = {},
+  options: { maxRows?: number } = {},
 ): string {
   const sortedParams = Object.fromEntries(
     Object.entries(parameters).sort(([a], [b]) => a.localeCompare(b)),
   );
+  if (options.maxRows !== undefined) {
+    return digest({ plan: STAGED_ONTOLOGY_SQL_PLAN, sql, parameters: sortedParams, maxRows: options.maxRows });
+  }
   return digest({ plan: STAGED_ONTOLOGY_SQL_PLAN, sql, parameters: sortedParams });
 }
 
@@ -34,14 +46,51 @@ const generalizedSqlSelection = z.strictObject({
   requestId: queryIdentity,
   query: z.string().min(1).max(65_536),
   parameters: z.record(z.string().min(1).max(128), ontologySqlParamSchema).optional(),
+  maxRows: z.number().int().min(1).max(250_000).optional(),
 });
 const selection = z.union([legacySelection, generalizedSqlSelection]);
 const installationSchema = queryScopeSchema.pick({ installationId: true, tenantId: true });
 const inputShape = digest([{ kind: 'object', type: 'Order', columns: [{ name: 'units', type: 'integer', nullable: true }] }]);
-const maxRows = 1_000;
-const maxBytes = 2 * 1024 * 1024;
-const maxFiles = 32;
-const leaseMs = 30_000;
+
+const defaultBounds = Object.freeze({
+  maxRows: 1_000,
+  maxBytes: 2 * 1024 * 1024,
+  maxFiles: 32,
+  leaseMs: 30_000,
+});
+
+export const ballistaStagedBoundsSchema = z.strictObject({
+  maxRows: z.number().int().min(1).max(snapshotCaps.rows).default(defaultBounds.maxRows),
+  maxBytes: z.number().int().min(1024).max(snapshotCaps.bytes).default(defaultBounds.maxBytes),
+  maxFiles: z.number().int().min(1).max(snapshotCaps.partitions).default(defaultBounds.maxFiles),
+  leaseMs: z.number().int().min(1_000).max(600_000).default(defaultBounds.leaseMs),
+});
+export type BallistaStagedBounds = z.input<typeof ballistaStagedBoundsSchema>;
+
+export type StagedScalarColumnMeta = {
+  name: string;
+  type: 'string' | 'boolean' | 'number' | 'integer';
+  nullable: boolean;
+};
+
+export interface StagedDeclaredObjectSchema {
+  name: string;
+  primaryKey?: string;
+  columns: readonly StagedScalarColumnMeta[];
+  hiddenColumns: readonly StagedScalarColumnMeta[];
+}
+
+export interface StagedDeclaredInterfaceSchema {
+  name: string;
+  columns: readonly StagedScalarColumnMeta[];
+  concreteTypes: readonly string[];
+  propertyMaps?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}
+
+export interface BallistaCollectedOutput extends Pick<QueryResultOutput, 'schema' | 'partitions'> {
+  partitionCount?: number;
+  usage?: Partial<Omit<QueryUsage, 'resultRows' | 'resultBytes'>>;
+}
 
 type Context = { access: Access; model: PublishedOntology };
 type Observation = { status: BallistaStatus; resultId?: string };
@@ -62,23 +111,114 @@ export interface BallistaStagedTransport {
       files: readonly Uint8Array[];
       objectTypes: readonly string[];
       linkTypes: readonly string[];
+      objectSchemas?: readonly StagedDeclaredObjectSchema[];
+      interfaceSchemas?: readonly StagedDeclaredInterfaceSchema[];
+      maxRows?: number;
     },
   ): Promise<string>;
   status(jobId: string): Promise<BallistaStatus>;
   cancel(jobId: string): Promise<boolean>;
-  collect(jobId: string): Promise<Pick<QueryResultOutput, 'schema' | 'partitions'>>;
+  collect(jobId: string): Promise<BallistaCollectedOutput>;
+  release?(jobId: string): Promise<boolean | void>;
+}
+
+function buildObjectAndInterfaceSchemas(
+  context: Context,
+  objectTypes: readonly string[],
+  interfaceNames: readonly string[],
+  sections: readonly SnapshotSection[],
+): {
+  objectSchemas: StagedDeclaredObjectSchema[];
+  interfaceSchemas: StagedDeclaredInterfaceSchema[];
+} {
+  const sectionByType = new Map<string, Extract<SnapshotSection, { kind: 'object' }>>();
+  for (const sec of sections) {
+    if (sec.kind === 'object') {
+      sectionByType.set(sec.type, sec);
+    }
+  }
+  const objectSchemas: StagedDeclaredObjectSchema[] = [];
+  for (const typeName of objectTypes) {
+    if (!context.model.objects.has(typeName)) continue;
+    const def = context.model.object(typeName);
+    const sec = sectionByType.get(typeName);
+    const visibleNames = new Set<string>(sec?.columns.map(c => c.name) ?? []);
+    const columns: StagedScalarColumnMeta[] = sec
+      ? sec.columns.map(c => ({ name: c.name, type: c.type, nullable: true }))
+      : [];
+    const hiddenColumns: StagedScalarColumnMeta[] = [];
+
+    for (const [propName, prop] of Object.entries(def.properties)) {
+      if (prop.derived) continue;
+      const parsedType = snapshotCellType.safeParse(prop.schema.type);
+      if (!parsedType.success) continue;
+      const vis = context.access.cellVisibility(context.model, typeName, propName);
+      if (!vis.visible) {
+        hiddenColumns.push({ name: propName, type: parsedType.data, nullable: true });
+      } else if (!sec && !visibleNames.has(propName)) {
+        columns.push({ name: propName, type: parsedType.data, nullable: true });
+        visibleNames.add(propName);
+      }
+    }
+    objectSchemas.push({
+      name: typeName,
+      primaryKey: def.primaryKey,
+      columns,
+      hiddenColumns,
+    });
+  }
+
+  const interfaceSchemas: StagedDeclaredInterfaceSchema[] = [];
+  for (const ifaceName of interfaceNames) {
+    const ifaceDef = context.model.interfaces.get(ifaceName);
+    if (!ifaceDef) continue;
+    const cols: StagedScalarColumnMeta[] = [];
+    for (const [propName, propDef] of Object.entries(ifaceDef.properties)) {
+      const rawType = (propDef as { schema?: { type?: unknown }; type?: unknown }).schema?.type
+        ?? (propDef as { type?: unknown }).type;
+      const parsedType = snapshotCellType.safeParse(rawType);
+      if (parsedType.success) {
+        cols.push({ name: propName, type: parsedType.data, nullable: true });
+      }
+    }
+    const concreteTypes = [...context.model.concreteTypes(ifaceName)].sort();
+    const propertyMaps: Record<string, Record<string, string>> = {};
+    for (const ct of concreteTypes) {
+      if (!context.model.objects.has(ct)) continue;
+      const binding = context.model.object(ct).interfaces[ifaceName];
+      if (binding?.properties) {
+        propertyMaps[ct] = { ...binding.properties };
+      }
+    }
+    interfaceSchemas.push({
+      name: ifaceName,
+      columns: cols,
+      concreteTypes,
+      propertyMaps,
+    });
+  }
+  return { objectSchemas, interfaceSchemas };
 }
 
 /** The transport and scheduler identity come from server composition. */
 export class BallistaStagedAdapter {
   private readonly store: QueryExecutionStore;
+  private readonly bounds: z.output<typeof ballistaStagedBoundsSchema>;
   readonly #control: Readonly<BallistaDispatchControl>;
 
-  constructor(private readonly db: Database, installation: z.input<typeof installationSchema>,
-    private readonly catalog: InputSnapshotCatalog, private readonly parquet: InputSnapshotParquetCodec,
-    private readonly results: QueryResultService, private readonly transport: BallistaStagedTransport,
-    schedulerId: string, bindReconciliation?: (control: Readonly<BallistaStagedReconciliation>) => void) {
+  constructor(
+    private readonly db: Database,
+    installation: z.input<typeof installationSchema>,
+    private readonly catalog: InputSnapshotCatalog,
+    private readonly parquet: InputSnapshotParquetCodec,
+    private readonly results: QueryResultService,
+    private readonly transport: BallistaStagedTransport,
+    schedulerId: string,
+    bindReconciliation?: (control: Readonly<BallistaStagedReconciliation>) => void,
+    bounds?: BallistaStagedBounds,
+  ) {
     let control!: Readonly<BallistaDispatchControl>;
+    this.bounds = ballistaStagedBoundsSchema.parse(bounds ?? {});
     this.store = new QueryExecutionStore(db, installationSchema.parse(installation), undefined, {
       schedulerId, bind: capability => { control = capability; },
     });
@@ -100,6 +240,8 @@ export class BallistaStagedAdapter {
           parameters: Record<string, SqlParamValue>;
           objectTypes: string[];
           linkTypes: string[];
+          interfaces: string[];
+          maxRows?: number;
         }
       | undefined;
 
@@ -128,7 +270,9 @@ export class BallistaStagedAdapter {
           throw new InvalidInput(`Missing required SQL parameter: $${paramName}`);
         }
       }
-      const expectedDigest = stagedOntologySqlPlanDigest(parsedSql.sql, mergedParams);
+      const expectedDigest = stagedOntologySqlPlanDigest(parsedSql.sql, mergedParams, {
+        maxRows: parsedSelection.maxRows,
+      });
       if (job.queryDigest !== expectedDigest) {
         throw new InvalidInput('Staged SQL query digest does not match the accepted job');
       }
@@ -136,6 +280,13 @@ export class BallistaStagedAdapter {
       for (const ifaceName of parsedSql.interfaces) {
         for (const concrete of context.model.concreteTypes(ifaceName)) {
           requiredObjectTypes.add(concrete);
+        }
+      }
+      for (const linkName of parsedSql.linkTypes) {
+        const link = context.model.links.get(linkName);
+        if (link) {
+          requiredObjectTypes.add(link.from.type);
+          requiredObjectTypes.add(link.to.type);
         }
       }
       const declaredObjects = new Set(job.input.dependencies.objectTypes);
@@ -155,6 +306,8 @@ export class BallistaStagedAdapter {
         parameters: mergedParams,
         objectTypes: [...requiredObjectTypes].sort(),
         linkTypes: [...parsedSql.linkTypes].sort(),
+        interfaces: [...parsedSql.interfaces].sort(),
+        ...(parsedSelection.maxRows !== undefined ? { maxRows: parsedSelection.maxRows } : {}),
       };
     }
 
@@ -167,9 +320,18 @@ export class BallistaStagedAdapter {
     const shapeOk = parsedSelection.plan === plan
       ? digest(snapshot.sections) === inputShape
       : snapshot.sections.length > 0;
-    if (snapshot.format !== 'foundry-input-parquet-v1' || snapshot.storageId !== storage?.id ||
-      digest({ ...snapshot.input, manifest: job.input.manifest }) !== digest(job.input) || !shapeOk ||
-      !snapshot.rows || snapshot.rows > maxRows || snapshot.bytes > maxBytes || snapshot.partitions.length > maxFiles) {
+    const rowsOk = parsedSelection.plan === plan
+      ? snapshot.rows > 0 && snapshot.rows <= this.bounds.maxRows
+      : snapshot.rows >= 0 && snapshot.rows <= this.bounds.maxRows;
+    if (
+      snapshot.format !== 'foundry-input-parquet-v1' ||
+      snapshot.storageId !== storage?.id ||
+      digest({ ...snapshot.input, manifest: job.input.manifest }) !== digest(job.input) ||
+      !shapeOk ||
+      !rowsOk ||
+      snapshot.bytes > this.bounds.maxBytes ||
+      snapshot.partitions.length > this.bounds.maxFiles
+    ) {
       throw new InvalidInput('Snapshot is outside the reviewed staged query');
     }
     const snapshotId = snapshotCatalogId(job.scope, requestId);
@@ -181,11 +343,26 @@ export class BallistaStagedAdapter {
       files.push(bytes);
     }
     verification.throwIfAborted();
-    const dispatch = await this.store.claimBallistaDispatch(context, job.id, leaseMs, job.queryDigest, job.input);
+    const dispatch = await this.store.claimBallistaDispatch(context, job.id, this.bounds.leaseMs, job.queryDigest, job.input);
     const receipt = await dispatch(attemptId => {
       verification.throwIfAborted();
       if (sqlSubmission) {
-        return this.transport.submitSql!(attemptId, { ...sqlSubmission, files });
+        const { objectSchemas, interfaceSchemas } = buildObjectAndInterfaceSchemas(
+          context,
+          sqlSubmission.objectTypes,
+          sqlSubmission.interfaces,
+          snapshot.sections,
+        );
+        return this.transport.submitSql!(attemptId, {
+          sql: sqlSubmission.sql,
+          parameters: sqlSubmission.parameters,
+          files,
+          objectTypes: sqlSubmission.objectTypes,
+          linkTypes: sqlSubmission.linkTypes,
+          objectSchemas,
+          interfaceSchemas,
+          ...(sqlSubmission.maxRows !== undefined ? { maxRows: sqlSubmission.maxRows } : {}),
+        });
       }
       return this.transport.submitOrderFilter(attemptId, files);
     });
@@ -237,9 +414,30 @@ export class BallistaStagedAdapter {
       throw new Conflict('Staged query attempt no longer holds the job');
     }
     const output = await this.transport.collect(current.upstreamId);
-    const resultId = await this.results.publish(context, jobId, current.fence, {
-      ...output, partitionCount: 1, expiresAt: current.expiresAt,
-    });
+    const normalizedUsage = output.usage
+      ? {
+          scannedBytes: output.usage.scannedBytes ?? null,
+          shuffleBytes: output.usage.shuffleBytes ?? null,
+          spillBytes: output.usage.spillBytes ?? null,
+          cpuMilliseconds: output.usage.cpuMilliseconds ?? null,
+          wallMilliseconds: output.usage.wallMilliseconds ?? null,
+        }
+      : undefined;
+    const resultId = await this.results.publish(
+      context,
+      jobId,
+      current.fence,
+      {
+        schema: output.schema,
+        partitions: output.partitions,
+        partitionCount: output.partitionCount ?? 1,
+        expiresAt: current.expiresAt,
+      },
+      normalizedUsage,
+    );
+    if (this.transport.release) {
+      await this.transport.release(current.upstreamId).catch(() => {});
+    }
     return { status, resultId };
   }
 }

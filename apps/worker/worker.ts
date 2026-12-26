@@ -48,6 +48,10 @@ export class Worker {
       sweepDeliveries: (signal: AbortSignal) => Promise<{ swept: number; delivered?: number; deliveryUnknown?: number; rejected?: number } | unknown>;
       sweepIntervalMs?: number;
     },
+    private readonly stagedSqlReaper?: {
+      reapExpired(): Promise<unknown>;
+      intervalMs?: number;
+    },
   ) {
     this.deadLetterReapIntervalMs = deadLetterReapIntervalMs;
   }
@@ -363,6 +367,12 @@ export class Worker {
     });
   }
   private async reapDeadLettersLoop(ensureListener?: () => void) {
+    const stagedIntervalMs = Math.max(
+      1_000,
+      this.stagedSqlReaper?.intervalMs
+        ?? (Number(foundryEnv('STAGED_SQL_REAP_INTERVAL_MS') ?? 60_000) || 60_000),
+    );
+    let lastStagedSweepAt = 0;
     while (!this.controller.signal.aborted) {
       ensureListener?.();
       try {
@@ -370,6 +380,15 @@ export class Worker {
       } catch (error) {
         if (this.controller.signal.aborted) break;
         console.error('Task dead-letter reaper failed', error instanceof Error ? error.message : 'Unknown error');
+      }
+      if (this.stagedSqlReaper && Date.now() - lastStagedSweepAt >= stagedIntervalMs) {
+        lastStagedSweepAt = Date.now();
+        try {
+          await this.stagedSqlReaper.reapExpired();
+        } catch (error) {
+          if (this.controller.signal.aborted) break;
+          console.error('Staged SQL TTL reaper failed', error instanceof Error ? error.message : 'Unknown error');
+        }
       }
       if (this.controller.signal.aborted) break;
       await this.waitUntilAbort(this.deadLetterReapIntervalMs);

@@ -19,7 +19,7 @@ import type { InputSnapshotParquetCodec } from './input-snapshot-parquet.js';
 
 const requestSchema = z.strictObject({
   requestId: queryIdentity,
-  kind: z.literal('owner-projection'),
+  kind: z.enum(['owner-projection', 'authorized-projection']),
   objects: z.array(z.strictObject({ type: ontologyName, fields: z.array(ontologyName).max(30) })).min(1).max(16),
   links: z.array(ontologyName).max(16),
   format: z.enum(['foundry-input-jsonl-v1', 'foundry-input-parquet-v1']).default('foundry-input-jsonl-v1'),
@@ -48,6 +48,10 @@ function unique<T>(values: readonly T[]): T[] {
 
 function sectionPlans(db: Database, client: Sql, access: Access, model: PublishedOntology, request: Request, bounds: Bounds): SectionPlan[] {
   const owner = access.principal.owner;
+  const isMultiScope = request.kind === 'authorized-projection';
+  if (isMultiScope) {
+    access.requireReadScope(owner);
+  }
   const tables = viewTables(db, model, owner, []);
   const selected = new Set(unique(request.objects.map(object => object.type)));
   const objectPlans = [...request.objects].sort((a, b) => a.type.localeCompare(b.type, 'en')).map(({ type, fields }): SectionPlan => {
@@ -55,7 +59,10 @@ function sectionPlans(db: Database, client: Sql, access: Access, model: Publishe
       throw new InvalidInput('Query input snapshot requires ordinary stored object types');
     const definition = model.object(type);
     access.readMetadata(model, type);
-    if (!access.readScopesForType(model, type).includes(owner)) throw new InvalidInput('Query input snapshot requires a private owner projection');
+    const typeScopes = [...access.readScopesForType(model, type)];
+    if (!isMultiScope && !typeScopes.includes(owner)) {
+      throw new InvalidInput('Query input snapshot requires a private owner projection');
+    }
     const identity = access.cellVisibility(model, type, definition.primaryKey);
     if (!identity.visible || identity.policy) throw new PermissionDenied('Snapshot object identity must be visible');
     const columns = unique(fields).sort().flatMap(name => {
@@ -63,10 +70,41 @@ function sectionPlans(db: Database, client: Sql, access: Access, model: Publishe
       const physicalType = snapshotCellType.safeParse(property?.schema.type);
       if (!property || property.derived || !physicalType.success)
         throw new InvalidInput('Query input snapshot requires top-level stored scalar fields');
+      const propCls = property.classification;
+      if (propCls && !access.canSeeModelData(propCls)) return [];
       return access.cellVisibility(model, type, name).visible
         ? [{ name, type: physicalType.data, nullable: true as const }] : [];
     });
     const schema = { kind: 'object' as const, type, columns };
+    if (isMultiScope) {
+      return {
+        schema,
+        async page(after) {
+          if (typeScopes.length === 0) return [];
+          const args: unknown[] = [model.projection, typeScopes, type, after[0] ?? null, bounds.pageRows, bounds.rowBytes];
+          const policy = access.rowSql(model, type, args, 'o.properties');
+          const cells = columns.flatMap(column => {
+            const name = '$' + args.push(column.name);
+            return [`${name}::text`, `CASE WHEN ${access.cellSql(model, type, column.name, args, 'page.properties')} THEN page.properties->${name}::text END`];
+          });
+          return (await db.query<Page>(`
+            WITH page AS MATERIALIZED (
+              SELECT DISTINCT ON (o.id) o.id, o.revision, o.properties
+              FROM ${tables.objects} o
+              WHERE o.projection=$1 AND o.owner=ANY($2::text[]) AND o.type=$3
+                AND ($4::text IS NULL OR o.id>$4) AND ${policy}
+              ORDER BY o.id, array_position($2::text[], o.owner)
+              LIMIT $5
+            ), encoded AS MATERIALIZED (
+              SELECT id, jsonb_build_object('id',id,'revision',revision::text,'properties',jsonb_build_object(${cells.join(',')}))::text AS payload
+              FROM page
+            )
+            SELECT CASE WHEN octet_length(payload)<$6 THEN payload END AS payload,
+                   CASE WHEN octet_length(payload)<$6 THEN ARRAY[id] END AS next
+            FROM encoded ORDER BY id`, args, client)).rows;
+        },
+      };
+    }
     return {
       schema,
       async page(after) {
@@ -97,6 +135,52 @@ function sectionPlans(db: Database, client: Sql, access: Access, model: Publishe
       throw new InvalidInput('Snapshot links require both object types in the projection');
     access.definition(model, 'link', type);
     const schema = { kind: 'link' as const, type, from: link.from.type, to: link.to.type };
+    if (isMultiScope) {
+      const linkScopes = [...access.readableScopes];
+      const fromScopes = [...access.readScopesForType(model, schema.from)];
+      const toScopes = [...access.readScopesForType(model, schema.to)];
+      return {
+        schema,
+        async page(after) {
+          if (linkScopes.length === 0 || fromScopes.length === 0 || toScopes.length === 0) return [];
+          const args: unknown[] = [
+            model.projection,
+            linkScopes,
+            type,
+            schema.from,
+            schema.to,
+            fromScopes,
+            toScopes,
+            after[0] ?? null,
+            after[1] ?? null,
+            bounds.pageRows,
+            bounds.rowBytes,
+          ];
+          const fromPolicy = access.rowSql(model, schema.from, args, 'f.properties');
+          const toPolicy = access.rowSql(model, schema.to, args, 't.properties');
+          return (await db.query<Page>(`
+            WITH page AS MATERIALIZED (
+              SELECT DISTINCT l.from_id, l.to_id
+              FROM ${tables.links} l
+              JOIN ${tables.objects} f
+                ON (f.projection,f.owner,f.type,f.id)=(l.projection,COALESCE(l.from_scope,l.owner),l.from_type,l.from_id)
+              JOIN ${tables.objects} t
+                ON (t.projection,t.owner,t.type,t.id)=(l.projection,COALESCE(l.to_scope,l.owner),l.to_type,l.to_id)
+              WHERE l.projection=$1 AND l.owner=ANY($2::text[]) AND l.type=$3 AND l.from_type=$4 AND l.to_type=$5
+                AND COALESCE(l.from_scope,l.owner)=ANY($6::text[])
+                AND COALESCE(l.to_scope,l.owner)=ANY($7::text[])
+                AND ($8::text IS NULL OR (l.from_id,l.to_id)>($8,$9))
+                AND ${fromPolicy} AND ${toPolicy}
+              ORDER BY l.from_id,l.to_id LIMIT $10
+            ), encoded AS MATERIALIZED (
+              SELECT *, jsonb_build_object('fromId',from_id,'toId',to_id)::text AS payload FROM page
+            )
+            SELECT CASE WHEN octet_length(payload)<$11 THEN payload END AS payload,
+                   CASE WHEN octet_length(payload)<$11 THEN ARRAY[from_id,to_id] END AS next
+            FROM encoded ORDER BY from_id,to_id`, args, client)).rows;
+        },
+      };
+    }
     return {
       schema,
       async page(after) {
@@ -205,9 +289,14 @@ export class QueryInputSnapshotExporter {
     const principal = { ...context.principal, scopes: [...context.principal.scopes] };
     if (model.scenario !== undefined || model.evaluation !== undefined) throw new InvalidInput('Snapshot Scenario and overlay exports are unsupported');
     requireScope(principal, 'ontology:read');
-    if (!isPrivateOwner(principal.owner) || (principal.actorOwner && principal.actorOwner !== principal.owner))
-      throw new PermissionDenied('Snapshot export requires a private actor projection');
-    const scope = queryScopeSchema.parse({ ...this.installation, actorId: principal.owner, ontologyId: model.document.id });
+    if (request.kind === 'owner-projection') {
+      if (!isPrivateOwner(principal.owner) || (principal.actorOwner && principal.actorOwner !== principal.owner))
+        throw new PermissionDenied('Snapshot export requires a private actor projection');
+    }
+    const actorOwner = request.kind === 'authorized-projection'
+      ? (principal.actorOwner ?? principal.owner)
+      : principal.owner;
+    const scope = queryScopeSchema.parse({ ...this.installation, actorId: actorOwner, ontologyId: model.document.id });
     const id = snapshotCatalogId(scope, request.requestId);
     const signal = AbortSignal.any([cancellation, AbortSignal.timeout(this.bounds.timeoutMs)]);
     const parquet = request.format === 'foundry-input-parquet-v1';
@@ -216,6 +305,9 @@ export class QueryInputSnapshotExporter {
     let parquetStaging: SnapshotStaging | undefined;
     try {
       signal.throwIfAborted();
+      const ownerSessionOpts = request.kind === 'authorized-projection'
+        ? { memberAccess: Boolean(principal.memberAccess), ontology: scope.ontologyId }
+        : undefined;
       const capture = await this.db.withOwner(scope.actorId, () => this.db.transaction(async client => {
         signal.throwIfAborted();
         await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
@@ -250,7 +342,7 @@ export class QueryInputSnapshotExporter {
           sections, ...content, contentSha256: digest({ sections, partitions: content.partitions }),
         });
         return { manifest, candidate };
-      }));
+      }), ownerSessionOpts);
       signal.throwIfAborted();
       let { manifest, candidate } = capture;
       if (parquet) {

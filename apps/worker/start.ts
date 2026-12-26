@@ -24,6 +24,7 @@ import {
   configuredNotificationEgressSecretAllowlist,
 } from '../../packages/runtime/notification-egress.js';
 import { PipelineSyncScheduler } from '../../packages/runtime/pipeline-sync.js';
+import { StagedOntologySqlService } from '../../packages/runtime/query-execution/staged-sql.js';
 import type { Database } from '../../packages/runtime/database.js';
 import type { Metadata } from '../../packages/runtime/metadata.js';
 
@@ -110,6 +111,12 @@ export function createWorker(
   });
   const agentsBridge = options?.agentsSessionBridge ?? configuredMdnAgentsSessionBridge(env, db);
   const agent = agentsBridge ? agentsBridge.wrapAgent(ontologyAgent) : ontologyAgent;
+  let stagedSqlService: StagedOntologySqlService | undefined;
+  try {
+    stagedSqlService = new StagedOntologySqlService(db);
+  } catch {
+    stagedSqlService = undefined;
+  }
   return new Worker(
     tasks,
     agent,
@@ -145,6 +152,7 @@ export function createWorker(
             }),
         }
       : undefined,
+    stagedSqlService ? { reapExpired: () => stagedSqlService.reapExpired() } : undefined,
   );
 }
 

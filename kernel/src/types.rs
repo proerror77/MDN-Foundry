@@ -259,16 +259,27 @@ pub struct ScenarioRequest {
   pub single: HashMap<String, (bool, bool)>,
 }
 
+#[derive(Deserialize, Debug)]
+pub struct CaseBranch {
+  pub when: Derived,
+  pub then: Derived,
+}
+
 /// A derived value over one type's rows.
 #[derive(Deserialize, Debug)]
 #[allow(clippy::enum_variant_names)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Derived {
   Literal { value: f64 },
+  ScalarLiteral { #[serde(default)] kind: Option<Kind>, value: Value },
   Field { column: String, #[serde(default)] hidden: bool, policy: Option<Predicate> },
   Derived { column: String },
   Arith { kind: String, left: Box<Derived>, right: Box<Derived> },
-  Linked { steps: Vec<LinkStep>, aggregate: String, value: Option<Box<Derived>> },
+  Coalesce { kind: Kind, value: Box<Derived>, fallback: Box<Derived> },
+  Compare { comparator: String, numeric: bool, left: Box<Derived>, right: Box<Derived> },
+  #[serde(rename_all = "camelCase")]
+  Case { kind: Kind, branches: Vec<CaseBranch>, else_expr: Box<Derived> },
+  Linked { steps: Vec<LinkStep>, aggregate: String, value: Option<Box<Derived>>, #[serde(default)] filter: Option<Predicate> },
 }
 
 /// One step of a derived relationship path.

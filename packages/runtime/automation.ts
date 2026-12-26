@@ -14,7 +14,7 @@ import type { QueryResultRow } from 'pg';
 import { z } from 'zod';
 import { Conflict, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict, WorkflowCandidateConflict, digest, requireScope, type Principal } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
-import { ontologyName, objectRefSchema, type DerivedExpression, type ObjectData, type ObjectRef } from '../ontology/schema.js';
+import { collectDerivedWhereFields, ontologyName, objectRefSchema, type DerivedExpression, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
@@ -548,7 +548,25 @@ function collectDerivedLinkedPaths(
         seenPaths.add(key);
         paths.push(linkNames);
       }
+      if (node.where) {
+        for (const field of collectDerivedWhereFields(node.where)) {
+          visitProp(target, field.split('.')[0]!);
+        }
+      }
       if (node.property) visitProp(target, node.property.split('.')[0]!);
+      return;
+    }
+    if (node.op === 'coalesce') {
+      visitExpr(type, node.value);
+      visitExpr(type, node.fallback);
+      return;
+    }
+    if (node.op === 'case') {
+      for (const b of node.branches) {
+        visitExpr(type, b.when);
+        visitExpr(type, b.then);
+      }
+      visitExpr(type, node.else);
       return;
     }
     visitExpr(type, node.left);

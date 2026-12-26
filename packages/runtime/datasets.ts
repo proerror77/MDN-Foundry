@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createWriteStream, existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import pg from 'pg';
 import { z } from 'zod';
+import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, digest, canonical } from '../core/identity.js';
 import {
   classificationSchema,
@@ -9,8 +14,11 @@ import {
   type Classification,
 } from '../ontology/classification.js';
 import type { Access } from './access.js';
+import { configuredBlobStore, hasDurableBlobStoreConfig, type BlobStore } from './blob-store.js';
+import type { ProbedColumnType } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
+import { convertNdjsonToParquet, hasNativeParquetBatch, scanParquetFile } from './parquet-input.js';
 
 /**
  * First-Class Versioned Datasets with Git-like Branches, ACID Transactions
@@ -121,10 +129,10 @@ export const commitDatasetTransactionSchema = z.strictObject({
   branch: datasetBranchNameSchema.optional(),
   transactionId: z.uuid().optional(),
   kind: datasetTransactionKindSchema.optional(),
-  rows: z.array(z.record(z.string(), z.unknown())).max(100_000).optional(),
+  rows: z.array(z.record(z.string(), z.unknown())).max(1_000_000).optional(),
   deleteKeys: z
     .array(z.union([z.string(), z.number(), z.record(z.string(), z.unknown())]))
-    .max(100_000)
+    .max(1_000_000)
     .optional(),
   files: z.array(datasetFileInputSchema).max(256).optional(),
   schema: datasetSchemaSpec.optional(),
@@ -142,7 +150,7 @@ export const abortDatasetTransactionSchema = z.strictObject({
 export const readDatasetViewSchema = z.strictObject({
   datasetId: z.uuid(),
   branch: datasetBranchNameSchema.optional(),
-  limit: z.number().int().min(1).max(100_000).default(1000),
+  limit: z.number().int().min(1).max(500_000).default(1000),
   offset: z.number().int().min(0).default(0),
   asOfTransactionId: z.uuid().optional(),
 });
@@ -212,6 +220,9 @@ export interface DatasetTransactionRecord {
   rowCount: number;
   byteSize: number;
   contentDigest: string;
+  parquetBlobKey: string | null;
+  parquetSha256: string | null;
+  parquetByteSize: number | null;
   observedAt: string;
   createdBy: string;
   createdAt: string;
@@ -282,6 +293,22 @@ export interface DatasetMergeResult {
 export interface DatasetsOptions {
   /** Authoritative clock override for deterministic tests. */
   now?: () => Date;
+  /** Backing BlobStore for columnar Zstd Parquet dataset transaction blobs. */
+  blobStore?: BlobStore;
+  /** Local root directory when auto-creating a LocalFsBlobStore. */
+  storageRoot?: string;
+  /** Row storage backend: 'auto' (default Zstd Parquet when native writer is available), 'parquet', or 'postgres_rows'. */
+  storageBackend?: 'auto' | 'parquet' | 'postgres_rows';
+}
+
+export interface ResolvedDatasetParquetInput {
+  datasetId: string;
+  branch: string;
+  headTransactionId: string;
+  schema: DatasetSchemaSpec;
+  classification: Classification;
+  rowCount: number;
+  parquetPath: string;
 }
 
 // --- Schema Normalization, Inference & Compatibility ---
@@ -662,12 +689,19 @@ export function datasetTableDdl(schema: string): string {
       row_count integer NOT NULL DEFAULT 0,
       byte_size bigint NOT NULL DEFAULT 0,
       content_digest text NOT NULL,
+      parquet_blob_key text,
+      parquet_sha256 text,
+      parquet_byte_size bigint,
       observed_at timestamptz NOT NULL DEFAULT now(),
       created_by text NOT NULL,
       created_at timestamptz NOT NULL DEFAULT now(),
       committed_at timestamptz,
       UNIQUE (dataset_id, branch, sequence)
     );
+    ALTER TABLE ${s}.dataset_transactions
+      ADD COLUMN IF NOT EXISTS parquet_blob_key text,
+      ADD COLUMN IF NOT EXISTS parquet_sha256 text,
+      ADD COLUMN IF NOT EXISTS parquet_byte_size bigint;
 
     CREATE TABLE IF NOT EXISTS ${s}.dataset_files (
       id uuid PRIMARY KEY,
@@ -841,6 +875,12 @@ function mapTransactionRow(row: Record<string, unknown>): DatasetTransactionReco
     rowCount: Number(row.row_count),
     byteSize: Number(row.byte_size),
     contentDigest: String(row.content_digest),
+    parquetBlobKey: row.parquet_blob_key ? String(row.parquet_blob_key) : null,
+    parquetSha256: row.parquet_sha256 ? String(row.parquet_sha256) : null,
+    parquetByteSize:
+      row.parquet_byte_size === null || row.parquet_byte_size === undefined
+        ? null
+        : Number(row.parquet_byte_size),
     observedAt: toIso(row.observed_at),
     createdBy: String(row.created_by),
     createdAt: toIso(row.created_at),
@@ -1015,9 +1055,114 @@ function replayTransactions(
 
 export class Datasets {
   private readonly clock: () => Date;
+  readonly blobStore: BlobStore;
+  private readonly hasDurableBlobStorage: boolean;
+  private readonly localCacheDir: string;
+  private readonly storageBackend: 'auto' | 'parquet' | 'postgres_rows';
 
   constructor(private readonly db: Database, options?: DatasetsOptions) {
     this.clock = options?.now ?? (() => new Date());
+    this.hasDurableBlobStorage =
+      options?.blobStore !== undefined || hasDurableBlobStoreConfig({ rootDir: options?.storageRoot });
+    this.blobStore =
+      options?.blobStore ??
+      configuredBlobStore({
+        rootDir: options?.storageRoot,
+        namespace: 'datasets',
+      });
+    const envBackend = foundryEnv('DATASET_STORAGE_BACKEND')?.trim().toLowerCase();
+    this.storageBackend =
+      options?.storageBackend ??
+      (envBackend === 'parquet' || envBackend === 'postgres_rows' ? envBackend : 'auto');
+    this.localCacheDir = join(
+      options?.storageRoot ?? foundryEnv('DATASET_STORAGE_DIR') ?? join(tmpdir(), 'eigos-foundry-blobs'),
+      'dataset-parquet-cache',
+    );
+  }
+
+  private canPersistAsColumnarParquet(
+    rows: readonly Record<string, unknown>[],
+    schema: DatasetSchemaSpec,
+  ): boolean {
+    if (this.storageBackend === 'postgres_rows') return false;
+    if (!this.hasDurableBlobStorage) {
+      if (this.storageBackend === 'parquet') {
+        throw new Conflict(
+          'Dataset storageBackend="parquet" requires durable blob storage (blobStore, storageRoot, FOUNDRY_DATASET_STORAGE_DIR, FOUNDRY_BLOB_STORE_DIR, or S3 configuration)',
+        );
+      }
+      return false;
+    }
+    if (!hasNativeParquetBatch()) {
+      if (this.storageBackend === 'parquet') {
+        throw new Conflict('Dataset storageBackend="parquet" requires native eigos-parquet-batch binary');
+      }
+      return false;
+    }
+    if (rows.length === 0 || schema.columns.length === 0) return false;
+    const colMap = new Map(schema.columns.map(c => [c.name, c]));
+    const requireExactKeys = this.storageBackend === 'auto' && rows.length < 1000;
+    for (const row of rows) {
+      const keys = Object.keys(row);
+      if (requireExactKeys && keys.length !== schema.columns.length) return false;
+      for (const k of keys) {
+        if (!colMap.has(k)) return false;
+      }
+      for (const col of schema.columns) {
+        if (col.type === 'unknown' && row[col.name] !== null && row[col.name] !== undefined) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private async writeParquetTransactionBlob(params: {
+    owner: string;
+    ontology: string;
+    datasetId: string;
+    txId: string;
+    rows: readonly Record<string, unknown>[];
+    schema: DatasetSchemaSpec;
+  }): Promise<{ blobKey: string; sha256: string; byteSize: number }> {
+    const workDir = await mkdtemp(join(tmpdir(), 'foundry-ds-pq-'));
+    const ndjsonPath = join(workDir, 'rows.ndjson');
+    const parquetPath = join(workDir, 'part-00000.parquet');
+    try {
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        const out = createWriteStream(ndjsonPath, { mode: 0o600 });
+        out.on('error', rejectWrite);
+        (async () => {
+          for (let i = 0; i < params.rows.length; i++) {
+            const line = `${JSON.stringify(params.rows[i]!)}\n`;
+            if (!out.write(line)) {
+              await new Promise<void>(r => out.once('drain', r));
+            }
+          }
+          out.end(() => resolveWrite());
+        })().catch(rejectWrite);
+      });
+
+      const columns = params.schema.columns.map(c => ({
+        name: c.name,
+        type: (c.type === 'unknown' ? 'string' : c.type) as ProbedColumnType,
+      }));
+      await convertNdjsonToParquet({
+        ndjsonPath,
+        parquetPath,
+        columns,
+      });
+
+      const safeOwner = Buffer.from(params.owner, 'utf8').toString('hex');
+      const safeOnto = Buffer.from(params.ontology, 'utf8').toString('hex');
+      const blobKey = `${safeOwner}/${safeOnto}/${params.datasetId}/${params.txId}/part-00000.parquet`;
+      const put = await this.blobStore.putFile(blobKey, parquetPath, {
+        contentType: 'application/vnd.apache.parquet',
+      });
+      return { blobKey: put.key, sha256: put.sha256, byteSize: put.byteSize };
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
   }
 
   async ensureInitialized(): Promise<void> {
@@ -1033,6 +1178,12 @@ export class Datasets {
              AND to_regclass($3) IS NOT NULL
              AND to_regclass($4) IS NOT NULL
              AND to_regclass($5) IS NOT NULL
+             AND EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass($3)
+                 AND attname = 'parquet_blob_key'
+                 AND NOT attisdropped
+             )
            ) AS present`,
           DATASET_TABLES.map(t => `${s}.${t}`),
         );
@@ -1607,8 +1758,9 @@ export class Datasets {
       for (const f of decodedFiles) {
         byteSize += f.byteSize;
       }
-      const contentDigest = createHash('sha256')
-        .update(
+      const contentHash = createHash('sha256');
+      if (preparedRows.length <= 10_000) {
+        contentHash.update(
           canonical({
             kind,
             rows: preparedRows.map(r => ({ op: r.op, key: r.rowKey, payload: r.payload })),
@@ -1619,8 +1771,22 @@ export class Datasets {
               byteSize: f.byteSize,
             })),
           }),
-        )
-        .digest('hex');
+        );
+      } else {
+        contentHash.update(`streaming:${kind}:${preparedRows.length}:`);
+        for (const r of preparedRows) {
+          contentHash.update(r.op);
+          contentHash.update(':');
+          contentHash.update(r.rowKey ?? '');
+          contentHash.update(':');
+          contentHash.update(r.payload ? JSON.stringify(r.payload) : '');
+          contentHash.update('\n');
+        }
+        for (const f of decodedFiles) {
+          contentHash.update(`${f.logicalPath}:${f.contentSha256}:${f.byteSize}\n`);
+        }
+      }
+      const contentDigest = contentHash.digest('hex');
 
       const observedAt = input.observedAt
         ? new Date(input.observedAt).toISOString()
@@ -1628,10 +1794,27 @@ export class Datasets {
       const committedAt = this.clock().toISOString();
 
       let committedRow: Record<string, unknown>;
-      let txId: string;
+      const txId = existingOpenTx ? existingOpenTx.id : randomUUID();
+
+      const useParquetBlob =
+        (kind === 'SNAPSHOT' || kind === 'APPEND') &&
+        deleteKeysInput.length === 0 &&
+        preparedRows.length > 0 &&
+        preparedRows.every(r => r.op === 'upsert' && r.payload !== null) &&
+        this.canPersistAsColumnarParquet(rowsInput, txSchema);
+
+      const parquetBlob = useParquetBlob
+        ? await this.writeParquetTransactionBlob({
+            owner: scopeOwner,
+            ontology: model.document.id,
+            datasetId: ds.id,
+            txId,
+            rows: rowsInput,
+            schema: txSchema,
+          })
+        : null;
 
       if (existingOpenTx) {
-        txId = existingOpenTx.id;
         // Clear any stray prior rows/files if somehow attached
         await this.db.query(`DELETE FROM ${s}.dataset_rows WHERE transaction_id=$1`, [txId], tx);
         await this.db.query(`DELETE FROM ${s}.dataset_files WHERE transaction_id=$1`, [txId], tx);
@@ -1665,7 +1848,10 @@ export class Datasets {
                  byte_size=$9,
                  content_digest=$10,
                  observed_at=$11::timestamptz,
-                 committed_at=$12::timestamptz
+                 committed_at=$12::timestamptz,
+                 parquet_blob_key=$13,
+                 parquet_sha256=$14,
+                 parquet_byte_size=$15
              WHERE id=$1
              RETURNING *`,
             [
@@ -1677,16 +1863,18 @@ export class Datasets {
               JSON.stringify(effectivePrimaryKey),
               JSON.stringify(effectiveClassification),
               preparedRows.length,
-              byteSize,
+              parquetBlob ? parquetBlob.byteSize + decodedFiles.reduce((a, f) => a + f.byteSize, 0) : byteSize,
               contentDigest,
               observedAt,
               committedAt,
+              parquetBlob?.blobKey ?? null,
+              parquetBlob?.sha256 ?? null,
+              parquetBlob?.byteSize ?? null,
             ],
             tx,
           )
         ).rows[0]!;
       } else {
-        txId = randomUUID();
         const seqRow = (
           await this.db.query<{ next_seq: string }>(
             `SELECT (COALESCE(MAX(sequence), 0) + 1)::text AS next_seq
@@ -1703,8 +1891,9 @@ export class Datasets {
             `INSERT INTO ${s}.dataset_transactions
               (id, dataset_id, ontology, owner, branch, parent_transaction_id, sequence, kind, state,
                schema, schema_digest, primary_key, classification, row_count, byte_size, content_digest,
+               parquet_blob_key, parquet_sha256, parquet_byte_size,
                observed_at, created_by, committed_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'committed',$9::jsonb,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16::timestamptz,$17,$18::timestamptz)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'committed',$9::jsonb,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19::timestamptz,$20,$21::timestamptz)
              RETURNING *`,
             [
               txId,
@@ -1720,8 +1909,11 @@ export class Datasets {
               JSON.stringify(effectivePrimaryKey),
               JSON.stringify(effectiveClassification),
               preparedRows.length,
-              byteSize,
+              parquetBlob ? parquetBlob.byteSize + decodedFiles.reduce((a, f) => a + f.byteSize, 0) : byteSize,
               contentDigest,
+              parquetBlob?.blobKey ?? null,
+              parquetBlob?.sha256 ?? null,
+              parquetBlob?.byteSize ?? null,
               observedAt,
               access.actorOwner,
               committedAt,
@@ -1731,8 +1923,8 @@ export class Datasets {
         ).rows[0]!;
       }
 
-      if (preparedRows.length > 0) {
-        // Chunked batch insert via jsonb_to_recordset for high throughput
+      if (preparedRows.length > 0 && !parquetBlob) {
+        // Chunked batch insert via jsonb_to_recordset for high throughput (UPDATE/DELETE or fallback mode)
         const CHUNK = 2000;
         for (let i = 0; i < preparedRows.length; i += CHUNK) {
           const chunk = preparedRows.slice(i, i + CHUNK).map(r => ({
@@ -1935,16 +2127,19 @@ export class Datasets {
       `WITH RECURSIVE chain(
          id, dataset_id, ontology, owner, branch, parent_transaction_id, sequence, kind, state,
          schema, schema_digest, primary_key, classification, row_count, byte_size, content_digest,
+         parquet_blob_key, parquet_sha256, parquet_byte_size,
          observed_at, created_by, created_at, committed_at, depth
        ) AS (
          SELECT id, dataset_id, ontology, owner, branch, parent_transaction_id, sequence, kind, state,
                 schema, schema_digest, primary_key, classification, row_count, byte_size, content_digest,
+                parquet_blob_key, parquet_sha256, parquet_byte_size,
                 observed_at, created_by, created_at, committed_at, 0
          FROM ${s}.dataset_transactions
          WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'
          UNION ALL
          SELECT t.id, t.dataset_id, t.ontology, t.owner, t.branch, t.parent_transaction_id, t.sequence, t.kind, t.state,
                 t.schema, t.schema_digest, t.primary_key, t.classification, t.row_count, t.byte_size, t.content_digest,
+                t.parquet_blob_key, t.parquet_sha256, t.parquet_byte_size,
                 t.observed_at, t.created_by, t.created_at, t.committed_at, c.depth + 1
          FROM ${s}.dataset_transactions t
          JOIN chain c ON t.id = c.parent_transaction_id
@@ -1978,16 +2173,19 @@ export class Datasets {
       `WITH RECURSIVE anc(
          id, dataset_id, ontology, owner, branch, parent_transaction_id, sequence, kind, state,
          schema, schema_digest, primary_key, classification, row_count, byte_size, content_digest,
+         parquet_blob_key, parquet_sha256, parquet_byte_size,
          observed_at, created_by, created_at, committed_at, depth
        ) AS (
          SELECT id, dataset_id, ontology, owner, branch, parent_transaction_id, sequence, kind, state,
                 schema, schema_digest, primary_key, classification, row_count, byte_size, content_digest,
+                parquet_blob_key, parquet_sha256, parquet_byte_size,
                 observed_at, created_by, created_at, committed_at, 0
          FROM ${s}.dataset_transactions
          WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4 AND state='committed'
          UNION ALL
          SELECT t.id, t.dataset_id, t.ontology, t.owner, t.branch, t.parent_transaction_id, t.sequence, t.kind, t.state,
                 t.schema, t.schema_digest, t.primary_key, t.classification, t.row_count, t.byte_size, t.content_digest,
+                t.parquet_blob_key, t.parquet_sha256, t.parquet_byte_size,
                 t.observed_at, t.created_by, t.created_at, t.committed_at, a.depth + 1
          FROM ${s}.dataset_transactions t
          JOIN anc a ON t.id = a.parent_transaction_id
@@ -2043,6 +2241,46 @@ export class Datasets {
       };
       if (list) list.push(entry);
       else rowsByTx.set(txId, [entry]);
+    }
+
+    // Hydrate columnar Zstd Parquet transactions that have no rows stored in PostgreSQL dataset_rows
+    const missingTxIds = txIds.filter(id => !rowsByTx.has(id));
+    if (missingTxIds.length > 0) {
+      const pqMetaRes = await this.db.query<{
+        id: string;
+        primary_key: unknown;
+        parquet_blob_key: string | null;
+        parquet_sha256: string | null;
+      }>(
+        `SELECT id, primary_key, parquet_blob_key, parquet_sha256
+         FROM ${s}.dataset_transactions
+         WHERE id = ANY($1::uuid[]) AND owner=$2 AND ontology=$3 AND parquet_blob_key IS NOT NULL`,
+        [missingTxIds, owner, ontology],
+        client,
+      );
+      for (const meta of pqMetaRes.rows) {
+        if (!meta.parquet_blob_key) continue;
+        const pk = parsePrimaryKey(meta.primary_key);
+        const materialized = await this.blobStore.materializeToFile(meta.parquet_blob_key, {
+          expectedSha256: meta.parquet_sha256 ?? undefined,
+          cacheDir: this.localCacheDir,
+        });
+        try {
+          const scanned = await scanParquetFile(materialized.localPath);
+          const hydrated: StoredRowEntry[] = scanned.rows.map((r, idx) => ({
+            transaction_id: String(meta.id),
+            row_index: idx,
+            row_key: computeRowKey(r.data, pk),
+            op: 'upsert' as const,
+            payload: r.data,
+          }));
+          rowsByTx.set(String(meta.id), hydrated);
+        } finally {
+          if (materialized.temporary) {
+            await rm(materialized.localPath, { force: true }).catch(() => {});
+          }
+        }
+      }
     }
 
     const fileRes = await this.db.query<StoredFileEntry>(
@@ -2159,6 +2397,48 @@ export class Datasets {
         );
         access.requireDataClassification(effectiveClassification);
 
+        const headTx = chain[chain.length - 1]!;
+
+        // Zero-full-decode streaming Parquet slice when active chain is a single SNAPSHOT Parquet blob
+        if (chain.length === 1 && headTx.kind === 'SNAPSHOT' && headTx.parquetBlobKey) {
+          const materialized = await this.blobStore.materializeToFile(headTx.parquetBlobKey, {
+            expectedSha256: headTx.parquetSha256 ?? undefined,
+            cacheDir: this.localCacheDir,
+          });
+          let pagedRows: Record<string, unknown>[];
+          try {
+            const scanned = await scanParquetFile(materialized.localPath, {
+              offset: input.offset,
+              limit: input.limit,
+            });
+            pagedRows = scanned.rows.map(r => r.data);
+          } finally {
+            if (materialized.temporary) {
+              await rm(materialized.localPath, { force: true }).catch(() => {});
+            }
+          }
+          const fileRes = await this.db.query<StoredFileEntry>(
+            `SELECT id, transaction_id, dataset_id, logical_path, content_type, content_sha256, byte_size, NULL::bytea AS payload, created_at
+             FROM ${s}.dataset_files
+             WHERE transaction_id = $1 AND owner=$2 AND ontology=$3
+             ORDER BY created_at ASC, logical_path ASC`,
+            [headTx.id, scopeOwner, model.document.id],
+            client,
+          );
+          return {
+            datasetId: ds.id,
+            branch: branchName,
+            headTransactionId: headTx.id,
+            schema: headTx.schema,
+            schemaDigest: headTx.schemaDigest,
+            primaryKey: headTx.primaryKey,
+            classification: effectiveClassification,
+            totalRows: headTx.rowCount,
+            rows: pagedRows,
+            files: fileRes.rows.map(mapFileRow),
+          };
+        }
+
         const { rowsByTx, filesByTx } = await this.loadRowsAndFilesForTransactions(
           chain.map(t => t.id),
           scopeOwner,
@@ -2167,7 +2447,6 @@ export class Datasets {
           false,
         );
 
-        const headTx = chain[chain.length - 1]!;
         const replayed = replayTransactions(chain, rowsByTx, filesByTx, undefined, undefined, headTx.primaryKey);
         const pagedRows = replayed.rows.slice(input.offset, input.offset + input.limit);
 
@@ -2182,6 +2461,248 @@ export class Datasets {
           totalRows: replayed.rows.length,
           rows: pagedRows,
           files: replayed.files.map(mapFileRow),
+        };
+      },
+      this.ownerSessionOptions(access, model),
+    );
+  }
+
+  /**
+   * Lightweight metadata probe for a Dataset branch (0 row reads) so pipeline planners can check
+   * schema, CBAC classification, and estimated row count before choosing DataFusion pushdown.
+   */
+  async peekBranchMetadata(
+    access: Access,
+    model: PublishedOntology,
+    input: { datasetId: string; branch?: string; asOfTransactionId?: string },
+    client?: Sql,
+  ): Promise<{
+    datasetId: string;
+    branch: string;
+    headTransactionId: string | null;
+    schema: DatasetSchemaSpec;
+    classification: Classification;
+    estimatedRows: number;
+  }> {
+    await this.ensureInitialized();
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const s = this.db.schema;
+
+    return this.db.withOwner(
+      access.actorOwner,
+      async () => {
+        const dsRow = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${s}.datasets WHERE id=$1 AND owner=$2 AND ontology=$3`,
+            [input.datasetId, scopeOwner, model.document.id],
+            client,
+          )
+        ).rows[0];
+        if (!dsRow) throw new NotFound('Dataset not found');
+        const ds = mapDatasetRow(dsRow);
+        access.requireDataClassification(combineClassification(model.document.classification, ds.classification));
+
+        const branchName = input.branch ?? ds.defaultBranch;
+        const branchRow = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${s}.dataset_branches
+             WHERE dataset_id=$1 AND owner=$2 AND ontology=$3 AND name=$4`,
+            [ds.id, scopeOwner, model.document.id, branchName],
+            client,
+          )
+        ).rows[0];
+        if (!branchRow) throw new NotFound(`Dataset branch "${branchName}" not found`);
+
+        const headTxId = input.asOfTransactionId
+          ?? (branchRow.head_transaction_id ? String(branchRow.head_transaction_id) : null);
+        if (!headTxId) {
+          const emptyCls = combineClassification(model.document.classification, ds.classification);
+          access.requireDataClassification(emptyCls);
+          return {
+            datasetId: ds.id,
+            branch: branchName,
+            headTransactionId: null,
+            schema: ds.schema,
+            classification: emptyCls,
+            estimatedRows: 0,
+          };
+        }
+        const chain = await this.loadCommittedActiveChain(ds.id, scopeOwner, model.document.id, headTxId, client);
+        if (chain.length === 0) throw new NotFound(`Committed transaction chain for ${headTxId} not found`);
+        const effectiveCls = combineClassification(
+          model.document.classification,
+          ds.classification,
+          ...chain.map(t => t.classification),
+        );
+        access.requireDataClassification(effectiveCls);
+        const headTx = chain[chain.length - 1]!;
+        const estimatedRows = chain.reduce((acc, t) => (t.kind === 'SNAPSHOT' ? t.rowCount : acc + t.rowCount), 0);
+        return {
+          datasetId: ds.id,
+          branch: branchName,
+          headTransactionId: headTx.id,
+          schema: headTx.schema,
+          classification: effectiveCls,
+          estimatedRows,
+        };
+      },
+      this.ownerSessionOptions(access, model),
+    );
+  }
+
+  /**
+   * Resolves a Dataset branch (or pinned `asOfTransactionId`) to a verified local Zstd Parquet file
+   * for zero-JS-heap DataFusion pipeline pushdown.
+   *
+   * - Single-commit `SNAPSHOT` backed by Parquet returns the BlobStore file directly (zero copy on LocalFsBlobStore).
+   * - Multi-commit (`SNAPSHOT + APPEND + UPDATE + DELETE`) or legacy `dataset_rows` branches materialize
+   *   and cache a verified Zstd Parquet view keyed by `(headTransactionId, contentDigest)`.
+   */
+  async resolveBranchParquetInput(
+    access: Access,
+    model: PublishedOntology,
+    input: { datasetId: string; branch?: string; asOfTransactionId?: string },
+    client?: Sql,
+  ): Promise<ResolvedDatasetParquetInput | null> {
+    if (!hasNativeParquetBatch()) return null;
+    await this.ensureInitialized();
+    const scopeOwner = access.principal.owner;
+    access.requireReadScope(scopeOwner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const s = this.db.schema;
+
+    return this.db.withOwner(
+      access.actorOwner,
+      async () => {
+        const dsRow = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${s}.datasets WHERE id=$1 AND owner=$2 AND ontology=$3`,
+            [input.datasetId, scopeOwner, model.document.id],
+            client,
+          )
+        ).rows[0];
+        if (!dsRow) throw new NotFound('Dataset not found');
+        const ds = mapDatasetRow(dsRow);
+        access.requireDataClassification(combineClassification(model.document.classification, ds.classification));
+
+        const branchName = input.branch ?? ds.defaultBranch;
+        const branchRow = (
+          await this.db.query<Record<string, unknown>>(
+            `SELECT * FROM ${s}.dataset_branches
+             WHERE dataset_id=$1 AND owner=$2 AND ontology=$3 AND name=$4`,
+            [ds.id, scopeOwner, model.document.id, branchName],
+            client,
+          )
+        ).rows[0];
+        if (!branchRow) throw new NotFound(`Dataset branch "${branchName}" not found`);
+
+        let headTxId: string | null = branchRow.head_transaction_id ? String(branchRow.head_transaction_id) : null;
+        if (input.asOfTransactionId) {
+          const asOfRow = (
+            await this.db.query<Record<string, unknown>>(
+              `SELECT * FROM ${s}.dataset_transactions
+               WHERE id=$1 AND dataset_id=$2 AND owner=$3 AND ontology=$4`,
+              [input.asOfTransactionId, ds.id, scopeOwner, model.document.id],
+              client,
+            )
+          ).rows[0];
+          if (!asOfRow) throw new NotFound(`Dataset transaction ${input.asOfTransactionId} not found`);
+          const asOfTx = mapTransactionRow(asOfRow);
+          if (asOfTx.state !== 'committed') {
+            throw new Conflict(`Cannot read view as of ${asOfTx.state} transaction ${asOfTx.id}`);
+          }
+          headTxId = asOfTx.id;
+        }
+        if (!headTxId) return null;
+
+        const chain = await this.loadCommittedActiveChain(ds.id, scopeOwner, model.document.id, headTxId, client);
+        if (chain.length === 0) return null;
+
+        const effectiveClassification = combineClassification(
+          model.document.classification,
+          ds.classification,
+          ...chain.map(t => t.classification),
+        );
+        access.requireDataClassification(effectiveClassification);
+        const headTx = chain[chain.length - 1]!;
+        if (headTx.schema.columns.length === 0) return null;
+
+        if (chain.length === 1 && headTx.kind === 'SNAPSHOT' && headTx.parquetBlobKey) {
+          const materialized = await this.blobStore.materializeToFile(headTx.parquetBlobKey, {
+            expectedSha256: headTx.parquetSha256 ?? undefined,
+            cacheDir: this.localCacheDir,
+          });
+          return {
+            datasetId: ds.id,
+            branch: branchName,
+            headTransactionId: headTx.id,
+            schema: headTx.schema,
+            classification: effectiveClassification,
+            rowCount: headTx.rowCount,
+            parquetPath: materialized.localPath,
+          };
+        }
+
+        const { rowsByTx, filesByTx } = await this.loadRowsAndFilesForTransactions(
+          chain.map(t => t.id),
+          scopeOwner,
+          model.document.id,
+          client,
+          false,
+        );
+        const replayed = replayTransactions(chain, rowsByTx, filesByTx, undefined, undefined, headTx.primaryKey);
+        if (replayed.rows.length === 0) return null;
+
+        await mkdir(this.localCacheDir, { recursive: true, mode: 0o700 });
+        const cacheParquetPath = join(
+          this.localCacheDir,
+          `view-${headTx.id}-${headTx.contentDigest.slice(0, 16)}.parquet`,
+        );
+        if (!existsSync(cacheParquetPath)) {
+          const workDir = await mkdtemp(join(tmpdir(), 'foundry-ds-view-pq-'));
+          const ndjsonPath = join(workDir, 'view.ndjson');
+          const stagedParquetPath = join(
+            this.localCacheDir,
+            `.tmp-view-${headTx.id}-${randomUUID()}.parquet`,
+          );
+          try {
+            await new Promise<void>((resolveWrite, rejectWrite) => {
+              const out = createWriteStream(ndjsonPath, { mode: 0o600 });
+              out.on('error', rejectWrite);
+              (async () => {
+                for (const row of replayed.rows) {
+                  if (!out.write(`${JSON.stringify(row)}\n`)) {
+                    await new Promise<void>(r => out.once('drain', r));
+                  }
+                }
+                out.end(() => resolveWrite());
+              })().catch(rejectWrite);
+            });
+            await convertNdjsonToParquet({
+              ndjsonPath,
+              parquetPath: stagedParquetPath,
+              columns: headTx.schema.columns.map(c => ({
+                name: c.name,
+                type: (c.type === 'unknown' ? 'string' : c.type) as ProbedColumnType,
+              })),
+            });
+            await rename(stagedParquetPath, cacheParquetPath);
+          } finally {
+            await rm(stagedParquetPath, { force: true }).catch(() => {});
+            await rm(workDir, { recursive: true, force: true });
+          }
+        }
+
+        return {
+          datasetId: ds.id,
+          branch: branchName,
+          headTransactionId: headTx.id,
+          schema: headTx.schema,
+          classification: effectiveClassification,
+          rowCount: replayed.rows.length,
+          parquetPath: cacheParquetPath,
         };
       },
       this.ownerSessionOptions(access, model),
@@ -2414,8 +2935,9 @@ export class Datasets {
       for (const r of merged.rows) byteSize += Buffer.byteLength(JSON.stringify(r), 'utf8');
       for (const f of preparedFiles) byteSize += f.byteSize;
 
-      const contentDigest = createHash('sha256')
-        .update(
+      const mergeHash = createHash('sha256');
+      if (merged.rows.length <= 10_000) {
+        mergeHash.update(
           canonical({
             kind: 'SNAPSHOT',
             rows: merged.rows.map(r => ({ op: 'upsert', key: computeRowKey(r, effectivePk), payload: r })),
@@ -2426,8 +2948,17 @@ export class Datasets {
               byteSize: f.byteSize,
             })),
           }),
-        )
-        .digest('hex');
+        );
+      } else {
+        mergeHash.update(`streaming:SNAPSHOT:${merged.rows.length}:`);
+        for (const r of merged.rows) {
+          mergeHash.update(`upsert:${computeRowKey(r, effectivePk) ?? ''}:${JSON.stringify(r)}\n`);
+        }
+        for (const f of preparedFiles) {
+          mergeHash.update(`${f.logicalPath}:${f.contentSha256}:${f.byteSize}\n`);
+        }
+      }
+      const contentDigest = mergeHash.digest('hex');
 
       const seqRow = (
         await this.db.query<{ next_seq: string }>(
@@ -2442,12 +2973,25 @@ export class Datasets {
       const mergeTxId = randomUUID();
       const nowIso = this.clock().toISOString();
 
+      const mergeParquetBlob =
+        merged.rows.length > 0 && this.canPersistAsColumnarParquet(merged.rows, mergedSchemaFinal)
+          ? await this.writeParquetTransactionBlob({
+              owner: scopeOwner,
+              ontology: model.document.id,
+              datasetId: ds.id,
+              txId: mergeTxId,
+              rows: merged.rows,
+              schema: mergedSchemaFinal,
+            })
+          : null;
+
       await this.db.query(
         `INSERT INTO ${s}.dataset_transactions
           (id, dataset_id, ontology, owner, branch, parent_transaction_id, sequence, kind, state,
            schema, schema_digest, primary_key, classification, row_count, byte_size, content_digest,
+           parquet_blob_key, parquet_sha256, parquet_byte_size,
            observed_at, created_by, committed_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'SNAPSHOT','committed',$8::jsonb,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15::timestamptz,$16,$15::timestamptz)`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'SNAPSHOT','committed',$8::jsonb,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16,$17,$18::timestamptz,$19,$18::timestamptz)`,
         [
           mergeTxId,
           ds.id,
@@ -2461,15 +3005,18 @@ export class Datasets {
           JSON.stringify(effectivePk),
           JSON.stringify(mergedClassification),
           merged.rows.length,
-          byteSize,
+          mergeParquetBlob ? mergeParquetBlob.byteSize + preparedFiles.reduce((a, f) => a + f.byteSize, 0) : byteSize,
           contentDigest,
+          mergeParquetBlob?.blobKey ?? null,
+          mergeParquetBlob?.sha256 ?? null,
+          mergeParquetBlob?.byteSize ?? null,
           nowIso,
           access.actorOwner,
         ],
         tx,
       );
 
-      if (merged.rows.length > 0) {
+      if (merged.rows.length > 0 && !mergeParquetBlob) {
         const CHUNK = 2000;
         for (let i = 0; i < merged.rows.length; i += CHUNK) {
           const chunk = merged.rows.slice(i, i + CHUNK).map((payload, offset) => ({

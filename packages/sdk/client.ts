@@ -1,11 +1,62 @@
 import { sseData } from './event-stream.js';
 import type { ObjectData, ObjectRef, OntologyDocument } from '../ontology/schema.js';
 import type { ActionBatchInput, ActionCall, ActionInput } from '../ontology/invocation.js';
-import type { ActionLogInput, ActionLogEntry } from './contracts.js';
-import type { Query } from './contracts.js';
-import type { ScenarioComparisonInput, ScenarioComparison, ScenarioTrialInput, ScenarioTrial } from './contracts.js';
+import type {
+  ActionLogInput,
+  ActionLogEntry,
+  AggregateSetBucket,
+  AggregateSetInput,
+  AggregateSetResult,
+  EvaluateSetInput,
+  EvaluateSetResult,
+  ExecuteInterfaceActionInput,
+  ExecuteInterfaceActionItem,
+  ExecuteInterfaceActionResult,
+  Query,
+  SavedObjectSet,
+  SaveSetInput,
+  ScenarioComparison,
+  ScenarioComparisonInput,
+  ScenarioDerivedPropertyDiff,
+  ScenarioImpactAnalysis,
+  ScenarioImpactAnalysisInput,
+  ScenarioImpactSummary,
+  ScenarioMachineryTransition,
+  ScenarioObjectDerivedImpact,
+  ScenarioTrial,
+  ScenarioTrialInput,
+  SetExpressionWire,
+  SetMetricSpec,
+  SetQueryWire,
+  SetTraverseStepWire,
+} from './contracts.js';
 
-export type { ScenarioComparisonInput, ScenarioComparison, ScenarioTrialInput, ScenarioTrial };
+export type {
+  AggregateSetBucket,
+  AggregateSetInput,
+  AggregateSetResult,
+  EvaluateSetInput,
+  EvaluateSetResult,
+  ExecuteInterfaceActionInput,
+  ExecuteInterfaceActionItem,
+  ExecuteInterfaceActionResult,
+  SavedObjectSet,
+  SaveSetInput,
+  ScenarioComparison,
+  ScenarioComparisonInput,
+  ScenarioDerivedPropertyDiff,
+  ScenarioImpactAnalysis,
+  ScenarioImpactAnalysisInput,
+  ScenarioImpactSummary,
+  ScenarioMachineryTransition,
+  ScenarioObjectDerivedImpact,
+  ScenarioTrial,
+  ScenarioTrialInput,
+  SetExpressionWire,
+  SetMetricSpec,
+  SetQueryWire,
+  SetTraverseStepWire,
+};
 
 export type { ActionInput } from '../ontology/invocation.js';
 export type { ActionBatchInput, ActionCall, ActionLogInput, ActionLogEntry };
@@ -875,8 +926,39 @@ export class OntologyClient {
     );
     return this.scenario(result.id, input.sessionId);
   }
-  compareScenarios(input: ScenarioComparisonInput, signal?: AbortSignal) {
-    return this.service<ScenarioComparison>('compare_scenarios', input, signal);
+  compareScenarios(input: ScenarioComparisonInput, signal?: ServiceCallOptions) {
+    return this.service<ScenarioComparison>('compare_scenarios', input as unknown as Record<string, unknown>, signal);
+  }
+  analyzeScenarioImpact(input: ScenarioImpactAnalysisInput, options?: ServiceCallOptions) {
+    return this.service<ScenarioImpactAnalysis>('analyze_scenario_impact', input as unknown as Record<string, unknown>, options);
+  }
+  evaluateSet<T = ObjectData>(input: EvaluateSetInput, options?: ServiceCallOptions) {
+    return this.service<EvaluateSetResult<T>>('evaluate_set', input as unknown as Record<string, unknown>, options);
+  }
+  aggregateSet<M extends Record<string, SetMetricSpec> = Record<string, SetMetricSpec>>(
+    input: AggregateSetInput<string, M>,
+    options?: ServiceCallOptions,
+  ) {
+    return this.service<AggregateSetResult<M>>('aggregate_set', input as unknown as Record<string, unknown>, options);
+  }
+  saveSet(input: SaveSetInput, options?: ServiceCallOptions) {
+    return this.service<SavedObjectSet>('save_set', input as unknown as Record<string, unknown>, options);
+  }
+  getSet(id: string, options?: ServiceCallOptions) {
+    return this.service<SavedObjectSet>('get_set', { id }, options);
+  }
+  listSets(input: { cursor?: string; limit?: number } = {}, options?: ServiceCallOptions) {
+    return this.service<QueryResult<SavedObjectSet>>('list_sets', input, options);
+  }
+  deleteSet(id: string, options?: ServiceCallOptions) {
+    return this.service<{ id: string; deleted: boolean }>('delete_set', { id }, options);
+  }
+  executeInterfaceAction(input: ExecuteInterfaceActionInput, options?: ServiceCallOptions) {
+    return this.service<ExecuteInterfaceActionResult>(
+      'execute_interface_action',
+      input as unknown as Record<string, unknown>,
+      options,
+    );
   }
   trialScenarios(input: ScenarioTrialInput, signal?: AbortSignal) {
     return this.service<ScenarioTrial>('trial_scenarios', input, signal);
@@ -1486,6 +1568,12 @@ export class ScenarioClient {
       signal,
     );
   }
+  analyzeImpact(
+    input: Omit<ScenarioImpactAnalysisInput, 'scenarioId'> = {},
+    options?: ServiceCallOptions,
+  ) {
+    return this.client.analyzeScenarioImpact({ ...input, scenarioId: this.id }, options);
+  }
   discard(revision: number, signal?: AbortSignal) {
     return this.client.request<ScenarioInfo>(
       `ontology/scenarios/${encodeURIComponent(this.id)}/discard`,
@@ -1551,18 +1639,40 @@ export class ScenarioClient {
   }
 }
 
-/** Fluent, immutable ObjectSet query builder over OntologyClient.query() with logical & geospatial combinators. */
+/** Fluent, immutable ObjectSet query & set-algebra builder over OntologyClient. */
 export class ObjectSet<T = ObjectData> {
   constructor(
     private readonly client: OntologyClient,
     private readonly spec: Query,
+    private readonly expr?: SetExpressionWire,
   ) {}
 
-  where(where: UntypedFilterExpression): ObjectSet<T> {
-    const { where: nextWhere, filter: nextFilter } = splitWhereAndFilter(where as Record<string, unknown>);
-    const mergedWhere = nextWhere ? { ...(this.spec.where ?? {}), ...nextWhere } : this.spec.where;
-    const mergedFilter = nextFilter
-      ? combineQueryPredicates(this.spec.filter as QueryPredicate | undefined, nextFilter)
+  private baseExpression(): SetExpressionWire {
+    if (this.expr) return structuredClone(this.expr);
+    const { limit: _limit, cursor: _cursor, select: _select, ...setQuery } = this.spec;
+    return { op: 'query', query: structuredClone(setQuery) };
+  }
+
+  private withPredicate(where: Record<string, QueryScalar> | undefined, filter: QueryPredicate | undefined): ObjectSet<T> {
+    if (this.expr) {
+      if (!this.spec.type) throw new Error('Filtering a composed ObjectSet requires a known target type');
+      const filterNode: SetExpressionWire = {
+        op: 'query',
+        query: {
+          type: this.spec.type,
+          ...(where && Object.keys(where).length ? { where } : {}),
+          ...(filter ? { filter } : {}),
+        },
+      };
+      return new ObjectSet<T>(
+        this.client,
+        { type: this.spec.type, ...(this.spec.limit !== undefined ? { limit: this.spec.limit } : {}), ...(this.spec.cursor !== undefined ? { cursor: this.spec.cursor } : {}) },
+        { op: 'intersection', sets: [this.baseExpression(), filterNode] },
+      );
+    }
+    const mergedWhere = where ? { ...(this.spec.where ?? {}), ...where } : this.spec.where;
+    const mergedFilter = filter
+      ? combineQueryPredicates(this.spec.filter as QueryPredicate | undefined, filter)
       : this.spec.filter;
     return new ObjectSet<T>(this.client, {
       ...this.spec,
@@ -1571,10 +1681,14 @@ export class ObjectSet<T = ObjectData> {
     });
   }
 
+  where(where: UntypedFilterExpression): ObjectSet<T> {
+    const { where: nextWhere, filter: nextFilter } = splitWhereAndFilter(where as Record<string, unknown>);
+    return this.withPredicate(nextWhere, nextFilter);
+  }
+
   filter(filter: UntypedFilterClause): ObjectSet<T> {
     const compiled = compileQueryFilter(filter);
-    const merged = combineQueryPredicates(this.spec.filter as QueryPredicate | undefined, compiled);
-    return new ObjectSet<T>(this.client, { ...this.spec, filter: merged });
+    return this.withPredicate(undefined, compiled);
   }
 
   whereAnd(...clauses: [readonly UntypedFilterClause[]] | UntypedFilterClause[]): ObjectSet<T> {
@@ -1634,35 +1748,167 @@ export class ObjectSet<T = ObjectData> {
     return this.filter(geoIntersects(property, input));
   }
 
+  private assertComposable(operation: string): void {
+    if (this.spec.orderBy !== undefined || this.spec.select !== undefined) {
+      throw new Error(`orderBy() and select() cannot be combined with composed ObjectSet ${operation}()`);
+    }
+  }
+
   orderBy(orderBy: NonNullable<Query['orderBy']>): ObjectSet<T> {
-    return new ObjectSet<T>(this.client, { ...this.spec, orderBy });
+    if (this.expr) {
+      throw new Error('orderBy() is not supported on a composed ObjectSet; order a root query or sort fetched items');
+    }
+    return new ObjectSet<T>(this.client, { ...this.spec, orderBy }, this.expr);
   }
 
   select(select: string[]): ObjectSet<T> {
-    return new ObjectSet<T>(this.client, { ...this.spec, select });
+    if (this.expr) {
+      throw new Error('select() is not supported on a composed ObjectSet');
+    }
+    return new ObjectSet<T>(this.client, { ...this.spec, select }, this.expr);
   }
 
   limit(limit: number): ObjectSet<T> {
-    return new ObjectSet<T>(this.client, { ...this.spec, limit });
+    return new ObjectSet<T>(this.client, { ...this.spec, limit }, this.expr);
   }
 
   cursor(cursor: string): ObjectSet<T> {
-    return new ObjectSet<T>(this.client, { ...this.spec, cursor });
+    return new ObjectSet<T>(this.client, { ...this.spec, cursor }, this.expr);
   }
 
   from(object: ObjectRef, link: string, as?: string): ObjectSet<T> {
+    if (this.expr) throw new Error('from() applies only to a root query ObjectSet; use pivotTo() for chained traversal');
     return new ObjectSet<T>(this.client, {
       ...this.spec,
       from: { object, link, ...(as ? { as } : {}) },
     });
   }
 
+  /** Traverse a link across the entire ObjectSet (Palantir OSDK `pivotTo` / `searchAround`). */
+  pivotTo<Next = ObjectData>(
+    link: string,
+    options: { as?: string; targetType?: string; frontierLimit?: number } = {},
+  ): ObjectSet<Next> {
+    this.assertComposable('pivotTo');
+    const base = this.baseExpression();
+    const step: SetTraverseStepWire = { link, ...(options.as ? { as: options.as } : {}) };
+    const nextExpr: SetExpressionWire =
+      base.op === 'traverse'
+      && base.path.length < 8
+      && base.frontierLimit === undefined
+      && options.frontierLimit === undefined
+        ? { op: 'traverse', set: base.set, path: [...base.path, step] }
+        : {
+            op: 'traverse',
+            set: base,
+            ...(options.frontierLimit !== undefined ? { frontierLimit: options.frontierLimit } : {}),
+            path: [step],
+          };
+    return new ObjectSet<Next>(this.client, { type: options.targetType ?? '' }, nextExpr);
+  }
+
+  /** Alias of `pivotTo` matching Palantir OSDK `searchAround`. */
+  searchAround<Next = ObjectData>(
+    link: string,
+    options: { as?: string; targetType?: string; frontierLimit?: number } = {},
+  ): ObjectSet<Next> {
+    return this.pivotTo<Next>(link, options);
+  }
+
+  union(...others: ObjectSet<T>[]): ObjectSet<T> {
+    if (!others.length) return this;
+    this.assertComposable('union');
+    for (const other of others) other.assertComposable('union');
+    return new ObjectSet<T>(
+      this.client,
+      { type: this.spec.type },
+      { op: 'union', sets: [this.baseExpression(), ...others.map(other => other.toExpression())] },
+    );
+  }
+
+  intersect(...others: ObjectSet<T>[]): ObjectSet<T> {
+    if (!others.length) return this;
+    this.assertComposable('intersect');
+    for (const other of others) other.assertComposable('intersect');
+    return new ObjectSet<T>(
+      this.client,
+      { type: this.spec.type },
+      { op: 'intersection', sets: [this.baseExpression(), ...others.map(other => other.toExpression())] },
+    );
+  }
+
+  subtract(other: ObjectSet<T>): ObjectSet<T> {
+    this.assertComposable('subtract');
+    other.assertComposable('subtract');
+    return new ObjectSet<T>(
+      this.client,
+      { type: this.spec.type },
+      { op: 'difference', left: this.baseExpression(), right: other.toExpression() },
+    );
+  }
+
   toQuery(): Query {
+    if (this.expr) throw new Error('Composed ObjectSet uses SetExpression algebra; call toExpression() instead of toQuery()');
     return structuredClone(this.spec);
   }
 
+  toExpression(): SetExpressionWire {
+    return this.baseExpression();
+  }
+
+  async aggregate<M extends Record<string, SetMetricSpec> = Record<string, SetMetricSpec>>(
+    spec: { groupBy?: string[]; metrics: M; view?: string; scenarioId?: string },
+    options?: ServiceCallOptions,
+  ): Promise<AggregateSetResult<M>> {
+    return this.client.aggregateSet<M>(
+      {
+        set: this.baseExpression(),
+        ...(spec.view !== undefined ? { view: spec.view } : {}),
+        ...(spec.groupBy !== undefined ? { groupBy: spec.groupBy } : {}),
+        metrics: spec.metrics,
+        ...(spec.scenarioId !== undefined ? { scenarioId: spec.scenarioId } : {}),
+      },
+      options,
+    );
+  }
+
+  async count(options?: QueryCallOptions): Promise<number> {
+    const res = await this.client.aggregateSet(
+      {
+        set: this.baseExpression(),
+        metrics: { count: { op: 'count' } },
+        ...(options?.scenarioId !== undefined ? { scenarioId: options.scenarioId } : {}),
+      },
+      { signal: options?.signal, organization: options?.organization },
+    );
+    return res.items[0]?.metrics.count ?? 0;
+  }
+
+  save(
+    input: Omit<SaveSetInput, 'set'> & { mode?: 'static' | 'dynamic' },
+    options?: ServiceCallOptions,
+  ): Promise<SavedObjectSet> {
+    return this.client.saveSet(
+      {
+        ...input,
+        mode: input.mode ?? 'dynamic',
+        set: this.baseExpression(),
+      },
+      options,
+    );
+  }
+
   fetch(options?: QueryCallOptions): Promise<QueryResult<T>> {
-    return this.client.query<T>(this.spec, options);
+    if (!this.expr) return this.client.query<T>(this.spec, options);
+    return this.client.evaluateSet<T>(
+      {
+        set: this.baseExpression(),
+        ...(this.spec.limit !== undefined ? { limit: this.spec.limit } : {}),
+        ...(this.spec.cursor !== undefined ? { cursor: this.spec.cursor } : {}),
+        ...(options?.scenarioId !== undefined ? { scenarioId: options.scenarioId } : {}),
+      },
+      { signal: options?.signal, organization: options?.organization },
+    );
   }
 
   /** Yield each page on demand, including empty pages with a continuation cursor. */
@@ -1673,10 +1919,20 @@ export class ObjectSet<T = ObjectData> {
     let steps = 0;
     for (;;) {
       options?.signal?.throwIfAborted();
-      const page = await this.client.query<T>(
-        cursor === undefined ? this.spec : { ...this.spec, cursor },
-        options,
-      );
+      const page = this.expr
+        ? await this.client.evaluateSet<T>(
+            {
+              set: this.baseExpression(),
+              ...(this.spec.limit !== undefined ? { limit: this.spec.limit } : {}),
+              ...(cursor !== undefined ? { cursor } : {}),
+              ...(options?.scenarioId !== undefined ? { scenarioId: options.scenarioId } : {}),
+            },
+            { signal: options?.signal, organization: options?.organization },
+          )
+        : await this.client.query<T>(
+            cursor === undefined ? this.spec : { ...this.spec, cursor },
+            options,
+          );
       options?.signal?.throwIfAborted();
       const next = page.cursor;
       if (next) {

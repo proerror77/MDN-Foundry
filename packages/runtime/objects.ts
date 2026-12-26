@@ -327,7 +327,12 @@ async function checkScopedScenario(
   ).rows[0];
   if (!row) throw new NotFound('Scenario is unavailable');
   if (lock) access.requireWriteScope(row.owner, model.document.id);
-  if (row.release !== model.release || row.state !== 'open' || !row.current) {
+  const ctx = getScenarioScopeContext(model);
+  const expectedRelease =
+    ctx?.verifiedAncestorRelease && (!lock || ctx.replayVerification === true)
+      ? ctx.verifiedAncestorRelease
+      : model.release;
+  if (row.release !== expectedRelease || row.state !== 'open' || !row.current) {
     throw new Conflict('Scenario is closed, expired or belongs to another publication');
   }
   return row.owner;
