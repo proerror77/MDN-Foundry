@@ -1814,13 +1814,22 @@ export async function renderAipEvolvePage(container, ctx) {
     applyBtn.disabled = !perms.canApply;
     if (perms.applyDisabledReason) applyBtn.title = perms.applyDisabledReason;
 
+    const paired = ui.aifdeStatus?.defaults?.evolveCatalog === true;
+    const staleBase = ui.lastApplyOutcome?.code === 'stale_base' || run.status === 'stale_base'
+      || (paired && ui.activeGraph?.status === 'stale_base');
+    const maxIterations = run.limits?.max_iterations ?? run.max_iterations ?? ui.activeGraph?.max_iterations;
+    const currentIteration = Math.max(run.current_iteration ?? 0, ui.activeGraph?.current_iteration ?? 0);
+    const exhausted = maxIterations > 0 && currentIteration >= maxIterations;
+    const needsNewRun = paired && (staleBase || exhausted);
     const resumeBtn = button('Resume with instructions…（补充指令继续）', () => {
+      if (!perms.canResume || needsNewRun) return;
       const instrInput = element('textarea', {
         rows: 4,
-        placeholder: '输入补充指导意见（例如：降低 systemPrompt 长度、修复边界 case 或基于新已发布版本重做评估）',
+        placeholder: paired ? '输入补充指导意见（例如：缩短系统提示词或修复边界用例）'
+          : '输入补充指导意见（例如：降低 systemPrompt 长度、修复边界 case 或基于新已发布版本重做评估）',
       });
       instrInput.value = ui.resumeInstructions;
-      const rebaseInput = element('input', {
+      const rebaseInput = paired ? null : element('input', {
         type: 'number',
         min: 1,
         placeholder: '若发生 stale_base，可指定新的已发布基线版本号（可选）',
@@ -1832,13 +1841,13 @@ export async function renderAipEvolvePage(container, ctx) {
           'div',
           {},
           field('补充指令', instrInput),
-          field('重新基于已发布版本（Rebase Revision，可选）', rebaseInput),
+          rebaseInput ? field('重新基于已发布版本（Rebase Revision，可选）', rebaseInput) : null,
           button(
             '提交并继续演进',
             async () => {
               const instructions = instrInput.value.trim();
               if (!instructions) throw new Error('请填写补充演进指令');
-              const rebaseNum = Number(rebaseInput.value);
+              const rebaseNum = rebaseInput ? Number(rebaseInput.value) : 0;
               await aifdeFetch(`/evolve/runs/${encodeURIComponent(ui.activeRunId)}/resume`, {
                 method: 'POST',
                 body: {
@@ -1858,15 +1867,16 @@ export async function renderAipEvolvePage(container, ctx) {
         ),
       );
     });
-    resumeBtn.disabled = !perms.canResume;
+    resumeBtn.disabled = !perms.canResume || needsNewRun;
 
-    const staleBaseAlert =
-      ui.lastApplyOutcome?.code === 'stale_base' || run.status === 'stale_base'
+    const resumeAlert =
+      staleBase || (needsNewRun && perms.canResume)
         ? element(
             'div',
             { class: 'evolve-banner evolve-banner-danger', role: 'alert' },
-            element('strong', {}, '基线版本已过期（stale_base）'),
-            element('span', {}, '：工作流已发布的基线版本已发生变化，发布已安全中止。请点击「Resume with instructions…」重新基于最新已发布版本验证。'),
+            element('strong', {}, staleBase ? '基线版本已过期（stale_base）' : '已达到迭代次数上限'),
+            element('span', {}, paired ? '请基于工作流的最新已发布版本新建演进。'
+              : '：工作流已发布的基线版本已发生变化，发布已安全中止。请点击「Resume with instructions…」重新基于最新已发布版本验证。'),
           )
         : null;
 
@@ -1880,7 +1890,7 @@ export async function renderAipEvolvePage(container, ctx) {
         element('span', {}, `批准人：${proposal.approved_by || '尚未批准'}`),
         element('span', {}, `产物摘要 (mdn-jcs-v1)：${String(proposal.artifact_digest || canonicalizeArtifactJson(artifact)).slice(0, 16)}…`),
       ),
-      staleBaseAlert,
+      resumeAlert,
       element('div', { class: 'evolve-grid-2' }, field('独立审阅人令牌（可选）', reviewerTokenInput), field('审阅 / 发布备注', commentInput)),
       element(
         'div',

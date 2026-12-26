@@ -266,20 +266,29 @@ async function evolveList(t: TestContext) {
     ['list_sets', { items: [] }],
   ]);
   const requested: string[] = [];
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
+  const posts: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, options?: RequestInit) => {
     requested.push(url);
+    if (options?.method === 'POST') posts.push(JSON.parse(String(options.body)));
     const reply = await replies.get(url.replace('/workbench/aifde', ''));
     if (reply instanceof Error) throw reply;
+    if (reply instanceof Response) return reply;
     if (typeof reply === 'number') return Response.json({ error: 'private server detail' }, { status: reply });
     return Response.json(reply);
   });
   const buttons = new Map<string, { action: () => Promise<void>; disabled?: boolean }>();
-  const element = (_tag: string, _attrs: unknown, ...children: unknown[]) => children.flat(Infinity).join(' ');
+  const fields = new Map<string, { value: string }>();
+  const element = (tag: string, attrs: unknown, ...children: unknown[]) => {
+    if (tag === 'input' || tag === 'textarea') return { ...Object(attrs), addEventListener() {} };
+    return children.flat(Infinity).join(' ');
+  };
   let content = '';
   const state = { page: 'aipEvolve', organization: 'first', ontology: target.target_ontology };
   const container = { replaceChildren(value: string) { content = value; } };
   const mount = () => renderAipEvolvePage(container, {
     state, element,
+    field(label: string, input: { value: string }) { fields.set(label, input); return label; },
+    modal() {},
     heading: (...children: unknown[]) => children.join(' '),
     surface: (value: unknown, ...rest: unknown[]) => [value, ...rest].join(' '),
     empty: (value: string) => value, table: (_headers: unknown, rows: unknown[]) => rows.flat(Infinity).join(' '),
@@ -296,7 +305,7 @@ async function evolveList(t: TestContext) {
   });
   await mount();
   return {
-    requested, replies, status, state, mount, text: () => content, refresh: () => buttons.get('刷新')!.action(),
+    requested, replies, status, state, mount, buttons, fields, posts, text: () => content, refresh: () => buttons.get('刷新')!.action(),
     canCreate: () => !buttons.get('+ 新建演进')!.disabled,
   };
 }
@@ -624,4 +633,63 @@ test('Paired UI fetches scoped catalog once and never falls back to administrati
   assert.doesNotMatch(page.text(), /技能包已安装/);
   assert.deepEqual(page.requested.filter(url => !url.endsWith('/status') && !url.endsWith('/runs')),
     ['/workbench/aifde/evolve/catalog', '/workbench/aifde/evolve/catalog']);
+});
+
+test('Paired resume cannot change the base or exceed the run budget, while legacy rebase still works', async t => {
+  const page = await evolveList(t);
+  const id = randomUUID();
+  const path = '/evolve/runs/' + id;
+  const proposal = { id: randomUUID(), status: 'approved', artifact_digest: 'digest' };
+  page.replies.set('/status', { ...page.status, defaults: { evolveCatalog: true } });
+  page.replies.set('/evolve/catalog', { datasets: [], packs: [] });
+  page.replies.set('/evolve/runs', [{ id, status: 'proposal_ready' }]);
+  page.replies.set(path + '/resume', 409); // Capture the submitted body before any DOM navigation.
+  const open = async (run: object, graph = {}) => {
+    page.fields.clear();
+    page.buttons.clear();
+    page.replies.set(path, { run: { id, status: 'proposal_ready', ...run }, proposal });
+    page.replies.set(path + '/graph', graph);
+    await page.mount();
+    await page.buttons.get('查看提案')!.action();
+    return page.buttons.get('Resume with instructions…（补充指令继续）')!;
+  };
+  for (const [run, graph] of [
+    [{ status: 'stale_base' }, {}],
+    [{}, { status: 'stale_base' }],
+    [{ current_iteration: 3, limits: { max_iterations: 3 } }, {}],
+    [{ current_iteration: 4, max_iterations: 3 }, {}],
+    [{}, { current_iteration: 5, max_iterations: 5 }],
+  ] as const) {
+    const resume = await open(run, graph);
+    assert.equal(resume.disabled, true);
+    await resume.action();
+    assert.ok(!page.fields.has('补充指令'));
+  }
+  assert.match(page.text(), /迭代.*上限.*最新已发布版本.*新建演进/);
+  assert.equal((await open({ current_iteration: 7 })).disabled, false);
+  Object.assign(page.state, { membership: { canPublishWorkflows: true } });
+  const available = await open({ current_iteration: 1, limits: { max_iterations: 3 } });
+  assert.equal(available.disabled, false);
+  await available.action();
+  const rebase = '重新基于已发布版本（Rebase Revision，可选）';
+  assert.ok(!page.fields.has(rebase));
+  page.fields.get('补充指令')!.value = 'retry';
+  await assert.rejects(page.buttons.get('提交并继续演进')!.action(), { status: 409 });
+  assert.deepEqual(page.posts.pop(), { instructions: 'retry', auto_execute: true });
+
+  page.replies.set('/proposals/' + proposal.id + '/apply', Response.json({ code: 'stale_base' }, { status: 409 }));
+  await assert.rejects(page.buttons.get('Apply: publish（发布候选版本）')!.action(), { code: 'stale_base' });
+  assert.equal(page.buttons.get('Resume with instructions…（补充指令继续）')!.disabled, true);
+  assert.match(page.text(), /基线版本已过期.*最新已发布版本.*新建演进/);
+  assert.doesNotMatch(page.text(), /请点击「Resume/);
+
+  page.replies.set('/status', page.status);
+  const legacy = await open({ status: 'stale_base', current_iteration: 3, max_iterations: 3 });
+  assert.equal(legacy.disabled, false);
+  assert.match(page.text(), /请点击「Resume/);
+  await legacy.action();
+  page.fields.get('补充指令')!.value = 'retry';
+  page.fields.get(rebase)!.value = '2';
+  await assert.rejects(page.buttons.get('提交并继续演进')!.action(), { status: 409 });
+  assert.deepEqual(page.posts.pop(), { instructions: 'retry', auto_execute: true, rebase_base_revision: '2' });
 });
