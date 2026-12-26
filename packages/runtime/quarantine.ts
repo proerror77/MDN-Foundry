@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
 import { classificationSchema, combineClassification, type Classification } from '../ontology/classification.js';
 import type { ObjectData } from '../ontology/schema.js';
+import { validator } from '../ontology/model.js';
 import { Access, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
@@ -324,26 +325,95 @@ export interface ReplayQuarantinedRowResult {
   build?: unknown;
 }
 
+function denyQuarantineSnapshot(): never {
+  throw new PermissionDenied('Quarantined row is unavailable');
+}
+
+/**
+ * A quarantine payload predates projection and can be malformed. Only use flat,
+ * unambiguous source columns as policy evidence. The caller returns the whole
+ * payload twice (rawRow and rawPayload), so masking individual cells is unsafe.
+ */
+function authorizeQuarantineSnapshot(
+  access: Access,
+  model: PublishedOntology,
+  rec: UnifiedQuarantinedRowRecord,
+  type: string,
+  columns: Record<string, string> | undefined,
+): void {
+  access.read(model, type);
+  const def = model.object(type);
+  const rule = access.rowRule(model, type);
+  if (rule.kind !== 'rows') denyQuarantineSnapshot();
+  // Unrestricted malformed input can have arbitrary extra fields, e.g. before a pipeline transform.
+  if (!rule.tracked && !Object.entries(def.properties).some(([field, prop]) =>
+    prop.classification || access.hasPropertySecurity(model, type, field))) return;
+
+  const snapshot: Record<string, unknown> = Object.create(null);
+  for (const [column, value] of Object.entries(rec.rawRow)) {
+    const fields = columns
+      ? Object.keys(columns).filter(field => columns[field] === column && !column.includes('.'))
+      : [column];
+    const field = fields[0];
+    if (fields.length !== 1 || !field || !Object.hasOwn(def.properties, field)) denyQuarantineSnapshot();
+    snapshot[field] = value;
+  }
+
+  // permits() treats a missing value like null. A missing column in a failed
+  // transform is not evidence of an explicit null on the historical record.
+  const required = new Set<string>();
+  for (const key of [rule.markingsProperty, rule.classificationProperty]) if (key) required.add(key);
+  const requireInputs = (policy: typeof rule.policy) => {
+    if (policy) for (const condition of [...policy.all, ...policy.any]) required.add(condition.property);
+  };
+  requireInputs(rule.policy);
+  for (const field of Object.keys(snapshot)) {
+    const cell = access.cellVisibility(model, type, field);
+    if (!cell.visible) denyQuarantineSnapshot();
+    requireInputs(cell.policy);
+  }
+  for (const key of required) {
+    const prop = def.properties[key];
+    const value = snapshot[key];
+    if (!prop || !Object.hasOwn(snapshot, key) ||
+        (value === null ? prop.required || key === rule.markingsProperty || key === rule.classificationProperty
+          : !validator(prop.schema).safeParse(value).success)) denyQuarantineSnapshot();
+  }
+
+  const visible = access.maskHistoricalSnapshot(model, type, snapshot);
+  if (!visible || Object.keys(snapshot).some(field => visible[field] !== snapshot[field] ||
+      (visible[field] === null && !access.snapshotCellAllowed(model, type, field, snapshot)))) {
+    denyQuarantineSnapshot();
+  }
+}
+
 function authorizeQuarantineRowAccess(
   access: Access,
   model: PublishedOntology,
   rec: UnifiedQuarantinedRowRecord,
   write: boolean,
 ): void {
-  if (rec.objectType && model.objects.has(rec.objectType)) {
-    access.read(model, rec.objectType);
+  const source = model.sources.get(rec.datasource);
+  const type = rec.objectType ?? source?.objectType;
+  if (rec.tenantId !== rec.owner) denyQuarantineSnapshot();
+  // Dataset-only pipelines have no object projection or mapped ObjectType.
+  if (!source && !type && rec.sourceKind === 'pipeline' && rec.datasource === 'dataset') {
+    access.require(model.document.id, 'view_definition', model.document.id);
+    access.requireDataClassification(combineClassification(model.document.classification, rec.classification));
+    return;
   }
-  if (rec.datasource && model.sources.has(rec.datasource)) {
+  if (!type || !model.objects.has(type) || (rec.datasource && !source) ||
+      (source && source.objectType !== type)) denyQuarantineSnapshot();
+  if (source) {
     access.definition(model, 'datasource', rec.datasource);
     if (write) {
       access.require(model.document.id, 'ingest_source' as Permission, `${model.document.id}/datasource/${rec.datasource}`);
     }
-    const provider = model.functions.get(model.sources.get(rec.datasource)!.function)?.source;
+    const provider = model.functions.get(source.function)?.source;
     if (provider) access.source(model, provider);
-  } else if (!rec.objectType || !model.objects.has(rec.objectType)) {
-    access.require(model.document.id, 'view_definition', model.document.id);
   }
   access.requireDataClassification(combineClassification(model.document.classification, rec.classification));
+  authorizeQuarantineSnapshot(access, model, rec, type, rec.sourceKind === 'upsert' ? undefined : source?.properties);
 }
 
 function resolveQuarantineSourcePath(row: Record<string, unknown>, path: string): unknown {
