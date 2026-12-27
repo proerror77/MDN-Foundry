@@ -1049,6 +1049,18 @@ test('4. data-health & pipeline-input-verification P0/P1/P2: ACLs, ontology-scop
   assert.equal(evalLagAfterA.status, 'critical');
   assert.equal(evalLagAfterA.measuredValue, 2);
 
+  // A cursor at B's newer commit has no scoped suffix. A's older tip must survive.
+  await capB.actions.apply(aliceBoth, modelB, 'UpsertOrder', { id: 'b-4', name: 'B 4' }, 'req-b-4');
+  await lab.db.query(
+    `UPDATE ${lab.db.schema}.change_subscriptions
+     SET position=(SELECT max(commit_seq) FROM ${lab.db.schema}.change_commits WHERE owner='alice')
+     WHERE id=$1`, [subA.id],
+  );
+  const caughtUp = await health.evaluateCheck(aliceBoth, lab.model, { checkId: lagCheckA.id });
+  assert.equal(caughtUp.measuredValue, 0);
+  assert.notEqual(evalLagAfterA.details.latestCommit, '0');
+  assert.equal(caughtUp.details.latestCommit, evalLagAfterA.details.latestCommit);
+
   // 4d. projectionLineage for object_type freshness across compatible publication upgrade
   const objFreshCheck = await health.registerCheck(aliceBoth, lab.model, {
     name: 'order-obj-fresh',
