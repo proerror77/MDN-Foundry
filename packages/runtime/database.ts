@@ -15,6 +15,7 @@ import { initializeMachineryStates } from './machinery-state.js';
 import {initializeActionUndo} from './action-journal.js';
 import { initializeObjectSets } from './object-sets.js';
 import { initializeChangeSubscriptions } from './change-subscriptions.js';
+import { commitWatermarksSql } from './commit-watermarks.js';
 import { initializeLogArchives } from './log-retention.js';
 import { initializeProviderBudgets } from './provider-budgets.js';
 import { initializeProcessNotifications } from './process-notifications.js';
@@ -833,7 +834,7 @@ export class Database {
       fresh[scopes[0]!] = Number(row?.commit ?? 0);
     } else {
       const { rows } = await this.query<{ owner: string; commit: string }>(
-        `SELECT owner, max(commit_seq)::text AS commit FROM ${this.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner`,
+        `SELECT owner, c::text AS commit FROM (${commitWatermarksSql(this.schema)}) mc`,
         [scopes],
       );
       for (const r of rows) fresh[r.owner] = Number(r.commit);
