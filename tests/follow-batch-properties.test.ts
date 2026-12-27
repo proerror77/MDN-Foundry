@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { digest, LimitExceededError, PermissionDenied } from '../packages/core/identity.js';
-import { derivedExpressionSchema, type OntologyDocument } from '../packages/ontology/schema.js';
+import { Conflict, digest, LimitExceededError, PermissionDenied } from '../packages/core/identity.js';
+import { derivedExpressionSchema, type ObjectData, type OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { captureProposalReads } from '../packages/runtime/decision-evidence.js';
+import { DerivedProperties } from '../packages/runtime/derived.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { SHARED_PUBLIC_SCOPE } from '../packages/runtime/organizations.js';
@@ -36,7 +37,7 @@ const labelByCount = {
   }], else: { op: 'literal', value: 'idle' },
 };
 
-async function setup(t: TestContext, derived = false, predicate?: 'eq' | 'ne') {
+async function setup(t: TestContext, derived: boolean | 'literals' | 'observers' = false, predicate?: 'eq' | 'ne') {
   const { db, publisher, close } = await fixture();
   t.after(close);
   const doc: OntologyDocument = {
@@ -46,7 +47,7 @@ async function setup(t: TestContext, derived = false, predicate?: 'eq' | 'ne') {
       properties: {
         id: { description: 'ID', schema: { type: 'string' }, required: true },
         label: { description: 'Label', schema: { type: 'string' }, required: true },
-        ...(derived ? { total: {
+        ...(derived === true ? { total: {
           description: 'Visible links', required: false, schema: { type: 'integer' },
           derived: { op: 'linked', path: [{ link: apiName === 'Matter' ? people : 'matters' }], aggregate: 'count' },
         } } : {}),
@@ -64,6 +65,27 @@ async function setup(t: TestContext, derived = false, predicate?: 'eq' | 'ne') {
       },
     }],
   };
+  if (derived === 'literals') {
+    for (const name of ['first', 'second', 'third']) {
+      doc.objectTypes[0]!.properties[name] = {
+        description: name, required: false, schema: { type: 'integer' }, derived: { op: 'literal', value: 1 },
+        classification: { sensitivity: 'RESTRICTED', compartments: ['EXEC'] },
+      };
+    }
+  }
+  if (derived === 'observers') {
+    doc.linkTypes.push({
+      apiName: 'Observers', description: 'Matter observers', properties: {},
+      from: { type: 'Matter', name: 'observers', cardinality: 'many' },
+      to: { type: 'Person', name: 'observed', cardinality: 'many' },
+      classification: { sensitivity: 'CONFIDENTIAL', compartments: ['OPS'] },
+    });
+    doc.objectTypes[0]!.properties.observerCount = {
+      description: 'Observer count', schema: { type: 'integer' }, required: false,
+      classification: { sensitivity: 'RESTRICTED', compartments: ['EXEC'] },
+      derived: { op: 'linked', path: [{ link: 'observers' }], aggregate: 'count' },
+    };
+  }
   if (predicate) {
     doc.objectTypes[1]!.properties.isOpen = { description: 'Open', schema: { type: 'boolean' }, required: false };
     Object.assign(doc.objectTypes[0]!.properties, {
@@ -134,6 +156,100 @@ test('batch edges match readLinks for shared targets, derived values, C order, e
   assert.deepEqual(single.edgesBySource?.get('1'), expected.get('1'));
   assert.equal(reads.mock.callCount(), queries);
   assert.equal(sql.mock.callCount(), batched);
+});
+
+for (const variant of ['classification', 'row policy', 'mixed rows', 'visible']) {
+  test(`participant edges respect source count visibility: ${variant}`, async t => {
+    const { db, graph, params } = await setup(t, 'observers');
+    await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,properties)
+      SELECT $1,$2,'Observers','Matter',src,'Person',dst,false,false,NULL FROM (VALUES ('1','40'),('2','41')) edges(src,dst)`, params);
+    if (variant === 'classification') {
+      await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND name='EXEC'`, [owner]);
+    } else {
+      // The policy reads the stored label, even when the caller may not see the label itself.
+      const properties = {
+        label: { any: [{ op: 'equals', property: 'id', value: '9' }] },
+        observerCount: { all: [{ op: 'equals', property: 'label', value: 'visible' }, { op: 'equals', property: 'id', value: '2' }] },
+      };
+      await db.query(`UPDATE ${db.schema}.object_policies SET policy=jsonb_set(policy,'{properties}',$1::jsonb) WHERE type='Matter'`,
+        [JSON.stringify(properties)]);
+    }
+    const refs = (variant === 'mixed rows' ? ['1', '2'] : [variant === 'visible' ? '2' : '1']).map(source);
+    const individual = await graph();
+    const expected = new Map<string, Awaited<ReturnType<Objects['readLinks']>>>();
+    for (const ref of refs) expected.set(ref.id, await individual.readLinks(ref, people));
+    const readPerson = (g: Objects, id: string) => g.access.dataRequirements().some(r => r.row?.type === 'Person' && r.row.id === id);
+    assert.equal(readPerson(individual, '40'), false);
+    assert.equal(readPerson(individual, '41'), variant === 'visible' || variant === 'mixed rows');
+    const linked = t.mock.method(Objects.prototype, 'linkedTargets');
+    for (const verified of [false, true]) {
+      const options = verified ? { sourcesVerified: true, sourceOwners: new Map(refs.map(r => [r.id, owner])) } : {};
+      const plain = await graph(), next = await graph();
+      const baseline = await plain.access.measureEgress(() => plain.followBatch(refs, people, 'Matter', 'Matter', options));
+      linked.mock.resetCalls();
+      const actual = await next.access.measureEgress(() => next.followBatch(refs, people, 'Matter', 'Matter', { ...options, ...include }));
+      assert.equal(readPerson(next, '40'), false);
+      if (variant === 'visible') {
+        assert.deepEqual(actual.result.edgesBySource, expected);
+        assert.deepEqual(rights(next), rights(individual));
+      } else {
+        assert.equal(linked.mock.calls.some(call => call.arguments[1] === 'observers'), false);
+        assert.deepEqual(actual, baseline);
+        assert.deepEqual(rights(next), rights(plain));
+      }
+    }
+  });
+}
+
+test('a shared source work limit preserves the default traversal and its exact read evidence', async t => {
+  const { db, graph, params } = await setup(t, 'literals');
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT $1,$2,'Matter',n::text,jsonb_build_object('id',n::text,'label','visible') FROM generate_series(101,10100) n`, params);
+  const refs = Array.from({ length: 10_000 }, (_, i) => source(String(i + 101)));
+  const sample = await graph();
+  assert.deepEqual(await sample.readLinks(refs[0]!, people), []);
+  assert.deepEqual((await sample.followBatch([refs[0]!], people, 'Matter', 'Matter', include)).edgesBySource?.get('101'), []);
+  assert.ok(sample.access.exportedClassification().compartments.includes('EXEC'));
+  for (const variant of ['default', 'verified', 'truncated']) {
+    const cut = variant === 'truncated';
+    const sources = cut ? [source('1'), ...refs.slice(1)] : refs;
+    const options = variant === 'default' ? {} : {
+      sourcesVerified: true, sourceOwners: new Map(sources.map(r => [r.id, owner])),
+      ...(cut ? { perSourceLimit: 1, truncate: true } : {}),
+    };
+    const before = await graph(), after = await graph();
+    const expected = await before.access.measureEgress(() => before.followBatch(sources, people, 'Matter', 'Matter', options));
+    assert.equal(expected.result.bySource.size, 10_000);
+    assert.equal(expected.result.truncated, cut);
+    assert.equal(expected.result.bySource.get(sources[0]!.id)!.length, cut ? 1 : 0);
+    assert.deepEqual(expected.classification.compartments, ['OPS']);
+    const actual = await after.access.measureEgress(() => after.followBatch(sources, people, 'Matter', 'Matter', { ...options, ...include }));
+    assert.equal(Object.hasOwn(actual.result, 'edgesBySource'), false);
+    assert.deepEqual(actual, expected);
+    assert.deepEqual(rights(after), rights(before));
+  }
+});
+
+test('an optional source probe waits for sibling errors and propagates non-budget failures', async t => {
+  const { graph } = await setup(t, 'literals');
+  const limit = 'Derived property evaluation exceeds its work limit';
+  const other = new Conflict('Derived arithmetic exceeds its depth limit');
+  const mock = t.mock.method(DerivedProperties.prototype, 'enrich', async (item: ObjectData): Promise<ObjectData> => {
+    if (item.ref.id === '1') throw new Conflict(limit);
+    await new Promise(resolve => setImmediate(resolve));
+    throw other;
+  });
+  const g = await graph();
+  await assert.rejects(g.followBatch([source('1'), source('2')], people, 'Matter', 'Matter', include), err => err === other);
+  const unrelated = new Error(limit);
+  mock.mock.mockImplementation(async () => { throw unrelated; });
+  await assert.rejects(g.followBatch([source('1')], people, 'Matter', 'Matter', include), err => err === unrelated);
+  const targetLimit = new Conflict(limit);
+  mock.mock.mockImplementation(async (item: ObjectData) => {
+    if (item.ref.type === 'Matter') throw targetLimit;
+    return item;
+  });
+  await assert.rejects(g.followBatch([{ type: 'Person', id: '10' }], 'matters', 'Person', 'Person', include), err => err === targetLimit);
 });
 
 test('reverse edges mask undisclosable properties and do not observe unreturned labels', async t => {

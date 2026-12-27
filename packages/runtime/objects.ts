@@ -66,6 +66,9 @@ export { DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT, DEFAULT_FOLLOW_LINKS_LIMIT, MAX_FO
 const maxCompleteRelationships = 1_000;
 const maxDerivedBatch = 10_000;
 const maxDerivedOrderedFollowCandidates = 10_000;
+function derivedWorkLimit(error: unknown) {
+  return error instanceof Conflict && error.message === 'Derived property evaluation exceeds its work limit';
+}
 
 // Extended models can label a source using its already-declared direct counts. The case itself
 // must not traverse another path, load a computed operand, or introduce a nested expression.
@@ -947,7 +950,7 @@ export class Objects {
         return targets;
       } catch (error) {
         // The combined evaluator can exhaust its budget even if every individual follow fits.
-        if (error instanceof Conflict && error.message === 'Derived property evaluation exceeds its work limit') return undefined;
+        if (derivedWorkLimit(error)) return undefined;
         throw error;
       }
     });
@@ -1078,6 +1081,12 @@ export class Objects {
         if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
       }
     }
+    const visible = await this.visibleBatch(byType);
+    const evaluator = this.derivedProperties();
+    await evaluator.prefetch(visible);
+    return Promise.all(visible.map(object => evaluator.enrich(object)));
+  }
+  private async visibleBatch(byType: ReadonlyMap<string, string[]>, requiredFields?: readonly string[]) {
     const visible: ObjectData[] = [];
     for (const [type, ids] of byType) {
       if (processLogTarget(this.model, type)) this.requireExclusive('process log read');
@@ -1096,13 +1105,16 @@ export class Objects {
       const records = rows.map(row => this.row(row));
       await this.linkedSecurityReads(records);
       for (const record of records) {
-        try { visible.push(this.visible(record)); }
-        catch (error) { if (!(error instanceof PermissionDenied)) throw error; }
+        let masked: ObjectData;
+        try { masked = this.visible(record); }
+        catch (error) { if (error instanceof PermissionDenied) continue; throw error; }
+        // A field policy can depend on a stored value hidden in the masked result.
+        if (requiredFields && !requiredFields.every(field =>
+          this.access.snapshotCellAllowed(this.model, type, field, record.properties))) continue;
+        visible.push(masked);
       }
     }
-    const evaluator = this.derivedProperties();
-    await evaluator.prefetch(visible);
-    return Promise.all(visible.map(object => evaluator.enrich(object)));
+    return visible;
   }
   async read(input: ObjectRef, asOf?: AsOf): Promise<ObjectData> {
     if (asOf) return readObjectAsOf(this, input, asOf);
@@ -2482,7 +2494,30 @@ export class Objects {
         if (!await this.localLinks(refs, this.model.navigation(nav.target, link))) return false;
       }
     }
-    return (await this.readBatch(sources)).length === sources.length;
+    // A combined source evaluator can exhaust its budget even when each readLinks fits.
+    // Keep these optional reads in this snapshot, separate from the traversal's evidence.
+    const access = await this.access.fork(this.client);
+    const child = new Objects(this.db, this.model, access, this.client);
+    child.scopeRestriction = this.effectiveReadScopes;
+    // Prefetch visits a linked path even for rows whose count is hidden. Unlike readLinks
+    // that would record unrelated target reads. Require every direct count before prefetch.
+    const sourceType = sources[0]!.type;
+    const counts = Object.entries(this.model.object(sourceType).properties)
+      .filter(([, property]) => property.derived?.op === 'linked').map(([name]) => name);
+    const visible = await child.visibleBatch(new Map([[sourceType, sources.map(ref => ref.id)]]), counts);
+    if (visible.length !== sources.length) return false;
+    const evaluator = child.derivedProperties();
+    await evaluator.prefetch(visible);
+    // Drain all reads before continuing in this transaction. A limit must not hide another error.
+    const results = await Promise.allSettled(visible.map(object => evaluator.enrich(object)));
+    let eligible = true;
+    for (const result of results) {
+      if (result.status !== 'rejected') continue;
+      if (!derivedWorkLimit(result.reason)) throw result.reason;
+      eligible = false;
+    }
+    if (eligible) this.access.adoptReads(access);
+    return eligible;
   }
   /**
    * Expands one `(sourceType, link)` across many sources in batches under the same security rules
