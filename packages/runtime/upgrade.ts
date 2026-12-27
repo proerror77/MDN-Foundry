@@ -2028,6 +2028,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensurePgvectorHnswIndexesOnline(db, { m: 16, efConstruction: 64, concurrent: true });
     },
   },
+  {
+    id: 'pipeline-build-execution-lease-v1',
+    phase: 'expand',
+    description: 'Track execution leases for newly started pipeline builds',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'pipeline_builds', column: 'execution_lease_until', definition: 'timestamptz' }, opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {

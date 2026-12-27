@@ -801,6 +801,36 @@ test('Gap B: http_json timeoutMs <= 600_000 validation, Forge PR #59 contract, a
   assert.equal(requests, 1);
 });
 
+test('Pipeline build leases online expansion preserves legacy rows and is idempotent', async t => {
+  const f = await createRlsFixture();
+  t.after(f.close);
+  const db = f.adminDb;
+  const s = db.schema;
+  const step = 'pipeline-build-execution-lease-v1';
+  await db.query(`ALTER TABLE ${s}.pipeline_builds DROP COLUMN IF EXISTS execution_lease_until`);
+  await db.query(`DELETE FROM ${s}.schema_migrations WHERE id=$1`, [step]);
+  const pipelineId = randomUUID(), buildId = randomUUID();
+  await db.query(`INSERT INTO ${s}.pipeline_definitions
+      (id, owner, ontology, name, version, definition_digest, definition, target_datasource, created_by)
+      VALUES ($1,$2,$3,'legacy','1.0.0','legacy','{}','SocialLeadRawSource',$2)`, [pipelineId, f.ownerA, xhsLeadOntology.id]);
+  await db.query(`INSERT INTO ${s}.pipeline_builds
+      (id,owner,ontology,release,pipeline_id,input_snapshot_ids,mode,state,expectation_report,output_classification,started_by)
+      VALUES ($1,$2,$3,$4,$5,'{}','full','running','[]','{}',$2)`, [buildId, f.ownerA, xhsLeadOntology.id, f.model.release, pipelineId]);
+  const first = await upgradePublicationStorage(db, { mode: 'online' });
+  assert.ok(first.applied.includes(step));
+  const second = await upgradePublicationStorage(db, { mode: 'online' });
+  assert.ok(second.skipped.includes(step));
+  assert.deepEqual(second.applied, []);
+  const column = await db.query(`SELECT is_nullable, column_default, data_type FROM information_schema.columns
+    WHERE table_schema=$1 AND table_name='pipeline_builds' AND column_name='execution_lease_until'`, [f.schema]);
+  assert.deepEqual(column.rows, [{ is_nullable: 'YES', column_default: null, data_type: 'timestamp with time zone' }]);
+  const existing = await db.query(`SELECT state, finished_at, execution_lease_until FROM ${s}.pipeline_builds WHERE id=$1`, [buildId]);
+  assert.deepEqual(existing.rows, [{ state: 'running', finished_at: null, execution_lease_until: null }]);
+  await upgradePublicationStorage(db, { mode: 'maintenance' });
+  const afterMaintenance = await db.query(`SELECT state, finished_at, execution_lease_until FROM ${s}.pipeline_builds WHERE id=$1`, [buildId]);
+  assert.deepEqual(afterMaintenance.rows, existing.rows);
+});
+
 test('Gap C1: wall-clock dailyAt+timezone math (DST, restart stability), validation, and online migration parity', async t => {
   // 1. Asia/Shanghai 09:20 math & restart stability (zero drift)
   assert.equal(

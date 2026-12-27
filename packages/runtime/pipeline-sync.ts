@@ -14,7 +14,7 @@ import { DataHealthEngine } from './data-health.js';
 import type { Database, Sql } from './database.js';
 import { Datasets } from './datasets.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
-import { Pipelines, pipelineDefinitionBodySchema, type PipelineBuildRecord, type PipelineDefinitionBody, type PipelineDefinitionRecord, type PipelinesOptions } from './pipelines.js';
+import { Pipelines, failExpiredPipelineBuilds, pipelineDefinitionBodySchema, type PipelineBuildRecord, type PipelineDefinitionBody, type PipelineDefinitionRecord, type PipelinesOptions } from './pipelines.js';
 import { readInputVerification } from './pipeline-input-verification.js';
 import { pipelineVisibility, unknownVisibility, type SyncVisibility } from './pipeline-visibility.js';
 
@@ -818,22 +818,35 @@ export class PipelineSyncScheduler {
           const verification = connectionSnapshotValues.length > 0
             ? await readInputVerification(claimed.id, claimed.lastBuildId, connectionSnapshotValues)
             : null;
-          const skippedRes = await this.db.query(
-            `UPDATE ${s}.pipeline_sync_schedules
-             SET last_run_at=$3,
-                 last_error=NULL,
-                 consecutive_failures=0,
-                 checkpoints=$4,
-                 next_run_at=$5,
-                 -- Reconfiguration clears the marker even if the original lease is still active.
-                 input_verification=CASE WHEN input_verification->>'claim'=$2::uuid::text THEN $6::jsonb END,
-                 claim_token=NULL,
-                 lease_until=NULL,
-                 updated_at=now()
-             WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
-            [claimed.id, claimToken, effectiveNow, JSON.stringify(nextCheckpoints), computeNextScheduledRunAt(effectiveNow, claimed), verification],
-          );
-          const fenced = skippedRes.rowCount !== 1;
+          // Lock before checking expiry: an UPDATE alone may accept the claim
+          // before a lock wait and then execute after the lease has expired.
+          const fenced = await this.db.withOwner(access.actorOwner, () =>
+            this.db.transaction(async client => {
+              try {
+                await lock(client);
+              } catch (error) {
+                if (error instanceof ScheduleFenced) return true;
+                throw error;
+              }
+              const result = await this.db.query(
+                `UPDATE ${s}.pipeline_sync_schedules
+                 SET last_run_at=$3,
+                     last_error=NULL,
+                     consecutive_failures=0,
+                     checkpoints=$4,
+                     next_run_at=$5,
+                     -- Reconfiguration clears the marker even if the original lease is still active.
+                     input_verification=CASE WHEN input_verification->>'claim'=$2::uuid::text THEN $6::jsonb END,
+                     claim_token=NULL,
+                     lease_until=NULL,
+                     updated_at=now()
+                 WHERE id=$1 AND claim_token=$2 AND enabled=true AND lease_until > clock_timestamp()`,
+                [claimed.id, claimToken, effectiveNow, JSON.stringify(nextCheckpoints), computeNextScheduledRunAt(effectiveNow, claimed), verification], client,
+              );
+              if (result.rowCount !== 1) return true;
+              await failExpiredPipelineBuilds(this.db, client, access, model, pipeline);
+              return false;
+            }), { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id });
           return {
             scheduleId: claimed.id,
             pipelineId: claimed.pipelineId,
