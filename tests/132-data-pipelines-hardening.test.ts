@@ -12,6 +12,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ChangeSubscriptions } from '../packages/runtime/change-subscriptions.js';
+import { type ComponentBatchOutcome, ComponentFunctions } from '../packages/runtime/component-functions.js';
 import {
   connectionSecretResource,
   DataConnections,
@@ -1182,6 +1183,167 @@ test('4. data-health & pipeline-input-verification P0/P1/P2: ACLs, ontology-scop
   const alertsAfter = await healthRls.listAlerts(aliceRls, modelV2, { checkId: extCheck.id });
   assert.equal(alertsAfter[0]!.deliveryState, 'delivered');
   assert.equal(alertsAfter[0]!.deliveryReceiptId, 'feishu-rcpt-1');
+});
+
+test('Pipeline transform deadlines fail persisted builds without committing partial results', async t => {
+  const doc = createHardeningOntology();
+  doc.functionTypes.push({
+    apiName: 'BatchTransform', version: '1.0.0', description: 'Synthetic batch transform',
+    parameters: { type: 'object' }, returns: { type: 'object' },
+    implementation: {
+      kind: 'component', sha256: 'a'.repeat(64),
+      limits: { fuel: 50_000_000, memoryMb: 32, deadlineMs: 5_000 },
+    },
+  });
+  // Only the component host is simulated. Publish and resolve the real batch binding.
+  t.mock.method(ComponentFunctions.prototype, 'check', async () => {});
+  const waitForDeadline = async (signal: AbortSignal) => {
+    if (!signal.aborted) {
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    }
+  };
+  let expireOnCall: number | undefined;
+  let injectBadRow = false;
+  let calls = 0;
+  const transform = async (input: Record<string, unknown>, context: unknown) => {
+    calls++;
+    const { signal } = context as { signal: AbortSignal };
+    if (calls === expireOnCall) {
+      await waitForDeadline(signal);
+      signal.throwIfAborted();
+    }
+    if (injectBadRow && input.name === 'Row-2') throw new DOMException('Row-local timeout', 'TimeoutError');
+    return input;
+  };
+  const lab = await setupLab(doc, new Map([['PureRowTransform', transform]]));
+  t.after(lab.close);
+  const { db, model } = lab;
+  await setGrants(db, 'alice', [
+    ...businessGrants(model),
+    { resource: model.document.id, permission: 'edit_definition' },
+    { resource: resource(model.document.id, 'datasource', 'PublicOrders'), permission: 'ingest_source' },
+  ]);
+  const access = await Access.load(db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+  const opts = { allowedInputRoots: [lab.inputDir], snapshotStorageRoot: lab.snapshotDir, functions: lab.capabilities.functions };
+  const path = join(lab.inputDir, 'orders.csv');
+  writeFileSync(path, ['id,name', ...Array.from({ length: 21 }, (_, i) => `O-${i},Row-${i}`)].join('\n') + '\n');
+  await new DataConnections(db, opts).register(access, model, {
+    name: 'orders-csv', kind: 'file_csv', datasource: 'PublicOrders', config: { path },
+  });
+  const snapshot = await new InputSnapshots(db, opts).capture(access, model, { connectionName: 'orders-csv' });
+  const inputSnapshots = { raw: snapshot.id };
+  const inputs = [{ alias: 'raw', connectionName: 'orders-csv' }];
+  const step = { id: 'transform', kind: 'wasm_row_transform', functionName: 'PureRowTransform', inputFields: ['name'], outputFields: ['name'] };
+  const pipes = new Pipelines(db, { ...opts, wasmRowTransformTimeoutMs: 120 });
+  const linear = await pipes.register(access, model, {
+    name: 'linear-deadline', version: '1.0.0', targetDatasource: 'PublicOrders',
+    definition: { primaryInput: 'raw', inputs, steps: [step] },
+  });
+  const dag = await pipes.register(access, model, {
+    name: 'dag-deadline', version: '1.0.0', targetDatasource: 'PublicOrders',
+    definition: {
+      inputs,
+      dag: {
+        nodes: [
+          { id: 'src', kind: 'input', inputAlias: 'raw' },
+          { ...step, functionName: 'BatchTransform' },
+          { id: 'sink', kind: 'ontology_output', targetDatasource: 'PublicOrders' },
+        ],
+        edges: [{ from: 'src', to: 'transform' }, { from: 'transform', to: 'sink' }],
+      },
+    },
+  });
+  const indexCount = async () => (await db.query(`SELECT count(*) FROM ${db.schema}.index_transactions`)).rows[0]!.count;
+  const assertFailed = async (pipelineId: string, run: () => Promise<unknown>, denied = false) => {
+    const before = await indexCount();
+    const previous = await pipes.listBuilds(access, model, { pipelineId });
+    await assert.rejects(run, denied ? PermissionDenied : { name: 'TimeoutError' });
+    const builds = await pipes.listBuilds(access, model, { pipelineId });
+    assert.equal(builds.length, previous.length + 1);
+    const failed = builds[0]!;
+    assert.equal(failed.state, 'failed');
+    assert.ok(failed.finishedAt);
+    assert.equal(failed.inputRows, 0);
+    assert.equal(failed.emittedRows, 0);
+    assert.equal(failed.quarantinedRows, 0);
+    assert.deepEqual(failed.indexTxIds, []);
+    assert.deepEqual(await pipes.listRowOutcomes(access, model, failed.id), []);
+    assert.deepEqual(await pipes.listQuarantined(access, model, failed.id), []);
+    assert.equal(await indexCount(), before);
+    return failed;
+  };
+
+  await t.test('all 21 rows are valid without a deadline overrun', async () => {
+    const build = await new Pipelines(db, opts).run(access, model, { pipelineId: linear.id, inputSnapshots });
+    assert.equal(build.state, 'succeeded');
+    assert.equal(build.emittedRows, 21);
+    assert.equal(build.quarantinedRows, 0);
+  });
+
+  await t.test('first row exhausts the shared deadline for 21 valid rows', async () => {
+    calls = 0;
+    expireOnCall = 1;
+    await assertFailed(linear.id, () => pipes.run(access, model, { pipelineId: linear.id, inputSnapshots }));
+    assert.equal(calls, 1);
+  });
+
+  await t.test('a mid-step deadline discards earlier successes and pending quarantines', async () => {
+    calls = 0;
+    injectBadRow = true;
+    expireOnCall = 10;
+    await assertFailed(linear.id, () => pipes.run(access, model, { pipelineId: linear.id, inputSnapshots }));
+    assert.equal(calls, 10);
+  });
+
+  await t.test('a row-local timeout quarantines only that row and a timed-out replay leaves it open', async () => {
+    injectBadRow = true;
+    expireOnCall = undefined;
+    const good = await new Pipelines(db, opts).run(access, model, { pipelineId: linear.id, inputSnapshots });
+    assert.equal(good.state, 'succeeded');
+    assert.equal(good.inputRows, 21);
+    assert.equal(good.emittedRows, 20);
+    assert.equal(good.quarantinedRows, 1);
+    const [bad] = await pipes.listQuarantined(access, model, good.id, 'open');
+    assert.equal(bad!.reasonDetail, 'Row-local timeout');
+    calls = 0;
+    expireOnCall = 1;
+    const replay = await assertFailed(linear.id, () => pipes.replayQuarantined(access, model, { quarantinedRowIds: [bad!.id] }));
+    assert.equal(replay.parentBuildId, good.id);
+    assert.deepEqual(await pipes.listQuarantined(access, model, good.id, 'open'), [bad]);
+  });
+
+  await t.test('a timely DAG batch quarantines only the malformed row', async () => {
+    const host = lab.capabilities.functions.componentHost!;
+    host.invokeBatch = async (_name, _impl, rows) => rows.map<ComponentBatchOutcome>((value, i) => i === 1
+      ? { ok: false, error: new Error('Malformed row'), fuelUsed: 0, ms: 0 }
+      : { ok: true, value, fuelUsed: 0, ms: 0 });
+    const build = await new Pipelines(db, opts).run(access, model, { pipelineId: dag.id, inputSnapshots });
+    assert.equal(build.state, 'succeeded');
+    assert.equal(build.emittedRows, 20);
+    assert.equal(build.quarantinedRows, 1);
+    const [bad] = await pipes.listQuarantined(access, model, build.id, 'open');
+    assert.equal(bad!.reasonDetail, 'Malformed row');
+  });
+
+  for (const result of ['late success', 'host failure', 'permission denied']) {
+    await t.test(`DAG batch after deadline: ${result}`, async () => {
+      const host = lab.capabilities.functions.componentHost!;
+      let batchCalls = 0;
+      let sawDeadline = false;
+      host.invokeBatch = async (_name, _impl, rows, signal) => {
+        batchCalls++;
+        await waitForDeadline(signal);
+        sawDeadline = signal.aborted;
+        if (result === 'host failure') throw new Error('Component host interrupted');
+        return rows.map<ComponentBatchOutcome>((value, i) => result === 'permission denied' && i === 1
+          ? { ok: false, error: new PermissionDenied('Batch permission revoked'), fuelUsed: 0, ms: 0 }
+          : { ok: true, value, fuelUsed: 0, ms: 0 });
+      };
+      await assertFailed(dag.id, () => pipes.run(access, model, { pipelineId: dag.id, inputSnapshots }), result === 'permission denied');
+      assert.equal(batchCalls, 1);
+      assert.equal(sawDeadline, true);
+    });
+  }
 });
 
 test('5. pipelines & pipeline-sync & snapshot-retention P0/P1: ReDoS, running/failed states, aborted lineage, replay dropped/renamed-ambiguity/cross-ds, preview side-effect block, PermissionDenied not quarantined, schedule fencing & entity-binding invalidation', async t => {
