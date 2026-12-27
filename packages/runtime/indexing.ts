@@ -1411,14 +1411,27 @@ export class Indexing {
             )
         )`;
 
-        let row = (await this.db.query(`SELECT t.* FROM ${this.db.schema}.index_transactions t
+        const readyHeads = `FROM ${this.db.schema}.index_transactions t
           JOIN ${this.db.schema}.index_streams s USING(owner,ontology,source,stream)
           WHERE t.state IN('pending','canceled') AND t.offset_value=s.applied_offset+1
             AND (t.retry_at IS NULL OR t.retry_at <= now())
             AND ($1::uuid IS NULL OR t.id=$1)
-            ${partitionPredicate}
-            AND ${entityScopedPrecedenceClause('t')}
-          ORDER BY t.enqueue_seq ASC, t.submitted_at ASC FOR UPDATE OF t,s SKIP LOCKED LIMIT 1`, queryParams, client)).rows[0];
+            ${partitionPredicate}`;
+
+        // Sort cheap head IDs before checking cross-stream precedence. Probe and lock one
+        // candidate at a time in the same snapshot, continuing past blocked or locked heads.
+        // Recheck eligibility on the locked relations in case a concurrent writer advanced a stream.
+        let row = (await this.db.query(`SELECT claim.* FROM (
+            SELECT t.id, t.enqueue_seq, t.submitted_at ${readyHeads}
+            ORDER BY t.enqueue_seq, t.submitted_at
+          ) ready
+          CROSS JOIN LATERAL (
+            SELECT t.* ${readyHeads}
+              AND t.id = ready.id
+              AND ${entityScopedPrecedenceClause('t')}
+            FOR UPDATE OF t,s SKIP LOCKED LIMIT 1
+          ) claim
+          ORDER BY ready.enqueue_seq, ready.submitted_at LIMIT 1`, queryParams, client)).rows[0];
 
         // Tier-2 cycle breaker: complete O(V + E) iterative Tarjan SCC over the unapplied wait-for graph
         // (zero arbitrary depth cap; fires ONLY on mathematically proven cycles, never on offset gaps!).
