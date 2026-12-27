@@ -917,6 +917,91 @@ test('6. Quarantined rows spike & Change consumer lag threshold breaches with Ti
   assert.equal(egressSpy.calls, 0);
 });
 
+test('Consumer lag counts transactions once across edits and links, including beyond the recent window', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+  const { db, model, access, metadata } = env;
+  const health = new DataHealthEngine(db);
+  const check = await health.registerCheck(access, model, {
+    name: 'consumer-lag-window',
+    kind: 'consumer_lag',
+    target: { kind: 'consumer_kind', consumerKind: 'subscription' },
+    config: { criticalLagCommits: 32 },
+  });
+  const evaluate = (now = new Date()) => health.evaluateCheck(access, model, { checkId: check.id }, { now });
+  const subscriptions = new ChangeSubscriptions(db, new Tasks(db, metadata), undefined, metadata);
+  const subscribe = (id: string) => subscriptions.subscribe(access, model, {
+    requestId: id, conversationId: id, types: ['SensorAsset'],
+  });
+  const links = `INSERT INTO ${db.schema}.link_history
+    (projection, release, owner, type, from_type, from_id, to_type, to_id, operation, actor)
+    SELECT 'test', $1, $2, 'Related', 'SensorAsset', 'a', 'SensorAsset', id, 'link', $2
+    FROM (VALUES ('b'), ('c')) AS targets(id)`;
+  const latest = async () => (await db.query(
+    `SELECT max(commit_seq)::text AS seq FROM ${db.schema}.change_commits WHERE owner=$1`, [testPrincipal.owner],
+  )).rows[0]!.seq;
+
+  // The latest commit is still reported with no subscriptions.
+  await db.query(links, [model.release, testPrincipal.owner]);
+  const empty = await evaluate();
+  assert.equal(empty.details.matchedConsumers, 0);
+  assert.equal(empty.details.latestCommit, await latest());
+
+  const first = await subscribe('first');
+  await subscribe('same-position');
+  await db.transaction(async client => {
+    await db.query(links, [model.release, testPrincipal.owner], client);
+    await db.query(
+      `INSERT INTO ${db.schema}.edit_history (projection,release,owner,type,id,operation,actor)
+       VALUES ('test',$1,$2,'SensorAsset','a','create',$2)`, [model.release, testPrincipal.owner], client,
+    );
+  });
+  const caughtUp = await subscribe('caught-up');
+  await db.query(links, [model.release, secondPrincipal.owner]);
+  const nearby = await evaluate();
+  assert.equal(nearby.details.latestCommit, await latest());
+  assert.equal(nearby.details.matchedConsumers, 3);
+  assert.equal(nearby.measuredValue, 1);
+  const individual = await health.registerCheck(access, model, {
+    name: 'consumer-lag-individual',
+    kind: 'consumer_lag',
+    target: { kind: 'consumer', consumerKind: 'subscription', consumerId: caughtUp.id },
+    config: { criticalLagCommits: 32 },
+  });
+  assert.equal((await health.evaluateCheck(access, model, { checkId: individual.id })).measuredValue, 0);
+
+  // The cursor commit plus 31 unconsumed commits just fits. The next one
+  // forces the exact fallback, which must still count link-only commits.
+  for (let i = 0; i < 30; i++) await db.query(links, [model.release, testPrincipal.owner]);
+  assert.equal((await evaluate()).measuredValue, 31);
+  await db.query(links, [model.release, testPrincipal.owner]);
+  assert.equal((await evaluate()).measuredValue, 32);
+  await db.query(links, [model.release, testPrincipal.owner]);
+  // The newest commit can have the oldest clock time. The minimum must
+  // include it for consumers at both distinct positions.
+  const now = new Date();
+  await db.query(
+    `UPDATE ${db.schema}.change_commits SET committed_at=$1 WHERE owner=$2 AND commit_seq=$3`,
+    [new Date(now.getTime() - 600_000), testPrincipal.owner, await latest()],
+  );
+  const deep = await evaluate(now);
+  assert.equal(deep.details.maxLagAgeSeconds, 600);
+  assert.equal(deep.measuredValue, 33);
+  assert.equal(deep.status, 'critical');
+  assert.equal(deep.details.latestCommit, await latest());
+  const shorter = await health.evaluateCheck(access, model, { checkId: individual.id }, { now });
+  assert.equal(shorter.measuredValue, 32);
+  assert.equal(shorter.details.maxLagAgeSeconds, 600);
+
+  // An ahead cursor cannot move the scoped tip. Ignore cancelled consumers.
+  await db.query(`UPDATE ${db.schema}.change_subscriptions SET cancelled_at=now() WHERE id<>$1`, [first.id]);
+  await db.query(`UPDATE ${db.schema}.change_subscriptions SET position=$2::bigint + 1 WHERE id=$1`, [first.id, await latest()]);
+  const ahead = await evaluate();
+  assert.equal(ahead.details.latestCommit, await latest());
+  assert.equal(ahead.details.matchedConsumers, 1);
+  assert.equal(ahead.measuredValue, 0);
+});
+
 test('7. Fail-closed evaluation: missing/deleted targets, corrupt stored configs, and invalid registrations NEVER report healthy', async t => {
   const env = await setupEnv();
   t.after(env.close);

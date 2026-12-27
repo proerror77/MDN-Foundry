@@ -5481,29 +5481,7 @@ export class DataHealthEngine {
       lag: string | null;
       oldest: Date | null;
     }>(
-      `WITH ontology_commits AS (
-         SELECT cc.commit_seq, cc.committed_at
-         FROM ${s}.change_commits cc
-         WHERE cc.owner = $1
-           AND (
-             EXISTS (
-               SELECT 1
-               FROM ${s}.edit_history h
-               JOIN ${s}.releases r ON r.digest = h.release AND r.body->>'id' = $2
-               WHERE h.owner = cc.owner AND h.xact = cc.xact AND h.xact IS NOT NULL
-             )
-             OR EXISTS (
-               SELECT 1
-               FROM ${s}.link_history l
-               JOIN ${s}.releases r ON r.digest = l.release AND r.body->>'id' = $2
-               WHERE l.owner = cc.owner AND l.xact = cc.xact
-             )
-           )
-       ),
-       latest AS (
-         SELECT coalesce(max(commit_seq), 0)::bigint AS latest_commit FROM ontology_commits
-       ),
-       consumers AS (
+      `WITH consumers AS (
          SELECT 'subscription'::text AS kind, id::text AS id, position
          FROM ${s}.change_subscriptions
          WHERE owner=$1 AND ontology=$2 AND cancelled_at IS NULL
@@ -5521,23 +5499,71 @@ export class DataHealthEngine {
          FROM ${s}.object_rules
          WHERE owner=$1 AND ontology=$2 AND enabled AND NOT (body ? 'machineryReview')
            AND (process_cursor IS NOT NULL OR match_commit IS NOT NULL)
+       ),
+       -- Include the oldest cursor itself so an up-to-date consumer can prove the
+       -- latest scoped commit. An empty/ahead cursor set only needs the owner tip.
+       recent AS MATERIALIZED (
+         SELECT commit_seq, committed_at, xact
+         FROM ${s}.change_commits
+         WHERE owner = $1 AND commit_seq >= least(
+           (SELECT min(position) FROM consumers),
+           (SELECT max(commit_seq) FROM ${s}.change_commits WHERE owner=$1)
+         )
+         ORDER BY commit_seq DESC LIMIT 33
+       ),
+       recent_matches AS MATERIALIZED (
+         SELECT cc.commit_seq, cc.committed_at
+         FROM recent cc
+         CROSS JOIN LATERAL (
+           -- Probe by transaction and check each distinct release digest at most once.
+           SELECT 1 FROM (
+             SELECT release FROM ${s}.edit_history WHERE owner=$1 AND xact=cc.xact AND xact IS NOT NULL
+             UNION
+             SELECT release FROM ${s}.link_history WHERE owner=$1 AND xact=cc.xact
+           ) h
+           WHERE (SELECT r.body->>'id' FROM ${s}.releases r WHERE r.digest=h.release) = $2
+           LIMIT 1
+         ) hit
+         WHERE (SELECT count(*) FROM recent) <= 32
+       ),
+       -- On overflow or no scoped match, the suffix cannot establish the latest
+       -- commit and all lags. Resolve historical releases once for the full scan.
+       scoped_releases AS MATERIALIZED (
+         SELECT digest FROM ${s}.releases WHERE body->>'id'=$2
+       ),
+       ontology_commits AS (
+         SELECT commit_seq, committed_at FROM recent_matches
+         UNION ALL
+         SELECT cc.commit_seq, cc.committed_at
+         FROM ${s}.change_commits cc
+         JOIN (
+           SELECT h.xact FROM ${s}.edit_history h JOIN scoped_releases r ON r.digest=h.release
+           WHERE h.owner=$1 AND h.xact IS NOT NULL
+           UNION
+           SELECT l.xact FROM ${s}.link_history l JOIN scoped_releases r ON r.digest=l.release
+           WHERE l.owner=$1
+         ) changes ON changes.xact=cc.xact
+         WHERE cc.owner=$1 AND NOT EXISTS (SELECT 1 FROM recent_matches)
+       ),
+       latest AS (
+         SELECT coalesce(max(commit_seq), 0)::bigint AS latest_commit FROM ontology_commits
+       ),
+       -- Only commits have non-null timestamps. Scan newest first, placing
+       -- consumers before equal commits for strict > and null cursors first for zero lag.
+       progress AS (
+         SELECT kind, id, position, (count(committed_at) OVER pending)::text AS lag,
+                min(committed_at) OVER pending AS oldest
+         FROM (
+           SELECT kind, id, position, NULL::timestamptz AS committed_at FROM consumers
+           UNION ALL
+           SELECT NULL, NULL, commit_seq, committed_at FROM ontology_commits
+         ) events
+         WINDOW pending AS (ORDER BY position DESC NULLS FIRST, (kind IS NULL) ASC ROWS UNBOUNDED PRECEDING)
        )
        SELECT l.latest_commit::text AS latest_commit,
-              c.kind,
-              c.id,
-              c.position::text AS position,
-              CASE WHEN c.kind IS NULL THEN NULL ELSE (
-                SELECT count(*)::text
-                FROM ontology_commits oc
-                WHERE oc.commit_seq > c.position AND oc.commit_seq <= l.latest_commit
-              ) END AS lag,
-              CASE WHEN c.kind IS NULL THEN NULL ELSE (
-                SELECT min(oc.committed_at)
-                FROM ontology_commits oc
-                WHERE oc.commit_seq > c.position AND oc.commit_seq <= l.latest_commit
-              ) END AS oldest
+              c.kind, c.id, c.position::text AS position, c.lag, c.oldest
        FROM latest l
-       LEFT JOIN consumers c ON true
+       LEFT JOIN progress c ON c.kind IS NOT NULL
        ORDER BY c.kind, c.id`,
       [scopeOwner, ontologyId],
       client,
