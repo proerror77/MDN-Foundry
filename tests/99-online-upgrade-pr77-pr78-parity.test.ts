@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import pg from 'pg';
 import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { readConfig } from '../packages/core/config.js';
@@ -1317,6 +1318,98 @@ test('Item #109.9 — recheck a stale invalid catalog observation after an exter
   assert.equal(await oid(), original, 'A completed external build must retain its OID');
 });
 
+test('Item #109.9 — protect an external index until its catalog update commits or aborts', async () => {
+  const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.password, 'synthetic-only');
+  // Event triggers are database-wide. Install them only in this test's private database.
+  const name = 'eigos_cic_' + randomUUID().replaceAll('-', '');
+  const admin = new pg.Client(url.toString());
+  await admin.connect();
+  try {
+    await admin.query(`CREATE DATABASE ${name} TEMPLATE template0`);
+    url.pathname = '/' + name;
+    const db = new Database(url.toString(), 'eigos_cic');
+    const probe = new pg.Client(url.toString());
+    const builder = new pg.Client(url.toString());
+    try {
+      await probe.connect();
+      await builder.connect();
+      const pid = (await builder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      await probe.query(`
+        CREATE SCHEMA ${db.schema};
+        CREATE TABLE ${db.schema}.items (id integer);
+        CREATE SEQUENCE drop_attempts;
+        CREATE FUNCTION pause_index() RETURNS event_trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF tg_tag = 'DROP INDEX' THEN
+            PERFORM nextval('drop_attempts');
+            RAISE EXCEPTION 'Attempted to drop an uncommitted index';
+          ELSIF pg_backend_pid() = ${pid} THEN
+            PERFORM pg_advisory_xact_lock(14421);
+            IF current_setting('test.abort_index', true) = 'yes' THEN
+              RAISE EXCEPTION 'Abort final index transaction';
+            END IF;
+          END IF;
+        END; $$;
+        CREATE EVENT TRIGGER pause_build ON ddl_command_end WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION pause_index();
+        CREATE EVENT TRIGGER catch_drop ON ddl_command_start WHEN TAG IN ('DROP INDEX') EXECUTE FUNCTION pause_index();
+      `);
+      for (const abort of [false, true]) {
+        const spec = { name: abort ? 'aborted_idx' : 'committed_idx', table: 'items', definition: '(id)' };
+        const state = async () => (await probe.query(`
+          SELECT i.indexrelid::text AS oid, i.indisvalid, i.xmax::text AS xmax,
+                 EXISTS (SELECT FROM pg_locks WHERE pid=$2 AND locktype='advisory' AND NOT granted) AS paused,
+                 EXISTS (SELECT FROM pg_locks WHERE pid=$2 AND transactionid=i.xmax AND granted AND mode='ExclusiveLock') AS writer,
+                 EXISTS (SELECT FROM pg_locks WHERE pid=$2 AND relation IN (i.indexrelid, i.indrelid) AND granted) AS locked,
+                 EXISTS (SELECT FROM pg_stat_progress_create_index WHERE pid=$2) AS building
+            FROM pg_index i WHERE i.indexrelid=to_regclass($1)
+        `, [db.schema + '.' + spec.name, pid])).rows[0];
+        if (abort) await builder.query("SET test.abort_index = 'yes'");
+        await probe.query('SELECT pg_advisory_lock(14421)');
+        const build = builder.query(`CREATE INDEX CONCURRENTLY ${spec.name} ON ${db.schema}.items(id)`)
+          .then(() => null, (err: Error) => err);
+        let observed;
+        try {
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline) {
+            observed = await state();
+            if (observed?.paused) break;
+            await new Promise(resolve => setTimeout(resolve, 15));
+          }
+          assert.ok(observed?.paused && observed.writer && !observed.indisvalid && !observed.locked && !observed.building);
+          await assert.rejects(
+            createIndexConcurrently(db, spec, { lockTimeoutMs: 100, maxLockAttempts: 2, retryDelayMs: 15 }),
+            /still building \(in_progress=true, indisvalid=false\)/,
+          );
+          assert.equal((await probe.query('SELECT is_called FROM drop_attempts')).rows[0].is_called, false);
+        } finally {
+          await probe.query('SELECT pg_advisory_unlock(14421)');
+        }
+        const error = await build;
+        const final = await state();
+        assert.equal(final.oid, observed.oid);
+        assert.equal(final.indisvalid, !abort);
+        if (abort) {
+          assert.equal(error?.message, 'Abort final index transaction');
+          assert.equal(final.xmax, observed.xmax);
+          assert.equal(final.writer, false);
+          await probe.query('DROP EVENT TRIGGER catch_drop');
+          assert.deepEqual(await createIndexConcurrently(db, spec), { created: true, repaired: true });
+          assert.equal((await state()).indisvalid, true);
+        } else {
+          assert.equal(error, null);
+        }
+      }
+    } finally {
+      try { await Promise.all([probe.end(), builder.end(), db.close()]); }
+      finally { await admin.query(`DROP DATABASE ${name}`); }
+    }
+  } finally {
+    await admin.end();
+  }
+});
+
 test('Item #109.9 — concurrent index waiters release their snapshots between bounded lock probes', async t => {
   const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
   assert.equal(url.hostname, '127.0.0.1');
@@ -1542,6 +1635,36 @@ test('Item #109.9 — createIndexConcurrently serializes concurrent builders, pr
     const stillExt = await readIndexMeta();
     assert.equal(stillExt?.oid, inFlightExt.oid, 'External builder OID must not be dropped on retry exhaustion');
     assert.equal(stillExt?.in_progress, true);
+
+    // Progress can disappear before the builder commits. Hide only the progress
+    // rows on the waiter, keeping the real pg_index snapshot and relation locks.
+    const waiter = await f.db.pool.connect();
+    const query = waiter.query.bind(waiter);
+    let gaps = 0;
+    let drops = 0;
+    const hook = t.mock.method(waiter, 'query', async (sql: string, params?: unknown[]) => {
+      if (/^DROP INDEX CONCURRENTLY/.test(sql)) {
+        drops++;
+        throw new Error('Attempted to drop an active external index');
+      }
+      if (sql.includes('FROM pg_stat_progress_create_index p')) {
+        gaps++;
+        sql = sql.replace('FROM pg_stat_progress_create_index p', 'FROM (SELECT * FROM pg_stat_progress_create_index WHERE false) p');
+      }
+      return query(sql, params);
+    });
+    t.mock.method(f.db, 'query', (sql: string, params?: unknown[]) => waiter.query(sql, params), { times: 1 });
+    t.mock.method(f.db.pool, 'connect', async () => waiter, { times: 1 });
+    try {
+      await assert.rejects(
+        createIndexConcurrently(f.db, idxSpec, { lockTimeoutMs: 100, maxLockAttempts: 2, retryDelayMs: 15 }),
+        /still building \(in_progress=true, indisvalid=false\)/,
+      );
+      assert.ok(gaps >= 2, 'The waiter must observe a persistent gap in builder progress');
+      assert.equal(drops, 0);
+    } finally {
+      hook.mock.restore();
+    }
 
     // 3b. Waiting caller backs off cleanly until external build commits, preserving external OID
     const waiterPromise = createIndexConcurrently(f.db, idxSpec, {
