@@ -21,7 +21,7 @@ function gate() {
   return { promise, resolve };
 }
 
-async function lab(t: TestContext, abortBadBatch = false) {
+async function lab(t: TestContext, abortBadBatch = false, extraSteps: unknown[] = []) {
   const { db, metadata, model, close, publisher, capabilities } = await fixture();
   t.after(close);
   const root = mkdtempSync(join(tmpdir(), 'foundry-reuse-'));
@@ -43,7 +43,7 @@ async function lab(t: TestContext, abortBadBatch = false) {
     name: 'orders', version: '1.0.0', targetDatasource: 'TestInventory',
     definition: {
       primaryInput: 'raw', inputs: [{ alias: 'raw', connectionName: 'orders' }],
-      steps: [{ id: 'trim', kind: 'normalize', rules: [{ field: 'name', trim: true }] }],
+      steps: [{ id: 'trim', kind: 'normalize', rules: [{ field: 'name', trim: true }] }, ...extraSteps],
       expectations: [
         { name: 'required', kind: 'enum_in', field: 'name', values: ['Alpha', 'Beta', 'Gamma'], onFailure: 'quarantine_row' },
         ...(abortBadBatch ? [{
@@ -177,6 +177,48 @@ for (const leader of ['schedule', 'client']) {
     assert.deepEqual(await counts(), { builds: 1, receipts: 1, outcomes: 1 });
   });
 }
+
+const groupOrders = { id: 'group', kind: 'aggregate', groupBy: ['id', 'name'], metrics: [{ op: 'count', as: 'total' }] };
+
+test('native aggregate schedules skip unchanged CSV even when two rows form one group', async t => {
+  const { options, tick, counts, verifySchedule, capture, run } = await lab(t, false, [groupOrders]);
+  writeFileSync(join(options.allowedInputRoots[0]!, 'orders.csv'), 'id,name\n1,Alpha\n1,Alpha\n');
+  const first = await tick();
+  assert.ok(first?.build, first?.error);
+  assert.equal(first.build.inputRows, 1);
+  assert.equal(first.build.emittedRows, 1);
+  const next = await tick();
+  assert.ok(next?.ok && next.skipped, next?.error);
+  await verifySchedule(first.build.id);
+  assert.deepEqual(await counts(), { builds: 1, receipts: 1, outcomes: 1 });
+  const input = await capture();
+  assert.equal(input.rowCount, 2);
+  const manual = await run(input.id, { reuseScheduledBuild: false });
+  assert.equal(manual.state, 'succeeded');
+  assert.notEqual(manual.id, first.build.id);
+});
+
+for (const step of [
+  groupOrders,
+  { id: 'match', kind: 'join', rightInput: 'raw', leftKey: 'id', rightKey: 'id' },
+  { id: 'append', kind: 'union', rightInput: 'raw' },
+]) {
+  test(`single-input ${step.kind} rejects explicit reuse before creating a build`, async t => {
+    const { capture, run, counts } = await lab(t, false, [step]);
+    await assert.rejects(run((await capture()).id), /scheduled reuse/i);
+    assert.deepEqual(await counts(), { builds: 0, receipts: 0, outcomes: 0 });
+  });
+}
+
+test('deduplication still shares a receipt because merged rows keep their outcomes', async t => {
+  const { options, tick, capture, run, counts } = await lab(t, false, [{ id: 'dedup', kind: 'deduplicate', keys: ['id'] }]);
+  writeFileSync(join(options.allowedInputRoots[0]!, 'orders.csv'), 'id,name\n1,Alpha\n1,Alpha\n');
+  const first = await tick();
+  assert.ok(first?.build, first?.error);
+  assert.equal(first.build.mergedRows, 1);
+  assert.equal((await run((await capture()).id)).id, first.build.id);
+  assert.deepEqual(await counts(), { builds: 1, receipts: 1, outcomes: 2 });
+});
 
 test('only a matching enabled full skip schedule, complete capture and current publication are eligible', async t => {
   const { db, model, access, scheduler, pipe, schedule, capture, run, counts, publisher, metadata, capabilities } = await lab(t);

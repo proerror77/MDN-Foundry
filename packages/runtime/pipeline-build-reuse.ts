@@ -7,10 +7,17 @@ import type { PublishedOntology } from './metadata.js';
 import { captureTimeSql, indexCountsSql } from './pipeline-visibility.js';
 import type { PipelineDefinitionRecord } from './pipelines.js';
 
+// Sharing requires one persisted outcome per captured row, including dropped,
+// merged and quarantined rows. Aggregate, join and union cannot guarantee that.
+const rowOutcomeSteps = new Set([
+  'normalize', 'map_fields', 'filter', 'split', 'deduplicate', 'window', 'wasm_row_transform',
+]);
+
 export function canShareFullBuild(pipeline: PipelineDefinitionRecord, mode: string) {
   const def = pipeline.definition;
   return mode === 'full' && !def.dag && !def.entityResolution && def.fullSyncBehavior !== 'replace_datasource'
-    && def.inputs.length === 1 && def.inputs[0]!.kind !== 'dataset';
+    && def.inputs.length === 1 && def.inputs[0]!.kind !== 'dataset'
+    && def.steps.every(step => rowOutcomeSteps.has(step.kind));
 }
 
 export interface SharedBuildDecision {
