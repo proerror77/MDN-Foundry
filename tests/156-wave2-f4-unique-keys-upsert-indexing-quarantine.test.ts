@@ -2852,11 +2852,16 @@ test('Indexing drains wide disjoint batches on one stream in offset order', asyn
       ids.push(tx.id);
     }
     await f.adminDb.query(
-      `UPDATE ${f.adminDb.schema}.index_transactions t SET state = 'canceled',
+      `UPDATE ${f.adminDb.schema}.index_transactions t SET state = 'canceled', partition_hash = 0,
          entity_keys = ARRAY(SELECT 'Customer:id:' || t.offset_value || ':' || md5(i::text)
                              FROM generate_series(1, CASE WHEN t.offset_value = 3 THEN 5000 ELSE 10000 END) i)
        WHERE t.id = ANY($1::uuid[])`, [ids],
     );
+    // No eligible head in partition 1: the SCC fallback still has to inspect the wide rows.
+    assert.equal(await indexing.runOne({ partitionCount: 2, partitionId: 1 }), false);
+    assert.equal((await f.adminDb.query(
+      `SELECT 1 FROM ${f.adminDb.schema}.index_transactions WHERE applied_at IS NOT NULL`,
+    )).rowCount, 0);
     for (let n = 1; n <= ids.length; n++) {
       assert.equal(await indexing.runOne(), true);
       const applied = await f.adminDb.query<{ id: string }>(
@@ -2866,6 +2871,94 @@ test('Indexing drains wide disjoint batches on one stream in offset order', asyn
       assert.deepEqual(applied.rows.map(r => r.id), ids.slice(0, n));
     }
     assert.equal(await indexing.runOne(), false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Indexing skips locked and blocked heads without claiming the remaining queue', async () => {
+  const f = await createRlsFixture();
+  try {
+    const indexing = new Indexing(f.rlsDb, f.metadata);
+    assert.equal(await indexing.runOne(), false);
+    const submit = (stream: string, id = stream, offset = 1) => indexing.submit(f.accessA, f.model, {
+      source: 'CustomerFeed', stream, offset, mode: 'stream',
+      observedAt: '2026-12-25T16:00:00.000Z',
+      rows: [{ id, name: 'Row', email: id + '@example.org', tier: 'free', seq: 1 }],
+    });
+    await submit('gap', 'shared', 2);
+    await submit('lockedTx');
+    await submit('lockedStream');
+    await submit('blocked', 'shared');
+    await submit('first');
+    await submit('later');
+
+    const schema = f.adminDb.schema;
+    await f.adminDb.transaction(async other => {
+      await other.query(`SELECT 1 FROM ${schema}.index_transactions WHERE stream = 'lockedTx' FOR UPDATE`);
+      await other.query(`SELECT 1 FROM ${schema}.index_streams WHERE stream = 'lockedStream' FOR UPDATE`);
+      const transaction = f.rlsDb.objectScopedTransaction.bind(f.rlsDb);
+      f.rlsDb.objectScopedTransaction = (action, operation) => transaction(async client => {
+        const result = await action(client);
+        // Check both tables from the other connection before the claim commits.
+        for (const table of ['index_transactions', 'index_streams']) {
+          const available = await other.query<{ stream: string }>(
+            `SELECT stream FROM ${schema}.${table} WHERE stream IN ('blocked','first','later')
+             ORDER BY stream FOR UPDATE SKIP LOCKED`,
+          );
+          assert.deepEqual(available.rows.map(r => r.stream), ['blocked', 'later']);
+        }
+        return result;
+      }, operation);
+      assert.equal(await indexing.runOne(), true);
+    });
+    const applied = await f.adminDb.query<{ stream: string }>(
+      `SELECT stream FROM ${schema}.index_transactions WHERE applied_at IS NOT NULL`,
+    );
+    assert.deepEqual(applied.rows.map(r => r.stream), ['first']);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Indexing checks precedence only for the first runnable head across 1000 disjoint streams', async () => {
+  const f = await createRlsFixture();
+  try {
+    const args = [ownerA.owner, testOntology.id, f.model.release];
+    await f.adminDb.query(
+      `INSERT INTO ${f.schema}.index_streams(owner, ontology, source, stream)
+       SELECT $1, $2, 'CustomerFeed', i::text FROM generate_series(1, 1000) i`, args.slice(0, 2),
+    );
+    await f.adminDb.query(
+      `INSERT INTO ${f.schema}.index_transactions
+         (id, owner, ontology, release, source, stream, offset_value, mode, digest, input, scopes, state, entity_keys)
+       SELECT gen_random_uuid(), $1, $2, $3, 'CustomerFeed', i::text, 1, 'stream', i::text, '{}', '[]',
+              'canceled', ARRAY['Customer:id:' || i] FROM generate_series(1, 1000) i ORDER BY i`, args,
+    );
+    await f.adminDb.query(`ANALYZE ${f.schema}.index_streams; ANALYZE ${f.schema}.index_transactions`);
+
+    // Explain the actual claim with its own role, parameters and transaction. Count scans
+    // by SQL alias so the test doesn't depend on a specific index, node type or elapsed time.
+    type Plan = { Alias?: string; 'Actual Loops': number; Plans?: Plan[] };
+    const scans = (p: Plan): number =>
+      (p.Alias === 'prev' ? p['Actual Loops'] : 0) + (p.Plans ?? []).reduce((n, child) => n + scans(child), 0);
+    let prevScans = 0;
+    const query = f.rlsDb.query.bind(f.rlsDb);
+    f.rlsDb.query = async (sql, params, client) => {
+      if (sql.includes('.index_transactions') && sql.includes('SKIP LOCKED')) {
+        const result = await query<{ 'QUERY PLAN': [{ Plan: Plan }] }>(
+          `EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ${sql}`, params, client,
+        );
+        prevScans += scans(result.rows[0]!['QUERY PLAN'][0].Plan);
+      }
+      return query(sql, params, client);
+    };
+    assert.equal(await new Indexing(f.rlsDb, f.metadata).runOne(), true);
+    assert.equal(prevScans, 1);
+    const applied = await f.adminDb.query<{ stream: string }>(
+      `SELECT stream FROM ${f.schema}.index_transactions WHERE applied_at IS NOT NULL`,
+    );
+    assert.deepEqual(applied.rows.map(r => r.stream), ['1']);
   } finally {
     await f.close();
   }
