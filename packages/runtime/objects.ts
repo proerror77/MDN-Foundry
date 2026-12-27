@@ -26,7 +26,7 @@ import { z } from 'zod';
 import { Conflict, LimitExceededError, NotFound, OptimisticLockConflict, PermissionDenied, InvalidInput, digest, type ExecutionActor } from '../core/identity.js';
 import { PublishedOntology } from './metadata.js';
 import { Access } from './access.js';
-import { objectRefSchema, type ObjectData, type ObjectRef, type LinkData } from '../ontology/schema.js';
+import { objectRefSchema, type DerivedExpression, type ObjectData, type ObjectRef, type LinkData } from '../ontology/schema.js';
 import { combineClassification } from '../ontology/classification.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import { processLogTarget } from '../ontology/process-definition.js';
@@ -64,6 +64,7 @@ import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, 
 export type { FollowLinksPage, FollowLinksPageOptions } from './follow-cursor.js';
 export { DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT, DEFAULT_FOLLOW_LINKS_LIMIT, MAX_FOLLOW_LINKS_LIMIT } from './follow-cursor.js';
 const maxCompleteRelationships = 1_000;
+const maxDerivedBatch = 10_000;
 const maxDerivedOrderedFollowCandidates = 10_000;
 
 const instant = z.iso.datetime({ offset: true });
@@ -795,11 +796,134 @@ export class Objects {
     }
     return visibility;
   }
+  private derivedProperties() {
+    return new DerivedProperties(this, (sources, link) => this.linkedCounts(sources, link));
+  }
+  private canBatchDerived(sources: readonly ObjectRef[], target: string) {
+    return sources.length > 0 && sources.length <= maxDerivedBatch && !this.change && !this.overriddenOwner
+      && !this.model.scenario && !this.model.evaluation && !capturingDecisionReads() && !this.access.capturingObjectReads
+      && !this.db.objectScoped(this.client) && !HotEditBuffer.for(this.client, this.model, this.owner)
+      && [sources[0]!.type, target].every(type => this.model.objects.has(type)
+        && ![scenarioMetadataType, documentType, documentChunkType].includes(type) && !processLogTarget(this.model, type)
+        && this.scopesForType(type)[0] === this.owner && this.access.canRead(this.model, type)
+        && this.access.canSeeModelData(combineClassification(this.model.document.classification, this.model.object(type).classification)));
+  }
   /**
-   * The objects linked from each source along one step, as queryStored with `from` returns them for that source,
-   * from one read. Undefined when the target type needs the per-source path: it has derived properties, row
-   * policies of its own kind, or the relationship is too large to hold at once.
+   * The shared evaluator keys its caches by type/id, without owner. Only local arithmetic and direct
+   * counts may share it across follows. In particular a linked sum could reuse another owner's value.
    */
+  private derivedCountLinks(type: string): string[] | undefined {
+    const properties = this.model.object(type).properties;
+    const local = (expr: DerivedExpression): boolean => {
+      switch (expr.op) {
+        case 'literal': return true;
+        case 'property': return Object.hasOwn(properties, expr.property) && !properties[expr.property]!.derived;
+        case 'add': case 'subtract': case 'multiply': case 'divide': return local(expr.left) && local(expr.right);
+        default: return false;
+      }
+    };
+    const links = new Set<string>();
+    for (const { derived } of Object.values(properties)) {
+      if (!derived || local(derived)) continue;
+      if (derived.op !== 'linked' || derived.aggregate !== 'count' || derived.property || 'filter' in derived
+        || derived.path.length !== 1 || derived.path[0]!.as) return undefined;
+      const { link } = derived.path[0]!;
+      const target = this.model.navigation(type, link).target;
+      if (target === type || !this.model.objects.has(target)) return undefined;
+      if ('where' in derived && derived.where !== undefined) {
+        // Extended models can filter counts. Accept only a simple membership test on a stored field.
+        const where = derived.where;
+        if (!where || typeof where !== 'object' || !('op' in where) || where.op !== 'in'
+          || !('field' in where) || typeof where.field !== 'string' || !('values' in where) || !Array.isArray(where.values)
+          || Object.keys(where).some(key => !['op', 'field', 'values'].includes(key))) return undefined;
+        const fields = this.model.object(target).properties;
+        if (!Object.hasOwn(fields, where.field) || fields[where.field]!.derived) return undefined;
+      }
+      links.add(link);
+    }
+    return [...links];
+  }
+  /**
+   * A ref has no owner. Prove the batch resolves within one owner in this snapshot, even for a principal
+   * who can also read shared scopes. Bound raw edges before materializing any targets or derived values.
+   */
+  private async localLinks(sources: readonly ObjectRef[], nav: ReturnType<PublishedOntology['navigation']>, collectTargets = false) {
+    if (!this.db.transactionSecuritySnapshot(this.client)?.repeatableRead || !this.canBatchDerived(sources, nav.target)
+      || !this.access.canDefine(this.model, 'link', nav.link)
+      || !this.access.canSeeModelData(combineClassification(this.model.document.classification, this.model.links.get(nav.link)?.classification))) return undefined;
+    const sourceType = sources[0]!.type, ids = [...new Set(sources.map(ref => ref.id))];
+    const [from, to] = nav.forward ? ['from', 'to'] : ['to', 'from'];
+    const { rows } = await this.db.readQuery<{ eligible: boolean; target_ids: string[] | null }>(`WITH roots AS (
+        SELECT owner FROM ${this.db.schema}.objects
+        WHERE projection=$1 AND owner=ANY($2::text[]) AND type=$3 AND id=ANY($4::text[]) LIMIT ${maxDerivedBatch + 1}
+      ), edges AS (
+        SELECT owner, COALESCE(${from}_scope, owner) AS src, COALESCE(${to}_scope, owner) AS dst,
+          ${to}_type AS target_type, ${to}_id AS target_id FROM ${this.db.schema}.links
+        WHERE projection=$1 AND owner=ANY($2::text[]) AND ${from}_type=$3 AND ${from}_id=ANY($4::text[]) AND type=$5 LIMIT ${maxDerivedBatch + 1}
+      )
+      SELECT (SELECT count(*)=cardinality($4::text[]) AND bool_and(owner=$6) FROM roots)
+        AND (SELECT count(*)<=${maxDerivedBatch} AND COALESCE(bool_and(owner=$6 AND src=$6 AND dst=$6 AND target_type=$7),true) FROM edges)
+        AND NOT EXISTS (SELECT 1 FROM edges e JOIN ${this.db.schema}.objects o ON o.projection=$1
+          AND o.type=e.target_type AND o.id=e.target_id AND o.owner=ANY($2::text[]) AND o.owner<>$6) AS eligible,
+        ${collectTargets ? 'ARRAY(SELECT DISTINCT target_id FROM edges)' : 'NULL::text[]'} AS target_ids`,
+      [this.model.projection, this.effectiveReadScopes, sourceType, ids, nav.link, this.owner, nav.target], this.client);
+    return rows[0]?.eligible ? rows[0].target_ids ?? [] : undefined;
+  }
+  private async localDerivedBatch(
+    sources: readonly ObjectRef[], nav: ReturnType<PublishedOntology['navigation']>, countLinks: readonly string[] = [],
+  ) {
+    const ids = await this.localLinks(sources, nav, countLinks.length > 0);
+    if (!ids || (await this.batchCheckLiveReadable(sources)).size !== new Set(sources.map(ref => ref.id)).size) return false;
+    // A stored filter also reads through the ownerless object cache. Check its entire next hop in this
+    // same snapshot, without turning policy-hidden targets into required readable sources.
+    if (ids.length) {
+      const targets = ids.map(id => ({ type: nav.target, id }));
+      for (const link of countLinks) {
+        if (!await this.localLinks(targets, this.model.navigation(nav.target, link))) return false;
+      }
+    }
+    return true;
+  }
+  private async linkedCounts(sources: readonly ObjectRef[], link: string) {
+    const nav = this.model.navigation(sources[0]!.type, link);
+    if (!this.model.objects.has(nav.target) || !Object.values(this.model.object(nav.target).properties).some(p => p.derived)
+      || !this.access.canSeeModelData(this.model.document.classification) || !await this.localDerivedBatch(sources, nav)) return undefined;
+    this.access.observeClassification(this.model.document.classification);
+    const stored = await this.storedLinkedTargets(sources, nav, undefined, [], true);
+    return stored && new Map([...stored].map(([key, items]) => [key, items.length]));
+  }
+  private async followDerivedTargets(sources: readonly ObjectRef[], link: string, nav: ReturnType<PublishedOntology['navigation']>) {
+    if (this.client !== this.db.pool || !this.canBatchDerived(sources, nav.target)
+      || Object.values(this.model.object(sources[0]!.type).properties).some(p => p.derived)
+      || (Objects.kernels().mode !== 'off' && this.kernelContextAllowed())) return undefined;
+    const countLinks = this.derivedCountLinks(nav.target);
+    if (!countLinks) return undefined;
+    const refs = sources.map(ref => objectRefSchema.parse(ref));
+    const access = await this.access.fork();
+    const result = await this.db.transaction(async client => {
+      await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+      const child = new Objects(this.db, this.model, access, client);
+      if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
+      if (!await child.localDerivedBatch(refs, nav, countLinks)) return undefined;
+      access.rowRule(this.model, nav.target);
+      try {
+        const { bySource, truncated } = await child.followBatch(refs, link);
+        if (truncated) return undefined;
+        const targets = new Map<string, ObjectData[]>();
+        for (const [id, items] of bySource) targets.set(digest({ type: refs[0]!.type, id }), structuredClone(items));
+        return targets;
+      } catch (error) {
+        // The combined evaluator can exhaust its budget even if every individual follow fits.
+        if (error instanceof Conflict && error.message === 'Derived property evaluation exceeds its work limit') return undefined;
+        throw error;
+      }
+    });
+    if (!result) return undefined;
+    if (!await access.canReturn(access.dataRequirements())) throw new Conflict('Derived result permissions changed');
+    this.access.adoptReads(access);
+    return result;
+  }
+  /** Internal prefetch supplies explicit fields. Only a direct two-argument traversal may evaluate full derived targets. */
   async linkedTargets(
     sources: readonly ObjectRef[],
     link: string,
@@ -809,8 +933,16 @@ export class Objects {
     const sourceType = sources[0]?.type;
     if (!sourceType || sources.some(source => source.type !== sourceType) || processLogTarget(this.model, sourceType)) return undefined;
     const nav = this.model.navigation(sourceType, link, as), target = nav.target;
-    if (!this.model.objects.has(target) || [scenarioMetadataType, documentChunkType].includes(target) || processLogTarget(this.model, target)
-      || Object.values(this.model.object(target).properties).some(property => property.derived)) return undefined;
+    if (!this.model.objects.has(target) || [scenarioMetadataType, documentChunkType].includes(target) || processLogTarget(this.model, target)) return undefined;
+    if (Object.values(this.model.object(target).properties).some(property => property.derived))
+      return arguments.length === 2 ? this.followDerivedTargets(sources, link, nav) : undefined;
+    return this.storedLinkedTargets(sources, nav, as, linkedFields);
+  }
+  private async storedLinkedTargets(
+    sources: readonly ObjectRef[], nav: ReturnType<PublishedOntology['navigation']>, as: string | undefined,
+    linkedFields: readonly string[], countOnly = false,
+  ) {
+    const sourceType = sources[0]!.type, target = nav.target;
     await checkScopedScenario(this.db, this.model, this.access, this.client);
     this.access.definition(this.model, 'object', target);
     if (as) this.access.definition(this.model, 'interface', as);
@@ -826,7 +958,7 @@ export class Objects {
     const linkScopes = this.effectiveReadScopes;
     const targetScopes = this.scopesForType(target);
     if (!linkScopes.length || !targetScopes.length) return targets;
-    const [from, to] = nav.forward ? ['from', 'to'] : ['to', 'from'], ids = sources.map(source => source.id), limit = 50000;
+    const [from, to] = nav.forward ? ['from', 'to'] : ['to', 'from'], ids = sources.map(source => source.id), limit = countOnly ? maxDerivedBatch : 50000;
     if (this.db.objectScoped(this.client)) {
       const { rows } = await this.db.query(`SELECT l.${to}_type AS type,l.${to}_id AS id FROM ${this.db.schema}.links l
         WHERE l.projection=$1 AND l.owner=ANY($2::text[]) AND l.type=$3 AND l.${from}_type=$4 AND l.${from}_id=ANY($5::text[]) LIMIT $6`,
@@ -845,11 +977,13 @@ export class Objects {
       FROM ${tables.links} l JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.type=l.${to}_type AND o.id=l.${to}_id
       WHERE l.owner=ANY($1::text[]) AND o.owner=ANY(${targetScopesParam}::text[]) AND l.projection=$2 AND l.type=${bind(nav.link)} AND l.${from}_type=${bind(sourceType)}
         AND l.${from}_id=ANY(${bind(ids)}::text[]) AND o.type=${bind(target)} AND ${policy}
+        ${countOnly ? `AND COALESCE(l.${from}_scope,l.owner)=${bind(this.owner)}` : ''}
       ORDER BY l.${from}_id COLLATE "C", o.type COLLATE "C", o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT ${bind(limit + 1)}`, values, this.client);
     if (rows.length > limit) return undefined;
     const records = rows.map(row => ({ source: String(row.source_id), object: this.row(row) }));
     await this.linkedSecurityReads(records.map(record => record.object));
-    const fields = Object.keys(this.model.object(target).properties);
+    const definitions = this.model.object(target).properties;
+    const fields = Object.keys(definitions).filter(field => !definitions[field]?.derived);
     for (const { source, object } of records) {
       this.access.readRow(this.model, object.ref.type, object.properties);
       if (this.access.capturingObjectReads && linkedFields.length) this.checkQueryCells(object, target, linkedFields);
@@ -933,7 +1067,7 @@ export class Objects {
         catch (error) { if (!(error instanceof PermissionDenied)) throw error; }
       }
     }
-    const evaluator = new DerivedProperties(this);
+    const evaluator = this.derivedProperties();
     await evaluator.prefetch(visible);
     return Promise.all(visible.map(object => evaluator.enrich(object)));
   }
@@ -1122,7 +1256,7 @@ export class Objects {
         if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(access);
       }
     }
-    const evaluator = new DerivedProperties(this);
+    const evaluator = this.derivedProperties();
     const definitions = this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties;
     const project = async (raw: ObjectData) => {
       const enriched = await evaluator.enrich(raw);
@@ -1855,7 +1989,7 @@ export class Objects {
       ORDER BY o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT $${limit}`, values, this.client);
     if (result.rows.length > maximum) throw new LimitExceededError('Relationship exceeds the complete read limit. Use a paginated query through the Link.', { details: { limit: maximum, returned: maximum, truncated: true } });
     await this.linkedSecurityReads(result.rows.map(row=>this.row(row)));
-    const evaluator=new DerivedProperties(this), targets=result.rows.map(row=>this.visible(this.row(row)));
+    const evaluator=this.derivedProperties(), targets=result.rows.map(row=>this.visible(this.row(row)));
     await evaluator.prefetch(targets);
     return Promise.all(targets.map(object=>evaluator.enrich(object)));
   }
@@ -2087,7 +2221,7 @@ export class Objects {
     let items = visibleTargets;
     const hasDerived = Object.values(this.model.object(nav.target).properties).some(property => property.derived);
     if (hasDerived && visibleTargets.length) {
-      const evaluator = new DerivedProperties(this);
+      const evaluator = this.derivedProperties();
       await evaluator.prefetch(visibleTargets);
       items = await Promise.all(visibleTargets.map(object => evaluator.enrich(object)));
     }
@@ -2260,7 +2394,7 @@ export class Objects {
     const rawRecords = result.rows.map(row => this.row(row));
     await this.linkedSecurityReads(rawRecords);
     const orderProps = orderKeys.filter(k => k.kind !== 'ref_id').map(k => k.property);
-    const evaluator = new DerivedProperties(this);
+    const evaluator = this.derivedProperties();
     const visibleTargets = rawRecords.map(record => {
       const visible = this.visible(record);
       this.checkQueryCells(record, nav.target, orderProps);
@@ -2561,7 +2695,7 @@ export class Objects {
     const visibleList = rawList.map(record => this.visible(record));
     let enrichedList = visibleList;
     if (targetHasDerived && visibleList.length) {
-      const evaluator = new DerivedProperties(this);
+      const evaluator = this.derivedProperties();
       await evaluator.prefetch(visibleList);
       enrichedList = await Promise.all(visibleList.map(object => evaluator.enrich(object)));
     }

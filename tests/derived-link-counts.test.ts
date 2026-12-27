@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { digest, LimitExceededError, PermissionDenied } from '../packages/core/identity.js';
+import type { ObjectData, ObjectRef, OntologyDocument } from '../packages/ontology/schema.js';
+import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { createBoundedReadsScope } from '../packages/runtime/functions.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { SHARED_PUBLIC_SCOPE } from '../packages/runtime/organizations.js';
+import { fixture, principal } from './platform-fixture.js';
+
+const count = {
+  description: 'Visible children', required: false, schema: { type: 'integer' },
+  derived: { op: 'linked', path: [{ link: 'children' }], aggregate: 'count' },
+} satisfies OntologyDocument['objectTypes'][number]['properties'][string];
+const refs = (type: string, size: number) => Array.from({ length: size }, (_, index) => ({ type, id: String(index + 1) }));
+const permissions = (access: Access) => access.dataRequirements().map(item => digest(item)).sort();
+
+async function seed(t: TestContext) {
+  const { db, publisher, close } = await fixture();
+  t.after(close);
+  const doc: OntologyDocument = {
+    id: 'LinkedReads', version: '1', interfaceTypes: [], actionTypes: [], functionTypes: [], dataSources: [],
+    objectTypes: ['Root', 'Parent', 'Mixed', 'Child'].map((apiName): OntologyDocument['objectTypes'][number] => ({
+      apiName, displayName: apiName, description: apiName, primaryKey: 'id', titleProperty: 'label', interfaces: {},
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        label: { description: 'Label', schema: { type: 'string' }, required: true },
+        value: { description: 'Value', schema: { type: 'number' }, required: true },
+        ...(apiName === 'Parent' || apiName === 'Mixed' ? { total: count } : {}),
+        ...(apiName === 'Mixed' ? { sum: {
+          description: 'Sum', schema: { type: 'number' }, required: false,
+          derived: { op: 'linked', path: [{ link: 'children' }], property: 'double', aggregate: 'sum' },
+        } } : {}),
+        ...(apiName === 'Child' ? { double: {
+          description: 'Double', schema: { type: 'number' }, required: false,
+          derived: { op: 'multiply', left: { op: 'property', property: 'value' }, right: { op: 'literal', value: 2 } },
+        } } : {}),
+      },
+    })),
+    linkTypes: ['Root', 'Parent', 'Mixed'].map(type => ({
+      apiName: type + 'Children', description: 'Linked children',
+      from: { type, name: 'children', cardinality: 'many' },
+      to: { type: 'Child', name: type.toLowerCase() + 's', cardinality: 'many' },
+    })),
+  };
+  doc.linkTypes.push({
+    apiName: 'ParentRoots', description: 'Reverse links to parents',
+    from: { type: 'Parent', name: 'roots', cardinality: 'many' },
+    to: { type: 'Root', name: 'parents', cardinality: 'many' },
+  }, {
+    apiName: 'RootMixed', description: 'Roots of linked sums',
+    from: { type: 'Root', name: 'mixed', cardinality: 'many' },
+    to: { type: 'Mixed', name: 'roots', cardinality: 'many' },
+  });
+  await setGrants(db, 'publisher', [{ resource: 'PlatformFixture', permission: 'manage_definition' }, { resource: doc.id, permission: 'manage_definition' }]);
+  await publisher.refresh();
+  const model = await new Metadata(db, doc.id).publish(doc, assembleRuntime(db, [], new Map(), new Map()), publisher);
+  await setGrants(db, principal.owner, businessGrants(model));
+  const bind = [model.projection, principal.owner];
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy)
+    SELECT $1, kind,$2::jsonb FROM unnest(ARRAY['Root','Child']) kind`,
+    [doc.id, JSON.stringify({ read: { any: [{ op: 'equals', property: 'label', value: 'visible' }] }, properties: {} })]);
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT $1, $2, kind, n::text, jsonb_build_object('id',n::text, 'value',n,
+      'label',CASE WHEN n=0 THEN 'hidden' ELSE 'visible' END)
+    FROM unnest(ARRAY['Root','Parent','Mixed','Child']) kind, generate_series(0,153) n`, bind);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,kind||'Children',kind,src,'Child',dst,false,false
+    FROM unnest(ARRAY['Root','Parent','Mixed']) kind, (VALUES ('1','0'), ('1','2'), ('1','10'), ('2','2')) v(src,dst)`, bind);
+  const graph = async () => new Objects(db, model, await Access.load(db, principal));
+  return { db, graph, bind };
+}
+
+test('count-only links to a derived type batch visible targets and include empty roots', async t => {
+  const { db, graph } = await seed(t);
+  const old = await graph(), next = await graph();
+  const roots = refs('Parent', 153);
+  const reads = t.mock.method(db, 'readQuery');
+  const sql = t.mock.method(db, 'query');
+  const expected: ObjectData[] = [];
+  for (const root of roots) expected.push(await old.read(root));
+  const prior = reads.mock.callCount(), statements = sql.mock.callCount();
+  reads.mock.resetCalls();
+  sql.mock.resetCalls();
+  const result = await next.readBatch(roots);
+  t.diagnostic(`153 count roots: individual SELECTs=${prior}, batch SELECTs=${reads.mock.callCount()}, db.query=${statements} -> ${sql.mock.callCount()}`);
+  assert.deepEqual(result, expected.sort((a, b) => Buffer.compare(Buffer.from(a.ref.id), Buffer.from(b.ref.id))));
+  assert.deepEqual(permissions(next.access), permissions(old.access));
+  assert.deepEqual(roots.slice(0, 3).map(root => result.find(item => item.ref.id === root.id)?.properties.total), [2, 1, 0]);
+  assert.ok(reads.mock.callCount() > 0 && reads.mock.callCount() <= 6, 'count SELECTs should not scale with root count');
+});
+
+test('two-argument linkedTargets returns complete, ordered derived objects with follow permissions', async t => {
+  const { db, graph } = await seed(t);
+  const old = await graph(), next = await graph();
+  const roots = refs('Root', 153);
+  const reads = t.mock.method(db, 'readQuery');
+  const sql = t.mock.method(db, 'query');
+  const expected = new Map<string, ObjectData[]>();
+  for (const root of roots) expected.set(digest(root), await old.follow(root, 'children'));
+  const prior = reads.mock.callCount(), statements = sql.mock.callCount();
+  reads.mock.resetCalls();
+  sql.mock.resetCalls();
+  const scope = createBoundedReadsScope(next);
+  t.after(() => scope.close());
+  const result = await scope.objects.linkedTargets([...roots, roots[0]!], 'children');
+  t.diagnostic(`153 linked roots: individual SELECTs=${prior}, batch SELECTs=${reads.mock.callCount()}, db.query=${statements} -> ${sql.mock.callCount()}`);
+  assert.ok(result);
+  assert.deepEqual([...result], [...expected]);
+  assert.deepEqual(permissions(next.access), permissions(old.access));
+  assert.deepEqual(result.get(digest(roots[0]!))!.map(item => item.properties.double), [20, 4]);
+  assert.notEqual(result.get(digest(roots[0]!))![1], result.get(digest(roots[1]!))![0]);
+  assert.ok(reads.mock.callCount() > 0 && reads.mock.callCount() <= 6, 'follow SELECTs should not scale with root count');
+});
+
+test('count prefetch never supplies incomplete records to a value path or a captured read', async t => {
+  const { graph, db } = await seed(t);
+  const g = await graph();
+  const [first] = await g.readBatch(refs('Mixed', 1));
+  assert.equal(first?.properties.total, 2);
+  assert.equal(first?.properties.sum, 24);
+  const roots = refs('Root', 2);
+  assert.equal(await g.linkedTargets(roots, 'children', undefined, []), undefined);
+  await db.transaction(async client => {
+    const tx = new Objects(db, g.model, g.access, client);
+    const queries = t.mock.method(tx, 'queryStored');
+    assert.equal(await tx.linkedTargets(roots, 'children'), undefined);
+    const parents = await tx.readBatch(refs('Parent', 2));
+    assert.deepEqual(parents.map(row => row.properties.total), [2, 1]);
+    assert.equal(queries.mock.callCount(), 2);
+  });
+  g.access.enableObjectReadCapture();
+  assert.equal(await g.linkedTargets(roots, 'children'), undefined);
+  const [parent] = await g.readBatch(refs('Parent', 1));
+  assert.equal(parent?.properties.total, 2);
+  assert.ok(g.access.capturedObjectReadsSnapshot().some(item => item.type === 'Child'));
+});
+
+test('a missing or denied source cannot silently look like an empty relationship', async t => {
+  const { graph } = await seed(t);
+  const g = await graph();
+  const read = async (ref: ObjectRef) => {
+    const result = await g.linkedTargets([ref], 'children');
+    return result ? result.get(digest(ref)) : g.follow(ref, 'children');
+  };
+  await assert.rejects(read({ type: 'Root', id: '0' }), PermissionDenied);
+  await assert.rejects(read({ type: 'Root', id: 'missing' }), /unavailable/);
+});
+
+test('a cross-scope source edge cannot be attributed to a same-id local root', async t => {
+  const { db, graph, bind } = await seed(t);
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT projection,$3,type,id,properties FROM ${db.schema}.objects
+    WHERE projection=$1 AND owner=$2 AND type IN ('Root','Parent') AND id='3'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to,from_scope)
+    SELECT $1,$2,kind||'Children',kind,'3','Child','2',false,false,$3 FROM unnest(ARRAY['Root','Parent']) kind`,
+    [...bind, SHARED_PUBLIC_SCOPE]);
+  const g = await graph();
+  assert.equal((await g.readBatch(refs('Parent', 3)))[2]!.properties.total, 0);
+  assert.equal(await g.linkedTargets(refs('Root', 3), 'children'), undefined);
+});
+
+test('batching keeps the complete relationship limit', async t => {
+  const { db, graph, bind } = await seed(t);
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT $1,$2,'Child',n::text,jsonb_build_object('id',n::text,'label','visible','value',n)
+    FROM generate_series(154,1001) n`, bind);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'RootChildren','Root','3','Child',n::text,false,false FROM generate_series(1,1001) n`, bind);
+  const g = await graph(), root = { type: 'Root', id: '3' };
+  await assert.rejects(async () => (await g.linkedTargets([root], 'children')) ?? g.follow(root, 'children'), LimitExceededError);
+});
+
+test('an entirely empty frontier still batches and records the original permissions', async t => {
+  const { db, graph } = await seed(t);
+  const expected = await graph(), next = await graph();
+  const roots = refs('Parent', 153).slice(2);
+  for (const root of roots) await expected.read(root);
+  const reads = t.mock.method(db, 'readQuery');
+  const rows = await next.readBatch(roots);
+  t.diagnostic(`151 empty count roots: batch SELECTs=${reads.mock.callCount()}`);
+  assert.equal(rows.length, roots.length);
+  assert.ok(rows.every(row => row.properties.total === 0));
+  assert.deepEqual(permissions(next.access), permissions(expected.access));
+  assert.ok(reads.mock.callCount() <= 6);
+  const source = await graph(), batched = await graph();
+  const empty = refs('Root', 153).slice(2);
+  for (const root of empty) await source.follow(root, 'children');
+  reads.mock.resetCalls();
+  const targets = await batched.linkedTargets(empty, 'children');
+  assert.ok(targets);
+  assert.deepEqual([...targets], empty.map(ref => [digest(ref), []]));
+  assert.deepEqual(permissions(batched.access), permissions(source.access));
+  assert.ok(reads.mock.callCount() <= 5);
+});
+
+test('reverse traversal enriches nested counts while respecting a masked derived field', async t => {
+  const { db, graph, bind } = await seed(t);
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES ('LinkedReads','Parent',$1::jsonb)`,
+    [JSON.stringify({ properties: { total: { all: [{ op: 'equals', property: 'id', value: '2' }] } } })]);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'ParentRoots','Parent',src,'Root',dst,false,false FROM (VALUES ('1','1'),('2','1'),('2','2')) v(src,dst)`, bind);
+  const old = await graph(), next = await graph(), roots = refs('Root', 3);
+  const expected = new Map<string, ObjectData[]>();
+  for (const root of roots) expected.set(digest(root), await old.follow(root, 'parents'));
+  const result = await next.linkedTargets(roots, 'parents');
+  assert.ok(result);
+  assert.deepEqual([...result], [...expected]);
+  assert.deepEqual(result.get(digest(roots[0]!))!.map(item => item.properties.total), [null, 1]);
+  assert.deepEqual(permissions(next.access), permissions(old.access));
+  assert.equal(await next.linkedTargets(refs('Parent', 2), 'children'), undefined);
+  // The first hop is still local, but the count now spans owners on the next hop.
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT projection,$3,type,id,properties FROM ${db.schema}.objects
+    WHERE projection=$1 AND owner=$2 AND type='Child' AND id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  await db.query(`UPDATE ${db.schema}.links SET to_scope=$3
+    WHERE projection=$1 AND owner=$2 AND type='ParentChildren' AND from_id='2' AND to_id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  assert.equal(await next.linkedTargets(roots, 'parents'), undefined);
+});
+
+test('a nonlocal target, changed access, or an oversized batch cannot return partial targets', async t => {
+  const { db, graph, bind } = await seed(t);
+  const roots = refs('Root', 153);
+  const denied = await graph(), fork = await denied.access.fork();
+  t.mock.method(denied.access, 'fork', async () => fork);
+  t.mock.method(fork, 'canReturn', async () => false);
+  await assert.rejects(denied.linkedTargets(roots, 'children'), /permissions changed/);
+  const g = await graph();
+  assert.equal(await g.linkedTargets(refs('Root', 10001), 'children'), undefined);
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT projection,$3,type,id,properties FROM ${db.schema}.objects
+    WHERE projection=$1 AND owner=$2 AND type='Child' AND id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  await db.query(`UPDATE ${db.schema}.links SET to_scope=$3
+    WHERE projection=$1 AND owner=$2 AND type='RootChildren' AND to_id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  assert.equal(await g.linkedTargets(roots, 'children'), undefined);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'RootChildren','Root',src::text,'Child',dst::text,false,false
+    FROM generate_series(3,153) src, generate_series(3,69) dst`, bind);
+  assert.equal(await g.linkedTargets(roots.slice(2), 'children'), undefined);
+});
+
+test('linked sums cannot share a derived child value across owners and pages', async t => {
+  const { db, graph, bind } = await seed(t);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'RootMixed','Root',id,'Mixed',id,false,false FROM unnest(ARRAY['1','2']) id`, bind);
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT $1,owner,'Child',id,jsonb_build_object('id',id,'value',value,'label','visible')
+    FROM (SELECT $3::text AS owner,'2' AS id,7 AS value
+      UNION ALL SELECT $2,n::text,0 FROM generate_series(1000,1099) n) children`, [...bind, SHARED_PUBLIC_SCOPE]);
+  // One local and one shared Child/2, with the latter sorted after a whole page of zeroes.
+  await db.query(`UPDATE ${db.schema}.links SET from_id='3'
+    WHERE projection=$1 AND owner=$2 AND type='MixedChildren' AND from_id='1' AND to_id='10'`, bind);
+  await db.query(`UPDATE ${db.schema}.links SET to_scope=$3
+    WHERE projection=$1 AND owner=$2 AND type='MixedChildren' AND from_id='2' AND to_id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'MixedChildren','Mixed','2','Child',n::text,false,false FROM generate_series(1000,1099) n`, bind);
+  const old = await graph(), next = await graph(), roots = refs('Root', 2);
+  const expected: ObjectData[][] = [], result: ObjectData[][] = [];
+  for (const root of roots) expected.push(await old.follow(root, 'mixed'));
+  assert.deepEqual(expected.map(items => items[0]!.properties.sum), [4, 14]);
+  const batch = await next.linkedTargets(roots, 'mixed');
+  for (const root of roots) result.push(batch ? batch.get(digest(root))! : await next.follow(root, 'mixed'));
+  assert.deepEqual(result, expected);
+  assert.deepEqual(permissions(next.access), permissions(old.access));
+});
