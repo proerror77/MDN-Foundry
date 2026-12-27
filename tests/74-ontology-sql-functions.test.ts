@@ -15,6 +15,7 @@ import { ontologySchema, type OntologyDocument } from '../packages/ontology/sche
 import { Access, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database, type Sql } from '../packages/runtime/database.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -96,11 +97,19 @@ function makeSqlFunctionsDoc(version: string, sql: string, returns: Record<strin
   }).document;
 }
 
+async function dropTestSchema(db: Database) {
+  try {
+    // Invocation inserts reference releases. Drain them before DROP takes exclusive locks.
+    await flushFunctionInvocations(db);
+    await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`);
+  } finally {
+    await db.close();
+  }
+}
+
 test('74: publication history reads a bounded snapshot and checks distinct bodies across pages', async t => {
   const db = new Database(process.env.EIGOS_TEST_DATABASE_URL!, 'eigos_history_' + randomUUID().replaceAll('-', ''));
-  t.after(async () => {
-    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
-  });
+  t.after(() => dropTestSchema(db));
   await db.initialize();
   const doc = {
     ...makeSqlFunctionsDoc('1', 'SELECT "id", "amount" FROM "Order" WHERE "region" = $region AND "amount" >= $minAmount'),
@@ -198,8 +207,18 @@ test('74: Declarative ontology_sql Functions — validation, immutable versionin
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   const schema = 'eigos_sqlfn_' + randomUUID().replaceAll('-', '');
   const db = new Database(url, schema);
+  let closeGateway: (() => Promise<void>) | undefined;
   t.after(async () => {
-    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+    // One hook owns teardown so a failed cleanup cannot skip later resources.
+    try {
+      await closeGateway?.();
+    } finally {
+      try {
+        if (binary) await defaultKernels().stop();
+      } finally {
+        await dropTestSchema(db);
+      }
+    }
   });
   await db.initialize();
 
@@ -264,7 +283,6 @@ test('74: Declarative ontology_sql Functions — validation, immutable versionin
     return;
   }
   process.env.EIGOS_KERNEL_BIN = binary;
-  t.after(() => defaultKernels().stop());
 
   // 3. Start Gateway and invoke via SDK evaluate() + MCP evaluate_ontology + Scenario
   const devToken = 'sql-fn-suite-token-'.repeat(2);
@@ -284,8 +302,8 @@ test('74: Declarative ontology_sql Functions — validation, immutable versionin
     },
   );
   const server = host.app.listen(0, '127.0.0.1');
+  closeGateway = () => new Promise<void>(resolveClose => server.close(() => resolveClose()));
   await once(server, 'listening');
-  t.after(() => new Promise<void>(resolveClose => server.close(() => resolveClose())));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   const sdk = new OntologyClient({ baseUrl, token: devToken, ontology: v2Doc.id });

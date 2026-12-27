@@ -4,6 +4,7 @@ import { foundryEnv } from '../../core/env-compat.js';
 import { recordOperationEvent } from '../../core/operation-timing.js';
 import type { ObjectData } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
+import { commitWatermarksSql } from '../commit-watermarks.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import { recordQueryUsageRoute } from '../query-usage.js';
@@ -106,7 +107,7 @@ async function versionStamp(db: Database, model: PublishedOntology, access: Acce
   const actor = access.actorOwner;
   if (!model.scenario) {
     const { rows } = await db.query<{ owner: string; commit: string }>(
-      `SELECT owner, max(commit_seq)::text AS commit FROM ${db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner ORDER BY owner`,
+      `SELECT owner, c::text AS commit FROM (${commitWatermarksSql(db.schema)}) mc ORDER BY owner`,
       [scopes],
     );
     return rows.map(r => `${r.owner}:${r.commit}`).join(',');
@@ -114,7 +115,7 @@ async function versionStamp(db: Database, model: PublishedOntology, access: Acce
   const { rows: [row] } = await db.query<{ commits: string; revision: string | null }>(
     `SELECT
        coalesce((SELECT string_agg(owner || ':' || c::text, ',' ORDER BY owner)
-                   FROM (SELECT owner, max(commit_seq) AS c FROM ${db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner) mc), '') AS commits,
+                   FROM (${commitWatermarksSql(db.schema)}) mc), '') AS commits,
        (SELECT s.revision::text FROM ${db.schema}.scenarios s
          WHERE s.id = $2 AND (s.owner = $3 OR s.owner = ANY($1::text[]))
          LIMIT 1) AS revision`,
