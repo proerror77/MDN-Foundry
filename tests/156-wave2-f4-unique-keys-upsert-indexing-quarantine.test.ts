@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { MCP_AGENT_CORE_TOOLS, MCP_INGEST_TOOLS } from '../apps/gateway/mcp-profiles.js';
+import { jcsDigest } from '../packages/core/canonical-json.js';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, type Principal } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
@@ -2961,5 +2962,193 @@ test('Indexing checks precedence only for the first runnable head across 1000 di
     assert.deepEqual(applied.rows.map(r => r.stream), ['1']);
   } finally {
     await f.close();
+  }
+});
+
+test('approved supersession verifies native pipeline and projection evidence inside the caller transaction', async () => {
+  const doc = structuredClone(testOntology);
+  const page = {
+    id: 'page-1', name: 'Landing', url: 'https://example.test/one', path: '/one', sourceId: 'one',
+    dataScope: 'company', locale: 'en', contentIdentity: 'article', pageRole: 'landing', sourceSystem: 'search',
+    email: 'test@example.test', sourceVersion: 'v1', crawl: 'unknown', impressions: '3',
+  };
+  const metrics = { gsc_avg_position_7d: null, gsc_clicks_7d: '', gsc_impressions_28d: '', gsc_impressions_7d: '' };
+  const original = { ...page, ...metrics, inSitemap: 'false' };
+  const deposited = { ...page, sourceVersion: 'v2', impressions: '5' };
+  const later = { ...deposited, inSitemap: false };
+  const observedAt = '2026-01-02T03:04:05.678Z';
+  const type = doc.objectTypes[0]!;
+  const src = doc.dataSources[0]!;
+  src.properties = {};
+  for (const column of [...Object.keys(page), ...Object.keys(metrics)]) {
+    const field = column.replace(/_(.)/g, (_, c: string) => c.toUpperCase());
+    type.properties[field] ??= { description: field, schema: { type: 'string' }, required: false };
+    src.properties[field] = column;
+  }
+  const label = { sensitivity: 'PUBLIC' as const, compartments: [] };
+  type.properties.path!.classification = label;
+  const fixture = await createRlsFixture(doc);
+  const { rlsDb: db, model, accessA: access } = fixture;
+  const { schema: s } = db;
+  const owner = ownerA.owner;
+  const ontology = doc.id;
+  const datasource = src.apiName;
+  const oldRelease = 'a'.repeat(64), successRelease = 'b'.repeat(64);
+  const connectionId = randomUUID(), oldBuild = randomUUID(), successBuildId = randomUUID(), index = randomUUID();
+  const selected = randomUUID(), protectedId = randomUUID();
+  const oldInput = randomUUID(), newInput = randomUUID();
+  try {
+    await db.withOwner(owner, () => db.transaction(async tx => {
+      const sql = (text: string, values: unknown[] = []) => db.query(text, values, tx);
+      await sql("SET LOCAL TIME ZONE 'UTC'");
+      await sql(`INSERT INTO ${s}.data_connections
+        (id,owner,ontology,name,datasource,kind,config,classification,sync_mode,created_by)
+        VALUES ($1,$2,$3,'pages',$4,'file_csv','{}',$5,'snapshot',$2)`, [connectionId, owner, ontology, datasource, label]);
+      await sql(`INSERT INTO ${s}.objects(projection,owner,type,id,properties) VALUES ($1,$2,'Customer',$3,$4)`,
+        [model.projection, owner, page.id, { ...page, sourceSystem: 'other' }]);
+      await sql(`INSERT INTO ${s}.source_values(projection,owner,type,id,source,properties,observed_at)
+        VALUES ($1,$2,'Customer',$3,$4,$5,$6), ($1,$2,'Customer',$3,'OtherFeed',$7,$6)`,
+        [model.projection, owner, page.id, datasource, deposited, observedAt, { ...page, sourceSystem: 'other' }]);
+      for (const old of [true, false]) {
+        const release = old ? oldRelease : successRelease;
+        const pipeline = randomUUID();
+        const snapshot = old ? oldInput : newInput;
+        const count = old ? 2 : 1;
+        await sql(`INSERT INTO ${s}.releases (digest,body,definition_digest,projection,runtime_id,bindings,state)
+          SELECT $1,body,definition_digest,projection,runtime_id,bindings,'retired'
+          FROM ${s}.releases WHERE digest=$2`, [release, model.release]);
+        await sql(`INSERT INTO ${s}.pipeline_definitions
+          (id,owner,ontology,name,version,definition_digest,definition,target_datasource,created_by)
+          VALUES ($1,$2,$3,'pages',$4,$5,'{}',$6,$2)`, [pipeline, owner, ontology, old ? '1' : '2', release, datasource]);
+        await sql(`INSERT INTO ${s}.input_snapshots
+          (id,connection_id,owner,ontology,snapshot_digest,schema_json,row_count,observed_at,storage_uri,classification,created_by,complete_input)
+          VALUES ($1,$2,$3,$4,$5,'{}',$6,now()-$7::interval,'synthetic',$8,$3,true)`,
+          [snapshot, connectionId, owner, ontology, release, count, old ? '5 hours' : '3 hours', label]);
+        await sql(`INSERT INTO ${s}.pipeline_builds
+          (id,owner,ontology,release,pipeline_id,input_snapshot_ids,mode,state,input_rows,emitted_rows,quarantined_rows,
+           expectation_report,index_tx_ids,output_classification,started_by,started_at,finished_at)
+          VALUES ($1,$2,$3,$4,$5,$6,'full','succeeded',$7,$8,$9,'{}',$10,$11,$2,now()-$12::interval,now()-$13::interval)`,
+          [old ? oldBuild : successBuildId, owner, ontology, release, pipeline, [snapshot], count, old ? 0 : 1, old ? 2 : 0,
+            old ? [] : [index], label, old ? '4 hours' : '2 hours', old ? '3 hours' : '1 hour']);
+      }
+      await sql(`INSERT INTO ${s}.index_transactions
+        (id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,state,submitted_at,applied_at,applied_to_projection)
+        VALUES ($1,$2,$3,$4,$5,'default',1,'batch',$6,$7,$8,'applied',now()-interval '105 minutes',now()-interval '90 minutes',true)`,
+        [index, owner, ontology, successRelease, datasource, jcsDigest(later), { rows: [later], observedAt }, JSON.stringify(ownerA.scopes)]);
+      for (const id of [selected, protectedId]) {
+        const locator = id === selected ? 'one' : 'two';
+        const row = id === selected ? original : { ...original, id: 'page-2', path: '/missing' };
+        await sql(`INSERT INTO ${s}.quarantined_rows
+          (id,build_id,owner,ontology,datasource,input_snapshot_id,row_locator,raw_row,reason_code,reason_detail,classification,created_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'sitemap_unregistered_leaked_url','private',$9,now()-interval '210 minutes')`,
+          [id, oldBuild, owner, ontology, datasource, oldInput, locator, row, label]);
+        await sql(`INSERT INTO ${s}.pipeline_row_outcomes
+          (id,build_id,owner,ontology,input_snapshot_id,row_locator,outcome,quarantined_row_id)
+          VALUES ($1,$2,$3,$4,$5,$6,'quarantined',$7)`, [randomUUID(), oldBuild, owner, ontology, oldInput, locator, id]);
+      }
+      await sql(`INSERT INTO ${s}.pipeline_row_outcomes
+        (id,build_id,owner,ontology,input_snapshot_id,row_locator,outcome,object_type,object_id,index_tx_id)
+        VALUES ($1,$2,$3,$4,$5,'later','emitted','Customer',$6,$7)`,
+        [randomUUID(), successBuildId, owner, ontology, newInput, page.id, index]);
+
+      // Recompute approval independently, including the unselected, still-open original.
+      const hash = (expr: string) => "encode(sha256(convert_to((" + expr + ")::text,'UTF8')),'hex')";
+      const approve = async () => {
+        const { rows: [row] } = await sql(`SELECT
+          ${hash("string_agg(to_jsonb(q)::text,chr(10) ORDER BY q.id)")} AS census
+          FROM ${s}.quarantined_rows q WHERE q.state='open'`);
+        const { rows } = await sql(`SELECT q.id,
+          ${hash('to_jsonb(q)')} AS "originalSha256",
+          ${hash('jsonb_build_array(b,d,p,y)')} AS "historySha256",
+          ${hash('jsonb_build_array(f,g,h,i,z)')} AS "successSha256",
+          ${hash('to_jsonb(o)')} AS "currentSha256"
+          FROM ${s}.quarantined_rows q
+          JOIN ${s}.pipeline_builds b ON b.id=q.build_id
+          JOIN ${s}.pipeline_definitions d ON d.id=b.pipeline_id
+          JOIN ${s}.input_snapshots p ON p.id=q.input_snapshot_id
+          JOIN ${s}.pipeline_row_outcomes y ON y.quarantined_row_id=q.id
+          JOIN ${s}.pipeline_builds f ON f.id=$2
+          JOIN ${s}.pipeline_definitions g ON g.id=f.pipeline_id
+          JOIN ${s}.input_snapshots h ON h.id=$3
+          JOIN ${s}.index_transactions i ON i.id=$4
+          JOIN ${s}.pipeline_row_outcomes z ON z.build_id=f.id
+          JOIN ${s}.objects o ON o.id=$5
+          WHERE q.id=$1`, [selected, successBuildId, newInput, index, page.id]);
+        return {
+          policy: 'sitemap-registration-v1', owner, ontology, release: model.release, projection: model.projection,
+          datasource, objectType: 'Customer', pipelineName: 'pages', connectionId, successBuildId, successRelease,
+          openCount: 2, openSha256: row!.census, rows,
+        };
+      };
+      const manifest = await approve();
+      const approved = jcsDigest(manifest);
+      const service = new QuarantineService(db, { supersededManifestSha256: approved });
+      const apply = () => service.dismissSuperseded(access, model, manifest, tx);
+      const denied = (err: unknown) => err instanceof PermissionDenied && err.message === 'Quarantined row is unavailable';
+      await assert.rejects(apply(), denied); // missing maintenance locks
+      await sql(`LOCK TABLE ${s}.quarantined_rows IN SHARE ROW EXCLUSIVE MODE NOWAIT`);
+      const tables = ['ontology', 'releases', 'security_epoch', 'resource_grants', 'property_security',
+        'security_memberships', 'object_policies', 'ontology_resource_projects', 'objects', 'index_transactions',
+        'input_snapshots', 'data_connections', 'pipeline_definitions', 'pipeline_builds', 'pipeline_row_outcomes'];
+      await sql('LOCK TABLE ' + tables.map(t => s + '.' + t).join(',') + ' IN SHARE MODE NOWAIT');
+      await assert.rejects(apply(), denied); // source_values is not yet stable
+      await sql(`LOCK TABLE ${s}.source_values IN SHARE MODE NOWAIT`);
+      await assert.rejects(service.get(access, model, selected, tx), denied);
+      await sql('SAVEPOINT approved');
+      await sql(`INSERT INTO ${s}.quarantined_rows
+        (id,owner,ontology,source_kind,source_id,datasource,row_locator,raw_row,reason_code,reason_detail,classification,state,resolved_at,resolved_by)
+        VALUES ($1,$2,$3,'indexer',$4,$5,'index:row[0]',$6,'invalid','private',$7,'dismissed',now(),$2)`,
+        [randomUUID(), owner, ontology, index, datasource, later, label]);
+      assert.deepEqual(await approve(), manifest, 'dismissed indexer failures are outside the open census');
+      await assert.rejects(apply(), denied);
+      await sql('ROLLBACK TO approved');
+      await sql(`UPDATE ${s}.quarantined_rows SET reason_detail='changed' WHERE id=$1`, [protectedId]);
+      await assert.rejects(apply(), denied);
+      await sql('ROLLBACK TO approved');
+      for (const mutation of [
+        "SET LOCAL eigos.ontology TO 'elsewhere'",
+        "SET LOCAL eigos.member_access TO 'true'",
+        "UPDATE @.quarantined_rows SET tenant_id='elsewhere'",
+        "UPDATE @.quarantined_rows SET classification='{}'",
+        "UPDATE @.quarantined_rows SET raw_row=raw_row-'inSitemap'",
+        "UPDATE @.quarantined_rows SET raw_row=raw_row || '{\"inSitemap\":true}'::jsonb",
+        "UPDATE @.quarantined_rows SET raw_row=raw_row || '{\"unknown\":1}'::jsonb",
+        "UPDATE @.quarantined_rows SET raw_row=raw_row || '{\"gsc_clicks_7d\":3}'::jsonb",
+        "UPDATE @.pipeline_row_outcomes SET row_locator='wrong' WHERE outcome='quarantined'",
+        "UPDATE @.pipeline_row_outcomes SET outcome='dropped' WHERE outcome='emitted'",
+        "UPDATE @.releases SET state='prepared' WHERE state='active'",
+        "UPDATE @.releases SET body=jsonb_set(body,'{dataSources,0,properties,path}','\"changed\"') WHERE state='retired'",
+        "UPDATE @.data_connections SET datasource=NULL",
+        'UPDATE @.index_transactions SET applied_to_projection=false',
+        "DELETE FROM @.source_values WHERE source='CustomerFeed'",
+        "UPDATE @.source_values SET observed_at=observed_at+interval '1 microsecond' WHERE source='CustomerFeed'",
+        "UPDATE @.source_values SET properties=properties || '{\"impressions\":\"4\"}'::jsonb WHERE source='CustomerFeed'",
+        "UPDATE @.index_transactions SET input=jsonb_set(input,'{rows,0,sourceSystem}','\"other\"')",
+        "UPDATE @.objects SET properties=properties || '{\"path\":\"different\"}'::jsonb",
+        'UPDATE @.input_snapshots SET complete_input=false',
+        "UPDATE @.pipeline_builds SET finished_at=now() WHERE quarantined_rows>0",
+        "UPDATE @.pipeline_builds SET mode='replay_quarantined' WHERE emitted_rows=1",
+        "INSERT INTO @.property_security(ontology,type,property) VALUES ('Wave2F4Ontology','Customer','path')",
+        "DELETE FROM @.resource_grants WHERE permission='ingest_source'",
+        "DELETE FROM @.resource_grants WHERE permission='manage_definition'",
+      ]) {
+        await sql(mutation.replace('@.', s + '.'));
+        const changed = await approve();
+        const attempt = new QuarantineService(db, { supersededManifestSha256: jcsDigest(changed) });
+        await assert.rejects(attempt.dismissSuperseded(access, model, changed, tx), denied, mutation);
+        await sql('ROLLBACK TO approved');
+      }
+
+      assert.deepEqual(await apply(), { status: 'dismissed', count: 1, manifestSha256: approved });
+      await assert.rejects(apply(), denied);
+      const result = await sql(`SELECT state,raw_row,resolved_by,resolution_note FROM ${s}.quarantined_rows WHERE id=$1`, [selected]);
+      assert.deepEqual(result.rows, [{ state: 'dismissed', raw_row: original, resolved_by: owner, resolution_note: manifest.policy + ':' + approved }]);
+      const untouched = await sql(`SELECT id FROM ${s}.quarantined_rows WHERE state='open'`);
+      assert.deepEqual(untouched.rows, [{ id: protectedId }]);
+      await sql('ROLLBACK TO approved');
+      assert.deepEqual(await approve(), manifest);
+    }), { ontology });
+  } finally {
+    await fixture.close();
   }
 });

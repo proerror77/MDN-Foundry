@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, InvalidInput, NotFound, PermissionDenied } from '../core/identity.js';
+import { jcsDigest } from '../core/canonical-json.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
 import { classificationSchema, combineClassification, type Classification } from '../ontology/classification.js';
 import type { ObjectData } from '../ontology/schema.js';
 import { validator } from '../ontology/model.js';
@@ -471,8 +472,271 @@ function mergeQuarantinePatch(
   return out;
 }
 
+// Single-purpose, native-only maintenance contract. Approval comes from trusted
+// server configuration, never from the request. A fresh approval covers the
+// whole open census as well as every selected original and its later evidence.
+const hex256 = z.string().regex(/^[0-9a-f]{64}$/);
+const name = z.string().min(1).max(200);
+const supersessionManifest = z.strictObject({
+  policy: z.literal('sitemap-registration-v1'), owner: name, ontology: name,
+  release: hex256, projection: name, datasource: name, objectType: name, pipelineName: name,
+  connectionId: z.uuid(), successBuildId: z.uuid(), successRelease: hex256,
+  openCount: z.int().positive(), openSha256: hex256,
+  rows: z.array(z.strictObject({
+    id: z.uuid(), originalSha256: hex256, historySha256: hex256,
+    successSha256: hex256, currentSha256: hex256,
+  })).min(1).max(500),
+});
+type SupersessionManifest = z.infer<typeof supersessionManifest>;
+const identityFields = ['id', 'url', 'path', 'sourceId', 'dataScope', 'locale', 'contentIdentity', 'name', 'pageRole'];
+const emptyMetrics = new Set(['gsc_avg_position_7d', 'gsc_clicks_7d', 'gsc_impressions_28d', 'gsc_impressions_7d']);
+const evidenceTables = [
+  'ontology', 'releases', 'security_epoch', 'resource_grants', 'property_security',
+  'security_memberships', 'object_policies', 'ontology_resource_projects', 'objects', 'source_values',
+  'index_transactions', 'input_snapshots', 'data_connections', 'pipeline_definitions',
+  'pipeline_builds', 'pipeline_row_outcomes', 'quarantined_rows',
+];
+
+function checkPage(
+  access: Access,
+  model: PublishedOntology,
+  proof: Record<string, unknown>,
+  manifest: SupersessionManifest,
+) {
+  const { datasource, objectType } = manifest;
+  const original = proof.original;
+  const emitted = proof.emitted;
+  const current = proof.current_properties;
+  const source = model.sources.get(datasource);
+  if (!source || source.objectType !== objectType || !isPlainRecord(original) || !isPlainRecord(emitted) ||
+      !isPlainRecord(current) || !isPlainRecord(original.raw_row)) denyQuarantineSnapshot();
+
+  // The sole non-property is a negative import flag, never a missing, newly
+  // mapped or caller-selected field. All other fields retain native policy.
+  const { inSitemap, ...mapped } = original.raw_row;
+  const { inSitemap: registered, ...next } = emitted;
+  const columns = Object.values(source.properties);
+  if (inSitemap !== 'false' || (registered !== false && registered !== 'false') ||
+      Object.hasOwn(model.object(objectType).properties, 'inSitemap') ||
+      Object.keys(source.properties).some(field => !Object.hasOwn(model.object(objectType).properties, field)) ||
+      new Set(columns).size !== columns.length || columns.length !== Object.keys(mapped).length ||
+      columns.some(c => c.includes('.') || !Object.hasOwn(mapped, c)) ||
+      columns.some(c => !Object.hasOwn(next, c) && !(emptyMetrics.has(c) && (mapped[c] === '' || mapped[c] === null))) ||
+      Object.keys(next).some(c => !columns.includes(c))) denyQuarantineSnapshot();
+  for (const field of [...identityFields, 'sourceSystem']) {
+    const value = mapped[field];
+    if (source.properties[field] !== field || typeof value !== 'string' || !value.trim() ||
+        emitted[field] !== value || (field !== 'sourceSystem' && current[field] !== value)) denyQuarantineSnapshot();
+  }
+  if (model.object(objectType).primaryKey !== 'id') denyQuarantineSnapshot();
+  z.iso.datetime({ offset: true }).parse(proof.source_observed_at);
+  const properties = Object.fromEntries(Object.entries(source.properties)
+    .map(([field, column]) => [field, resolveQuarantineSourcePath(emitted, column)]));
+  const parsed = model.parseObject({ type: objectType, id: String(emitted.id) }, properties);
+  if (jcsDigest(parsed) !== jcsDigest(proof.source_properties)) denyQuarantineSnapshot();
+
+  const record = mapUnifiedQuarantinedRow(original);
+  if (record.tenantId !== manifest.owner || record.owner !== manifest.owner || record.ontology !== manifest.ontology ||
+      record.datasource !== datasource || record.sourceKind !== 'pipeline' || record.state !== 'open' ||
+      record.reasonCode !== 'sitemap_unregistered_leaked_url') denyQuarantineSnapshot();
+  authorizeQuarantineRowAccess(access, model, { ...record, rawRow: mapped, rawPayload: mapped }, true);
+  authorizeQuarantineSnapshot(access, model, { ...record, rawRow: next, rawPayload: next }, objectType, source.properties);
+  access.readRow(model, objectType, current);
+  if (!identityFields.every(field => access.cell(model, objectType, field, current))) denyQuarantineSnapshot();
+  for (const label of [original.classification, proof.old_classification, proof.new_classification,
+    proof.connection_classification, proof.old_output, proof.new_output]) {
+    access.requireDataClassification(classificationSchema.parse(label));
+  }
+}
+
+// jsonb::text is intentionally hashed in PostgreSQL (UTC). Do not round-trip
+// timestamps or numeric input through JavaScript before comparing approvals.
+function supersessionSql(s: string): string {
+  return `
+    WITH selected AS MATERIALIZED (
+      SELECT q.* FROM ${s}.quarantined_rows q
+      WHERE q.owner=$1 AND q.ontology=$2 AND q.datasource=$3 AND q.state='open'
+        AND q.id=ANY($4::uuid[]) AND q.source_kind='pipeline' AND q.tenant_id IN ('',$1)
+        AND (q.object_type IS NULL OR q.object_type=$5) AND (q.source_id IS NULL OR q.source_id=q.build_id::text)
+        AND q.reason_code='sitemap_unregistered_leaked_url' AND q.row_locator<>''
+        AND q.replayed_build_id IS NULL AND q.resolved_at IS NULL AND q.resolved_by IS NULL AND q.resolution_note IS NULL
+      ORDER BY q.id FOR UPDATE OF q
+    ), compatible AS MATERIALIZED (
+      SELECT r.digest FROM ${s}.releases r
+      WHERE r.body->>'id'=$2 AND r.state IN ('active','retired')
+        AND r.digest IN (SELECT b.release FROM selected q JOIN ${s}.pipeline_builds b ON b.id=q.build_id
+                         UNION ALL SELECT $6::text UNION ALL SELECT $7::text)
+        AND (SELECT x FROM jsonb_array_elements(r.body->'dataSources') x WHERE x->>'apiName'=$3)=$8::jsonb
+        AND (SELECT x->>'primaryKey' FROM jsonb_array_elements(r.body->'objectTypes') x WHERE x->>'apiName'=$5)='id'
+    ), success AS MATERIALIZED (
+      SELECT b.id, b.started_at, p.id AS snap, p.classification,
+        b.output_classification, i.id AS tx, i.input,
+        jsonb_build_array(to_jsonb(b),to_jsonb(d),to_jsonb(p),to_jsonb(i)) AS evidence
+      FROM ${s}.pipeline_builds b
+      JOIN ${s}.pipeline_definitions d ON d.id=b.pipeline_id AND d.owner=$1 AND d.ontology=$2
+        AND d.name=$9 AND d.target_datasource=$3
+      JOIN ${s}.input_snapshots p ON b.input_snapshot_ids=ARRAY[p.id] AND p.owner=$1 AND p.ontology=$2
+        AND p.connection_id=$10 AND p.complete_input AND p.payload_expired_at IS NULL
+      JOIN ${s}.index_transactions i ON b.index_tx_ids=ARRAY[i.id] AND i.owner=$1 AND i.ontology=$2
+        AND i.source=$3 AND i.release=b.release AND i.state='applied' AND i.applied_at IS NOT NULL AND i.applied_to_projection
+      WHERE b.id=$11 AND b.owner=$1 AND b.ontology=$2 AND b.release=$6 AND b.release IN (SELECT digest FROM compatible)
+        AND b.mode='full' AND b.parent_build_id IS NULL AND b.state='succeeded' AND b.finished_at>=b.started_at
+        AND b.input_rows=b.emitted_rows AND b.input_rows=p.row_count AND b.input_rows=jsonb_array_length(i.input->'rows')
+        AND b.dropped_rows=0 AND b.merged_rows=0 AND b.quarantined_rows=0
+        AND NOT EXISTS (SELECT FROM ${s}.quarantined_rows q WHERE q.build_id=b.id)
+        -- Per-row indexing failures can outlive a successful build, even after dismissal.
+        AND NOT EXISTS (SELECT FROM ${s}.quarantined_rows q WHERE q.owner=$1 AND q.ontology=$2
+          AND q.source_kind='indexer' AND q.source_id=i.id::text)
+        AND EXISTS (
+          SELECT FROM ${s}.pipeline_row_outcomes a WHERE a.build_id=b.id
+          HAVING count(*)=b.input_rows AND count(DISTINCT a.row_locator)=b.input_rows
+            AND count(DISTINCT a.object_id)=b.input_rows
+            AND count(*) FILTER (WHERE a.owner=$1 AND a.ontology=$2 AND a.outcome='emitted'
+              AND a.input_snapshot_id=p.id AND a.index_tx_id=i.id AND a.quarantined_row_id IS NULL
+              AND a.object_type=$5 AND a.object_id<>'' AND a.row_locator<>'')=b.input_rows
+            AND array_agg(a.object_id ORDER BY a.object_id)=
+                ARRAY(SELECT item->>'id' FROM jsonb_array_elements(i.input->'rows') item ORDER BY 1))
+        AND NOT EXISTS (SELECT FROM ${s}.pipeline_builds newer JOIN ${s}.pipeline_definitions def ON def.id=newer.pipeline_id
+          WHERE newer.owner=$1 AND newer.ontology=$2 AND def.target_datasource=$3
+            AND newer.id<>b.id AND newer.started_at>=b.started_at)
+        AND NOT EXISTS (SELECT FROM ${s}.index_transactions newer WHERE newer.owner=$1 AND newer.ontology=$2
+          AND newer.source=$3 AND newer.id<>i.id AND newer.submitted_at>=i.submitted_at)
+    )
+    SELECT q.id, to_jsonb(q) AS original, x.item AS emitted, o.properties AS current_properties,
+      v.properties AS source_properties, f.input->'observedAt' AS source_observed_at,
+      old.classification AS old_classification, b.output_classification AS old_output,
+      f.classification AS new_classification, f.output_classification AS new_output, c.classification AS connection_classification,
+      encode(sha256(convert_to(to_jsonb(q)::text,'UTF8')),'hex') AS original_sha,
+      encode(sha256(convert_to(jsonb_build_array(to_jsonb(b),to_jsonb(d),to_jsonb(old),to_jsonb(y))::text,'UTF8')),'hex') AS history_sha,
+      encode(sha256(convert_to((f.evidence || jsonb_build_array(to_jsonb(z)))::text,'UTF8')),'hex') AS success_sha,
+      encode(sha256(convert_to(to_jsonb(o)::text,'UTF8')),'hex') AS current_sha
+    FROM selected q
+    JOIN ${s}.pipeline_builds b ON b.id=q.build_id AND b.owner=$1 AND b.ontology=$2
+      AND b.release IN (SELECT digest FROM compatible) AND b.state='succeeded' AND b.mode='full'
+      AND b.parent_build_id IS NULL AND b.finished_at>=b.started_at AND b.quarantined_rows>0
+      AND b.quarantined_rows=(SELECT count(*) FROM ${s}.quarantined_rows u WHERE u.build_id=b.id)
+    JOIN ${s}.pipeline_definitions d ON d.id=b.pipeline_id AND d.owner=$1 AND d.ontology=$2
+      AND d.name=$9 AND d.target_datasource=$3
+    JOIN ${s}.input_snapshots old ON old.id=q.input_snapshot_id AND old.owner=$1 AND old.ontology=$2
+      AND old.connection_id=$10 AND b.input_snapshot_ids=ARRAY[old.id] AND old.complete_input AND old.row_count=b.input_rows
+      AND old.payload_expired_at IS NULL
+    JOIN ${s}.pipeline_row_outcomes y ON y.build_id=b.id AND y.owner=$1 AND y.ontology=$2
+      AND y.input_snapshot_id=old.id AND y.row_locator=q.row_locator AND y.quarantined_row_id=q.id
+      AND y.outcome='quarantined' AND y.object_type IS NULL AND y.object_id IS NULL AND y.index_tx_id IS NULL
+      AND y.index_payload IS NULL
+      AND 1=(SELECT count(*) FROM ${s}.pipeline_row_outcomes a WHERE a.build_id=b.id
+        AND (a.row_locator=q.row_locator OR a.quarantined_row_id=q.id))
+    JOIN ${s}.data_connections c ON c.id=$10 AND c.owner=$1 AND c.ontology=$2
+      AND c.datasource=$3 AND c.kind='file_csv' AND c.sync_mode='snapshot'
+    JOIN success f ON f.started_at>b.finished_at AND f.started_at>q.created_at AND f.snap<>old.id
+    JOIN ${s}.pipeline_row_outcomes z ON z.build_id=f.id AND z.owner=$1 AND z.ontology=$2
+      AND z.object_type=$5 AND z.object_id=q.raw_row->>'id' AND z.outcome='emitted' AND z.quarantined_row_id IS NULL
+      AND z.input_snapshot_id=f.snap AND z.index_tx_id=f.tx AND z.row_locator<>''
+    JOIN LATERAL jsonb_array_elements(f.input->'rows') x(item) ON x.item->>'id'=z.object_id
+      AND (z.index_payload IS NULL OR z.index_payload=x.item)
+    JOIN ${s}.objects o ON o.owner=$1 AND o.projection=$12 AND o.type=$5 AND o.id=z.object_id
+    -- The merged object may come from a different source. Compare this source's
+    -- exact mapped JSONB before JS can round timestamps or numeric values.
+    JOIN ${s}.source_values v ON v.owner=o.owner AND v.projection=o.projection AND v.type=o.type AND v.id=o.id
+      AND v.source=$3 AND v.observed_at=(f.input->>'observedAt')::timestamptz
+      AND v.properties=(SELECT jsonb_object_agg(m.field,x.item->m.col)
+        FROM jsonb_each_text($8::jsonb->'properties') m(field,col) WHERE x.item ? m.col)
+    JOIN ${s}.ontology n ON n.id=$2 AND n.release=$7
+    JOIN ${s}.releases live ON live.digest=n.release AND live.state='active' AND live.digest IN (SELECT digest FROM compatible)
+      AND live.projection=o.projection AND live.definition_digest=$13 AND live.runtime_id=$14
+    ORDER BY q.id`;
+}
+
 export class QuarantineService {
-  constructor(private readonly db: Database) {}
+  private readonly supersededManifestSha256?: string;
+
+  constructor(private readonly db: Database, approval?: { supersededManifestSha256: string }) {
+    this.supersededManifestSha256 = approval?.supersededManifestSha256;
+  }
+
+  /**
+   * Receipt-only resolution of an approved, subsequently registered sitemap
+   * batch. Call inside a managed maintenance transaction with the evidence and
+   * ACL tables held stable. On rejection the caller must abort its transaction.
+   * Deliberately absent from the service registry, gateway and SDK.
+   */
+  async dismissSuperseded(access: Access, model: PublishedOntology, input: unknown, client: Sql) {
+    try {
+      const approved = this.supersededManifestSha256;
+      if (!approved || !this.db.ownerIsolation || model.scenario !== undefined || model.evaluation !== undefined ||
+          !this.db.transactionSecuritySnapshot(client)) denyQuarantineSnapshot();
+      const m = supersessionManifest.parse(input);
+      const { owner, ontology, datasource, objectType } = m;
+      const ids = m.rows.map(r => r.id);
+      if (jcsDigest(m) !== approved || ids.some((id, i) => i > 0 && ids[i - 1]! >= id) || ids.length > m.openCount ||
+          owner !== access.actorOwner || owner !== access.principal.owner || access.principal.memberAccess ||
+          access.principal.memberAudience || access.principal.actorOwner || model.document.id !== ontology ||
+          model.release !== m.release || model.projection !== m.projection) denyQuarantineSnapshot();
+      requireScope(access.principal, 'ontology:read');
+      requireScope(access.principal, 'ontology:write');
+      const s = this.db.schema;
+      const source = model.sources.get(datasource);
+      if (!source || source.objectType !== objectType) denyQuarantineSnapshot();
+      const target = ontology + '/datasource/' + datasource;
+      const locked = await this.db.query(`
+        SELECT 1 WHERE current_setting('TimeZone')='UTC' AND current_setting('transaction_read_only')='off'
+        AND current_setting('transaction_isolation')='read committed'
+        AND current_setting('eigos.owner', true)=$2 AND current_setting('eigos.ontology', true)=$3
+        AND current_setting('eigos.member_access', true)=''
+        AND NOT EXISTS (
+          SELECT FROM unnest($1::text[]) t WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_locks l WHERE l.pid=pg_backend_pid() AND l.granted AND l.locktype='relation'
+              AND l.relation=to_regclass('${s}.'||t)
+              AND (l.mode IN ('ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')
+                OR (t<>'quarantined_rows' AND l.mode='ShareLock'))))
+        AND EXISTS (SELECT FROM ${s}.resource_grants WHERE subject=$2 AND resource=$3 AND permission='manage_definition')
+        AND EXISTS (SELECT FROM ${s}.resource_grants WHERE subject=$2 AND resource=$4 AND permission='ingest_source')`,
+        [evidenceTables, owner, ontology, target], client);
+      if (locked.rowCount !== 1) denyQuarantineSnapshot();
+      await access.refresh(client, [ontology]);
+      access.requireReadScope(owner);
+      access.requireWriteScope(owner, ontology);
+      access.require(ontology, 'manage_definition', ontology);
+      access.require(ontology, 'ingest_source', target);
+      access.definition(model, 'datasource', datasource);
+      access.read(model, objectType);
+      if (!access.readScopesForType(model, objectType).includes(owner)) denyQuarantineSnapshot();
+      const provider = model.functions.get(source.function)?.source;
+      if (provider) access.source(model, provider);
+
+      const open = await this.db.query(`
+        SELECT 1 FROM ${s}.quarantined_rows q
+        WHERE q.owner=$1 AND q.ontology=$2 AND q.datasource=$3 AND q.state='open'
+        HAVING count(*)=$4 AND encode(sha256(convert_to(string_agg(to_jsonb(q)::text,chr(10) ORDER BY q.id),'UTF8')),'hex')=$5`,
+        [owner, ontology, datasource, m.openCount, m.openSha256], client);
+      if (open.rowCount !== 1) denyQuarantineSnapshot();
+      const proofs = await this.db.query(supersessionSql(s), [
+        owner, ontology, datasource, ids, objectType, m.successRelease, m.release, JSON.stringify(source),
+        m.pipelineName, m.connectionId, m.successBuildId, m.projection, model.digest, model.runtimeId,
+      ], client);
+      if (proofs.rows.length !== ids.length) denyQuarantineSnapshot();
+      for (const [i, proof] of proofs.rows.entries()) {
+        const approvedRow = m.rows[i]!;
+        if (approvedRow.id !== proof.id || approvedRow.originalSha256 !== proof.original_sha ||
+            approvedRow.historySha256 !== proof.history_sha || approvedRow.successSha256 !== proof.success_sha ||
+            approvedRow.currentSha256 !== proof.current_sha) denyQuarantineSnapshot();
+        checkPage(access, model, proof, m);
+      }
+      const result = await this.db.query(`
+        UPDATE ${s}.quarantined_rows
+        SET state='dismissed',resolved_at=now(),resolved_by=$1,last_seen_at=now(),resolution_note=$5
+        WHERE owner=$1 AND ontology=$2 AND datasource=$3 AND id=ANY($4::uuid[]) AND state='open'
+        RETURNING id`, [owner, ontology, datasource, ids, m.policy + ':' + approved], client);
+      if (result.rowCount !== ids.length || result.rows.map(r => r.id).sort().some((id, i) => id !== ids[i])) {
+        denyQuarantineSnapshot();
+      }
+      return { status: 'dismissed' as const, count: ids.length, manifestSha256: approved };
+    } catch {
+      // Do not distinguish a bad request, unavailable original, denied column,
+      // stale witness or DB error. No values, identifiers or nested causes.
+      denyQuarantineSnapshot();
+    }
+  }
 
   async record(
     access: Access,
