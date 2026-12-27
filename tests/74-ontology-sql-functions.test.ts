@@ -5,15 +5,16 @@ import { existsSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
+import type { QueryResultRow } from 'pg';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { Conflict, FunctionFailed, type Principal } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
-import type { OntologyDocument } from '../packages/ontology/schema.js';
+import { ontologySchema, type OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
-import { Database } from '../packages/runtime/database.js';
+import { Database, type Sql } from '../packages/runtime/database.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -94,6 +95,74 @@ function makeSqlFunctionsDoc(version: string, sql: string, returns: Record<strin
     actionTypes: [...scenarioReviewDefinitions],
   }).document;
 }
+
+test('74: publication history reads a bounded snapshot and checks distinct bodies across pages', async t => {
+  const db = new Database(process.env.EIGOS_TEST_DATABASE_URL!, 'eigos_history_' + randomUUID().replaceAll('-', ''));
+  t.after(async () => {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+  });
+  await db.initialize();
+  const doc = {
+    ...makeSqlFunctionsDoc('1', 'SELECT "id", "amount" FROM "Order" WHERE "region" = $region AND "amount" >= $minAmount'),
+    valueTypes: [{ apiName: 'Label', description: 'Order label', version: '1', schema: { type: 'string' } }],
+  };
+  const metadata = new Metadata(db, doc.id);
+  const runtime = assembleRuntime(db, new Ontology(doc).resolvedDocument.functionTypes, new Map(), new Map());
+  await setGrants(db, 'publisher', [{ resource: doc.id, permission: 'manage_definition' }]);
+  const publisher = await Access.load(db, { owner: 'publisher', scopes: [] });
+  await metadata.publish(doc, runtime, publisher);
+
+  // The final retired release shares a digest hint with the others. Its body can still differ.
+  const old = { ...doc, version: 'retired' };
+  await db.query(`INSERT INTO ${db.schema}.releases (digest, definition_digest, body, state)
+    SELECT 'history-' || i, 'same-hint', $1::jsonb, 'retired' FROM generate_series(1, 6) i`, [old]);
+  const differentFunction = { ...old, functionTypes: [{ ...old.functionTypes[0]!, description: 'Changed function' }] };
+  const differentType = { ...old, valueTypes: [{ ...old.valueTypes[0]!, schema: { type: 'string', minLength: 1 } }] };
+  const update = `UPDATE ${db.schema}.releases SET body=$1 WHERE digest='history-6'`;
+
+  await db.transaction(async client => {
+    const prepare = () => metadata.prepare(doc, runtime, publisher, undefined, undefined, { client });
+    const query = db.query.bind(db);
+    const pages: number[] = [];
+    const parse = t.mock.method(ontologySchema, 'parse');
+    const checkClosed = async () => {
+      const cursors = await query('SELECT name FROM pg_cursors WHERE statement LIKE $1', ['%' + db.schema + '.releases%'], client);
+      assert.deepEqual(cursors.rows, []);
+    };
+    db.query = async <T extends QueryResultRow>(sql: string, params?: unknown[], tx?: Sql) => {
+      const result = await query<T>(sql, params, tx);
+      if (/^FETCH /i.test(sql) || (/^SELECT body FROM/i.test(sql) && sql.includes("'active','retired'"))) {
+        assert.equal(tx, client);
+        pages.push(result.rows.length);
+        // Another connection changes a still-unread release. Only the next prepare can see it.
+        if (pages.length === 1) await query(update, [differentFunction]);
+      }
+      return result;
+    };
+    await prepare();
+    await checkClosed();
+    assert.deepEqual(pages, [2, 2, 2, 1]);
+    const retired = parse.mock.calls.filter(call => (call.arguments[0] as OntologyDocument).version === old.version);
+    assert.equal(retired.length, 1, 'compile identical retired bodies only once across pages');
+    parse.mock.restore();
+    await assert.rejects(prepare, (e: unknown) => e instanceof Conflict && /Function versions are immutable/.test(e.message));
+    await checkClosed();
+    await query(update, [differentType], client);
+    await assert.rejects(prepare, (e: unknown) => e instanceof Conflict && /Value Type constraints/.test(e.message));
+    await checkClosed();
+    await query(update, [old], client);
+    await prepare();
+    await checkClosed();
+
+    // A failed FETCH aborts the transaction. CLOSE must not replace that error with 25P02.
+    await query('SAVEPOINT history_error', [], client);
+    db.query = (sql, params, tx) => query(sql.startsWith('FETCH ') ? 'SELECT 1/0' : sql, params, tx);
+    await assert.rejects(prepare, { code: '22012' });
+    db.query = query;
+    await query('ROLLBACK TO SAVEPOINT history_error', [], client);
+    await checkClosed();
+  });
+});
 
 test('74: Declarative ontology_sql Functions — validation, immutable versioning, Gateway/MCP/SDK execution, Scenario support', async t => {
   const binary = resolveKernelBinary();
