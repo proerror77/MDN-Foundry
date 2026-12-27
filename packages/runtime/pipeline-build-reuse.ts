@@ -85,10 +85,11 @@ async function requireBuildReceipts(
         GROUP BY index_tx_id
      )
      SELECT count(*)=cardinality($5::uuid[]) AND coalesce(sum(n),0)=$6::bigint
-        -- Infer the full chunk width from the ledger. Only the final offset
-        -- can be shorter. Zero outputs must have no associated transactions.
+        -- Only the final offset can be shorter than the writer's full
+        -- chunk width (1000 for standard writes, 10000 for bulk writes).
         AND coalesce(max(n),0)<=$7::int
-        AND (count(*)<=1 OR min(n) FILTER (WHERE index_tx_id<>($5::uuid[])[cardinality($5)])=max(n))
+        AND (count(*)<=1 OR (max(n) IN (1000, $7::int)
+             AND min(n) FILTER (WHERE index_tx_id<>($5::uuid[])[cardinality($5)])=max(n)))
         AND coalesce(bool_and(bound AND index_tx_id IS NOT NULL AND index_tx_id=ANY($5)),true) AS valid
        FROM chunks`,
     [row.id, row.owner, row.ontology, row.original_id, ids, row.emitted_rows, maxChunkRows], client,

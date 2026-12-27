@@ -462,6 +462,11 @@ test('an applied chunk beside a failed one cannot cause a full batch retry', asy
     first = await run(input.id);
   }
   assert.equal(first.indexTxIds.length, 2);
+  const moved = await db.query(`UPDATE ${db.schema}.pipeline_row_outcomes SET index_tx_id=$3
+    WHERE build_id=$1 AND index_tx_id=$2 AND object_id='999' RETURNING id`, [first.id, first.indexTxIds[0], first.indexTxIds[1]]);
+  assert.equal(moved.rows.length, 1);
+  await assert.rejects(run(input.id), /index receipt/i, 'a 999 + 2 split cannot replace the recorded 1000 + 1 split');
+  await db.query(`UPDATE ${db.schema}.pipeline_row_outcomes SET index_tx_id=$2 WHERE id=$1`, [moved.rows[0]!.id, first.indexTxIds[0]]);
   await db.query(`UPDATE ${db.schema}.pipeline_builds SET index_tx_ids=$2 WHERE id=$1`, [first.id, [...first.indexTxIds].reverse()]);
   await assert.rejects(run(input.id), /index receipt/i, 'a short chunk cannot precede a full one');
   await db.query(`UPDATE ${db.schema}.pipeline_builds SET index_tx_ids=$2 WHERE id=$1`, [first.id, first.indexTxIds]);
