@@ -229,6 +229,7 @@ export class Access {
   private properties = new Set<string>();
   private required = new Map<string, Requirement>();
   private data = new Map<string, Requirement>();
+  private readonly rowFields = new WeakMap<RowRequirement, Set<string>>();
   private capturedObjectReads?: Map<string, CapturedObjectRead>;
   private capturedReadByRef?: WeakMap<Record<string, unknown>, { ontology: string; type: string; id: string; entry: CapturedObjectRead }>;
   private capturedSetQueries?: Map<string, CapturedSetQuery>;
@@ -463,7 +464,10 @@ export class Access {
   async measureEgress<T>(operation: () => Promise<T>, clearance = this.modelClearance()) {
     const scope = { classification: internalClassification, requirements: new Map<string, Requirement>(), clearance };
     const result = await this.egress.run(scope, operation);
-    return { result, classification: scope.classification, requirements: [...scope.requirements.values()] };
+    const requirements = [...scope.requirements.values()];
+    // Late work can still hold the async context. Detach its row accumulators.
+    scope.requirements.clear();
+    return { result, classification: scope.classification, requirements };
   }
   private modelClearance() { return this.egress.getStore()?.clearance ?? this.inheritedClearance; }
   async fork(client?: Sql) {
@@ -635,8 +639,46 @@ export class Access {
     return '(' + clauses.join(' AND ') + ')';
   }
   private recordData(key: string, requirement: Requirement) {
-    this.data.set(key, requirement);
-    this.egress.getStore()?.requirements.set(key, requirement);
+    this.recordDependency(this.data, key, requirement);
+    const scope = this.egress.getStore();
+    if (scope) this.recordDependency(scope.requirements, key, requirement);
+  }
+  // Live row keys bind ontology, projection, scenario, type and id. Merge
+  // sibling reads separately in each scope to exclude pre-egress fields.
+  private recordDependency(target: Map<string, Requirement>, key: string, requirement: Requirement) {
+    const incoming = requirement.row;
+    if (!incoming || !key.startsWith('row:')) {
+      target.set(key, requirement);
+      return;
+    }
+    const row = target.get(key)?.row;
+    if (!row) {
+      // A direct observation is fresh and adopted requirements are already
+      // cloned. Egress snapshots must not share the mutable accumulator.
+      target.set(key, target === this.data ? requirement : structuredClone(requirement));
+      return;
+    }
+    if (incoming.fields.length) {
+      let fields = this.rowFields.get(row);
+      if (!fields) {
+        fields = new Set(row.fields);
+        this.rowFields.set(row, fields);
+      }
+      for (const field of incoming.fields) {
+        if (!fields.has(field)) {
+          fields.add(field);
+          row.fields.push(field);
+        }
+      }
+    }
+    if (incoming.sharedProperties) {
+      const shared = row.sharedProperties ??= {};
+      for (const [field, chain] of Object.entries(incoming.sharedProperties)) {
+        const previous = Object.hasOwn(shared, field) ? shared[field]! : [];
+        shared[field] = [...new Set([...previous, ...chain])];
+      }
+    }
+    if (incoming.classificationProperty) row.classificationProperty ??= incoming.classificationProperty;
   }
   async canDisclose(requirements: Requirement[]) {
     return this.canReturn(await this.requirementsAfterMerges(requirements));
@@ -1427,22 +1469,14 @@ export class Access {
     const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) ? String(rawId) : rawId;
     if (!publication.projection || typeof id !== 'string') throw new PermissionDenied('A published object identity is required for policy evaluation');
     const key = 'row:' + digest([model.document.id, publication.projection, publication.scenario, type, id]);
-    const previous = this.data.get(key)?.row;
-    const fields = [...new Set([...(previous?.fields ?? []), ...(field ? [field] : [])])];
-    const sharedProperties: Record<string, string[]> = previous?.sharedProperties
-      ? Object.fromEntries(Object.entries(previous.sharedProperties).map(([k, v]) => [k, [...v]]))
-      : {};
-    if (field && fieldSharedProps.length) {
-      sharedProperties[field] = fieldSharedProps;
-    }
     const row: RowRequirement = {
       projection: publication.projection,
       type,
       id,
-      fields,
+      fields: field ? [field] : [],
       ...(publication.scenario ? { scenario: publication.scenario } : {}),
       ...(clsProp ? { classificationProperty: clsProp } : {}),
-      ...(Object.keys(sharedProperties).length ? { sharedProperties } : {}),
+      ...(field && fieldSharedProps.length ? { sharedProperties: { [field]: fieldSharedProps } } : {}),
     };
     const requirement: Requirement = { ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id, 'object', type), row };
     this.recordData(key, requirement);
