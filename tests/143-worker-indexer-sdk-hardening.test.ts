@@ -328,6 +328,115 @@ test('Worker data-health and data-health-alerts lanes support runOne, startup ba
   assert.ok(unlistenedChannels.includes(DATA_HEALTH_NOTIFY_CHANNEL));
 });
 
+test('Worker data-health notifications cannot bypass unresolved backoff or delay shutdown', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  let calls = 0;
+  const worker = new Worker(
+    new Tasks(f.db, f.metadata),
+    { run: async () => null },
+    undefined, undefined, undefined, undefined, undefined,
+    {
+      alertSweepIntervalMs: 400,
+      tickOne: async () => undefined,
+      sweepAlerts: async () => {
+        calls++;
+        if (calls === 2) return { swept: 1, errors: 1 };
+        if (calls === 3) return { swept: 1, delivered: 1 };
+        if (calls === 4) return { swept: 0 };
+        return { swept: 1, unknown: 1 };
+      },
+    },
+  );
+
+  // Isolate the alert lane so notifications and retry deadlines can be ordered exactly.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  const loop = worker['consumeDataHealthAlerts']();
+  try {
+    worker['wakeDataHealthAlerts'](); // Arrives before the first sweep has settled.
+    await advance(0);
+    assert.equal(calls, 1, 'in-flight notification must not trigger an immediate retry');
+    for (let i = 0; i < 7; i++) worker['wakeDataHealthAlerts']();
+    await advance(249);
+    assert.equal(calls, 1, 'notifications during backoff must not wake the lane');
+    await advance(1);
+    assert.equal(calls, 2, 'retry without another notification');
+    await advance(399);
+    assert.equal(calls, 2, 'a second unresolved sweep must increase the delay');
+    await advance(1);
+    assert.equal(calls, 4, 'retry at the interval cap and drain a successful batch immediately');
+    worker['wakeDataHealthAlerts']();
+    await advance(0);
+    assert.equal(calls, 5, 'ordinary idle waits must still wake immediately');
+  } finally {
+    worker.stop();
+    t.mock.timers.reset();
+  }
+  // Stop must interrupt the final unresolved wait without advancing the clock.
+  const stopped = await Promise.race([
+    loop.then(() => true),
+    new Promise<boolean>(resolve => setImmediate(() => resolve(false))),
+  ]);
+  assert.ok(stopped, 'stop must interrupt backoff');
+});
+
+test('Worker notification-egress and alert lanes both resist notifications while delivery is unresolved', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  let alerts = 0, egress = 0;
+  const worker = new Worker(
+    new Tasks(f.db, f.metadata),
+    { run: async () => null },
+    undefined, undefined, undefined, undefined, undefined,
+    {
+      tickOne: async () => undefined,
+      sweepAlerts: async () => ++alerts === 2 ? { swept: 0 } : { swept: 1, unknown: 1 },
+    },
+    {
+      sweepDeliveries: async () => {
+        if (++egress === 2) return { swept: 1, delivered: 1 };
+        if (egress === 3) return { swept: 0 };
+        return { swept: 1, deliveryUnknown: 1 };
+      },
+    },
+  );
+  const notify = () => {
+    worker['wakeDataHealthAlerts']();
+    worker['wakeNotificationEgress']();
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  const loops = Promise.all([worker['consumeDataHealthAlerts'](), worker['consumeNotificationEgress']()]);
+  try {
+    notify();
+    await advance(0);
+    assert.deepEqual([alerts, egress], [1, 1], 'ignore notifications during the unresolved sweeps');
+    for (let i = 0; i < 7; i++) notify();
+    await advance(249);
+    assert.deepEqual([alerts, egress], [1, 1], 'neither lane should retry early');
+    await advance(1);
+    assert.deepEqual([alerts, egress], [2, 3], 'both retry on time and egress drains a delivered batch');
+    notify();
+    await advance(0);
+    assert.deepEqual([alerts, egress], [3, 4], 'both idle lanes wake immediately');
+  } finally {
+    worker.stop();
+    t.mock.timers.reset();
+  }
+  const stopped = await Promise.race([
+    loops.then(() => true),
+    new Promise<boolean>(resolve => setImmediate(() => resolve(false))),
+  ]);
+  assert.ok(stopped, 'stop must interrupt both unresolved waits');
+});
+
 test('createWorker() wires real DataHealthEngine tickOne and sweepPendingAlertsForWorker end-to-end', async t => {
   const f = await fixture();
   t.after(() => f.close());
