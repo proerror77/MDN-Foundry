@@ -1077,7 +1077,8 @@ export class Objects {
     const items: ObjectData[] = [];
     let cursor: string | undefined;
     do {
-      const page = await this.queryObjects({ ...args, cursor }, true);
+      const remaining = (maximum ?? Infinity) - items.length;
+      const page = await this.queryObjects({ ...args, cursor }, true, undefined, remaining);
       if (maximum !== undefined && items.length + page.items.length > maximum) {
         throw new LimitExceededError('Object set exceeds the complete evaluation limit', { details: { limit: maximum } });
       }
@@ -1087,7 +1088,7 @@ export class Objects {
     return items;
   }
   /** `among` restricts the query to those object ids of its type. */
-  private async queryObjects(args: z.output<typeof querySchema>, complete = false, among?: readonly string[]): Promise<{ items: ObjectData[]; cursor?: string }> {
+  private async queryObjects(args: z.output<typeof querySchema>, complete = false, among?: readonly string[], remaining = Infinity): Promise<{ items: ObjectData[]; cursor?: string }> {
     const fields = queryFields(args);
     this.access.definition(this.model, this.model.interfaces.has(args.type) ? 'interface' : 'object', args.type);
     const viewLabel = combineClassification(this.model.document.classification, this.model.interfaces.get(args.type)?.classification);
@@ -1096,7 +1097,13 @@ export class Objects {
     const types = this.model.concreteTypes(args.type);
     for (const field of fields) this.model.propertyPath(args.type, field);
     const derived=types.some(type=>Object.values(this.model.object(type).properties).some(property=>property.derived));
-    if(!args.filter&&!args.orderBy&&!derived&&!fields.some(field=>field.includes('.')))return this.queryStored(args, among);
+    const batchStored = complete && !among && !derived && !args.from && !args.asOf && !this.model.scenario
+      && !this.model.interfaces.has(args.type) && args.type !== scenarioMetadataType && !processLogTarget(this.model, args.type)
+      && args.type !== documentType && args.type !== documentChunkType
+      && !this.access.capturingObjectReads && !capturingDecisionReads();
+    if (!args.filter && !args.orderBy && !derived && !fields.some(field => field.includes('.'))) {
+      return batchStored ? this.queryStoredWithFields(args, among, [], remaining) : this.queryStored(args, among);
+    }
     if(this.client===this.db.pool) {
       const access=await this.access.fork();
       let adopted = false;
@@ -1105,7 +1112,7 @@ export class Objects {
           await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',[],client);
           const child = new Objects(this.db,this.model,access,client);
           if (this.scopeRestriction) child.scopeRestriction = this.scopeRestriction;
-          return child.queryObjects(args,complete,among);
+          return child.queryObjects(args,complete,among,remaining);
         });
         if(!await access.canReturn(access.dataRequirements()))throw new Conflict('Query permissions changed');
         this.access.adoptReads(access);
@@ -1139,6 +1146,7 @@ export class Objects {
           { type: args.type, from: args.from, intervalOverlap: args.intervalOverlap, limit: 100, cursor },
           among,
           fields,
+          batchStored ? 10000 - candidates.length : undefined,
         );
         for (const item of page.items) {
           candidates.push(args.type === item.ref.type ? item : await this.readStored(item.ref));
@@ -1397,7 +1405,7 @@ export class Objects {
   async queryStored(input: Query, among?: readonly string[]):Promise<{items:ObjectData[];cursor?:string}> {
     return this.queryStoredWithFields(input, among, []);
   }
-  private async queryStoredWithFields(input: Query, among?: readonly string[], extraFields: readonly string[] = []):Promise<{items:ObjectData[];cursor?:string}> {
+  private async queryStoredWithFields(input: Query, among?: readonly string[], extraFields: readonly string[] = [], remaining = 0):Promise<{items:ObjectData[];cursor?:string}> {
     if (input.type === scenarioMetadataType || input.type === scenarioInterfaceName && this.model.interfaces.has(scenarioInterfaceName)) {
       this.requireExclusive('set query');
       if (input.intervalOverlap) throw new Conflict('Time windows require stored date-time properties');
@@ -1418,9 +1426,15 @@ export class Objects {
       const cursor = z.strictObject({ query: z.literal(queryDigest), type: z.string(), id: z.string() }).parse(decodeQueryCursor(args.cursor));
       clauses.push(`(o.type COLLATE "C",o.id COLLATE "C")>(${bind(cursor.type)},${bind(cursor.id)})`);
     }
+    // Coalesce at most five internal pages. Stop at the original page containing
+    // the first excess row so later rows cannot affect authorization or errors.
+    // The public limit and cursor digest still describe a single logical page.
+    const batchSize = remaining >= args.limit
+      ? args.limit * Math.min(5, Math.floor(remaining / args.limit) + 1)
+      : args.limit;
     const result = await this.db.readQuery(`${tables.prefix}SELECT o.type,o.id,o.revision,o.properties FROM ${tables.objects} o
-      WHERE ${clauses.join(' AND ')} ORDER BY o.type COLLATE "C",o.id COLLATE "C" LIMIT ${bind(args.limit + 1)}`, values, this.client);
-    const records = result.rows.slice(0, args.limit).map(row => this.row(row));
+      WHERE ${clauses.join(' AND ')} ORDER BY o.type COLLATE "C",o.id COLLATE "C" LIMIT ${bind(batchSize + 1)}`, values, this.client);
+    const records = result.rows.slice(0, batchSize).map(row => this.row(row));
     await this.linkedSecurityReads(records);
     const fields = args.select ?? Object.keys(this.model.interfaces.get(args.type)?.properties ?? this.model.object(args.type).properties).filter(field=>types.some(type=>{const local=this.model.propertyName(type,args.type,field);return local&&!this.model.object(type).properties[local]?.derived;}));
     const items = records.map(object => {
@@ -1436,7 +1450,7 @@ export class Objects {
       };
     });
     const last = records.at(-1)?.ref;
-    return { items, cursor: result.rows.length > args.limit && last ? Buffer.from(JSON.stringify({ query: queryDigest, ...last })).toString('base64url') : undefined };
+    return { items, cursor: result.rows.length > batchSize && last ? Buffer.from(JSON.stringify({ query: queryDigest, ...last })).toString('base64url') : undefined };
   }
   /** Compile membership when this read needs no per-row authorization evidence. */
   async storedSetSelection(input: Query, path: readonly { link: string; as?: string }[]) {
