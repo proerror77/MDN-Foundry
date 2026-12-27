@@ -1185,6 +1185,349 @@ test('4. data-health & pipeline-input-verification P0/P1/P2: ACLs, ontology-scop
   assert.equal(alertsAfter[0]!.deliveryReceiptId, 'feishu-rcpt-1');
 });
 
+test('Pipeline build leases fence expired executors and recover only empty abandoned builds', async t => {
+  let transform = async () => {};
+  let calls = 0;
+  const lab = await setupLab(createHardeningOntology(), new Map([['PureRowTransform', async input => {
+    calls++;
+    await transform();
+    return input;
+  }]]));
+  t.after(lab.close);
+  const { db, model } = lab;
+  const s = db.schema;
+  const grants = [
+    ...businessGrants(model),
+    { resource: model.document.id, permission: 'edit_definition' as const },
+    { resource: resource(model.document.id, 'datasource', 'PublicOrders'), permission: 'ingest_source' as const },
+  ];
+  await setGrants(db, 'alice', grants);
+  const access = await Access.load(db, { owner: 'alice', scopes: ['ontology:read', 'ontology:write'] });
+  const opts = { allowedInputRoots: [lab.inputDir], snapshotStorageRoot: lab.snapshotDir, functions: lab.capabilities.functions };
+  const path = join(lab.inputDir, 'lease.csv');
+  writeFileSync(path, 'id,name\nO-1,Alpha\n');
+  await new DataConnections(db, opts).register(access, model, {
+    name: 'orders-csv', kind: 'file_csv', datasource: 'PublicOrders', config: { path },
+  });
+  const snapshot = await new InputSnapshots(db, opts).capture(access, model, { connectionName: 'orders-csv' });
+  const pipes = new Pipelines(db, opts);
+  const register = (name: string) => pipes.register(access, model, {
+    name, version: '1.0.0', targetDatasource: 'PublicOrders',
+    definition: {
+      primaryInput: 'raw', inputs: [{ alias: 'raw', connectionName: 'orders-csv' }],
+      steps: [{ id: 'transform', kind: 'wasm_row_transform', functionName: 'PureRowTransform', inputFields: ['name'], outputFields: ['name'] }],
+    },
+  });
+  const pipe = await register('lease');
+  const other = await register('other');
+  const run = () => pipes.run(access, model, { pipelineId: pipe.id, inputSnapshots: { raw: snapshot.id } });
+  const read = async (id: string) => (await db.query(
+    `SELECT state, finished_at, execution_lease_until FROM ${s}.pipeline_builds WHERE id=$1`, [id],
+  )).rows[0]!;
+  const abandon = async (pipelineId = pipe.id) => {
+    const id = randomUUID();
+    await db.query(
+      `INSERT INTO ${s}.pipeline_builds
+         (id,owner,ontology,release,pipeline_id,input_snapshot_ids,mode,state,expectation_report,output_classification,started_by,execution_lease_until)
+       VALUES ($1,'alice',$2,$3,$4,$5,'full','running','[]',$6,'alice',clock_timestamp()-interval '1 minute')`,
+      [id, model.document.id, model.release, pipelineId, [snapshot.id], JSON.stringify(snapshot.classification)],
+    );
+    return id;
+  };
+
+  // Set the deadline before taking the lock. The blocking transaction must NOT
+  // change the tuple, otherwise PostgreSQL would re-evaluate an unguarded UPDATE.
+  const holdPastExpiry = async (
+    table: 'pipeline_builds' | 'pipeline_sync_schedules', id: string, releaseWriter: () => void,
+  ) => {
+    const lease = table === 'pipeline_builds' ? 'execution_lease_until' : 'lease_until';
+    await db.query(`UPDATE ${s}.${table} SET ${lease}=clock_timestamp()+interval '500 milliseconds' WHERE id=$1`, [id]);
+    await db.transaction(async blocker => {
+      await db.query(`SELECT id FROM ${s}.${table} WHERE id=$1 FOR UPDATE`, [id], blocker);
+      releaseWriter();
+      for (;;) {
+        const { rows: [status] } = await db.query(
+          `SELECT ${lease} > clock_timestamp() AS live, EXISTS (
+             SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+           ) AS waiting FROM ${s}.${table} WHERE id=$1`, [id], blocker,
+        );
+        assert.ok(status!.live, 'writer must already be waiting before expiry');
+        if (status!.waiting) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await db.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM ${lease}-clock_timestamp()))+0.02)
+                      FROM ${s}.${table} WHERE id=$1`, [id], blocker);
+    });
+  };
+
+  await t.test('a transient failure writing failed retries only that transition once', async t => {
+    const query = db.query.bind(db);
+    const denied = new PermissionDenied('synthetic transform denial');
+    transform = async () => { throw denied; };
+    let attempts = 0;
+    t.mock.method(db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+      if (sql.includes(`UPDATE ${s}.pipeline_builds SET state='failed'`) && ++attempts === 1)
+        throw Object.assign(new Error('synthetic disconnect'), { code: '08006' });
+      return query(sql, values, client);
+    });
+    await assert.rejects(run, error => error === denied);
+    assert.equal(calls, 1);
+    assert.equal(attempts, 2);
+    const [build] = await pipes.listBuilds(access, model, { pipelineId: pipe.id });
+    assert.equal(build!.state, 'failed');
+    assert.ok(build!.finishedAt);
+  });
+
+  for (const fenced of [false, true]) {
+    await t.test(`${fenced ? 'schedule cancellation' : 'failure'} cannot finalize a build after waiting past expiry`, async () => {
+      const failure = new PermissionDenied('synthetic transform denial');
+      if (fenced) failure.name = 'ScheduleFenced';
+      let started!: () => void, resume!: () => void;
+      const paused = new Promise<void>(resolve => { started = resolve; });
+      const gate = new Promise<void>(resolve => { resume = resolve; });
+      transform = async () => { started(); await gate; throw failure; };
+      const pending = assert.rejects(run, error => error === failure);
+      await Promise.race([paused, pending]);
+      const { rows: [build] } = await db.query(
+        `SELECT id FROM ${s}.pipeline_builds WHERE pipeline_id=$1 AND state='running' ORDER BY started_at DESC LIMIT 1`, [pipe.id],
+      );
+      try {
+        await holdPastExpiry('pipeline_builds', build!.id, resume);
+      } finally {
+        resume();
+        await pending;
+      }
+      assert.equal((await read(build!.id))?.state, 'running');
+    });
+  }
+
+  await t.test('lost commit acknowledgement cannot overwrite success or repeat the transform', async t => {
+    transform = async () => {};
+    const before = calls;
+    const lost = Object.assign(new Error('synthetic lost COMMIT response'), { code: '08006' });
+    const query = db.query.bind(db);
+    let committedId = '';
+    let committing: Parameters<typeof query>[2];
+    t.mock.method(db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+      const result = await query(sql, values, client);
+      if (sql.includes('UPDATE') && sql.includes('.pipeline_builds') && values?.[3] === 'succeeded') {
+        committing = client;
+        committedId = String(values[0]);
+      }
+      if (client && client === committing && sql === 'COMMIT') throw lost;
+      return result;
+    });
+    await assert.rejects(run, error => error === lost);
+    assert.equal(calls, before + 1);
+    const committed = await pipes.getBuild(access, model, committedId);
+    assert.equal(committed.state, 'succeeded');
+    assert.equal(committed.indexTxIds.length, 1);
+    assert.equal((await pipes.listRowOutcomes(access, model, committedId)).length, 1);
+  });
+
+  await t.test('renewal never revives an expired lease and the late executor cannot enqueue', async t => {
+    const intervals = t.mock.method(globalThis, 'setInterval');
+    const cleared = t.mock.method(globalThis, 'clearInterval');
+    const submit = t.mock.method(Indexing.prototype, 'submitNext');
+    let started!: () => void, resume!: () => void;
+    const paused = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    transform = async () => { started(); await gate; };
+    const pending = run();
+    await Promise.race([paused, pending]);
+    let id = '';
+    try {
+      const running = (await db.query(
+        `SELECT id, execution_lease_until BETWEEN clock_timestamp()+interval '59 minutes' AND clock_timestamp()+interval '1 hour' AS leased
+         FROM ${s}.pipeline_builds WHERE pipeline_id=$1 AND state='running'`, [pipe.id],
+      )).rows[0]!;
+      id = running.id;
+      assert.equal(running.leased, true);
+      const timer = intervals.mock.calls.find(c => c.arguments[1] === 300_000)!;
+      assert.equal(timer.result!.hasRef(), false);
+      const renew = timer.arguments[0] as () => Promise<void>;
+      await db.query(`UPDATE ${s}.pipeline_builds SET execution_lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1`, [id]);
+      const first = renew();
+      assert.equal(renew(), first, 'overlapping timer callbacks must share one renewal');
+      await first;
+      const renewed = await read(id);
+      assert.ok(renewed.execution_lease_until.getTime() > Date.now() + 3_500_000);
+      await db.query(`UPDATE ${s}.pipeline_builds SET execution_lease_until=clock_timestamp()-interval '1 minute' WHERE id=$1`, [id]);
+      const expired = await read(id);
+      await renew();
+      assert.deepEqual(await read(id), expired);
+    } finally {
+      transform = async () => {};
+      resume();
+      await assert.rejects(pending, /lease/i);
+    }
+    assert.equal(submit.mock.callCount(), 0);
+    const timer = intervals.mock.calls.find(c => c.arguments[1] === 300_000)!;
+    assert.ok(cleared.mock.calls.some(c => c.arguments[0] === timer.result));
+    assert.deepEqual(await pipes.listRowOutcomes(access, model, id), []);
+    assert.equal((await read(id)).state, 'running', 'the expired executor cannot finalize the row itself');
+    await run();
+    const failed = await read(id);
+    assert.equal(failed.state, 'failed');
+    await (timer.arguments[0] as () => Promise<void>)();
+    assert.deepEqual(await read(id), failed);
+  });
+
+  await t.test('recovery is bounded and requires current write permission', async () => {
+    const ids = await Promise.all(Array.from({ length: 33 }, () => abandon()));
+    const remaining = async () => (await db.query(
+      `SELECT id FROM ${s}.pipeline_builds WHERE id=ANY($1::uuid[]) AND state='running'`, [ids],
+    )).rowCount;
+    await setGrants(db, 'alice', businessGrants(model));
+    try {
+      await assert.rejects(run, PermissionDenied);
+      assert.equal(await remaining(), 33);
+    } finally {
+      await setGrants(db, 'alice', grants);
+      await access.refresh();
+    }
+    await run();
+    assert.equal(await remaining(), 1);
+    await run();
+    assert.equal(await remaining(), 0);
+  });
+
+  await t.test('recovery scans replacement transactions and quarantine once per batch, never for empty batches', async t => {
+    type Plan = { 'Relation Name'?: string; 'Actual Loops': number; Plans?: Plan[] };
+    const scans = (plan: Plan, table: string): number =>
+      (plan['Relation Name'] === table ? plan['Actual Loops'] : 0)
+      + (plan.Plans ?? []).reduce((n, child) => n + scans(child, table), 0);
+    const observed: number[][] = [];
+    const query = db.query.bind(db);
+    t.mock.method(db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+      if (!sql.includes('SKIP LOCKED') || !sql.includes('.pipeline_builds') || !sql.includes('.index_transactions'))
+        return query(sql, values, client);
+      // ANALYZE executes the real recovery UPDATE once inside the original transaction.
+      const result = await query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, values, client);
+      const plan: Plan = result.rows[0]!['QUERY PLAN'][0].Plan;
+      observed.push(['index_transactions', 'quarantined_rows'].map(table => scans(plan, table)));
+      return result;
+    });
+    await run();
+    await Promise.all(Array.from({ length: 32 }, () => abandon()));
+    await run();
+    assert.deepEqual(observed, [[0, 0], [1, 1]]);
+  });
+
+  await t.test('protected rows cannot starve later expired builds and historical markings still apply', async () => {
+    const blocked = await Promise.all(Array.from({ length: 32 }, () => abandon()));
+    await db.query(`INSERT INTO ${s}.quarantined_rows(id,build_id,owner,ontology,datasource,input_snapshot_id,row_locator,raw_row,reason_code,reason_detail,classification)
+      SELECT gen_random_uuid(),id,'alice',$2,'PublicOrders',$3,'1','{}','bad','bad','{}' FROM unnest($1::uuid[]) AS id`,
+      [blocked, model.document.id, snapshot.id]);
+    const restricted = await abandon();
+    await db.query(`UPDATE ${s}.pipeline_builds SET output_classification=$2 WHERE id=$1`,
+      [restricted, JSON.stringify({ sensitivity: 'RESTRICTED', compartments: ['PII'] })]);
+    const eligible = await abandon();
+    await run();
+    assert.equal((await read(eligible)).state, 'failed');
+    assert.equal((await read(restricted)).state, 'running');
+    assert.ok((await Promise.all(blocked.map(read))).every(row => row.state === 'running'));
+  });
+
+  await t.test('scoped recovery skips locks, historical NULL leases, active builds and any output evidence', async () => {
+    transform = async () => {};
+    const abandoned = await abandon();
+    const locked = await abandon();
+    const protectedIds = [await abandon(other.id)];
+    for (const assignment of [
+      "owner='bob'", "ontology='Other'", "execution_lease_until=NULL",
+      "execution_lease_until=clock_timestamp()+interval '1 hour'", "finished_at=now()", "state='succeeded'",
+      "input_rows=1", "emitted_rows=1", "merged_rows=1", "quarantined_rows=1", "dropped_rows=1",
+      "index_tx_ids=ARRAY[gen_random_uuid()]",
+    ]) {
+      const id = await abandon();
+      protectedIds.push(id);
+      await db.query(`UPDATE ${s}.pipeline_builds SET ${assignment} WHERE id=$1`, [id]);
+    }
+    const outcome = await abandon(), quarantine = await abandon(), lineage = await abandon();
+    protectedIds.push(outcome, quarantine, lineage);
+    await db.query(`INSERT INTO ${s}.pipeline_row_outcomes(id,build_id,owner,ontology,input_snapshot_id,row_locator,outcome)
+      VALUES (gen_random_uuid(),$1,'alice',$2,$3,'1','dropped')`, [outcome, model.document.id, snapshot.id]);
+    await db.query(`INSERT INTO ${s}.quarantined_rows(id,build_id,owner,ontology,datasource,input_snapshot_id,row_locator,raw_row,reason_code,reason_detail,classification)
+      VALUES (gen_random_uuid(),$1,'alice',$2,'PublicOrders',$3,'1','{}','bad','bad','{}')`, [quarantine, model.document.id, snapshot.id]);
+    await db.query(`INSERT INTO ${s}.lineage_edges(id,build_id,owner,ontology,source_kind,source_ref,target_kind,target_ref,transform_version)
+      VALUES (gen_random_uuid(),$1,'alice',$2,'input_field','id','pipeline_step','transform','1')`, [lineage, model.document.id]);
+    const replacement = await abandon();
+    protectedIds.push(replacement);
+    await db.query(`INSERT INTO ${s}.index_transactions(id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes)
+      VALUES (gen_random_uuid(),'alice',$1,$2,'PublicOrders','replacement',1,'batch','test',$3,'[]')`,
+      [model.document.id, model.release, JSON.stringify({ replacement: { buildId: replacement } })]);
+    const before = await Promise.all(protectedIds.map(read));
+    await db.transaction(async client => {
+      await db.query(`SELECT id FROM ${s}.pipeline_builds WHERE id=$1 FOR UPDATE`, [locked], client);
+      await run();
+      assert.equal((await read(locked)).state, 'running');
+    });
+    assert.equal((await read(abandoned)).state, 'failed');
+    assert.ok((await read(abandoned)).finished_at);
+    await run();
+    assert.equal((await read(locked)).state, 'failed');
+    assert.deepEqual(await Promise.all(protectedIds.map(read)), before);
+  });
+
+  await t.test('an unchanged tick fenced while waiting cannot move checkpoints or recover builds', async t => {
+    const scheduler = new PipelineSyncScheduler(db, opts);
+    const fencedPipe = await register('lease-fenced');
+    const schedule = await scheduler.configure(access, model, {
+      pipelineId: fencedPipe.id, intervalSeconds: 60, mode: 'full', startImmediately: true, skipUnchanged: true,
+    });
+    t.after(async () => { await scheduler.setEnabled(access, model, { pipelineId: fencedPipe.id, enabled: false }); });
+    const now = Date.now() + 5_000;
+    const first = await scheduler.tickOne(lab.metadata, new Date(now));
+    assert.ok(first?.build);
+    const abandoned = await abandon(fencedPipe.id);
+    const checkpoint = async () => (await db.query(
+      `SELECT last_build_id,last_run_at,next_run_at,checkpoints FROM ${s}.pipeline_sync_schedules WHERE id=$1`, [schedule.id],
+    )).rows[0];
+    const before = await checkpoint();
+    let started!: () => void, resume!: () => void;
+    const paused = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const query = db.query.bind(db);
+    t.mock.method(db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+      const result = await query(sql, values, client);
+      if (sql.includes('WITH previous_build AS') && result.rows[0]?.unchanged) {
+        started();
+        await gate;
+      }
+      return result;
+    });
+    const pending = scheduler.tickOne(lab.metadata, new Date(now + 120_000));
+    await Promise.race([paused, pending]);
+    try {
+      await holdPastExpiry('pipeline_sync_schedules', schedule.id, resume);
+    } finally {
+      resume();
+    }
+    const tick = await pending;
+    assert.ok(tick?.fenced && tick.skipped && !tick.ok);
+    assert.deepEqual(await checkpoint(), before);
+    assert.equal((await read(abandoned)).state, 'running');
+  });
+
+  await t.test('an unchanged scheduled tick closes expired builds without replaying inputs', async () => {
+    const scheduler = new PipelineSyncScheduler(db, opts);
+    await scheduler.configure(access, model, {
+      pipelineId: pipe.id, intervalSeconds: 60, mode: 'full', startImmediately: true, skipUnchanged: true,
+    });
+    const now = Date.now() + 5_000;
+    const first = await scheduler.tickOne(lab.metadata, new Date(now));
+    assert.ok(first?.build);
+    const abandoned = await abandon();
+    const before = calls;
+    const skipped = await scheduler.tickOne(lab.metadata, new Date(now + 120_000));
+    assert.ok(skipped?.ok && skipped.skipped);
+    assert.equal(calls, before);
+    assert.equal((await read(abandoned)).state, 'failed');
+    assert.equal((await read(first.build.id)).state, 'succeeded');
+  });
+});
+
 test('Pipeline transform deadlines fail persisted builds without committing partial results', async t => {
   const doc = createHardeningOntology();
   doc.functionTypes.push({

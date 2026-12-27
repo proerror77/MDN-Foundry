@@ -696,7 +696,7 @@ export interface ConcurrentIndexSpec {
 /**
  * Ensures an index exists without blocking concurrent reads or writes (`CREATE INDEX CONCURRENTLY`),
  * serialized per `(schema, indexName)` via a session-level PostgreSQL advisory lock, refusing to
- * drop an active build (`pg_stat_progress_create_index`), rejecting cross-table name collisions,
+ * drop an active build (progress and relation locks), rejecting cross-table name collisions,
  * and repairing any abandoned invalid index left behind by an interrupted build or `55P03` retry.
  * Never returns success unless `pg_index.indisvalid` is verified `true` on `spec.table`.
  */
@@ -724,29 +724,24 @@ export async function createIndexConcurrently(
     table_name: string;
   }
 
+  // During the build, ShareUpdateExclusiveLock protects the table across phases
+  // even if progress is masked. Other conflicting maintenance locks also defer repair.
   const indexStateSql = `SELECT i.indisvalid, c.oid::text AS index_oid,
                                 t.relname AS table_name,
-                                EXISTS (
+                                CASE WHEN i.indisvalid THEN false ELSE EXISTS (
                                   SELECT 1
                                     FROM pg_stat_progress_create_index p
                                    WHERE p.datname = current_database()
-                                     AND (
-                                       p.index_relid = c.oid
-                                       OR (
-                                         p.index_relid IS NULL
-                                         AND EXISTS (
-                                           SELECT 1
-                                             FROM pg_locks l
-                                            WHERE l.pid = p.pid
-                                              AND l.granted
-                                              AND (
-                                                l.relation = c.oid
-                                                OR (l.relation = t.oid AND l.mode = 'ShareUpdateExclusiveLock')
-                                              )
-                                         )
-                                       )
-                                     )
-                                ) AS in_progress
+                                     AND p.index_relid = c.oid
+                                ) OR EXISTS (
+                                  SELECT 1
+                                    FROM pg_locks l
+                                   WHERE l.locktype = 'relation' AND l.granted
+                                     AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                                     AND l.relation IN (t.oid, c.oid)
+                                     AND l.mode IN ('ShareUpdateExclusiveLock', 'ShareLock',
+                                                    'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')
+                                ) END AS in_progress
                            FROM pg_class c
                            JOIN pg_namespace n ON n.oid = c.relnamespace
                            JOIN pg_index i ON i.indexrelid = c.oid
@@ -757,7 +752,22 @@ export async function createIndexConcurrently(
     const res = queryClient
       ? await queryClient.query<IndexStateRow>(indexStateSql, [schemaName, expectedIndex])
       : await db.query<IndexStateRow>(indexStateSql, [schemaName, expectedIndex]);
-    return res.rows[0];
+    const row = res.rows[0];
+    if (!queryClient || !row || row.indisvalid || row.in_progress) return row;
+
+    // At ddl_command_end the builder can release its relation locks before its
+    // pg_index update commits. Read xmax *after* observing no relation locks:
+    // the preceding snapshot may predate the update. An aborted update can
+    // leave a nonzero xmax behind, so only a live transaction lock defers repair.
+    const writer = await queryClient.query<{ active: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM pg_index i JOIN pg_locks l ON l.transactionid = i.xmax
+          WHERE i.indexrelid = $1::oid AND l.locktype = 'transactionid'
+            AND l.mode = 'ExclusiveLock' AND l.granted
+       ) AS active`,
+      [row.index_oid],
+    );
+    return { ...row, in_progress: writer.rows[0]?.active !== false };
   };
 
   const assertIndexTableMatch = (row: IndexStateRow | undefined): void => {
@@ -851,9 +861,8 @@ export async function createIndexConcurrently(
 
         let existing = await readIndexState(client);
         assertIndexTableMatch(existing);
-        // pg_index uses the statement snapshot, but the progress view can already
-        // have lost a builder that just committed. Confirm apparent orphans in a
-        // new statement before dropping anything, under the same advisory lock.
+        // A commit during the transaction lock probe can leave the catalog
+        // observation stale. Require a fresh invalid observation of the same OID.
         if (existing && !existing.indisvalid && !existing.in_progress) {
           const candidate = existing;
           existing = await readIndexState(client);
@@ -865,7 +874,7 @@ export async function createIndexConcurrently(
         }
 
         if (existing && !existing.indisvalid && existing.in_progress) {
-          // An external CREATE INDEX CONCURRENTLY is actively building this index; never drop it.
+          // A builder or conflicting maintenance operation may still own the relation.
           if (attempt < opts.maxLockAttempts) {
             await new Promise(resolve => setTimeout(resolve, opts.retryDelayMs * attempt));
           }
