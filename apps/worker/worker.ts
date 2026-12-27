@@ -514,8 +514,8 @@ export class Worker {
         if (unresolved > 0) {
           consecutiveErrors++;
           const backoffMs = Math.min(fallbackMs, workerBackoffMs(consecutiveErrors));
-          if (seen !== this.dataHealthAlertNotifications || this.controller.signal.aborted) continue;
-          await this.waitOrWakeDataHealthAlerts(backoffMs);
+          // Notifications wake idle sweeps, but must not accelerate unresolved retries.
+          await this.waitUntilAbort(backoffMs);
           continue;
         }
         consecutiveErrors = 0;
@@ -553,8 +553,8 @@ export class Worker {
         if (unresolved > 0) {
           consecutiveErrors++;
           const backoffMs = Math.min(fallbackMs, workerBackoffMs(consecutiveErrors));
-          if (seen !== this.notificationEgressNotifications || this.controller.signal.aborted) continue;
-          await this.waitOrWakeNotificationEgress(backoffMs);
+          // As in the alert lane, only shutdown may interrupt an unresolved retry delay.
+          await this.waitUntilAbort(backoffMs);
           continue;
         }
         consecutiveErrors = 0;
