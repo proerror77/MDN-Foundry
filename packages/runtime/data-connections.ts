@@ -2338,6 +2338,7 @@ export async function initializeDataConnections(db: Database): Promise<void> {
     );
     ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS capture_options jsonb NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS complete_input boolean;
+    ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS capture_started_at timestamptz;
     ALTER TABLE ${s}.input_snapshots ADD COLUMN IF NOT EXISTS payload_expired_at timestamptz;
     CREATE INDEX IF NOT EXISTS input_snapshots_owner_lookup
       ON ${s}.input_snapshots (owner, ontology, connection_id, observed_at DESC);
@@ -2984,6 +2985,7 @@ export class InputSnapshots {
     let rowCount: number;
     let artifact: { extension: string; bytes: Buffer };
     let captureOptions: SnapshotCaptureOptions;
+    let captureStartedAt: string | null = null;
     let watermarkFrom: string | null = input.watermarkFrom ?? null;
     let watermarkTo: string | null = input.watermarkTo ?? null;
     const fileScope: FileContainmentScope = {
@@ -2993,6 +2995,10 @@ export class InputSnapshots {
     };
 
     if (connection.kind === 'file_csv') {
+      // observedAt is producer-supplied. Keep the database clock's full precision
+      // across the file read without holding a transaction open for the I/O.
+      const started = await this.db.query<{ at: string }>('SELECT clock_timestamp()::text AS at', [], client);
+      captureStartedAt = started.rows[0]!.at;
       const config = fileCsvConfigSchema.parse(connection.config);
       const resolvedPath = await resolveContainedFile(config.path, this.allowedInputRoots, fileScope);
       const isIncrementalFiltered = Boolean(
@@ -3277,8 +3283,9 @@ export class InputSnapshots {
     const save = async (client: Sql) => {
       const inserted = await this.db.query(
         `INSERT INTO ${this.db.schema}.input_snapshots
-          (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, capture_options, classification, created_by, complete_input)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+          (id, connection_id, owner, ontology, snapshot_digest, schema_json, row_count, watermark_from, watermark_to, observed_at, storage_uri, capture_options, classification, created_by, complete_input, capture_started_at, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+                 CASE WHEN $16::timestamptz IS NULL THEN now() ELSE clock_timestamp() END)
          ON CONFLICT (connection_id, snapshot_digest, observed_at) DO NOTHING
          RETURNING *`,
         [
@@ -3297,6 +3304,7 @@ export class InputSnapshots {
           JSON.stringify(effectiveClassification),
           access.actorOwner,
           completeInput,
+          captureStartedAt,
         ],
         client,
       );

@@ -2062,7 +2062,7 @@ export function ontologyServices(
   );
   register(
     'run_pipeline',
-    'Execute a pipeline against fixed input snapshots, emitting valid rows to Indexing and quarantining failing rows.',
+    'Execute a pipeline against fixed input snapshots, emitting valid rows to Indexing and quarantining failing rows. Set reuseScheduledBuild to share a matching full CSV upsert with an active skip-unchanged schedule. Omit it to recompute.',
     runPipelineSchema,
     true,
     async (a, input) => requirePipelines().run(a, await active(), input),

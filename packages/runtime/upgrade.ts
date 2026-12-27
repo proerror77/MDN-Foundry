@@ -2037,6 +2037,17 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensureColumnOnline(db, { table: 'pipeline_builds', column: 'execution_lease_until', definition: 'timestamptz' }, opts);
     },
   },
+  {
+    id: 'pipeline-build-sync-schedule-v1',
+    phase: 'expand',
+    description: 'Identify builds shared with an unchanged-input pipeline schedule',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await ensureColumnOnline(db, { table: 'pipeline_builds', column: 'sync_schedule_id', definition: 'uuid' }, opts);
+      await ensureColumnOnline(db, { table: 'input_snapshots', column: 'capture_started_at', definition: 'timestamptz' }, opts);
+      await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'confirmed_capture_at', definition: 'timestamptz' }, opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {
