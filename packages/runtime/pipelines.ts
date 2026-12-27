@@ -24,6 +24,7 @@ import { initializeQuarantineExtensions } from './quarantine.js';
 import { Indexing, resolveSourcePath } from './indexing.js';
 import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
+import { canShareFullBuild, confirmSharedCapture, requireOpenSyncStream, sharedBuildDecision } from './pipeline-build-reuse.js';
 import { buildVisibility, captureTimeSql, indexCountsSql, type BuildVisibility } from './pipeline-visibility.js';
 
 /**
@@ -374,6 +375,7 @@ export const registerPipelineSchema = z.strictObject({
 });
 
 export const runPipelineSchema = z.strictObject({
+  reuseScheduledBuild: z.boolean().optional(),
   pipelineId: z.uuid(),
   inputSnapshots: z.record(aliasSchema, z.uuid()).default({}),
   datasetTransactions: z.record(aliasSchema, z.uuid()).optional(),
@@ -438,7 +440,7 @@ export interface ExpectationResult {
 
 interface ScheduledBuild {
   lock(client: Sql): Promise<void>;
-  finish(client: Sql, build: PipelineBuildRecord): Promise<void>;
+  finish(client: Sql, build: PipelineBuildRecord, reused?: boolean): Promise<void>;
 }
 
 export interface PipelineDatasetOutputRecord {
@@ -451,6 +453,8 @@ export interface PipelineDatasetOutputRecord {
 }
 
 export interface PipelineBuildRecord {
+  /** Present only on an opt-in run response when a different, identical capture led the build. */
+  reusedInput?: { requestedSnapshotId: string; sourceSnapshotId: string; snapshotDigest: string; connectionId: string };
   id: string;
   owner: string;
   ontology: string;
@@ -558,6 +562,7 @@ export async function initializePipelines(db: Database): Promise<void> {
       finished_at timestamptz
     );
     ALTER TABLE ${s}.pipeline_builds ADD COLUMN IF NOT EXISTS execution_lease_until timestamptz;
+    ALTER TABLE ${s}.pipeline_builds ADD COLUMN IF NOT EXISTS sync_schedule_id uuid;
     CREATE INDEX IF NOT EXISTS pipeline_builds_lookup
       ON ${s}.pipeline_builds (owner, ontology, pipeline_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS ${s}.quarantined_rows (
@@ -4982,41 +4987,85 @@ export class Pipelines {
       inputSnapshotIds: string[];
       outputClassification: Classification;
       schedule?: ScheduledBuild;
+      share?: InputSnapshotRecord;
     },
-  ): Promise<() => Promise<void>> {
+  ): Promise<PipelineBuildRecord | undefined> {
     const scopeOwner = access.principal.owner;
     const ownerOpts = { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id };
-    await this.db.withOwner(
-      access.actorOwner,
-      () =>
+    let waitingFor: string | undefined;
+    // Leave time for the HTTP caller to receive the original receipt or conflict.
+    const deadline = performance.now() + 19_000;
+    for (;;) {
+      const result = await this.db.withOwner(access.actorOwner, () =>
         this.db.transaction(async client => {
+          if (params.share) {
+            // Election only. Never keep the lock, transaction or a database connection
+            // across a transform, heartbeat or follower wait.
+            await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
+              [JSON.stringify(['pipeline-sync', this.db.schema, scopeOwner, model.document.id, pipeline.id])], client);
+          }
           await failExpiredPipelineBuilds(this.db, client, access, model, pipeline);
+          const decision = params.share && await sharedBuildDecision(
+            this.db, client, access, model, pipeline, params.share, params.schedule ? 'schedule' : 'client',
+          );
+          const candidate = decision?.candidate;
+          if (waitingFor && candidate?.id !== waitingFor)
+            throw new Conflict('The in-flight scheduled build failed or was superseded');
+          if (params.share && candidate) {
+            await params.schedule?.lock(client);
+            if (candidate.state === 'running') return { wait: String(candidate.id) };
+            const build = mapBuildRow(candidate);
+            await params.schedule?.finish(client, build, true);
+            await confirmSharedCapture(this.db, client, access, model, pipeline, decision.scheduleId, params.share.id);
+            const sourceSnapshotId = build.inputSnapshotIds[0]!;
+            if (!params.schedule && sourceSnapshotId !== params.share.id) {
+              build.reusedInput = {
+                requestedSnapshotId: params.share.id, sourceSnapshotId,
+                snapshotDigest: params.share.snapshotDigest, connectionId: params.share.connectionId,
+              };
+            }
+            return { reused: build };
+          }
           await this.db.query(
             `INSERT INTO ${this.db.schema}.pipeline_builds
               (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
                input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
-               index_tx_ids, output_classification, started_by, finished_at, execution_lease_until)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',0,0,0,0,0,'[]'::jsonb,'{}'::uuid[],$9,$10,NULL,clock_timestamp()+interval '1 hour')`,
+               index_tx_ids, output_classification, started_by, finished_at, execution_lease_until, sync_schedule_id, started_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',0,0,0,0,0,'[]'::jsonb,'{}'::uuid[],$9,$10,NULL,
+                     clock_timestamp()+interval '1 hour',$11,CASE WHEN $11::uuid IS NULL THEN now() ELSE clock_timestamp() END)`,
             [
-              params.buildId,
-              scopeOwner,
-              model.document.id,
-              model.release,
-              pipeline.id,
-              params.inputSnapshotIds,
-              params.parentBuildId,
-              params.mode,
-              JSON.stringify(params.outputClassification),
-              access.actorOwner,
+              params.buildId, scopeOwner, model.document.id, model.release, pipeline.id, params.inputSnapshotIds,
+              params.parentBuildId, params.mode, JSON.stringify(params.outputClassification), access.actorOwner,
+              decision?.scheduleId ?? null,
             ],
             client,
           );
           // Fence inside the same transaction after INSERT so heartbeat renewal is not blocked
           // during INSERT triggers, while any lease expiry rolls back the running row cleanly.
           await params.schedule?.lock(client);
-        }),
-      ownerOpts,
-    );
+        }), ownerOpts);
+      if (!result || result.reused) return result?.reused;
+
+      // Poll only the chosen build, not the whole history. Re-elect under the
+      // same scope and re-check permissions and receipts before returning it.
+      waitingFor = result.wait;
+      for (let delay = 25; ; delay = Math.min(500, delay * 2)) {
+        if (performance.now() >= deadline) throw new Conflict('Scheduled build is still running');
+        await new Promise(resolve => setTimeout(resolve, Math.min(delay, deadline - performance.now())));
+        if (performance.now() >= deadline) throw new Conflict('Scheduled build is still running');
+        const { rows: [leader] } = await this.db.withOwner(access.actorOwner, () => this.db.query(
+          `SELECT state FROM ${this.db.schema}.pipeline_builds
+           WHERE id=$1 AND owner=$2 AND ontology=$3 AND pipeline_id=$4 AND started_by=$5 AND release=$6`,
+          [waitingFor, scopeOwner, model.document.id, pipeline.id, access.actorOwner, model.release],
+        ), ownerOpts);
+        if (leader?.state !== 'running') break;
+      }
+    }
+  }
+
+  private renewBuild(access: Access, model: PublishedOntology, buildId: string): () => Promise<void> {
+    const scopeOwner = access.principal.owner;
+    const ownerOpts = { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id };
     // The UUID belongs to one execution only. A heartbeat must never wait on
     // persistence (which owns the row lock), or revive a lease after a pause.
     let renewing: Promise<void> | undefined;
@@ -5030,7 +5079,7 @@ export class Pipelines {
          )
          UPDATE ${this.db.schema}.pipeline_builds b SET execution_lease_until=clock_timestamp()+interval '1 hour'
          FROM locked WHERE b.id=locked.id AND b.execution_lease_until > clock_timestamp()`,
-        [params.buildId, scopeOwner, model.document.id],
+        [buildId, scopeOwner, model.document.id],
       ), ownerOpts)
         .then(() => {}, () => { /* Persistence checks the database lease even if renewal is unavailable. */ })
         .finally(() => { renewing = undefined; });
@@ -5301,6 +5350,10 @@ export class Pipelines {
           throw new Conflict(`Pipeline build ${buildId} lost its execution lease`);
         }
 
+        if (buildRow.sync_schedule_id && indexTxIds.length) {
+          await requireOpenSyncStream(this.db, client, pipeline, true);
+        }
+
         for (const item of effectiveOutcomes) {
           let quarantinedRowId: string | null = null;
           if (item.outcome === 'quarantined') {
@@ -5421,6 +5474,9 @@ export class Pipelines {
         // back the pending build, outcomes and index submissions together.
         await params.schedule?.lock(client);
         await params.schedule?.finish(client, build);
+        if (buildRow.sync_schedule_id && build.state === 'succeeded') {
+          await confirmSharedCapture(this.db, client, access, model, pipeline, buildRow.sync_schedule_id, build.inputSnapshotIds[0]!, true);
+        }
         return build;
       }),
       { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id },
@@ -5436,6 +5492,12 @@ export class Pipelines {
     validatePipelineDefinition(model, pipeline.definition, pipeline.targetDatasource);
     authorizePipelineAccess(access, model, pipeline.targetDatasource, pipeline.definition, true);
 
+    if (input.reuseScheduledBuild && (!canShareFullBuild(pipeline, input.mode) ||
+        Object.keys(input.inputSnapshots).length !== 1 || input.datasetTransactions || input.stream ||
+        (!schedule && input.observedAt))) {
+      throw new InvalidInput('Scheduled reuse requires a single full CSV upsert without overrides');
+    }
+
     const { snapshotsByAlias, loadedInputsByAlias, primaryRows, rightRowsByAlias, outputClassification } =
       await this.loadPipelineInputs(access, model, pipeline, input.inputSnapshots, input.datasetTransactions);
 
@@ -5445,14 +5507,17 @@ export class Pipelines {
 
     const inputSnapshotIds = [...snapshotsByAlias.values()].map(s => s.id);
     const buildId = randomUUID();
-    const stopRenewal = await this.startBuild(access, model, pipeline, {
+    const reused = await this.startBuild(access, model, pipeline, {
       buildId,
       mode: input.mode,
       parentBuildId: null,
       inputSnapshotIds,
       outputClassification,
       schedule,
+      share: input.reuseScheduledBuild ? snapshotsByAlias.get(pipeline.definition.inputs[0]!.alias) : undefined,
     });
+    if (reused) return reused;
+    const stopRenewal = this.renewBuild(access, model, buildId);
 
     try {
       if (pipeline.definition.dag) {
@@ -5776,13 +5841,14 @@ export class Pipelines {
       ...[...snapshotsByAlias.values()].map(s => s.id),
     ])];
     const buildId = randomUUID();
-    const stopRenewal = await this.startBuild(access, model, pipeline, {
+    await this.startBuild(access, model, pipeline, {
       buildId,
       mode: 'replay_quarantined',
       parentBuildId,
       inputSnapshotIds: replaySnapshotIds,
       outputClassification,
     });
+    const stopRenewal = this.renewBuild(access, model, buildId);
 
     try {
       const { outcomes, expectationReport, aborted } = await this.evaluatePipelineRows(

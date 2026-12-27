@@ -9,12 +9,14 @@ import {
   HttpJsonUpstreamError,
   InputSnapshots,
   type DataConnectionOptions,
+  type InputSnapshotRecord,
 } from './data-connections.js';
 import { DataHealthEngine } from './data-health.js';
 import type { Database, Sql } from './database.js';
 import { Datasets } from './datasets.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { Pipelines, failExpiredPipelineBuilds, pipelineDefinitionBodySchema, type PipelineBuildRecord, type PipelineDefinitionBody, type PipelineDefinitionRecord, type PipelinesOptions } from './pipelines.js';
+import { canShareFullBuild, confirmSharedCapture, sharedBuildDecision } from './pipeline-build-reuse.js';
 import { readInputVerification } from './pipeline-input-verification.js';
 import { pipelineVisibility, unknownVisibility, type SyncVisibility } from './pipeline-visibility.js';
 
@@ -362,6 +364,7 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS lease_until timestamptz;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS skip_unchanged boolean NOT NULL DEFAULT false;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS input_verification jsonb;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS confirmed_capture_at timestamptz;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS pause_on_fatal_http_statuses integer[] NOT NULL DEFAULT '{}'::integer[];
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS pause_on_fail_closed_header boolean NOT NULL DEFAULT true;
     DO $pss_timing$
@@ -769,6 +772,7 @@ export class PipelineSyncScheduler {
         const datasetTransactions: Record<string, string> = {};
         const nextCheckpoints: Record<string, string> = { ...claimed.checkpoints };
         let datasetInputsUnchanged = true;
+        let sharedSnapshot: InputSnapshotRecord | undefined;
         for (const inputDef of pipeline.definition.inputs) {
           if (inputDef.kind === 'dataset') {
             const view = await this.datasets.readBranchView(access, model, {
@@ -806,6 +810,9 @@ export class PipelineSyncScheduler {
               : {}),
           }, undefined, lock);
           inputSnapshots[inputDef.alias] = snap.id;
+          if (claimed.skipUnchanged && canShareFullBuild(pipeline, claimed.mode) && conn.kind === 'file_csv' && snap.completeInput) {
+            sharedSnapshot = snap;
+          }
           if (snap.watermarkTo) {
             nextCheckpoints[conn.name] = snap.watermarkTo;
           }
@@ -828,6 +835,12 @@ export class PipelineSyncScheduler {
                 if (error instanceof ScheduleFenced) return true;
                 throw error;
               }
+              // A direct caller may have committed a newer, different input since
+              // last_build_id, even while we were capturing the original bytes.
+              if (sharedSnapshot) {
+                const decision = await sharedBuildDecision(this.db, client, access, model, pipeline, sharedSnapshot, 'unchanged');
+                if (decision.candidate?.id !== claimed.lastBuildId || decision.candidate.state !== 'succeeded') return 'changed';
+              }
               const result = await this.db.query(
                 `UPDATE ${s}.pipeline_sync_schedules
                  SET last_run_at=$3,
@@ -844,10 +857,13 @@ export class PipelineSyncScheduler {
                 [claimed.id, claimToken, effectiveNow, JSON.stringify(nextCheckpoints), computeNextScheduledRunAt(effectiveNow, claimed), verification], client,
               );
               if (result.rowCount !== 1) return true;
+              if (sharedSnapshot) {
+                await confirmSharedCapture(this.db, client, access, model, pipeline, claimed.id, sharedSnapshot.id);
+              }
               await failExpiredPipelineBuilds(this.db, client, access, model, pipeline);
               return false;
             }), { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id });
-          return {
+          if (fenced !== 'changed') return {
             scheduleId: claimed.id,
             pipelineId: claimed.pipelineId,
             owner: claimed.owner,
@@ -858,15 +874,19 @@ export class PipelineSyncScheduler {
           };
         }
 
+        let skipped = false;
         const build = await this.pipelines.run(access, model, {
           pipelineId: pipeline.id,
+          reuseScheduledBuild: Boolean(sharedSnapshot),
           inputSnapshots,
           ...(Object.keys(datasetTransactions).length > 0 ? { datasetTransactions } : {}),
           mode: claimed.mode,
           observedAt,
         }, {
           lock,
-          finish: async (client, build) => {
+          finish: async (client, build, reused) => {
+            skipped = Boolean(reused);
+            const verification = reused ? await readInputVerification(claimed.id, build.id, connectionSnapshotValues) : null;
             const succeeded = build.state === 'succeeded';
             const updatedCheckpoints = succeeded ? nextCheckpoints : claimed.checkpoints;
             const nextRunAt = computeNextScheduledRunAt(effectiveNow, claimed);
@@ -874,7 +894,7 @@ export class PipelineSyncScheduler {
               `UPDATE ${s}.pipeline_sync_schedules
                SET last_run_at=$3,
                    last_build_id=$4,
-                   input_verification=NULL,
+                   input_verification=CASE WHEN input_verification->>'claim'=$2::uuid::text THEN $9::jsonb END,
                    last_error=$5,
                    consecutive_failures=$6,
                    checkpoints=$7,
@@ -892,6 +912,7 @@ export class PipelineSyncScheduler {
                 succeeded ? 0 : claimed.consecutiveFailures + 1,
                 JSON.stringify(updatedCheckpoints),
                 nextRunAt,
+                verification,
               ], client,
             );
             if (updateRes.rowCount !== 1) throw new ScheduleFenced();
@@ -904,7 +925,7 @@ export class PipelineSyncScheduler {
           owner: claimed.owner,
           ontology: claimed.ontology,
           ok: succeeded,
-          build,
+          ...(skipped ? { skipped: true } : { build }),
           ...(succeeded ? {} : { error: `Pipeline build ended in state "${build.state}"` }),
         };
       });
