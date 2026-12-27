@@ -34,7 +34,12 @@ export class DerivedProperties {
   private readonly visibility = new Map<string, boolean>();
   private readonly linked = new Map<string, ObjectData[]>();
   private operations = 0;
-  constructor(private readonly graph: DerivedGraph) {}
+  // Counts never stand in for objects. Other expressions on the same graph still need full stored reads.
+  private readonly counts = new Map<string, number>();
+  constructor(
+    private readonly graph: DerivedGraph,
+    private readonly linkedCounts?: (sources: readonly ObjectRef[], link: string) => Promise<Map<string, number> | undefined>,
+  ) {}
   private linkKey(ref: ObjectRef, step: { link: string; as?: string }) { return digest([ref, step.link, step.as ?? null]); }
   /**
    * Reads ahead what these objects' derived properties need, in a few statements instead of a few per object:
@@ -50,21 +55,26 @@ export class DerivedProperties {
     for (const object of pending) this.objects.set(digest(object.ref), object);
     for (const [key, allowed] of await this.graph.propertyVisibility(pending.map(object =>
       ({ ref: object.ref, names: derivedOf(object.ref.type).map(([name]) => name) })))) this.visibility.set(key, allowed);
-    const paths = new Map<string, { type: string; path: { link: string; as?: string }[]; fields: Set<string> }>();
-    const collect = (type: string, expression: DerivedExpression) => {
+    const paths = new Map<string, { type: string; path: { link: string; as?: string }[]; fields: Set<string>; countField?: string }>();
+    const collect = (type: string, expression: DerivedExpression, field?: string) => {
       if (expression.op === 'linked') {
         const key = digest([type, expression.path]);
         let entry = paths.get(key);
-        if (!entry) {
-          entry = { type, path: expression.path, fields: new Set() };
+        if (entry) {
+          // A mixed or repeated path keeps the normal evaluator for every use.
+          entry.countField = undefined;
+        } else {
+          const countField = expression.aggregate === 'count' && !expression.property && !('where' in expression)
+            && !('filter' in expression) && expression.path.length === 1 && !expression.path[0]?.as ? field : undefined;
+          entry = { type, path: expression.path, fields: new Set(), countField };
           paths.set(key, entry);
         }
         if (expression.property) entry.fields.add(expression.property);
       } else if ('left' in expression) { collect(type, expression.left); collect(type, expression.right); }
     };
     for (const type of new Set(pending.map(object => object.ref.type)))
-      for (const [, property] of derivedOf(type)) collect(type, property.derived!);
-    for (const { type, path, fields } of paths.values()) {
+      for (const [name, property] of derivedOf(type)) collect(type, property.derived!, name);
+    for (const { type, path, fields, countField } of paths.values()) {
       let frontier = pending.filter(object => object.ref.type === type).map(object => object.ref);
       for (let stepIndex = 0; stepIndex < path.length; stepIndex++) {
         const step = path[stepIndex]!;
@@ -72,7 +82,17 @@ export class DerivedProperties {
         const unseen = frontier.filter(ref => !this.linked.has(this.linkKey(ref, step)));
         if (unseen.length) {
           const targets = await this.graph.linkedTargets(unseen, step.link, step.as, stepFields);
-          if (!targets) break;
+          if (!targets) {
+            if (countField && !fields.size && this.linkedCounts) {
+              const visible = unseen.filter(ref => this.visibility.get(digest([ref, countField])) === true);
+              const counts = visible.length && await this.linkedCounts(visible, step.link);
+              if (counts) for (const ref of visible) {
+                const count = counts.get(digest({ type: ref.type, id: ref.id }));
+                if (count !== undefined) this.counts.set(digest([ref, countField]), count);
+              }
+            }
+            break;
+          }
           for (const ref of unseen) {
             const items = targets.get(digest({ type: ref.type, id: ref.id })) ?? [];
             this.linked.set(this.linkKey(ref, step), items);
@@ -86,8 +106,8 @@ export class DerivedProperties {
       }
     }
   }
-  private consume() {
-    if (++this.operations > 50000) throw new Conflict('Derived property evaluation exceeds its work limit');
+  private consume(cost = 1) {
+    if ((this.operations += cost) > 50000) throw new Conflict('Derived property evaluation exceeds its work limit');
   }
   async enrich(object: ObjectData): Promise<ObjectData> {
     this.objects.set(digest(object.ref), object);
@@ -118,9 +138,10 @@ export class DerivedProperties {
     if (!this.values.has(key)) {
       this.consume();
       const allowed = this.visibility.get(key) ?? await this.graph.propertyVisible(ref, name!);
-      const value = allowed
-        ? await this.calculate(ref, definition.derived, new Set([...stack, key]), 0)
-        : null;
+      const count = this.counts.get(key);
+      // Charge the same expression and logical pages as the per-source evaluator, including an empty page.
+      if (allowed && count !== undefined) this.consume(1 + Math.max(1, Math.ceil(count / 100)));
+      const value = !allowed ? null : count ?? await this.calculate(ref, definition.derived, new Set([...stack, key]), 0);
       this.values.set(key, value === null ? null : validator(definition.schema).parse(value));
     }
     const value = this.values.get(key);
