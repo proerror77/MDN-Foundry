@@ -10,6 +10,7 @@ import { processLogTarget } from '../../ontology/process-definition.js';
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
 import { latestCommit } from '../change-feed.js';
+import { commitWatermarksSql } from '../commit-watermarks.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import { projectView } from '../object-view.js';
@@ -602,7 +603,7 @@ export async function versionOf(kernel: KernelClient, model: PublishedOntology, 
       return { projection: model.projection, minCommit, scopes };
     }
     const { rows } = await graph.db.query<{ owner: string; commit: string }>(
-      `SELECT owner, max(commit_seq)::text AS commit FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner`,
+      `SELECT owner, c::text AS commit FROM (${commitWatermarksSql(graph.db.schema)}) mc`,
       [scopes],
       graph.client,
     );
@@ -620,7 +621,7 @@ export async function versionOf(kernel: KernelClient, model: PublishedOntology, 
   }>(
     `SELECT
        coalesce((SELECT jsonb_object_agg(owner, c)
-                   FROM (SELECT owner, max(commit_seq) AS c FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner) mc), '{}'::jsonb) AS commits,
+                   FROM (${commitWatermarksSql(graph.db.schema)}) mc), '{}'::jsonb) AS commits,
        s.owner AS scenario_owner,
        s.revision::text AS revision,
        s.release AS release,
@@ -676,7 +677,7 @@ async function unchangedSince(
     const { rows: [row] } = await graph.db.query<{ commits: Record<string, number>; revision: string | null }>(
       `SELECT
          coalesce((SELECT jsonb_object_agg(owner, c)
-                     FROM (SELECT owner, max(commit_seq) AS c FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner) mc), '{}'::jsonb) AS commits,
+                     FROM (${commitWatermarksSql(graph.db.schema)}) mc), '{}'::jsonb) AS commits,
          (SELECT revision::text FROM ${graph.db.schema}.scenarios WHERE id=$2 AND owner=$3) AS revision`,
       [scopes, model.scenario, scenarioOwner],
       graph.client,
@@ -691,7 +692,7 @@ async function unchangedSince(
       return Number(await latestCommit(graph.db, actor, graph.client)) === commit;
     }
     const { rows } = await graph.db.query<{ owner: string; commit: string }>(
-      `SELECT owner, max(commit_seq)::text AS commit FROM ${graph.db.schema}.change_commits WHERE owner = ANY($1::text[]) GROUP BY owner`,
+      `SELECT owner, c::text AS commit FROM (${commitWatermarksSql(graph.db.schema)}) mc`,
       [scopes],
       graph.client,
     );
