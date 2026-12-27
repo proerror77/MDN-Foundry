@@ -5493,8 +5493,9 @@ export class Pipelines {
     authorizePipelineAccess(access, model, pipeline.targetDatasource, pipeline.definition, true);
 
     if (input.reuseScheduledBuild && (!canShareFullBuild(pipeline, input.mode) ||
-        Object.keys(input.inputSnapshots).length !== 1 || input.datasetTransactions || input.stream ||
-        (!schedule && input.observedAt))) {
+        Object.keys(input.inputSnapshots).length !== 1 ||
+        Object.keys(input).some(key => !['pipelineId', 'mode', 'inputSnapshots', 'reuseScheduledBuild'].includes(key)
+          && !(schedule && key === 'observedAt')))) {
       throw new InvalidInput('Scheduled reuse requires a single full CSV upsert without overrides');
     }
 

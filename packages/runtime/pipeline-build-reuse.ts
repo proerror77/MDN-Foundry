@@ -59,13 +59,14 @@ async function requireBuildReceipts(
   db: Database, client: Sql, row: Record<string, unknown>, inputRows: number, manual = false,
 ) {
   const ids = row.index_tx_ids as string[];
-  const chunkSize = 1000; // Linear upsert chunks in persistBuildAndEmit.
+  // Stored bulk transactions can be larger than the current writer's chunks.
+  const maxChunkRows = 10_000;
   // A manual recompute can use an independent stream. Its actual projection
   // must be proven; only the original scheduled stream is eligible for reuse.
   const alternate = manual && row.single_stream && row.applied === ids.length && row.applied_at;
   if (row.state !== 'succeeded' || !row.finished_at || Number(row.input_rows) !== inputRows ||
       Number(row.emitted_rows) + Number(row.dropped_rows) + Number(row.merged_rows) + Number(row.quarantined_rows) !== inputRows ||
-      ids.length !== Math.ceil(Number(row.emitted_rows) / chunkSize) || row.known !== ids.length ||
+      (ids.length === 0) !== (Number(row.emitted_rows) === 0) || row.known !== ids.length ||
       (ids.length > 0 && (!row.same_producer || (!row.same_stream && !alternate))) ||
       row.superseded || row.unconfirmed)
     throw new Conflict('Scheduled build has incomplete or invalid index receipts');
@@ -84,10 +85,13 @@ async function requireBuildReceipts(
         GROUP BY index_tx_id
      )
      SELECT count(*)=cardinality($5::uuid[]) AND coalesce(sum(n),0)=$6::bigint
-        AND count(*) FILTER (WHERE n<$7::int)<=1
-        AND coalesce(bool_and(bound AND index_tx_id IS NOT NULL AND index_tx_id=ANY($5) AND n<=$7),true) AS valid
+        -- Infer the full chunk width from the ledger. Only the final offset
+        -- can be shorter. Zero outputs must have no associated transactions.
+        AND coalesce(max(n),0)<=$7::int
+        AND (count(*)<=1 OR min(n) FILTER (WHERE index_tx_id<>($5::uuid[])[cardinality($5)])=max(n))
+        AND coalesce(bool_and(bound AND index_tx_id IS NOT NULL AND index_tx_id=ANY($5)),true) AS valid
        FROM chunks`,
-    [row.id, row.owner, row.ontology, row.original_id, ids, row.emitted_rows, chunkSize], client,
+    [row.id, row.owner, row.ontology, row.original_id, ids, row.emitted_rows, maxChunkRows], client,
   );
   if (!proof?.valid) throw new Conflict('Scheduled index receipts do not match emitted build outcomes');
 }

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { digest } from '../packages/core/identity.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
@@ -185,6 +186,11 @@ test('only a matching enabled full skip schedule, complete capture and current p
     { stream: 'other' }, { observedAt: input.observedAt }, { mode: 'incremental' }, { datasetTransactions: {} },
     { inputSnapshots: { raw: input.id, unused: input.id } },
   ]) await assert.rejects(run(input.id, override), /reuse|scheduled/i);
+  // Engines with an additional execution selector must also reject overrides.
+  for (const executionEngine of ['auto', 'datafusion', 'in_memory']) {
+    await assert.rejects(run(input.id, { executionEngine }), error =>
+      error instanceof Error && (error.name === 'ZodError' || /reuse|scheduled/i.test(error.message)));
+  }
   for (const [column, value, initial] of [
     ['mode', 'incremental', 'full'], ['skip_unchanged', false, true], ['created_by', 'other', principal.owner],
   ] as const) {
@@ -433,18 +439,39 @@ test('a manual write finishing later fences the old automatic receipt', async t 
 });
 
 test('an applied chunk beside a failed one cannot cause a full batch retry', async t => {
-  const { db, run, tick, capture, options, counts, metadata } = await lab(t);
+  const { db, run, tick, capture, options, counts, metadata, model, access } = await lab(t);
   const csv = ['id,name', ...Array.from({ length: 1001 }, (_, i) => `${i},Alpha`), ''].join('\n');
   writeFileSync(join(options.allowedInputRoots[0]!, 'orders.csv'), csv);
   const input = await capture();
-  const first = await run(input.id);
-  assert.equal(first.indexTxIds.length, 2);
+  let first = await run(input.id);
+  assert.ok(first.indexTxIds.length === 1 || first.indexTxIds.length === 2);
   assert.equal((await run(input.id)).id, first.id);
+  if (first.indexTxIds.length === 1) {
+    // A bulk writer already proved the single-receipt shape. Recreate the
+    // historical 1000 + 1 split to exercise the same partial-apply path.
+    const head = first.indexTxIds[0]!;
+    const stored = (await db.query(`SELECT input FROM ${db.schema}.index_transactions WHERE id=$1`, [head])).rows[0]!.input;
+    const { rows, offset, ...base } = stored;
+    const tail = await new Indexing(db, metadata).submitNext(access, model, { ...base, rows: rows.slice(1000) });
+    const part = { ...base, offset, rows: rows.slice(0, 1000) };
+    await db.query(`UPDATE ${db.schema}.index_transactions SET input=$2,digest=$3 WHERE id=$1`,
+      [head, part, digest({ input: part, release: model.release })]);
+    await db.query(`UPDATE ${db.schema}.pipeline_row_outcomes SET index_tx_id=$2 WHERE build_id=$1 AND object_id='1000'`,
+      [first.id, tail.id]);
+    await db.query(`UPDATE ${db.schema}.pipeline_builds SET index_tx_ids=$2 WHERE id=$1`, [first.id, [head, tail.id]]);
+    first = await run(input.id);
+  }
+  assert.equal(first.indexTxIds.length, 2);
+  await db.query(`UPDATE ${db.schema}.pipeline_builds SET index_tx_ids=$2 WHERE id=$1`, [first.id, [...first.indexTxIds].reverse()]);
+  await assert.rejects(run(input.id), /index receipt/i, 'a short chunk cannot precede a full one');
+  await db.query(`UPDATE ${db.schema}.pipeline_builds SET index_tx_ids=$2 WHERE id=$1`, [first.id, first.indexTxIds]);
   const last = (await db.query(`UPDATE ${db.schema}.pipeline_row_outcomes SET index_tx_id=$3
     WHERE build_id=$1 AND index_tx_id=$2 RETURNING id`, [first.id, first.indexTxIds[1], first.indexTxIds[0]])).rows;
   assert.equal(last.length, 1);
   await assert.rejects(run(input.id), /index receipt/i, 'all emitted rows remain, but one chunk lost all associations');
   await db.query(`UPDATE ${db.schema}.pipeline_row_outcomes SET index_tx_id=$2 WHERE id=$1`, [last[0]!.id, first.indexTxIds[1]]);
+  // Prevent a bulk worker from coalescing both offsets into the same claim.
+  await db.query(`UPDATE ${db.schema}.index_transactions SET retry_at=now()+interval '1 hour' WHERE id=$1`, [first.indexTxIds[1]]);
   assert.ok(await new Indexing(db, metadata).runOne());
   assert.equal((await run(input.id)).visibility.state, 'partial');
   await db.query(`UPDATE ${db.schema}.index_transactions SET state='failed' WHERE id=$1`, [first.indexTxIds[1]]);
@@ -769,3 +796,33 @@ test('legacy native receipts retain valid row associations and remain reusable',
   assert.equal((await tick())?.skipped, true);
   assert.deepEqual(await counts(), { builds: 1, receipts: 1, outcomes: 1 });
 });
+
+for (const size of [1001, 2025]) {
+  test(`a retained ${size}-row bulk receipt is reusable independently of the current writer width`, async t => {
+    const { db, run, capture, options, counts, model } = await lab(t);
+    const csv = ['id,name', ...Array.from({ length: size }, (_, i) => `${i},Alpha`), ''].join('\n');
+    writeFileSync(join(options.allowedInputRoots[0]!, 'orders.csv'), csv);
+    const first = await run((await capture()).id);
+    const [head, ...rest] = first.indexTxIds;
+    assert.ok(head);
+    if (rest.length) {
+      // Model an existing bulk receipt, without changing the local enqueue API.
+      const tx = await db.query(`SELECT input FROM ${db.schema}.index_transactions WHERE id=ANY($1) ORDER BY offset_value`,
+        [first.indexTxIds]);
+      const bulk = { ...tx.rows[0]!.input, rows: tx.rows.flatMap(r => r.input.rows) };
+      assert.equal(bulk.rows.length, size);
+      await db.query(`UPDATE ${db.schema}.index_transactions SET input=$2,digest=$3 WHERE id=$1`,
+        [head, bulk, digest({ input: bulk, release: model.release })]);
+      await db.query(`UPDATE ${db.schema}.pipeline_row_outcomes SET index_tx_id=$2 WHERE build_id=$1`, [first.id, head]);
+      await db.query(`UPDATE ${db.schema}.pipeline_builds SET index_tx_ids=$2 WHERE id=$1`, [first.id, [head]]);
+      await db.query(`DELETE FROM ${db.schema}.index_transactions WHERE id=ANY($1)`, [rest]);
+    }
+    const repeated = await run((await capture()).id);
+    assert.equal(repeated.id, first.id);
+    assert.deepEqual(repeated.indexTxIds, [head]);
+    assert.equal(repeated.visibility.state, 'waiting');
+    assert.deepEqual(await counts(), { builds: 1, receipts: 1, outcomes: size });
+    await db.query(`UPDATE ${db.schema}.pipeline_row_outcomes SET index_tx_id=NULL WHERE build_id=$1 AND object_id=$2`, [first.id, String(size - 1)]);
+    await assert.rejects(async () => run((await capture()).id), /index receipt/i);
+  });
+}
