@@ -17,6 +17,7 @@ import type { ComponentFunctions } from './component-functions.js';
 import type { Database, Sql } from './database.js';
 import { DataConnections, InputSnapshots, type DataConnectionOptions, type InputSnapshotRecord } from './data-connections.js';
 import { Datasets, datasetBranchNameSchema, type DatasetBranchView } from './datasets.js';
+import { isTransientError } from './effects.js';
 import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
 import type { Functions } from './functions.js';
 import { initializeQuarantineExtensions } from './quarantine.js';
@@ -556,6 +557,7 @@ export async function initializePipelines(db: Database): Promise<void> {
       started_at timestamptz NOT NULL DEFAULT now(),
       finished_at timestamptz
     );
+    ALTER TABLE ${s}.pipeline_builds ADD COLUMN IF NOT EXISTS execution_lease_until timestamptz;
     CREATE INDEX IF NOT EXISTS pipeline_builds_lookup
       ON ${s}.pipeline_builds (owner, ontology, pipeline_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS ${s}.quarantined_rows (
@@ -1173,6 +1175,56 @@ function authorizePipelineAccess(
   } else {
     access.require(model.document.id, write ? 'edit_definition' : 'view_definition', model.document.id);
   }
+}
+
+// Called only inside an authorized build start or a fenced unchanged tick. NULL
+// leases predate this protocol and convey no authority to close the build.
+export async function failExpiredPipelineBuilds(
+  db: Database, client: Sql, access: Access, model: PublishedOntology, pipeline: PipelineDefinitionRecord,
+): Promise<void> {
+  const owner = access.principal.owner;
+  await access.refresh(client);
+  access.requireWriteScope(owner, model.document.id);
+  authorizePipelineAccess(access, model, pipeline.targetDatasource, pipeline.definition, true);
+  const s = db.schema;
+  const values: unknown[] = [owner, model.document.id, pipeline.id];
+  const eligible = `b.owner=$1 AND b.ontology=$2 AND b.pipeline_id=$3
+    AND b.state='running' AND b.finished_at IS NULL AND b.execution_lease_until <= clock_timestamp()
+    AND b.input_rows=0 AND b.dropped_rows=0 AND b.merged_rows=0 AND b.quarantined_rows=0 AND b.emitted_rows=0
+    AND cardinality(b.index_tx_ids)=0 AND b.expectation_report='[]'::jsonb
+    AND ${access.dataClassificationSql(values, 'b.output_classification')}`;
+  // The two build_id indexes support point probes. Subtract unindexed evidence
+  // once per batch, only if candidates exist. Apply the limit after exclusions
+  // so an old protected prefix cannot permanently hide later abandoned builds.
+  await db.query(
+    `WITH candidates AS MATERIALIZED (
+       SELECT b.id FROM ${s}.pipeline_builds b WHERE ${eligible}
+         AND NOT EXISTS (
+           SELECT 1 FROM ${s}.pipeline_row_outcomes o WHERE o.build_id=b.id
+           UNION ALL SELECT 1 FROM ${s}.lineage_edges e WHERE e.build_id=b.id
+         )
+     ), unprotected AS MATERIALIZED (
+       SELECT id::text FROM candidates
+       EXCEPT
+       SELECT ref FROM (
+         SELECT i.input #>> '{replacement,buildId}' AS ref FROM ${s}.index_transactions i
+           WHERE i.owner=$1 AND i.ontology=$2 AND i.input ? 'replacement'
+         UNION ALL
+         SELECT link.ref FROM ${s}.quarantined_rows q CROSS JOIN LATERAL (VALUES
+           (q.build_id::text), (q.replayed_build_id::text), (CASE WHEN q.source_kind='pipeline' THEN q.source_id END)
+         ) link(ref) WHERE link.ref IS NOT NULL
+         UNION ALL SELECT last_build_id::text FROM ${s}.pipeline_sync_schedules WHERE last_build_id IS NOT NULL
+         UNION ALL SELECT parent_build_id::text FROM ${s}.pipeline_builds WHERE parent_build_id IS NOT NULL
+       ) evidence WHERE EXISTS (SELECT 1 FROM candidates)
+     ), expired AS MATERIALIZED (
+       SELECT b.id FROM ${s}.pipeline_builds b JOIN unprotected u ON b.id=u.id::uuid
+       WHERE ${eligible}
+       ORDER BY b.started_at, b.id LIMIT 32 FOR UPDATE OF b SKIP LOCKED
+     )
+     UPDATE ${s}.pipeline_builds b SET state='failed', finished_at=clock_timestamp(), execution_lease_until=NULL
+     FROM expired WHERE b.id=expired.id`,
+    values, client,
+  );
 }
 
 function mapPipelineRow(row: Record<string, unknown>): PipelineDefinitionRecord {
@@ -4931,19 +4983,20 @@ export class Pipelines {
       outputClassification: Classification;
       schedule?: ScheduledBuild;
     },
-  ): Promise<void> {
+  ): Promise<() => Promise<void>> {
     const scopeOwner = access.principal.owner;
     const ownerOpts = { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id };
     await this.db.withOwner(
       access.actorOwner,
       () =>
         this.db.transaction(async client => {
+          await failExpiredPipelineBuilds(this.db, client, access, model, pipeline);
           await this.db.query(
             `INSERT INTO ${this.db.schema}.pipeline_builds
               (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
                input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
-               index_tx_ids, output_classification, started_by, finished_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',0,0,0,0,0,'[]'::jsonb,'{}'::uuid[],$9,$10,NULL)`,
+               index_tx_ids, output_classification, started_by, finished_at, execution_lease_until)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',0,0,0,0,0,'[]'::jsonb,'{}'::uuid[],$9,$10,NULL,clock_timestamp()+interval '1 hour')`,
             [
               params.buildId,
               scopeOwner,
@@ -4964,6 +5017,30 @@ export class Pipelines {
         }),
       ownerOpts,
     );
+    // The UUID belongs to one execution only. A heartbeat must never wait on
+    // persistence (which owns the row lock), or revive a lease after a pause.
+    let renewing: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      if (renewing) return renewing;
+      renewing = this.db.withOwner(access.actorOwner, () => this.db.query(
+        `WITH locked AS MATERIALIZED (
+           SELECT id FROM ${this.db.schema}.pipeline_builds
+           WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running' AND finished_at IS NULL
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${this.db.schema}.pipeline_builds b SET execution_lease_until=clock_timestamp()+interval '1 hour'
+         FROM locked WHERE b.id=locked.id AND b.execution_lease_until > clock_timestamp()`,
+        [params.buildId, scopeOwner, model.document.id],
+      ), ownerOpts)
+        .then(() => {}, () => { /* Persistence checks the database lease even if renewal is unavailable. */ })
+        .finally(() => { renewing = undefined; });
+      return renewing;
+    }, 5 * 60_000);
+    timer.unref();
+    return async () => {
+      clearInterval(timer);
+      await renewing;
+    };
   }
 
   private async finalizeFailedBuild(
@@ -4975,29 +5052,26 @@ export class Pipelines {
     const scopeOwner = access.principal.owner;
     const isFenced = error instanceof Error && error.name === 'ScheduleFenced';
     const ownerOpts = { memberAccess: Boolean(access.principal.memberAccess), ontology: model.document.id };
-    try {
-      await this.db.withOwner(
-        access.actorOwner,
-        async () => {
-          if (isFenced) {
-            await this.db.query(
-              `DELETE FROM ${this.db.schema}.pipeline_builds
-               WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running'`,
-              [buildId, scopeOwner, model.document.id],
-            );
-          } else {
-            await this.db.query(
-              `UPDATE ${this.db.schema}.pipeline_builds
-               SET state='failed', finished_at=now()
-               WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running'`,
-              [buildId, scopeOwner, model.document.id],
-            );
-          }
-        },
-        ownerOpts,
-      );
-    } catch {
-      // Best-effort failure transition: never mask the original build error.
+    const transition = isFenced
+      ? `DELETE FROM ${this.db.schema}.pipeline_builds`
+      : `UPDATE ${this.db.schema}.pipeline_builds SET state='failed', finished_at=clock_timestamp(), execution_lease_until=NULL`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await this.db.withOwner(access.actorOwner, () => this.db.query(
+          `WITH locked AS MATERIALIZED (
+             SELECT id, execution_lease_until FROM ${this.db.schema}.pipeline_builds
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running' AND finished_at IS NULL FOR UPDATE
+           )
+           ${transition} WHERE id IN (SELECT id FROM locked WHERE execution_lease_until > clock_timestamp())`,
+          [buildId, scopeOwner, model.document.id],
+        ), ownerOpts);
+        return;
+      } catch (writeError) {
+        // Only repeat this idempotent transition, never execution. The original
+        // error wins even if both writes fail or a COMMIT acknowledgement was lost.
+        if (!isTransientError(writeError) &&
+            !(writeError instanceof Error && writeError.message === 'Connection terminated unexpectedly')) return;
+      }
     }
   }
 
@@ -5006,10 +5080,8 @@ export class Pipelines {
     model: PublishedOntology,
     pipeline: PipelineDefinitionRecord,
     params: {
-      buildId?: string;
+      buildId: string;
       mode: 'full' | 'incremental' | 'replay_quarantined';
-      parentBuildId: string | null;
-      inputSnapshotIds: string[];
       snapshotsByAlias: Map<string, InputSnapshotRecord>;
       loadedInputsByAlias?: Map<string, LoadedPipelineInput>;
       outputClassification: Classification;
@@ -5026,8 +5098,7 @@ export class Pipelines {
     },
   ): Promise<PipelineBuildRecord> {
     const scopeOwner = access.principal.owner;
-    const hasRunningRow = Boolean(params.buildId);
-    const buildId = params.buildId ?? randomUUID();
+    const buildId = params.buildId;
     const effectiveOutcomes: PendingOutcome[] = params.aborted
       ? params.outcomes.map(o =>
           o.outcome === 'emitted' || o.outcome === 'merged'
@@ -5076,7 +5147,19 @@ export class Pipelines {
       access.actorOwner,
       () =>
         this.db.transaction(async client => {
-        // Lock source quarantined rows first so concurrent replays cannot double-emit the same row
+        // Recheck the database clock after any lock wait, before writing any
+        // dataset, index, replay or lineage records. Recovery skips this lock.
+        const lease = await this.db.query(
+          `WITH locked AS MATERIALIZED (
+             SELECT execution_lease_until FROM ${this.db.schema}.pipeline_builds
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND pipeline_id=$4 AND state='running' AND finished_at IS NULL
+             FOR UPDATE
+           ) SELECT 1 FROM locked WHERE execution_lease_until > clock_timestamp()`,
+          [buildId, scopeOwner, model.document.id, pipeline.id], client,
+        );
+        if (!lease.rowCount) throw new Conflict(`Pipeline build ${buildId} lost its execution lease`);
+
+        // Lock source quarantined rows so concurrent replays cannot double-emit the same row
         const replayIds = effectiveOutcomes
           .map(o => o.sourceQuarantinedRowId)
           .filter((id): id is string => Boolean(id));
@@ -5182,70 +5265,40 @@ export class Pipelines {
           }
         }
 
-        const buildRow = hasRunningRow
-          ? (await this.db.query(
-              `WITH updated AS (
-                 UPDATE ${this.db.schema}.pipeline_builds
-                 SET state=$4,
-                     input_rows=$5,
-                     dropped_rows=$6,
-                     merged_rows=$7,
-                     quarantined_rows=$8,
-                     emitted_rows=$9,
-                     expectation_report=$10,
-                     index_tx_ids=$11,
-                     output_classification=$12,
-                     finished_at=now()
-                 WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running'
-                 RETURNING *
-               ) SELECT b.*, ${captureTimeSql(this.db.schema)} AS captured_at FROM updated b`,
-              [
-                buildId,
-                scopeOwner,
-                model.document.id,
-                state,
-                inputRows,
-                dropped.length,
-                merged.length,
-                quarantined.length,
-                pureDatasetEmittedCount,
-                JSON.stringify(params.expectationReport),
-                indexTxIds,
-                JSON.stringify(params.outputClassification),
-              ],
-              client,
-            )).rows[0]
-          : (await this.db.query(
-              `WITH inserted AS (INSERT INTO ${this.db.schema}.pipeline_builds
-                (id, owner, ontology, release, pipeline_id, input_snapshot_ids, parent_build_id, mode, state,
-                 input_rows, dropped_rows, merged_rows, quarantined_rows, emitted_rows, expectation_report,
-                 index_tx_ids, output_classification, started_by, finished_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
-               RETURNING *) SELECT b.*, ${captureTimeSql(this.db.schema)} AS captured_at FROM inserted b`,
-              [
-                buildId,
-                scopeOwner,
-                model.document.id,
-                model.release,
-                pipeline.id,
-                params.inputSnapshotIds,
-                params.parentBuildId,
-                params.mode,
-                state,
-                inputRows,
-                dropped.length,
-                merged.length,
-                quarantined.length,
-                pureDatasetEmittedCount,
-                JSON.stringify(params.expectationReport),
-                indexTxIds,
-                JSON.stringify(params.outputClassification),
-                access.actorOwner,
-              ],
-              client,
-            )).rows[0];
+        const buildRow = (await this.db.query(
+          `WITH updated AS (
+             UPDATE ${this.db.schema}.pipeline_builds
+             SET state=$4,
+                 input_rows=$5,
+                 dropped_rows=$6,
+                 merged_rows=$7,
+                 quarantined_rows=$8,
+                 emitted_rows=$9,
+                 expectation_report=$10,
+                 index_tx_ids=$11,
+                 output_classification=$12,
+                 finished_at=clock_timestamp(), execution_lease_until=NULL
+             WHERE id=$1 AND owner=$2 AND ontology=$3 AND state='running' AND execution_lease_until > clock_timestamp()
+             RETURNING *
+           ) SELECT b.*, ${captureTimeSql(this.db.schema)} AS captured_at FROM updated b`,
+          [
+            buildId,
+            scopeOwner,
+            model.document.id,
+            state,
+            inputRows,
+            dropped.length,
+            merged.length,
+            quarantined.length,
+            pureDatasetEmittedCount,
+            JSON.stringify(params.expectationReport),
+            indexTxIds,
+            JSON.stringify(params.outputClassification),
+          ],
+          client,
+        )).rows[0];
         if (!buildRow) {
-          throw new Conflict(`Pipeline build ${buildId} is no longer in running state`);
+          throw new Conflict(`Pipeline build ${buildId} lost its execution lease`);
         }
 
         for (const item of effectiveOutcomes) {
@@ -5392,7 +5445,7 @@ export class Pipelines {
 
     const inputSnapshotIds = [...snapshotsByAlias.values()].map(s => s.id);
     const buildId = randomUUID();
-    await this.startBuild(access, model, pipeline, {
+    const stopRenewal = await this.startBuild(access, model, pipeline, {
       buildId,
       mode: input.mode,
       parentBuildId: null,
@@ -5418,8 +5471,6 @@ export class Pipelines {
           buildId,
           mode: input.mode,
           schedule,
-          parentBuildId: null,
-          inputSnapshotIds,
           snapshotsByAlias,
           loadedInputsByAlias,
           outputClassification: dagRes.outputClassification,
@@ -5457,8 +5508,6 @@ export class Pipelines {
         buildId,
         mode: input.mode,
         schedule,
-        parentBuildId: null,
-        inputSnapshotIds,
         snapshotsByAlias,
         loadedInputsByAlias,
         outputClassification,
@@ -5471,6 +5520,8 @@ export class Pipelines {
     } catch (error) {
       await this.finalizeFailedBuild(access, model, buildId, error);
       throw error;
+    } finally {
+      await stopRenewal();
     }
   }
 
@@ -5725,7 +5776,7 @@ export class Pipelines {
       ...[...snapshotsByAlias.values()].map(s => s.id),
     ])];
     const buildId = randomUUID();
-    await this.startBuild(access, model, pipeline, {
+    const stopRenewal = await this.startBuild(access, model, pipeline, {
       buildId,
       mode: 'replay_quarantined',
       parentBuildId,
@@ -5747,8 +5798,6 @@ export class Pipelines {
       return await this.persistBuildAndEmit(access, model, pipeline, {
         buildId,
         mode: 'replay_quarantined',
-        parentBuildId,
-        inputSnapshotIds: replaySnapshotIds,
         snapshotsByAlias,
         outputClassification,
         outcomes,
@@ -5761,6 +5810,8 @@ export class Pipelines {
     } catch (error) {
       await this.finalizeFailedBuild(access, model, buildId, error);
       throw error;
+    } finally {
+      await stopRenewal();
     }
   }
 }
