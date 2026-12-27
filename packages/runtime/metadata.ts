@@ -557,6 +557,42 @@ async function migrateProjectionIdentities(
   }
 }
 
+// One cursor keeps a single snapshot even when prepare borrows a READ COMMITTED transaction.
+// Fetch small batches so the client never has to compile the whole history between database calls.
+async function forEachPublishedDefinition(
+  db: Database, client: Sql, ontology: string, check: (previous: Ontology) => void,
+) {
+  const cursor = 'publication_history_' + randomUUID().replaceAll('-', '');
+  // Sort before expanding jsonb into text. The digest only groups likely repeats, never proves equality.
+  await db.query(
+    `DECLARE ${cursor} NO SCROLL CURSOR FOR
+     SELECT history.body::text AS body FROM (
+       SELECT body FROM ${db.schema}.releases
+       WHERE body->>'id'=$1 AND state IN ('active','retired')
+       ORDER BY definition_digest, digest
+     ) history`,
+    [ontology], client,
+  );
+  const close = () => db.query(`CLOSE ${cursor}`, [], client);
+  try {
+    let lastBody: string | undefined;
+    for (;;) {
+      const { rows } = await db.query<{ body: string }>(`FETCH FORWARD 2 FROM ${cursor}`, [], client);
+      for (const { body } of rows) {
+        if (body === lastBody) continue;
+        check(new Ontology(JSON.parse(body), { published: true }));
+        lastBody = body;
+      }
+      if (rows.length < 2) break;
+    }
+  } catch (error) {
+    // An aborted transaction can reject CLOSE. Preserve the original query or validation error.
+    await close().catch(() => {});
+    throw error;
+  }
+  await close();
+}
+
 const solutionEvaluationInputs = ['objects', 'links', 'source_values', 'object_edits', 'edit_policies', 'object_sets',
   'scenario_evaluation_suites', 'semantic_indexes', 'semantic_vectors', 'time_series_points', 'edit_history',
   'link_history', 'change_commits', 'change_journal', 'security_epoch', 'bundle_evaluation_policy', 'release_evaluation_policy',
@@ -954,16 +990,8 @@ export class Metadata {
 
       let baseline: PublishedOntology | undefined;
       if (current) {
-        const history = (
-          await targetDb.query(
-            `SELECT body FROM ${targetDb.schema}.releases WHERE body->>'id'=$1 AND state IN ('active','retired')`,
-            [model.document.id],
-            client,
-          )
-        ).rows;
         const released = new Set<string>();
-        for (const record of history) {
-          const previous = new Ontology(record.body, { published: true });
+        await forEachPublishedDefinition(targetDb, client, model.document.id, previous => {
           for (const fn of previous.resolvedDocument.functionTypes) {
             released.add(JSON.stringify([fn.apiName, fn.version ?? null]));
           }
@@ -984,7 +1012,7 @@ export class Metadata {
               throw new Conflict(`Function versions are immutable: release ${fn.apiName} as a new version`);
             }
           }
-        }
+        });
         baseline = await this.get(current.digest, client);
         for (const fn of model.resolvedDocument.functionTypes) {
           const old = baseline.resolvedDocument.functionTypes.find(item => item.apiName === fn.apiName);
