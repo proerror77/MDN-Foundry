@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type pg from 'pg';
 import { TaskResult,PermissionDenied } from '../../packages/runtime/access.js';
 import { BudgetExceededError, Conflict, RateLimitedError, ServiceUnavailable, TimeoutError } from '../../packages/core/identity.js';
@@ -22,6 +23,7 @@ function workerBackoffMs(consecutiveErrors: number): number {
 }
 
 export class Worker {
+  private inboxDelay?: Promise<number>;
   private readonly controller = new AbortController();
   private readonly waiters = new Set<() => void>();
   private readonly dataHealthAlertWaiters = new Set<() => void>();
@@ -375,13 +377,15 @@ export class Worker {
       await this.waitUntilAbort(this.deadLetterReapIntervalMs);
     }
   }
-  private waitOrWake(delayMs: number): Promise<void> {
-    if (this.controller.signal.aborted) return Promise.resolve();
-    return new Promise<void>(resolve => {
-      const wake = () => { clearTimeout(timer); this.waiters.delete(wake); resolve(); };
+  private waitOrWake(delayMs: number, sharedRead?: Promise<number>): Promise<number | undefined> {
+    if (this.controller.signal.aborted) return Promise.resolve(undefined);
+    return new Promise<number | undefined>(resolve => {
+      const done = (delay?: number) => { clearTimeout(timer); this.waiters.delete(wake); resolve(delay); };
+      const wake = () => done();
       const timer = setTimeout(wake, delayMs);
       timer.unref();
       this.waiters.add(wake);
+      sharedRead?.then(done, wake);
     });
   }
   private waitOrWakeDataHealthAlerts(delayMs: number): Promise<void> {
@@ -402,6 +406,29 @@ export class Worker {
       this.notificationEgressWaiters.add(wake);
     });
   }
+  private async nextInboxDelay(seen: number) {
+    const started = Date.now();
+    let delay: number;
+    if (!this.inboxDelay) {
+      // Batch empty claims from this turn only. Close the batch before SQL
+      // starts: later claims may have seen a postponement without NOTIFY.
+      this.inboxDelay = nextTurn().then(() => {
+        if (seen !== this.notifications || this.controller.signal.aborted) return 0;
+        this.inboxDelay = undefined;
+        return this.tasks.nextInboxDelay();
+      });
+      delay = await this.inboxDelay;
+    } else {
+      // Only the owner backs off on a failed read. Peers use their own
+      // connections on failure or after the minimum poll interval.
+      const shared = await this.waitOrWake(10, this.inboxDelay);
+      if (seen !== this.notifications || this.controller.signal.aborted) return 0;
+      delay = shared ?? await this.tasks.nextInboxDelay();
+    }
+    // Keep the independent five-second fallback for expired leases and
+    // non-conversation tasks even when batching takes time.
+    return Math.min(delay, Math.max(10, 5000 - (Date.now() - started)));
+  }
   private async consume(lane?: TaskLane, ensureListener?: () => void) {
     let consecutiveErrors = 0;
     while (!this.controller.signal.aborted) {
@@ -413,7 +440,8 @@ export class Worker {
           continue;
         }
         consecutiveErrors = 0;
-        const delayMs = lane === 'scheduled' ? 1000 : await this.tasks.nextInboxDelay();
+        if (seen !== this.notifications || this.controller.signal.aborted) continue;
+        const delayMs = lane === 'scheduled' ? 1000 : await this.nextInboxDelay(seen);
         if (seen !== this.notifications || this.controller.signal.aborted) continue;
         await this.waitOrWake(delayMs);
       } catch (error) {
@@ -577,6 +605,7 @@ export class Worker {
   }
   private wake() {
     this.notifications++;
+    this.inboxDelay = undefined;
     for (const waiter of this.waiters) waiter();
   }
   private wakeDataHealthAlerts() {
