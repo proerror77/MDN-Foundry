@@ -2048,6 +2048,23 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await ensureColumnOnline(db, { table: 'pipeline_sync_schedules', column: 'confirmed_capture_at', definition: 'timestamptz' }, opts);
     },
   },
+  {
+    id: 'index-transactions-replacement-scope-v1',
+    phase: 'expand',
+    description: 'Index replacement evidence for expired pipeline build recovery',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const table = 'index_transactions';
+      const present = await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`]);
+      if (!present.rows[0]?.reg) return;
+      // Keep ordinary historical payloads out of the evidence scan, across all transaction states.
+      await createIndexConcurrently(db, {
+        name: 'index_transactions_replacement_scope',
+        table,
+        definition: `(owner, ontology) WHERE input ? 'replacement'`,
+      }, opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {

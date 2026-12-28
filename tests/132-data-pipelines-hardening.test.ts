@@ -35,6 +35,7 @@ import { PipelineSyncScheduler } from '../packages/runtime/pipeline-sync.js';
 import { Lineage, Pipelines, validateSafeRegexPattern } from '../packages/runtime/pipelines.js';
 import { SnapshotPayloadRetention } from '../packages/runtime/snapshot-retention.js';
 import { Tasks } from '../packages/runtime/tasks.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { fixture } from './platform-fixture.js';
 
 function createHardeningOntology(id = 'HardeningLab'): OntologyDocument {
@@ -1185,6 +1186,35 @@ test('4. data-health & pipeline-input-verification P0/P1/P2: ACLs, ontology-scop
   assert.equal(alertsAfter[0]!.deliveryReceiptId, 'feishu-rcpt-1');
 });
 
+test('replacement evidence has the same partial index on fresh and upgraded storage', async t => {
+  const { db, close } = await fixture();
+  t.after(close);
+  const step = 'index-transactions-replacement-scope-v1';
+  const index = `${db.schema}.index_transactions_replacement_scope`;
+  const inspect = async () => (await db.query(
+    `SELECT i.indisvalid, i.indisready, i.indisunique, pg_get_indexdef(i.indexrelid) AS ddl
+       FROM pg_index i WHERE i.indexrelid=to_regclass($1) AND i.indrelid=to_regclass($2)`,
+    [index, `${db.schema}.index_transactions`],
+  )).rows;
+  const fresh = await inspect();
+  assert.equal(fresh.length, 1);
+  assert.equal(fresh[0]!.indisvalid && fresh[0]!.indisready, true);
+  assert.equal(fresh[0]!.indisunique, false);
+  assert.match(fresh[0]!.ddl, /USING btree \(owner, ontology\) WHERE \(input \? 'replacement'::text\)$/);
+
+  await db.query(`DROP INDEX ${index}`);
+  await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id=$1`, [step]);
+  assert.ok((await upgradePublicationStorage(db, { mode: 'online' })).applied.includes(step));
+  assert.deepEqual(await inspect(), fresh);
+  assert.ok((await upgradePublicationStorage(db, { mode: 'online' })).skipped.includes(step));
+  assert.deepEqual(await inspect(), fresh);
+
+  // A reduced installation without indexing can still take the online expansion.
+  await db.query(`ALTER TABLE ${db.schema}.index_transactions RENAME TO archived_transactions`);
+  await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id=$1`, [step]);
+  assert.ok((await upgradePublicationStorage(db, { mode: 'online' })).applied.includes(step));
+});
+
 test('Pipeline build leases fence expired executors and recover only empty abandoned builds', async t => {
   let transform = async () => {};
   let calls = 0;
@@ -1393,10 +1423,17 @@ test('Pipeline build leases fence expired executors and recover only empty aband
   });
 
   await t.test('recovery scans replacement transactions and quarantine once per batch, never for empty batches', async t => {
-    type Plan = { 'Relation Name'?: string; 'Actual Loops': number; Plans?: Plan[] };
+    type Plan = { 'Relation Name'?: string; 'Index Name'?: string; 'Actual Loops': number; Plans?: Plan[] };
     const scans = (plan: Plan, table: string): number =>
-      (plan['Relation Name'] === table ? plan['Actual Loops'] : 0)
+      (plan['Relation Name'] === table || plan['Index Name'] === table ? plan['Actual Loops'] : 0)
       + (plan.Plans ?? []).reduce((n, child) => n + scans(child, table), 0);
+    // Most of the same scope's history has no replacement. Let the planner choose the access path.
+    await db.query(`INSERT INTO ${s}.index_transactions
+      (id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,state)
+      SELECT gen_random_uuid(),'alice',$1,$2,'PublicOrders','history',n,'batch','test',
+             jsonb_build_object('rows',jsonb_build_array(n)),'[]','applied' FROM generate_series(1,2048) n`,
+      [model.document.id, model.release]);
+    await db.query(`ANALYZE ${s}.index_transactions`);
     const observed: number[][] = [];
     const query = db.query.bind(db);
     t.mock.method(db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
@@ -1405,13 +1442,21 @@ test('Pipeline build leases fence expired executors and recover only empty aband
       // ANALYZE executes the real recovery UPDATE once inside the original transaction.
       const result = await query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, values, client);
       const plan: Plan = result.rows[0]!['QUERY PLAN'][0].Plan;
-      observed.push(['index_transactions', 'quarantined_rows'].map(table => scans(plan, table)));
+      observed.push(['index_transactions', 'quarantined_rows', 'index_transactions_replacement_scope'].map(table => scans(plan, table)));
       return result;
     });
     await run();
-    await Promise.all(Array.from({ length: 32 }, () => abandon()));
+    const protectedId = await abandon();
+    await db.query(`INSERT INTO ${s}.index_transactions
+      (id,owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,state)
+      VALUES (gen_random_uuid(),'alice',$1,$2,'PublicOrders','history',2049,'batch','test',$3,'[]','applied')`,
+      [model.document.id, model.release, JSON.stringify({ replacement: { buildId: protectedId } })]);
+    const eligible = await Promise.all(Array.from({ length: 32 }, () => abandon()));
     await run();
-    assert.deepEqual(observed, [[0, 0], [1, 1]]);
+    assert.deepEqual(observed, [[0, 0, 0], [1, 1, 1]]);
+    assert.equal((await read(protectedId)).state, 'running');
+    assert.equal((await db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=ANY($1::uuid[]) AND state='failed'`,
+      [eligible])).rowCount, 32);
   });
 
   await t.test('protected rows cannot starve later expired builds and historical markings still apply', async () => {
