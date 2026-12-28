@@ -2,12 +2,22 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type pg from 'pg';
 import { foundryEnv } from '../../packages/core/env-compat.js';
 
+export type AutomationScanEntry =
+  | ((notifiedAt?: string) => Promise<boolean>)
+  | {
+      run(notifiedAt?: string): Promise<boolean>;
+      /** Fallback poll interval (ms) while PG LISTEN is connected and healthy; falls back to `idleMs` when disconnected. */
+      listenerIdleMs?: number;
+      /** Which wake group wakes this scan immediately: 'changes' (default) or 'notifications'. */
+      wakeOn?: 'changes' | 'notifications';
+    };
+
 /** The Indexer's automation work: Scenario cleanup, rule scans and durable workflow runs. */
 export interface AutomationDispatch {
   /** Removes expired Scenario state and reports whether more remains. */
   cleanup(): Promise<{ more: boolean }>;
   /** Independent change consumers; each scan reports whether it found work and receives the latest PG commit-wake timestamp when woken by `eigos_changes`. */
-  scans: readonly ((notifiedAt?: string) => Promise<boolean>)[];
+  scans: readonly AutomationScanEntry[];
   /** Claims and executes one durable workflow run, reporting whether one was claimed. */
   run(signal: AbortSignal): Promise<boolean>;
   /** Optional PostgreSQL pool for LISTEN wakeup notifications on `eigos_automation`. */
@@ -21,6 +31,14 @@ export interface AutomationDispatchOptions {
   channel?: string;
   /** PostgreSQL LISTEN channel name for committed change-feed wakes (default 'eigos_changes'). */
   changeChannel?: string;
+  /** Optional PostgreSQL LISTEN channel name for process notification wakes (e.g. 'eigos_process_notifications'). */
+  notificationChannel?: string;
+  /** Optional fallback poll interval (ms) for workflow runners while PG LISTEN is connected and healthy. */
+  runnerListenerIdleMs?: number;
+  /** Optional callback invoked when `channel` receives a notification (e.g. to wake sibling effect delivery). */
+  onAutomationNotification?: (payload?: string) => void;
+  /** Optional callback reporting changes in LISTEN connection health (`true` = connected & healthy). */
+  onListenerState?: (healthy: boolean) => void;
 }
 
 function configuredConcurrency(explicit?: number): number {
@@ -49,20 +67,33 @@ export async function dispatchAutomation(
   const concurrency = configuredConcurrency(options.concurrency);
   const channel = options.channel ?? 'eigos_automation';
   const changeChannel = options.changeChannel ?? 'eigos_changes';
-  if (!/^[a-z0-9_]+$/.test(channel) || !/^[a-z0-9_]+$/.test(changeChannel)) throw new Error('Invalid automation notification channel');
+  const notificationChannel = options.notificationChannel;
+  if (
+    !/^[a-z0-9_]+$/.test(channel)
+    || !/^[a-z0-9_]+$/.test(changeChannel)
+    || (notificationChannel !== undefined && !/^[a-z0-9_]+$/.test(notificationChannel))
+  ) throw new Error('Invalid automation notification channel');
+  const runnerListenerIdleMs = Math.max(idleMs, options.runnerListenerIdleMs ?? idleMs);
   let found = 0;
   let changeSeq = 0;
+  let notificationSeq = 0;
   let lastChangeAt: string | undefined;
   const waiters = new Set<() => void>();
   const scanWaiters = new Set<() => void>();
-  const wakeAll = () => {
+  const notificationWaiters = new Set<() => void>();
+  const wakeAll = (payload?: string) => {
     found++;
     for (const wake of [...waiters]) wake();
+    options.onAutomationNotification?.(payload);
   };
   const wakeScans = (payload?: string) => {
     changeSeq++;
     lastChangeAt = payload && !Number.isNaN(Date.parse(payload)) ? payload : new Date().toISOString();
     for (const wake of [...scanWaiters]) wake();
+  };
+  const wakeNotifications = () => {
+    notificationSeq++;
+    for (const wake of [...notificationWaiters]) wake();
   };
   const waitWith = (set: Set<() => void>, ms: number) => new Promise<void>(resolve => {
     if (stopped.aborted) return resolve();
@@ -76,22 +107,33 @@ export async function dispatchAutomation(
     stopped.addEventListener('abort', done, { once: true });
     set.add(done);
   });
-  const runnerIdle = () => waitWith(waiters, idleMs);
-  const scanIdle = () => waitWith(scanWaiters, idleMs);
-  const pause = (ms: number) => delay(ms, undefined, { signal: stopped }).catch(() => {});
   let listener: pg.PoolClient | undefined;
   let listenerError = false;
   let reconnecting: Promise<void> | undefined;
+  const listenerHealthy = () => Boolean(listener && !listenerError);
+  const runnerIdle = () => waitWith(waiters, listenerHealthy() ? runnerListenerIdleMs : idleMs);
+  const scanIdle = (waitSet: Set<() => void>, scanListenerIdleMs?: number) => {
+    const ms = listenerHealthy() && scanListenerIdleMs !== undefined
+      ? Math.max(idleMs, scanListenerIdleMs)
+      : idleMs;
+    return waitWith(waitSet, ms);
+  };
+  const pause = (ms: number) => delay(ms, undefined, { signal: stopped }).catch(() => {});
+  const unlistenAll = async (client: pg.PoolClient) => {
+    await client.query(`UNLISTEN ${channel}`).catch(() => {});
+    if (changeChannel !== channel) await client.query(`UNLISTEN ${changeChannel}`).catch(() => {});
+    if (notificationChannel && notificationChannel !== channel && notificationChannel !== changeChannel) {
+      await client.query(`UNLISTEN ${notificationChannel}`).catch(() => {});
+    }
+  };
   const connectListener = async () => {
     if (!parts.pool || stopped.aborted) return;
     const prev = listener;
     const prevBroken = listenerError;
     listener = undefined;
+    options.onListenerState?.(false);
     if (prev) {
-      if (!prevBroken) {
-        await prev.query(`UNLISTEN ${channel}`).catch(() => {});
-        if (changeChannel !== channel) await prev.query(`UNLISTEN ${changeChannel}`).catch(() => {});
-      }
+      if (!prevBroken) await unlistenAll(prev);
       try { prev.release(true); } catch { /* Pool may have already released a broken client on 'error'. */ }
     }
     const client = await parts.pool.connect();
@@ -103,31 +145,37 @@ export async function dispatchAutomation(
     listenerError = false;
     client.on('notification', msg => {
       if (msg.channel === changeChannel) wakeScans(msg.payload);
-      else wakeAll();
+      else if (notificationChannel && msg.channel === notificationChannel) wakeNotifications();
+      else wakeAll(msg.payload);
     });
     client.on('error', () => {
       if (listener === client) {
         listenerError = true;
+        options.onListenerState?.(false);
       }
       wakeAll();
       wakeScans();
+      wakeNotifications();
     });
     try {
       await client.query(`LISTEN ${channel}`);
       if (changeChannel !== channel) await client.query(`LISTEN ${changeChannel}`);
+      if (notificationChannel && notificationChannel !== channel && notificationChannel !== changeChannel) {
+        await client.query(`LISTEN ${notificationChannel}`);
+      }
       if (stopped.aborted) {
         if (listener === client) listener = undefined;
-        if (!listenerError) {
-          await client.query(`UNLISTEN ${channel}`).catch(() => {});
-          if (changeChannel !== channel) await client.query(`UNLISTEN ${changeChannel}`).catch(() => {});
-        }
+        options.onListenerState?.(false);
+        if (!listenerError) await unlistenAll(client);
         try { client.release(listenerError); } catch { /* Already released. */ }
         return;
       }
+      options.onListenerState?.(true);
     } catch (error) {
       if (listener === client) {
         listener = undefined;
         listenerError = true;
+        options.onListenerState?.(false);
       }
       try { client.release(true); } catch { /* Already released. */ }
       throw error;
@@ -162,16 +210,21 @@ export async function dispatchAutomation(
       }
     }
   }
-  async function scan(scanOne: (notifiedAt?: string) => Promise<boolean>, index: number) {
+  async function scan(entry: AutomationScanEntry, index: number) {
+    const scanOne = typeof entry === 'function' ? entry : entry.run;
+    const scanListenerIdleMs = typeof entry === 'function' ? undefined : entry.listenerIdleMs;
+    const wakeOn = typeof entry === 'function' ? 'changes' : (entry.wakeOn ?? 'changes');
+    const waitSet = wakeOn === 'notifications' ? notificationWaiters : scanWaiters;
+    const currentSeq = () => (wakeOn === 'notifications' ? notificationSeq : changeSeq);
     let consecutiveErrors = 0;
     while (!stopped.aborted) {
       ensureListener();
-      const seen = changeSeq;
+      const seen = currentSeq();
       try {
         const foundWork = await scanOne(lastChangeAt);
         consecutiveErrors = 0;
         if (foundWork) { wakeAll(); continue; }
-        if (seen === changeSeq) await scanIdle();
+        if (seen === currentSeq()) await scanIdle(waitSet, scanListenerIdleMs);
       } catch (error) {
         if (stopped.aborted) break;
         consecutiveErrors++;
@@ -229,14 +282,12 @@ export async function dispatchAutomation(
     await Promise.all([settle(cleanup()), ...parts.scans.map((scanOne, index) => settle(scan(scanOne, index))), ...runners]);
   } finally {
     stop.abort();
+    options.onListenerState?.(false);
     await reconnecting;
     if (listener) {
       const active = listener;
       listener = undefined;
-      if (!listenerError) {
-        await active.query(`UNLISTEN ${channel}`).catch(() => {});
-        if (changeChannel !== channel) await active.query(`UNLISTEN ${changeChannel}`).catch(() => {});
-      }
+      if (!listenerError) await unlistenAll(active);
       try { active.release(listenerError); } catch { /* Already released. */ }
     }
   }

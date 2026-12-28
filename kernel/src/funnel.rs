@@ -459,10 +459,74 @@ struct ChangeCommitNotification {
   commit: i64,
 }
 
+/// Fast O(1) index-only lookup of the highest commit_seq in `change_commits` (uses `change_commits_sequence`).
+async fn max_commit_seq(pool: &Arc<PgPool>, snapshot: &Snapshot) -> Result<i64, Failure> {
+  let req = snapshot.request.clone();
+  pool
+    .run(&snapshot.request.database, move |client| {
+      let req = req.clone();
+      Box::pin(async move {
+        let schema = quote(&req.schema);
+        let row = client
+          .query_one(
+            format!("SELECT coalesce(max(commit_seq), 0)::bigint FROM {schema}.change_commits").as_str(),
+            &[],
+          )
+          .await?;
+        Ok::<_, PgOpError>(row.get(0))
+      })
+    })
+    .await
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SweepSettlement {
+  floor: Option<i64>,
+  last_highest: Option<i64>,
+  settled_sweeps: u8,
+}
+
+impl SweepSettlement {
+  fn reset(&mut self) {
+    self.floor = None;
+    self.last_highest = None;
+    self.settled_sweeps = 0;
+  }
+
+  fn clear_settled(&mut self) {
+    self.settled_sweeps = 0;
+  }
+
+  fn can_skip_sweep(&self, rls_restricted: bool) -> Option<i64> {
+    if !rls_restricted && self.settled_sweeps >= 2 {
+      self.last_highest
+    } else {
+      None
+    }
+  }
+
+  fn record_sweep(&mut self, rls_restricted: bool, highest: i64, all_caught_up: bool) {
+    if rls_restricted {
+      return;
+    }
+    if !all_caught_up {
+      self.settled_sweeps = 0;
+      return;
+    }
+    if self.last_highest == Some(highest) {
+      self.settled_sweeps = self.settled_sweeps.saturating_add(1);
+    } else {
+      self.last_highest = Some(highest);
+      self.settled_sweeps = 0;
+    }
+    self.floor = Some((highest - 1000).max(0));
+  }
+}
+
 /// Keeps every owner's rows current between queries: wakes immediately on `LISTEN eigos_change_commits` notifications
-/// and runs a periodic sweep every `every` as an unconditional safety net.
-pub async fn follow(state: Shared, every: Duration) {
-  let mut floor: Option<i64> = None;
+/// and runs a periodic sweep every `listener_every` while LISTEN is healthy (or `every` when disconnected).
+pub async fn follow(state: Shared, every: Duration, listener_every: Duration) {
+  let mut settlement = SweepSettlement::default();
   let mut seen_loads = 0usize;
   let mut listener: Option<(String, tokio_postgres::Client, UnboundedReceiver<String>)> = None;
 
@@ -479,7 +543,7 @@ pub async fn follow(state: Shared, every: Duration) {
     let mut need_sweep = false;
     if loads != seen_loads {
       seen_loads = loads;
-      floor = None;
+      settlement.reset();
       need_sweep = true;
     }
 
@@ -489,6 +553,7 @@ pub async fn follow(state: Shared, every: Duration) {
       .is_some_and(|(url, client, _)| url == &db_url && !client.is_closed());
     if !listener_valid {
       listener = None;
+      settlement.clear_settled();
       if let Ok((client, rx)) = connect_listener(&db_url).await
         && client.batch_execute("LISTEN eigos_change_commits").await.is_ok()
       {
@@ -524,11 +589,12 @@ pub async fn follow(state: Shared, every: Duration) {
                 }
                 None => {
                   listener = None;
+                  settlement.clear_settled();
                   need_sweep = true;
                 }
               }
             }
-            _ = tokio::time::sleep(every) => {
+            _ = tokio::time::sleep(listener_every) => {
               need_sweep = true;
             }
           }
@@ -544,9 +610,12 @@ pub async fn follow(state: Shared, every: Duration) {
 
     let Some(snapshot) = state.snapshot.read().await.clone() else { continue };
     if !notified_owners.is_empty() {
+      settlement.clear_settled();
       for (owner, latest) in notified_owners {
-        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner) {
-          let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
+        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner)
+          && catch_up(&state, &owner, &owner, Some(latest)).await.is_err()
+        {
+          settlement.last_highest = None;
         }
       }
       if !need_sweep {
@@ -555,22 +624,56 @@ pub async fn follow(state: Shared, every: Duration) {
     }
 
     if need_sweep {
+      if let Some(prev_highest) = settlement.can_skip_sweep(snapshot.rls_restricted)
+        && let Ok(current_max) = max_commit_seq(&state.pool, &snapshot).await
+        && current_max <= prev_highest
+      {
+        continue;
+      }
       let from = if snapshot.rls_restricted {
         0
       } else {
-        floor.unwrap_or_else(|| (snapshot.applied.values().copied().max().unwrap_or(0) - 1000).max(0))
+        settlement.floor.unwrap_or_else(|| (snapshot.applied.values().copied().max().unwrap_or(0) - 1000).max(0))
       };
       let Ok(found) = latest_commits(&state.pool, &snapshot, from).await else { continue };
       let mut highest = from;
+      let mut all_caught_up = true;
       for (owner, latest) in found {
         highest = highest.max(latest);
-        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner) {
-          let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
+        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner)
+          && catch_up(&state, &owner, &owner, Some(latest)).await.is_err()
+        {
+          all_caught_up = false;
         }
       }
-      if !snapshot.rls_restricted {
-        floor = Some((highest - 1000).max(0));
-      }
+      settlement.record_sweep(snapshot.rls_restricted, highest, all_caught_up);
     }
+  }
+}
+
+#[cfg(test)]
+mod sweep_settlement_tests {
+  use super::SweepSettlement;
+
+  #[test]
+  fn failed_catch_up_never_marks_sweeps_settled() {
+    let mut s = SweepSettlement::default();
+    for _ in 0..4 {
+      s.record_sweep(false, 5000, false);
+      assert_eq!(s.can_skip_sweep(false), None);
+      assert_eq!(s.floor, None);
+    }
+    // Once all discovered owner positions succeed across consecutive sweeps, the shortcut activates.
+    s.record_sweep(false, 5000, true);
+    assert_eq!(s.can_skip_sweep(false), None);
+    assert_eq!(s.floor, Some(4000));
+    s.record_sweep(false, 5000, true);
+    assert_eq!(s.can_skip_sweep(false), None);
+    s.record_sweep(false, 5000, true);
+    assert_eq!(s.can_skip_sweep(false), Some(5000));
+    // A subsequent catch-up error immediately disables the shortcut without advancing floor.
+    s.record_sweep(false, 6000, false);
+    assert_eq!(s.can_skip_sweep(false), None);
+    assert_eq!(s.floor, Some(4000));
   }
 }

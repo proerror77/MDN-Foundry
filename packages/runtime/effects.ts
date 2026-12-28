@@ -138,6 +138,13 @@ export class Effects {
   }
   async runOne(signal = AbortSignal.timeout(30000)): Promise<boolean> {
     signal.throwIfAborted();
+    // Read-only probe skips BEGIN, dead-letter UPDATE, locking SELECT, and COMMIT on empty ticks.
+    const hasDue = (await this.db.query(
+      `SELECT 1 FROM ${this.db.schema}.action_effects
+        WHERE (state='pending' AND available_at<=now()) OR (state='working' AND lease_until<now())
+        LIMIT 1`,
+    )).rows.length > 0;
+    if (!hasDue) return false;
     const token = randomUUID();
     const claim = await this.db.transaction(async client => {
       const deadLettered = await this.db.query<{ id: string; owner: string; ontology: string; action: string; handler: string }>(
