@@ -17,7 +17,7 @@ const count = {
 const refs = (type: string, size: number) => Array.from({ length: size }, (_, index) => ({ type, id: String(index + 1) }));
 const permissions = (access: Access) => access.dataRequirements().map(item => digest(item)).sort();
 
-async function seed(t: TestContext) {
+async function seed(t: TestContext, sumField = 'double', extendedPath = false) {
   const { db, publisher, close } = await fixture();
   t.after(close);
   const doc: OntologyDocument = {
@@ -31,7 +31,11 @@ async function seed(t: TestContext) {
         ...(apiName === 'Parent' || apiName === 'Mixed' ? { total: count } : {}),
         ...(apiName === 'Mixed' ? { sum: {
           description: 'Sum', schema: { type: 'number' }, required: false,
-          derived: { op: 'linked', path: [{ link: 'children' }], property: 'double', aggregate: 'sum' },
+          derived: { op: 'linked', path: [{ link: 'children' }], property: sumField, aggregate: 'sum' },
+        } } : {}),
+        ...(apiName === 'Mixed' && extendedPath ? { viaChildren: {
+          description: 'Related roots', schema: { type: 'number' }, required: false,
+          derived: { op: 'linked', path: [{ link: 'children' }, { link: 'roots' }], property: 'value', aggregate: 'sum' },
         } } : {}),
         ...(apiName === 'Child' ? { double: {
           description: 'Double', schema: { type: 'number' }, required: false,
@@ -348,4 +352,94 @@ test('simple stored selections avoid linked enrichment but derived inputs and cu
   g.access.enableObjectReadCapture();
   await g.query({ type: 'Mixed', where: { id: '1' }, select: ['label'] });
   assert.ok(g.access.capturedObjectReadsSnapshot().some(item => item.type === 'Child'));
+});
+
+test('paged stored aggregates prefetch derived targets without changing masks, permissions or cursor identity', async t => {
+  const { graph, db, bind } = await seed(t, 'value');
+  await db.query(`UPDATE ${db.schema}.object_policies SET policy=jsonb_set(policy,'{properties}', $1::jsonb)
+    WHERE ontology='LinkedReads' AND type='Child'`,
+    [JSON.stringify({ value: { all: [{ op: 'equals', property: 'id', value: '2' }] } })]);
+  const args = { type: 'Mixed', select: ['label'], filter: { op: 'lte' as const, property: 'value', value: 87 }, limit: 1 };
+  const old = await graph(), next = await graph();
+  const reads = t.mock.method(db, 'readQuery');
+  const fallback = t.mock.method(Objects.prototype, 'linkedTargets', async () => undefined);
+  const first = await old.query(args);
+  assert.ok(first.cursor);
+  const prior = reads.mock.callCount();
+  const last = await old.query({ ...args, cursor: first.cursor, limit: 100 });
+  assert.equal(last.items.length, 87);
+  assert.equal(last.cursor, undefined);
+  const expected = await old.readBatch(refs('Mixed', 3));
+  fallback.mock.restore();
+  reads.mock.resetCalls();
+  assert.deepEqual(await next.query(args), first);
+  const batched = reads.mock.callCount();
+  t.diagnostic(`88 paginated sources: individual SELECTs=${prior}, batch SELECTs=${batched}`);
+  assert.ok(batched > 0 && batched <= 8 && batched < prior);
+  assert.deepEqual(await next.query({ ...args, cursor: first.cursor, limit: 100 }), last);
+  const result = await next.readBatch(refs('Mixed', 3));
+  assert.deepEqual(result, expected);
+  assert.deepEqual(result.map(row => [row.properties.total, row.properties.sum]), [[2, 2], [1, 2], [0, null]]);
+  assert.deepEqual(permissions(next.access), permissions(old.access));
+  await db.query(`UPDATE ${db.schema}.objects SET properties=jsonb_set(properties,'{value}','77')
+    WHERE projection=$1 AND owner=$2 AND type='Child' AND id='2'`, bind);
+  await assert.rejects(next.query({ ...args, cursor: first.cursor }), { name: 'ZodError' });
+});
+
+test('stored aggregate prefetch declines derived dependencies, captured and nonlocal reads', async t => {
+  const { graph, db, bind } = await seed(t, 'value');
+  const roots = refs('Mixed', 3);
+  const check = async (capture = false, sources = roots) => {
+    const g = await graph();
+    if (capture) g.access.enableObjectReadCapture();
+    return db.transaction(async client => {
+      await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
+      const tx = new Objects(db, g.model, g.access, client);
+      assert.equal(await tx.linkedTargets(roots, 'children', undefined, ['value', 'double']), undefined);
+      assert.equal(await tx.linkedTargets(roots, 'children', undefined, []), undefined);
+      return tx.linkedTargets(sources, 'children', undefined, ['value']);
+    });
+  };
+  assert.ok(await check());
+  assert.equal(await check(true), undefined);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'MixedChildren','Mixed','4','Child',n::text,false,false FROM generate_series(1,101) n`, bind);
+  const paged = refs('Mixed', 5).slice(3);
+  assert.equal(await check(false, paged), undefined);
+  assert.equal((await (await graph()).readBatch(paged))[0]!.properties.sum, 5151);
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT projection,$3,type,id,properties FROM ${db.schema}.objects
+    WHERE projection=$1 AND owner=$2 AND type='Child' AND id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  await db.query(`UPDATE ${db.schema}.links SET to_scope=$3
+    WHERE projection=$1 AND owner=$2 AND type='MixedChildren' AND to_id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  assert.equal(await check(), undefined);
+});
+
+test('masked source aggregates add no prefetch requirements for hidden edges', async t => {
+  const { graph, db } = await seed(t, 'value');
+  const policy = { all: [{ op: 'equals', property: 'id', value: 'missing' }] };
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES ('LinkedReads','Mixed',$1::jsonb)`,
+    [JSON.stringify({ properties: { total: policy, sum: policy } })]);
+  const roots = refs('Mixed', 3), old = await graph(), next = await graph();
+  const fallback = t.mock.method(Objects.prototype, 'linkedTargets', async () => undefined);
+  const expected = await old.readBatch(roots);
+  fallback.mock.restore();
+  const actual = await next.readBatch(roots);
+  assert.ok(actual.every(item => item.properties.sum === null && item.properties.total === null));
+  assert.deepEqual(actual, expected);
+  assert.deepEqual(permissions(next.access), permissions(old.access));
+});
+
+test('a visible stored aggregate cannot prime a masked second hop through the same derived target', async t => {
+  const { graph, db } = await seed(t, 'value', true);
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES ('LinkedReads','Mixed',$1::jsonb)`,
+    [JSON.stringify({ properties: { viaChildren: { all: [{ op: 'equals', property: 'id', value: 'missing' }] } } })]);
+  const roots = refs('Mixed', 3), old = await graph(), next = await graph();
+  const fallback = t.mock.method(Objects.prototype, 'linkedTargets', async () => undefined);
+  const expected = await old.readBatch(roots);
+  fallback.mock.restore();
+  const actual = await next.readBatch(roots);
+  assert.deepEqual(actual.map(item => [item.properties.sum, item.properties.viaChildren]), [[12, null], [2, null], [null, null]]);
+  assert.deepEqual(actual, expected);
+  assert.deepEqual(permissions(next.access), permissions(old.access));
 });
