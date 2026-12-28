@@ -590,12 +590,25 @@ export class DeliveryArtifactRetention {
       `WITH RECURSIVE candidates AS (
          SELECT unnest($1::uuid[]) AS id
        ),
-       latest AS (
-         SELECT DISTINCT ON (o.owner, o.ontology, o.object_type, o.object_id) o.build_id
+       -- Scope the keys to expired candidates, but look up each winner across all builds.
+       candidate_objects AS MATERIALIZED (
+         SELECT DISTINCT o.owner, o.ontology, o.object_type, o.object_id
          FROM ${s}.pipeline_row_outcomes o
-         WHERE o.object_type IS NOT NULL AND o.object_id IS NOT NULL
+         WHERE o.build_id = ANY($1::uuid[])
+           AND o.object_type IS NOT NULL AND o.object_id IS NOT NULL
            AND ($2::text IS NULL OR o.owner = $2)
-         ORDER BY o.owner, o.ontology, o.object_type, o.object_id, o.created_at DESC, o.id DESC
+       ),
+       latest AS (
+         SELECT winner.build_id
+         FROM candidate_objects obj
+         CROSS JOIN LATERAL (
+           SELECT n.build_id
+           FROM ${s}.pipeline_row_outcomes n
+           WHERE n.owner = obj.owner AND n.ontology = obj.ontology
+             AND n.object_type = obj.object_type AND n.object_id = obj.object_id
+           ORDER BY n.created_at DESC, n.id DESC
+           LIMIT 1
+         ) winner
        ),
        build_links AS (
          SELECT id AS from_id, parent_build_id AS to_id
