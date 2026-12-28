@@ -2850,3 +2850,79 @@ test('19. Regression (Round 4 P2): Sweep excludes closed deleted-check rejected 
   assert.equal(histFull.length, 200);
   assert.ok(histFull.some(a => a.checkId === null && a.deliveryState === 'rejected'));
 });
+
+test('pipeline freshness uses the same indexed completion and running history on fresh and upgraded storage', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+  const { db, access, model } = env;
+  const s = db.schema;
+  const step = 'pipeline-builds-health-indexes-v1';
+  const indexes = async () => (await db.query(
+    `SELECT pg_get_indexdef(indexrelid) AS ddl FROM pg_index
+     WHERE indrelid=to_regclass($1) AND indisvalid AND indisready
+       AND indexrelid IN (to_regclass($2), to_regclass($3)) ORDER BY ddl`,
+    [`${s}.pipeline_builds`, `${s}.pipeline_builds_health_completed`, `${s}.pipeline_builds_health_running`],
+  )).rows;
+  const fresh = await indexes();
+  assert.equal(fresh.length, 2);
+  await db.query(`DROP INDEX ${s}.pipeline_builds_health_completed, ${s}.pipeline_builds_health_running`);
+  await db.query(`DELETE FROM ${s}.schema_migrations WHERE id=$1`, [step]);
+
+  const { pipeline } = await createSamplePipeline(env, 'indexed-history', 'id,name\n1,RowA\n');
+  const health = new DataHealthEngine(db);
+  const check = await health.registerCheck(access, model, {
+    name: 'indexed-freshness',
+    kind: 'freshness',
+    target: { kind: 'pipeline', pipelineId: pipeline.id },
+    config: { maxStalenessSeconds: 3600, stuckBuildTimeoutSeconds: 600, maxConsecutiveFailures: 2 },
+  });
+  const now = new Date('2026-12-14T12:00:00Z');
+  const success = randomUUID();
+  const running = randomUUID();
+  // A late completion overtakes newer starts. Failures straddle it by one microsecond.
+  await db.query(
+    `INSERT INTO ${s}.pipeline_builds (id, owner, ontology, release, pipeline_id, input_snapshot_ids,
+       mode, state, expectation_report, output_classification, started_by, started_at, finished_at)
+     SELECT id, $1, $2, $3, $4, '{}', mode, state, '[]', '{"sensitivity":"INTERNAL","compartments":[]}',
+            $1, $5::timestamptz - age, $5::timestamptz - finish
+     FROM (
+       SELECT gen_random_uuid(), 'full', 'succeeded', n * interval '1 minute', n * interval '1 minute'
+       FROM generate_series(1,4384) n
+       UNION ALL VALUES
+         ($6::uuid, 'full', 'succeeded', interval '1 hour', interval '5 seconds'),
+         (gen_random_uuid(), 'full', 'failed', interval '7 seconds', interval '5.000001 seconds'),
+         (gen_random_uuid(), 'full', 'aborted', interval '6 seconds', interval '4.999999 seconds'),
+         (gen_random_uuid(), 'incremental', 'failed', interval '3 seconds', NULL),
+         ($7::uuid, 'full', 'running', interval '1 day', NULL),
+         (gen_random_uuid(), 'full', 'running', interval '1 second', NULL),
+         (gen_random_uuid(), 'replay_quarantined', 'running', interval '2 days', NULL),
+         (gen_random_uuid(), 'replay_quarantined', 'succeeded', interval '1 second', interval '0 seconds'),
+         (gen_random_uuid(), 'replay_quarantined', 'failed', interval '2 seconds', interval '1 second')
+     ) AS builds(id, mode, state, age, finish)`,
+    [testPrincipal.owner, model.document.id, model.release, pipeline.id, now, success, running],
+  );
+  assert.ok((await upgradePublicationStorage(db, { mode: 'online' })).applied.includes(step));
+  assert.deepEqual(await indexes(), fresh);
+  assert.ok((await upgradePublicationStorage(db, { mode: 'online' })).skipped.includes(step));
+  await db.query(`ANALYZE ${s}.pipeline_builds`);
+
+  // Explain the probe, not the independent authorization query which needs all historical labels.
+  const query = db.query.bind(db);
+  const plans: string[] = [];
+  t.mock.method(db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+    if (/^\s*(SELECT id,|WITH anchor AS)/.test(sql) && sql.includes('.pipeline_builds') && sql.includes("mode <> 'replay_quarantined'")) {
+      const result = await query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, values, client);
+      plans.push(JSON.stringify(result.rows[0]!['QUERY PLAN'][0].Plan));
+    }
+    return query(sql, values, client);
+  });
+  const evaluation = await health.evaluateCheck(access, model, { checkId: check.id }, { now });
+  assert.equal(evaluation.reasonCode, 'STUCK_BUILD');
+  assert.equal(evaluation.details.runningBuildId, running);
+  assert.equal(evaluation.details.latestSucceededBuildId, success);
+  assert.equal(evaluation.details.consecutiveFailures, 2);
+  assert.equal(plans.length, 4);
+  for (const plan of plans) assert.doesNotMatch(plan, /Seq Scan/);
+  assert.equal(plans.filter(plan => plan.includes('pipeline_builds_health_completed')).length, 2);
+  assert.equal(plans.filter(plan => plan.includes('pipeline_builds_health_running')).length, 1);
+});

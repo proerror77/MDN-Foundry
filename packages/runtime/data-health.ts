@@ -1353,6 +1353,23 @@ export function dataHealthTableStatements(schema: string): readonly string[] {
   ];
 }
 
+// Match probeFreshness's two clocks. Completed builds share one index for both
+// the latest success and the exact (completion, start, id) failure range.
+export const PIPELINE_FRESHNESS_INDEXES = [
+  {
+    name: 'pipeline_builds_health_completed',
+    table: 'pipeline_builds',
+    definition: `(owner, ontology, pipeline_id, state, coalesce(finished_at, started_at) DESC, started_at DESC, id DESC)
+      WHERE mode <> 'replay_quarantined' AND state <> 'running'`,
+  },
+  {
+    name: 'pipeline_builds_health_running',
+    table: 'pipeline_builds',
+    definition: `(owner, ontology, pipeline_id, started_at, id)
+      WHERE mode <> 'replay_quarantined' AND state = 'running'`,
+  },
+] as const;
+
 export const DATA_HEALTH_INDEXES: readonly { name: string; table: string; definition: string }[] = [
   {
     name: 'data_health_checks_lookup',
@@ -1434,7 +1451,7 @@ export async function initializeDataHealth(db: Database): Promise<void> {
     ...dataHealthSchedulerExpandColumns().map(
       col => `ALTER TABLE ${s}.data_health_checks ADD COLUMN IF NOT EXISTS ${col.column} ${col.definition}`,
     ),
-    ...DATA_HEALTH_INDEXES.map(
+    ...[...DATA_HEALTH_INDEXES, ...PIPELINE_FRESHNESS_INDEXES].map(
       idx => `CREATE INDEX IF NOT EXISTS ${idx.name} ON ${s}.${idx.table} ${idx.definition}`,
     ),
     ...dataHealthDispatchTableStatements(s),
