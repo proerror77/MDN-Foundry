@@ -175,3 +175,61 @@ test('TimeSeriesSync.ingestBatch rejects conflicting CRS or object bindings acro
     await db.close();
   }
 });
+
+test('TimeSeriesSync.ingestBatch uses locale-independent lock ordering for canonically equivalent Unicode IDs', async () => {
+  const lockOrders: string[][] = [];
+  const db = new Database('postgres://127.0.0.1:1/test', 'eigos', 'test', undefined, true);
+  try {
+    Object.assign(db, {
+      withOwner: async <T>(_owner: string, fn: () => Promise<T>) => fn(),
+      setOwner: async () => {},
+      recordTouchedScope: () => {},
+      transaction: async <T>(fn: (client: unknown) => Promise<T>) =>
+        fn({
+          async query(sql: string, params: unknown[] = []) {
+            if (sql.includes('SELECT release FROM')) return { rows: [{ release: 'rel-1' }], rowCount: 1 };
+            if (sql.includes('FROM') && sql.includes('releases')) return { rows: [{ projection: 'proj-1' }], rowCount: 1 };
+            if (sql.includes('change_commits')) return { rows: [{ commit: '42' }], rowCount: 1 };
+            if (sql.includes('pg_advisory_xact_lock(')) lockOrders.push([...(params[0] as string[])]);
+            return { rows: [], rowCount: 0 };
+          },
+        }),
+    });
+    const ts = new TimeSeriesSync(db);
+    const access = {
+      principal: { owner: 'org:monday' },
+      actorOwner: 'actor-1',
+      securityMarkings: [],
+      refresh: async () => {},
+      require: () => {},
+      requireWriteScope: () => {},
+      requireDataClassification: () => {},
+      canRead: () => true,
+    };
+    const model = {
+      scenario: undefined,
+      document: { id: 'MondayV3' },
+      release: 'rel-1',
+      projection: 'proj-1',
+      objects: new Map(),
+      sources: new Map(),
+      functions: new Map(),
+    };
+    await ts.ingestBatch(access as never, model as never, {
+      items: [
+        { sync: 'funding', seriesId: '\u00e9', points: [{ ts: '2026-12-28T00:00:00Z', value: 1 }] },
+        { sync: 'funding', seriesId: 'e\u0301', points: [{ ts: '2026-12-28T00:00:00Z', value: 2 }] },
+      ],
+    });
+    await ts.ingestBatch(access as never, model as never, {
+      items: [
+        { sync: 'funding', seriesId: 'e\u0301', points: [{ ts: '2026-12-28T00:00:00Z', value: 2 }] },
+        { sync: 'funding', seriesId: '\u00e9', points: [{ ts: '2026-12-28T00:00:00Z', value: 1 }] },
+      ],
+    });
+    assert.equal(lockOrders.length, 2);
+    assert.deepEqual(lockOrders[0], lockOrders[1], 'opposite input orders must produce identical advisory lock order');
+  } finally {
+    await db.close();
+  }
+});

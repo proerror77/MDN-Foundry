@@ -802,11 +802,11 @@ export class TimeSeriesSync {
     access.requireWriteScope(targetOwner);
 
     const orderedSeries = [...distinctSeries.values()].sort((a, b) =>
-      a.sync.localeCompare(b.sync) || a.seriesId.localeCompare(b.seriesId),
+      (a.sync < b.sync ? -1 : a.sync > b.sync ? 1 : a.seriesId < b.seriesId ? -1 : a.seriesId > b.seriesId ? 1 : 0),
     );
-    const lockKeys = orderedSeries.map(s =>
-      this.db.lockKey('time-series-crs', targetOwner, model.document.id, s.sync, s.seriesId),
-    );
+    const lockKeys = orderedSeries
+      .map(s => this.db.lockKey('time-series-crs', targetOwner, model.document.id, s.sync, s.seriesId))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
     return this.db.withOwner(actorOwner, () =>
       this.db.transaction(async client => {
@@ -914,7 +914,8 @@ export class TimeSeriesSync {
           }
         >();
         const graph = new Objects(this.db, model, access, client);
-        const verifiedObjects = new Set<string>();
+        const verifiedExplicitObjects = new Set<string>();
+        const checkedExistingObjects = new Set<string>();
 
         for (const s of orderedSeries) {
           const key = `${s.sync}\0${s.seriesId}`;
@@ -945,24 +946,29 @@ export class TimeSeriesSync {
               throw new Conflict('Time series is already bound to another object');
             }
             const objKey = `${incomingObject.type}\0${incomingObject.id}`;
-            if (!verifiedObjects.has(objKey)) {
+            if (!verifiedExplicitObjects.has(objKey)) {
               await graph.read(incomingObject);
               const objOwner = await graph.readScopeOwner(incomingObject);
               if (objOwner !== targetOwner) {
                 throw new Conflict('Time series target scope differs from bound object scope');
               }
-              verifiedObjects.add(objKey);
+              verifiedExplicitObjects.add(objKey);
             }
             boundObjectType = incomingObject.type;
             boundObjectId = incomingObject.id;
           } else if (boundObject) {
             const objKey = `${boundObject.type}\0${boundObject.id}`;
-            if (!verifiedObjects.has(objKey) && model.objects.has(boundObject.type) && access.canRead(model, boundObject.type)) {
+            if (
+              !verifiedExplicitObjects.has(objKey) &&
+              !checkedExistingObjects.has(objKey) &&
+              model.objects.has(boundObject.type) &&
+              access.canRead(model, boundObject.type)
+            ) {
               await graph.read(boundObject).catch(err => {
                 if (err instanceof NotFound) return;
                 throw err;
               });
-              verifiedObjects.add(objKey);
+              checkedExistingObjects.add(objKey);
             }
           } else {
             const referrers = referrersBySeries.get(key) ?? [];
