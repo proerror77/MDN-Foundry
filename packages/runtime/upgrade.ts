@@ -10,6 +10,7 @@ import {
   DATA_HEALTH_INDEXES,
   DATA_HEALTH_SCHEDULER_INDEXES,
   DATA_HEALTH_TABLES,
+  PIPELINE_FRESHNESS_INDEXES,
   dataHealthDispatchTableStatements,
   dataHealthSchedulerExpandColumns,
   dataHealthTableStatements,
@@ -2111,6 +2112,17 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         table,
         definition: `(owner, projection, sync, series_id, recorded_at DESC) WHERE markings IS NOT NULL`,
       }, opts);
+    },
+  },
+  {
+    id: 'pipeline-builds-health-indexes-v1',
+    phase: 'expand',
+    description: 'Index completed and running pipeline builds for freshness checks',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const present = await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.pipeline_builds`]);
+      if (!present.rows[0]?.reg) return;
+      for (const idx of PIPELINE_FRESHNESS_INDEXES) await createIndexConcurrently(db, idx, opts);
     },
   },
 ];
