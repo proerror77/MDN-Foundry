@@ -5,6 +5,7 @@ import type { PublishedOntology } from './metadata.js';
 import { syncScenarioMetadata } from './scenario-metadata.js';
 import { processLogTables } from './process-logs.js';
 import { persistActionEvidence } from './decision-evidence.js';
+import { getScenarioScopeContext } from './organizations.js';
 import type { Objects } from './objects.js';
 
 export type ScenarioMutation =
@@ -44,7 +45,14 @@ export async function checkScenario(db: Database, model: PublishedOntology, owne
     FROM ${db.schema}.scenarios s LEFT JOIN ${db.schema}.scenario_sessions session ON session.id=s.session_id
     WHERE s.id=$1 AND s.owner=$2${lock ? ' FOR UPDATE OF s' : ''}`, [model.scenario, owner], client)).rows[0];
   if (!row) throw new NotFound('Scenario is unavailable');
-  if (row.release !== model.release || row.state !== 'open' || !row.current) throw new Conflict('Scenario is closed, expired or belongs to another publication');
+  const ctx = getScenarioScopeContext(model);
+  const expectedRelease =
+    ctx?.verifiedAncestorRelease && (!lock || ctx.replayVerification === true)
+      ? ctx.verifiedAncestorRelease
+      : model.release;
+  if (row.release !== expectedRelease || row.state !== 'open' || !row.current) {
+    throw new Conflict('Scenario is closed, expired or belongs to another publication');
+  }
 }
 
 /** Changed links shadow competing live single-valued links in the view. Merge checks the live links separately. */

@@ -1650,6 +1650,23 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }
     },
   },
+  {
+    id: 'osv2-datasets-parquet-v1',
+    phase: 'expand',
+    description: 'Add columnar Zstd Parquet blob pointer columns (parquet_blob_key, parquet_sha256, parquet_byte_size) to dataset_transactions',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `ALTER TABLE ${s}.dataset_transactions
+           ADD COLUMN IF NOT EXISTS parquet_blob_key text,
+           ADD COLUMN IF NOT EXISTS parquet_sha256 text,
+           ADD COLUMN IF NOT EXISTS parquet_byte_size bigint`,
+        opts,
+      );
+    },
+  },
   residentAlignmentStep,
   {
     id: '0.20.2-pipeline-sync-wallclock-failclosed',

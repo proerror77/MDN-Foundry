@@ -12,8 +12,8 @@ use crate::predicate::predicate;
 use crate::query::{base, edges, read_source_to_ids, Ctx, ReadSource};
 use crate::store::Snapshot;
 use crate::types::{
-  column, data_type, fallback, internal, invalid, Derived, DerivedSpec, Failure, Kind, LinkStep, DERIVED_REACH,
-  SAFE_LIMIT,
+  column, data_type, fallback, internal, invalid, CaseBranch, Derived, DerivedSpec, Failure, Kind, LinkStep, Predicate,
+  DERIVED_REACH, SAFE_LIMIT,
 };
 
 pub fn flag(value: Expr) -> Expr { coalesce(vec![value, lit(false)]) }
@@ -113,6 +113,19 @@ fn derived_expr<'a>(
     let number = |e: Expr| cast(e, DataType::Float64);
     Ok(match expr {
       Derived::Literal { value } => (lit(*value), lit(false)),
+      Derived::ScalarLiteral { kind: lit_kind, value } => {
+        let expr = match value {
+          serde_json::Value::String(s) => lit(s.clone()),
+          serde_json::Value::Bool(b) => lit(*b),
+          serde_json::Value::Number(n) => lit(n.as_f64().unwrap_or(0.0)),
+          serde_json::Value::Null => {
+            let dt = data_type(lit_kind.unwrap_or(Kind::Number));
+            lit(ScalarValue::try_from(&dt).map_err(internal)?)
+          }
+          _ => return Err(invalid("Unsupported scalar literal value")),
+        };
+        (expr, lit(false))
+      }
       Derived::Field { column: name, hidden, policy } => {
         let field_kind = *kinds.get(name).ok_or_else(|| invalid(format!("Unknown column {name}")))?;
         let null = || ScalarValue::try_from(&data_type(field_kind)).map(lit).map_err(internal);
@@ -153,11 +166,59 @@ fn derived_expr<'a>(
         // The reference fails when an operand fails or the result is not a finite number.
         (value.clone(), left_failed.or(right_failed).or(not_finite(value)))
       }
-      Derived::Linked { steps, aggregate, value } => {
+      Derived::Coalesce { kind: out_kind, value, fallback } => {
+        let (v, v_failed) = derived_expr(snapshot, owner, kind, value, frame, joined).await?;
+        let (fb, fb_failed) = derived_expr(snapshot, owner, kind, fallback, frame, joined).await?;
+        let dt = match out_kind {
+          Kind::Integer | Kind::Number => DataType::Float64,
+          other => data_type(*other),
+        };
+        let v_cast = cast(v, dt.clone());
+        let fb_cast = cast(fb, dt);
+        let err = v_failed.or(v_cast.clone().is_null().and(fb_failed));
+        (coalesce(vec![v_cast, fb_cast]), err)
+      }
+      Derived::Compare { comparator, numeric, left, right } => {
+        let (l, l_failed) = derived_expr(snapshot, owner, kind, left, frame, joined).await?;
+        let (r, r_failed) = derived_expr(snapshot, owner, kind, right, frame, joined).await?;
+        let (l, r) = if *numeric { (number(l), number(r)) } else { (l, r) };
+        let val = match comparator.as_str() {
+          "eq" => l.clone().is_null().and(r.clone().is_null()).or(flag(l.eq(r))),
+          "ne" => !(l.clone().is_null().and(r.clone().is_null()).or(flag(l.eq(r)))),
+          "gt" => l.gt(r),
+          "gte" => l.gt_eq(r),
+          "lt" => l.lt(r),
+          "lte" => l.lt_eq(r),
+          other => return Err(invalid(format!("Unknown comparator {other}"))),
+        };
+        (val, l_failed.or(r_failed))
+      }
+      Derived::Case { kind: out_kind, branches, else_expr } => {
+        let dt = match out_kind {
+          Kind::Integer | Kind::Number => DataType::Float64,
+          other => data_type(*other),
+        };
+        let mut evaluated: Vec<(Expr, Expr, Expr, Expr)> = Vec::with_capacity(branches.len());
+        for CaseBranch { when: w_node, then: t_node } in branches {
+          let (w, w_err) = derived_expr(snapshot, owner, kind, w_node, frame, joined).await?;
+          let (t, t_err) = derived_expr(snapshot, owner, kind, t_node, frame, joined).await?;
+          evaluated.push((w, w_err, t, t_err));
+        }
+        let (el, el_err) = derived_expr(snapshot, owner, kind, else_expr, frame, joined).await?;
+        let mut acc_val = cast(el, dt.clone());
+        let mut acc_err = el_err;
+        for (w, w_err, t, t_err) in evaluated.into_iter().rev() {
+          let cond = flag(cast(w, DataType::Boolean));
+          acc_val = when(cond.clone(), cast(t, dt.clone())).otherwise(acc_val).map_err(internal)?;
+          acc_err = w_err.or(when(cond, t_err).otherwise(acc_err).map_err(internal)?);
+        }
+        (acc_val, acc_err)
+      }
+      Derived::Linked { steps, aggregate, value, filter } => {
         let n = *joined;
         *joined += 1;
         let (key, out, error) = (format!("$l{n}"), format!("$lv{n}"), format!("$le{n}"));
-        let values = linked_frame(snapshot, owner, kind, steps, aggregate, value.as_deref())
+        let values = linked_frame(snapshot, owner, kind, steps, aggregate, value.as_deref(), filter.as_ref())
           .await?
           .select(vec![column("$src").alias(key.clone()), column("$agg").alias(out.clone()), column("$aerr").alias(error.clone())])
           .map_err(internal)?;
@@ -195,6 +256,7 @@ async fn linked_frame(
   steps: &[LinkStep],
   aggregate: &str,
   value: Option<&Derived>,
+  filter: Option<&Predicate>,
 ) -> Result<DataFrame, Failure> {
   let sources = base(snapshot, owner, kind)
     .await?
@@ -268,6 +330,20 @@ async fn linked_frame(
       .map_err(internal)?;
     crowded = Some(match crowded { None => over, Some(previous) => previous.union(over).map_err(internal)? });
     target = step.target.clone();
+  }
+  if steps.iter().all(|s| s.visible) {
+    if let Some(pred) = filter {
+      let stored_kinds = snapshot.kinds.get(&target).ok_or_else(|| invalid(format!("Type {target} is not loaded")))?;
+      let matching_targets = base(snapshot, owner, &target)
+        .await?
+        .filter(predicate(pred, stored_kinds)?)
+        .map_err(internal)?
+        .select(vec![column("$id").alias("$fid"), column("$scope").alias("$fscope")])
+        .map_err(internal)?;
+      reach = reach
+        .join(matching_targets, JoinType::LeftSemi, &["$node", "$node_scope"], &["$fid", "$fscope"], None)
+        .map_err(internal)?;
+    }
   }
   let grouped = if aggregate == "count" {
     reach
@@ -377,7 +453,7 @@ fn expression_reads<'a>(
 ) -> BoxFuture<'a, Result<(), Failure>> {
   Box::pin(async move {
     match expr {
-      Derived::Literal { .. } | Derived::Field { .. } => Ok(()),
+      Derived::Literal { .. } | Derived::ScalarLiteral { .. } | Derived::Field { .. } => Ok(()),
       Derived::Derived { column: name } => {
         let spec = owner
           .derived
@@ -402,11 +478,22 @@ fn expression_reads<'a>(
         };
         expression_reads(snapshot, owner, kind, &spec.expr, active_ids).await
       }
-      Derived::Arith { left, right, .. } => {
+      Derived::Arith { left, right, .. } | Derived::Compare { left, right, .. } => {
         expression_reads(snapshot, owner, kind, left, ids.clone()).await?;
         expression_reads(snapshot, owner, kind, right, ids).await
       }
-      Derived::Linked { steps, aggregate, value } => {
+      Derived::Coalesce { value, fallback, .. } => {
+        expression_reads(snapshot, owner, kind, value, ids.clone()).await?;
+        expression_reads(snapshot, owner, kind, fallback, ids).await
+      }
+      Derived::Case { branches, else_expr, .. } => {
+        for CaseBranch { when: w, then: t } in branches {
+          expression_reads(snapshot, owner, kind, w, ids.clone()).await?;
+          expression_reads(snapshot, owner, kind, t, ids.clone()).await?;
+        }
+        expression_reads(snapshot, owner, kind, else_expr, ids).await
+      }
+      Derived::Linked { steps, aggregate, value, filter } => {
         let mut frontier = base(snapshot, owner, kind)
           .await?
           .join(
@@ -443,6 +530,18 @@ fn expression_reads<'a>(
             .map_err(internal)?;
           owner.read(&step.target, frontier.clone(), false)?;
           target = &step.target;
+        }
+        if let Some(pred) = filter {
+          let stored_kinds = snapshot.kinds.get(target).ok_or_else(|| invalid(format!("Type {target} is not loaded")))?;
+          let matching_targets = base(snapshot, owner, target)
+            .await?
+            .filter(predicate(pred, stored_kinds)?)
+            .map_err(internal)?
+            .select(vec![column("$id").alias("$mfid"), column("$scope").alias("$mfscope")])
+            .map_err(internal)?;
+          frontier = frontier
+            .join(matching_targets, JoinType::LeftSemi, &["$id", "$scope"], &["$mfid", "$mfscope"], None)
+            .map_err(internal)?;
         }
         match (aggregate.as_str(), value.as_deref()) {
           ("count", _) | (_, None) => Ok(()),

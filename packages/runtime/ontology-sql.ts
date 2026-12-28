@@ -442,8 +442,23 @@ class SqlSecurityCompiler {
       if (cell.policy && rule.kind === 'rows' && !this.compilePolicyExpr(type, cell.policy, rule)) return false;
       return true;
     }
-    if (expr.op === 'add' || expr.op === 'subtract' || expr.op === 'multiply' || expr.op === 'divide') {
+    if (
+      expr.op === 'add' ||
+      expr.op === 'subtract' ||
+      expr.op === 'multiply' ||
+      expr.op === 'divide' ||
+      expr.op === 'compare'
+    ) {
       return this.canCompileDerivedExpr(type, expr.left, rule) && this.canCompileDerivedExpr(type, expr.right, rule);
+    }
+    if (expr.op === 'coalesce') {
+      return this.canCompileDerivedExpr(type, expr.value, rule) && this.canCompileDerivedExpr(type, expr.fallback, rule);
+    }
+    if (expr.op === 'case') {
+      return (
+        expr.branches.every(b => this.canCompileDerivedExpr(type, b.when, rule) && this.canCompileDerivedExpr(type, b.then, rule)) &&
+        this.canCompileDerivedExpr(type, expr.else, rule)
+      );
     }
     return false;
   }
@@ -470,12 +485,63 @@ class SqlSecurityCompiler {
     return spec;
   }
 
+  private exprScalarKind(
+    type: string,
+    expr: KernelDerived,
+  ): Exclude<KernelKind, 'strings' | 'geopoint'> | 'null' | undefined {
+    switch (expr.op) {
+      case 'literal':
+        return Number.isInteger(expr.value) ? 'integer' : 'number';
+      case 'scalarLiteral':
+        if (expr.value === null) return expr.kind ?? 'null';
+        return typeof expr.value === 'string' ? 'string' : 'boolean';
+      case 'field': {
+        const k = columnKind(this.model, type, expr.column);
+        return k && k !== 'strings' && k !== 'geopoint' ? k : undefined;
+      }
+      case 'derived': {
+        const k = this.derived[type]?.find(s => s.column === expr.column)?.kind;
+        return k && k !== 'geopoint' ? k : undefined;
+      }
+      case 'arith':
+        return 'number';
+      case 'coalesce':
+        return expr.kind;
+      case 'compare':
+        return 'boolean';
+      case 'case':
+        return expr.kind;
+      case 'linked':
+        return undefined;
+    }
+  }
+
+  private unifyScalarKinds(
+    kinds: (Exclude<KernelKind, 'strings' | 'geopoint'> | 'null' | undefined)[],
+  ): Exclude<KernelKind, 'strings' | 'geopoint'> | undefined {
+    if (kinds.some(k => k === undefined)) return undefined;
+    const concrete = kinds.filter(
+      (k): k is Exclude<KernelKind, 'strings' | 'geopoint'> => k !== undefined && k !== 'null',
+    );
+    if (!concrete.length) return undefined;
+    if (concrete.every(k => k === 'integer')) return 'integer';
+    if (concrete.every(k => k === 'integer' || k === 'number')) return 'number';
+    if (concrete.every(k => k === 'string')) return 'string';
+    if (concrete.every(k => k === 'boolean')) return 'boolean';
+    return undefined;
+  }
+
   private compileDerivedExpr(
     type: string,
     expr: NonNullable<Ontology['objects'] extends ReadonlyMap<string, infer T> ? T extends { properties: Record<string, { derived?: infer D }> } ? D : never : never>,
     rule: RowRule,
   ): KernelDerived | undefined {
-    if (expr.op === 'literal') return { op: 'literal', value: expr.value };
+    if (expr.op === 'literal') {
+      if (typeof expr.value === 'number') return { op: 'literal', value: expr.value };
+      if (typeof expr.value === 'string') return { op: 'scalarLiteral', kind: 'string', value: expr.value };
+      if (typeof expr.value === 'boolean') return { op: 'scalarLiteral', kind: 'boolean', value: expr.value };
+      return { op: 'scalarLiteral', value: null };
+    }
     if (expr.op === 'property') {
       const p = this.model.object(type).properties[expr.property];
       if (!p || p.derived) return undefined;
@@ -492,6 +558,57 @@ class SqlSecurityCompiler {
       const right = this.compileDerivedExpr(type, expr.right, rule);
       if (!left || !right) return undefined;
       return { op: 'arith', kind: expr.op, left, right };
+    }
+    if (expr.op === 'compare') {
+      const left = this.compileDerivedExpr(type, expr.left, rule);
+      const right = this.compileDerivedExpr(type, expr.right, rule);
+      if (!left || !right) return undefined;
+      const unified = this.unifyScalarKinds([this.exprScalarKind(type, left), this.exprScalarKind(type, right)]);
+      if (!unified) return undefined;
+      if (expr.comparator !== 'eq' && expr.comparator !== 'ne' && unified === 'boolean') return undefined;
+      const bindNull = (e: KernelDerived): KernelDerived =>
+        e.op === 'scalarLiteral' && e.value === null ? { ...e, kind: unified } : e;
+      return {
+        op: 'compare',
+        comparator: expr.comparator,
+        numeric: unified === 'integer' || unified === 'number',
+        left: bindNull(left),
+        right: bindNull(right),
+      };
+    }
+    if (expr.op === 'coalesce') {
+      const value = this.compileDerivedExpr(type, expr.value, rule);
+      const fallback = this.compileDerivedExpr(type, expr.fallback, rule);
+      if (!value || !fallback) return undefined;
+      const unified = this.unifyScalarKinds([this.exprScalarKind(type, value), this.exprScalarKind(type, fallback)]);
+      if (!unified) return undefined;
+      const bindNull = (e: KernelDerived): KernelDerived =>
+        e.op === 'scalarLiteral' && e.value === null ? { ...e, kind: unified } : e;
+      return { op: 'coalesce', kind: unified, value: bindNull(value), fallback: bindNull(fallback) };
+    }
+    if (expr.op === 'case') {
+      const branches: { when: KernelDerived; then: KernelDerived }[] = [];
+      const branchKinds: (Exclude<KernelKind, 'strings' | 'geopoint'> | 'null' | undefined)[] = [];
+      for (const b of expr.branches) {
+        const when = this.compileDerivedExpr(type, b.when, rule);
+        const then = this.compileDerivedExpr(type, b.then, rule);
+        if (!when || !then || this.exprScalarKind(type, when) !== 'boolean') return undefined;
+        branches.push({ when, then });
+        branchKinds.push(this.exprScalarKind(type, then));
+      }
+      const elseExpr = this.compileDerivedExpr(type, expr.else, rule);
+      if (!elseExpr) return undefined;
+      branchKinds.push(this.exprScalarKind(type, elseExpr));
+      const unified = this.unifyScalarKinds(branchKinds);
+      if (!unified) return undefined;
+      const bindNull = (e: KernelDerived): KernelDerived =>
+        e.op === 'scalarLiteral' && e.value === null ? { ...e, kind: unified } : e;
+      return {
+        op: 'case',
+        kind: unified,
+        branches: branches.map(b => ({ when: b.when, then: bindNull(b.then) })),
+        elseExpr: bindNull(elseExpr),
+      };
     }
     return undefined;
   }

@@ -128,6 +128,7 @@ function compileOntologyArtifacts(
           }
           return interfaceTypes.filter(iface => keep.has(iface.apiName));
         })();
+  const chosenInterfaceNames = new Set(chosenInterfaces.map(iface => iface.apiName));
   const objects = chosenObjects.map(type => {
     const members = Object.fromEntries(Object.entries(type.properties).map(([key, value]) =>
       [key, { type: schemaType(value.schema), required: value.required }]));
@@ -139,9 +140,20 @@ function compileOntologyArtifacts(
       [key, { type: schemaType(value.schema), required: value.required && !optional.has(key) }]));
     const actionMembers = Object.entries(iface.actions).sort(([a], [b]) => a.localeCompare(b)).map(([alias, constraint]) =>
       `${JSON.stringify(alias)}: ${inputType(constraint.parameters)};`).join(' ');
-    const linkMembers = Object.entries(iface.links).sort(([a], [b]) => a.localeCompare(b)).map(([alias, constraint]) =>
-      `${JSON.stringify(alias)}: { target: ${JSON.stringify(constraint.target)}; cardinality: ${JSON.stringify(constraint.cardinality)}; };`).join(' ');
+    const linkMembers = Object.entries(iface.links)
+      .filter(([, constraint]) => !selection || chosenObjectNames.has(constraint.target) || chosenInterfaceNames.has(constraint.target))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([alias, constraint]) =>
+        `${JSON.stringify(alias)}: { target: ${JSON.stringify(constraint.target)}; cardinality: ${JSON.stringify(constraint.cardinality)}; };`)
+      .join(' ');
     return `${JSON.stringify(iface.apiName)}: { properties: { ${fields(propMembers)} }; actions: { ${actionMembers} }; links: { ${linkMembers} }; };`;
+  });
+  const implementors = chosenInterfaces.map(iface => {
+    const impls = chosenObjects
+      .filter(obj => Object.hasOwn(obj.interfaces, iface.apiName))
+      .map(obj => JSON.stringify(obj.apiName))
+      .sort();
+    return `${JSON.stringify(iface.apiName)}: ${impls.length ? impls.join(' | ') : 'never'};`;
   });
   const linkMap = new Map<string, string[]>();
   const targetMap: Record<string, Record<string, string>> = {};
@@ -165,6 +177,12 @@ function compileOntologyArtifacts(
       `{ link: ${JSON.stringify(link.apiName)}; target: ${JSON.stringify(link.from.type)}; cardinality: ${JSON.stringify(link.to.cardinality)}; direction: "reverse" }`,
       link.from.type,
     );
+  }
+  for (const iface of chosenInterfaces) {
+    for (const [alias, constraint] of Object.entries(iface.links)) {
+      if (selection && !chosenObjectNames.has(constraint.target) && !chosenInterfaceNames.has(constraint.target)) continue;
+      (targetMap[iface.apiName] ??= {})[alias] = constraint.target;
+    }
   }
   const links = [...linkMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([source, entries]) =>
     `${JSON.stringify(source)}: { ${entries.sort().join(' ')} };`);
@@ -191,6 +209,7 @@ function compileOntologyArtifacts(
     'export type Bindings = {',
     ...group('objects', objects),
     ...group('interfaces', interfaces),
+    ...group('implementors', implementors),
     ...group('links', links),
     ...group('where', where),
     ...group('actions', actions),

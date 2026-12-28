@@ -23,7 +23,7 @@ import {
 } from '../core/rid.js';
 import { combineClassification, internalClassification, type Classification } from '../ontology/classification.js';
 import { processLogTarget } from '../ontology/process-definition.js';
-import type { DerivedExpression } from '../ontology/schema.js';
+import { collectDerivedWhereFields, type DerivedExpression } from '../ontology/schema.js';
 import { Access } from './access.js';
 import type { Database, Sql } from './database.js';
 import { resolveSourcePath } from './indexing.js';
@@ -1392,8 +1392,28 @@ function derivedExprTouches(
         return true;
       }
       if (!targetType) return false;
+      if (expr.where) {
+        for (const field of collectDerivedWhereFields(expr.where)) {
+          if (propSet.has(`${targetType}.${field.split('.')[0]!}`)) return true;
+        }
+      }
       return expr.property ? propSet.has(`${targetType}.${expr.property}`) : typeSet.has(targetType);
     }
+    case 'coalesce':
+      return (
+        derivedExprTouches(expr.value, currentType, model, typeSet, propSet, affectedLinkTypes, affectedQualifiedLinkNavNames)
+        || derivedExprTouches(expr.fallback, currentType, model, typeSet, propSet, affectedLinkTypes, affectedQualifiedLinkNavNames)
+      );
+    case 'case':
+      return (
+        expr.branches.some(
+          b =>
+            derivedExprTouches(b.when, currentType, model, typeSet, propSet, affectedLinkTypes, affectedQualifiedLinkNavNames)
+            || derivedExprTouches(b.then, currentType, model, typeSet, propSet, affectedLinkTypes, affectedQualifiedLinkNavNames),
+        )
+        || derivedExprTouches(expr.else, currentType, model, typeSet, propSet, affectedLinkTypes, affectedQualifiedLinkNavNames)
+      );
+    case 'compare':
     case 'add':
     case 'subtract':
     case 'multiply':

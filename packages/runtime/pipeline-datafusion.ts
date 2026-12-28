@@ -1,0 +1,775 @@
+import { foundryEnv } from '../core/env-compat.js';
+import type { ProbedColumnType, ProbedSchema } from './data-connections.js';
+import {
+  executeParquetBatchSql,
+  hasNativeParquetBatch,
+  type DataFusionBatchInputTable,
+} from './parquet-input.js';
+import type { DagEdge, DagNode, PipelineStep, RowPredicate } from './pipelines.js';
+
+const DEFAULT_DATAFUSION_MIN_ROWS = 5_000;
+
+export type PipelineExecutionEngine = 'auto' | 'datafusion' | 'in_memory';
+
+export function dataFusionMinRowsThreshold(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = foundryEnv('PIPELINE_DATAFUSION_MIN_ROWS', env);
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_DATAFUSION_MIN_ROWS;
+}
+
+export interface DataFusionPushdownInput {
+  alias: string;
+  snapshotId: string;
+  storageUri: string;
+  storageFormat: 'parquet' | 'ndjson';
+  hasRowLocator?: boolean;
+  schema: ProbedSchema;
+  rowCount: number;
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function sqlLiteral(val: string | number | boolean | null): string {
+  if (val === null) return 'NULL';
+  if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) throw new Error('Non-finite SQL literal');
+    return String(val);
+  }
+  return `'${val.replaceAll("'", "''")}'`;
+}
+
+function isTopLevelField(field: string): boolean {
+  return !field.includes('.') && /^[A-Za-z_][A-Za-z0-9_]*$/.test(field);
+}
+
+function compilePredicate(pred: RowPredicate, knownCols: ReadonlySet<string>): string | null {
+  if (!isTopLevelField(pred.field) || !knownCols.has(pred.field)) return null;
+  const col = quoteIdent(pred.field);
+  switch (pred.op) {
+    case 'not_null':
+      return `${col} IS NOT NULL AND CAST(${col} AS VARCHAR) <> ''`;
+    case 'is_null':
+      return `(${col} IS NULL OR CAST(${col} AS VARCHAR) = '')`;
+    case 'eq':
+      return pred.value === null ? `${col} IS NULL` : `${col} = ${sqlLiteral(pred.value)}`;
+    case 'neq':
+      return pred.value === null ? `${col} IS NOT NULL` : `(${col} IS NULL OR ${col} <> ${sqlLiteral(pred.value)})`;
+    case 'gt':
+      return `${col} > ${sqlLiteral(pred.value)}`;
+    case 'gte':
+      return `${col} >= ${sqlLiteral(pred.value)}`;
+    case 'lt':
+      return `${col} < ${sqlLiteral(pred.value)}`;
+    case 'lte':
+      return `${col} <= ${sqlLiteral(pred.value)}`;
+    case 'in': {
+      const nonNull = pred.values.filter(v => v !== null);
+      const hasNull = nonNull.length !== pred.values.length;
+      const parts: string[] = [];
+      if (nonNull.length) {
+        parts.push(`${col} IN (${nonNull.map(sqlLiteral).join(', ')})`);
+      }
+      if (hasNull) {
+        parts.push(`${col} IS NULL`);
+      }
+      return parts.length ? `(${parts.join(' OR ')})` : 'FALSE';
+    }
+    case 'regex':
+      return `${col} IS NOT NULL AND regexp_like(CAST(${col} AS VARCHAR), ${sqlLiteral(pred.pattern)})`;
+    default:
+      return null;
+  }
+}
+
+export interface CompiledDataFusionPipelinePlan {
+  inputs: DataFusionBatchInputTable[];
+  sql: string;
+  /** True when the compiled plan alters row cardinality via aggregate/join/union without per-input dropped-row accounting. */
+  isSetReducingOrExpanding: boolean;
+}
+
+interface RelationState {
+  relation: string;
+  cols: string[];
+  hasUnaccountedDrops: boolean;
+  isSetReducingOrExpanding: boolean;
+}
+
+function compileSingleRelationStep(
+  step: PipelineStep,
+  upstream: RelationState,
+  nextCteName: (suffix?: string) => string,
+  resolveRightRelation: (rightAlias: string) => { relation: string; cols: string[] } | null,
+): { ctes: string[]; state: RelationState } | null {
+  const currentRelation = upstream.relation;
+  const currentCols = upstream.cols;
+  const knownSet = new Set(currentCols);
+
+  if (step.kind === 'filter') {
+    const cond = compilePredicate(step.predicate, knownSet);
+    if (!cond) return null;
+    const cteName = nextCteName();
+    const proj = ['"__row_locator"', ...currentCols.map(quoteIdent)].join(', ');
+    return {
+      ctes: [`${quoteIdent(cteName)} AS (SELECT ${proj} FROM ${quoteIdent(currentRelation)} WHERE ${cond})`],
+      state: {
+        relation: cteName,
+        cols: [...currentCols],
+        hasUnaccountedDrops: true,
+        isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
+      },
+    };
+  }
+
+  if (step.kind === 'normalize') {
+    let workingCols = [...currentCols];
+    const exprByCol = new Map<string, string>(workingCols.map(c => [c, quoteIdent(c)]));
+    for (const rule of step.rules) {
+      if (!isTopLevelField(rule.field) || !exprByCol.has(rule.field)) return null;
+      const target = rule.targetField ?? rule.field;
+      if (!isTopLevelField(target)) return null;
+      if (rule.unicodeNfc || rule.mapValues || rule.parseNumber || rule.parseBoolean) return null;
+      let expr = exprByCol.get(rule.field)!;
+      if (rule.trim || rule.lowercase || rule.uppercase) {
+        expr = `CAST(${expr} AS VARCHAR)`;
+        if (rule.trim) expr = `TRIM(${expr})`;
+        if (rule.lowercase) expr = `LOWER(${expr})`;
+        if (rule.uppercase) expr = `UPPER(${expr})`;
+      }
+      if (rule.defaultValue !== undefined) {
+        expr = `COALESCE(NULLIF(CAST(${expr} AS VARCHAR), ''), CAST(${sqlLiteral(rule.defaultValue)} AS VARCHAR))`;
+      }
+      if (!workingCols.includes(target)) workingCols = [...workingCols, target];
+      exprByCol.set(target, expr);
+    }
+    const cteName = nextCteName();
+    const proj = ['"__row_locator"', ...workingCols.map(c => `${exprByCol.get(c)!} AS ${quoteIdent(c)}`)];
+    return {
+      ctes: [`${quoteIdent(cteName)} AS (SELECT ${proj.join(', ')} FROM ${quoteIdent(currentRelation)})`],
+      state: {
+        relation: cteName,
+        cols: workingCols,
+        hasUnaccountedDrops: upstream.hasUnaccountedDrops,
+        isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
+      },
+    };
+  }
+
+  if (step.kind === 'map_fields') {
+    const nextCols: string[] = [];
+    const exprs: string[] = ['"__row_locator"'];
+    if (!step.dropUnmapped) {
+      const overwritten = new Set(step.mappings.map(m => m.targetField));
+      for (const col of currentCols) {
+        if (!overwritten.has(col)) {
+          nextCols.push(col);
+          exprs.push(quoteIdent(col));
+        }
+      }
+    }
+    for (const m of step.mappings) {
+      if (!isTopLevelField(m.targetField)) return null;
+      if (m.unicodeNfc || m.omitEmpty || m.cast === 'json') return null;
+      if (m.sourceField !== undefined && (!isTopLevelField(m.sourceField) || !knownSet.has(m.sourceField))) {
+        return null;
+      }
+      let expr = m.sourceField !== undefined ? quoteIdent(m.sourceField) : 'NULL';
+      if (m.trim || m.lowercase || m.uppercase) {
+        expr = `CAST(${expr} AS VARCHAR)`;
+        if (m.trim) expr = `TRIM(${expr})`;
+        if (m.lowercase) expr = `LOWER(${expr})`;
+        if (m.uppercase) expr = `UPPER(${expr})`;
+      }
+      if (m.defaultValue !== undefined) {
+        expr = `COALESCE(NULLIF(CAST(${expr} AS VARCHAR), ''), CAST(${sqlLiteral(m.defaultValue)} AS VARCHAR))`;
+      }
+      if (m.cast === 'string') {
+        expr = `CAST(${expr} AS VARCHAR)`;
+      } else if (m.cast === 'integer') {
+        expr = `CAST(${expr} AS BIGINT)`;
+      } else if (m.cast === 'number') {
+        expr = `CAST(${expr} AS DOUBLE)`;
+      } else if (m.cast === 'boolean') {
+        expr = `CAST(${expr} AS BOOLEAN)`;
+      }
+      nextCols.push(m.targetField);
+      exprs.push(`${expr} AS ${quoteIdent(m.targetField)}`);
+    }
+    const cteName = nextCteName();
+    return {
+      ctes: [`${quoteIdent(cteName)} AS (SELECT ${exprs.join(', ')} FROM ${quoteIdent(currentRelation)})`],
+      state: {
+        relation: cteName,
+        cols: nextCols,
+        hasUnaccountedDrops: upstream.hasUnaccountedDrops,
+        isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
+      },
+    };
+  }
+
+  if (step.kind === 'join') {
+    if (!step.rightInput) return null;
+    if (step.maxOutputRows !== undefined) return null;
+    if (step.onMissing && step.onMissing !== 'keep') return null;
+    const rightRel = resolveRightRelation(step.rightInput);
+    if (!rightRel) return null;
+    return compileBinaryJoin(step, upstream, rightRel, nextCteName);
+  }
+
+  if (step.kind === 'deduplicate') {
+    if (step.onDuplicate !== 'drop') return null;
+    if (step.keys.some(k => !isTopLevelField(k) || !knownSet.has(k))) return null;
+    if (step.orderBy && (!isTopLevelField(step.orderBy.field) || !knownSet.has(step.orderBy.field))) return null;
+    const partCols = step.keys.map(quoteIdent).join(', ');
+    const ordClause = step.orderBy
+      ? `ORDER BY ${quoteIdent(step.orderBy.field)} ${step.orderBy.direction.toUpperCase()} NULLS LAST, "__row_locator" ASC`
+      : `ORDER BY "__row_locator" ASC`;
+    const rankedName = nextCteName('_rk');
+    const cteName = nextCteName();
+    const baseProj = ['"__row_locator"', ...currentCols.map(quoteIdent)].join(', ');
+    const notBlankCond = step.keys
+      .map(k => `${quoteIdent(k)} IS NOT NULL AND CAST(${quoteIdent(k)} AS VARCHAR) <> ''`)
+      .join(' AND ');
+    return {
+      ctes: [
+        `${quoteIdent(rankedName)} AS (SELECT ${baseProj}, CASE WHEN ${notBlankCond} THEN ROW_NUMBER() OVER (PARTITION BY ${partCols} ${ordClause}) ELSE 1 END AS "__dedup_rn" FROM ${quoteIdent(currentRelation)})`,
+        `${quoteIdent(cteName)} AS (SELECT ${baseProj} FROM ${quoteIdent(rankedName)} WHERE "__dedup_rn" = 1)`,
+      ],
+      state: {
+        relation: cteName,
+        cols: [...currentCols],
+        hasUnaccountedDrops: true,
+        isSetReducingOrExpanding: true,
+      },
+    };
+  }
+
+  if (step.kind === 'aggregate') {
+    if (step.groupBy.some(g => !isTopLevelField(g) || !knownSet.has(g))) return null;
+    const nextCols: string[] = [...step.groupBy];
+    const exprs: string[] = [`MIN("__row_locator") AS "__row_locator"`, ...step.groupBy.map(quoteIdent)];
+    for (const m of step.metrics) {
+      if (!isTopLevelField(m.as) || m.op === 'collect_list') return null;
+      if (m.op !== 'count' && (!m.field || !isTopLevelField(m.field) || !knownSet.has(m.field))) return null;
+      if (m.op === 'count' && m.field && (!isTopLevelField(m.field) || !knownSet.has(m.field))) return null;
+      let aggExpr: string;
+      if (m.op === 'count') {
+        aggExpr = m.field ? `COUNT(${quoteIdent(m.field)})` : 'COUNT(*)';
+      } else if (m.op === 'sum') {
+        aggExpr = `SUM(CAST(${quoteIdent(m.field!)} AS DOUBLE))`;
+      } else if (m.op === 'avg') {
+        aggExpr = `AVG(CAST(${quoteIdent(m.field!)} AS DOUBLE))`;
+      } else if (m.op === 'min') {
+        aggExpr = `MIN(${quoteIdent(m.field!)})`;
+      } else {
+        aggExpr = `MAX(${quoteIdent(m.field!)})`;
+      }
+      nextCols.push(m.as);
+      exprs.push(`${aggExpr} AS ${quoteIdent(m.as)}`);
+    }
+    const groupClause = step.groupBy.length ? ` GROUP BY ${step.groupBy.map(quoteIdent).join(', ')}` : '';
+    const orderClause = step.groupBy.length
+      ? ` ORDER BY ${step.groupBy.map(g => `${quoteIdent(g)} ASC NULLS FIRST`).join(', ')}`
+      : '';
+    const cteName = nextCteName();
+    return {
+      ctes: [
+        `${quoteIdent(cteName)} AS (SELECT ${exprs.join(', ')} FROM ${quoteIdent(currentRelation)}${groupClause}${orderClause})`,
+      ],
+      state: {
+        relation: cteName,
+        cols: nextCols,
+        // Aggregation redefines the row cardinality as grouped records (matching JS aggregate outcome accounting).
+        hasUnaccountedDrops: false,
+        isSetReducingOrExpanding: true,
+      },
+    };
+  }
+
+  if (step.kind === 'window') {
+    if (!isTopLevelField(step.as) || nextColCollision(currentCols, step.as)) return null;
+    if (step.partitionBy.some(p => !isTopLevelField(p) || !knownSet.has(p))) return null;
+    if (step.orderBy.some(o => !isTopLevelField(o.field) || !knownSet.has(o.field))) return null;
+    if ((step.op === 'lag' || step.op === 'lead' || step.op === 'running_sum') && (!step.field || !knownSet.has(step.field))) {
+      return null;
+    }
+    const partClause = step.partitionBy.length
+      ? `PARTITION BY ${step.partitionBy.map(quoteIdent).join(', ')} `
+      : '';
+    const ordClause = `ORDER BY ${step.orderBy.map(o => `${quoteIdent(o.field)} ${o.direction.toUpperCase()} NULLS FIRST`).join(', ')}`;
+    let winExpr: string;
+    if (step.op === 'row_number') {
+      winExpr = `ROW_NUMBER() OVER (${partClause}${ordClause})`;
+    } else if (step.op === 'rank') {
+      winExpr = `RANK() OVER (${partClause}${ordClause})`;
+    } else if (step.op === 'lag' || step.op === 'lead') {
+      const fn = step.op.toUpperCase();
+      const defArg = step.defaultValue !== undefined ? `, ${sqlLiteral(step.defaultValue)}` : '';
+      winExpr = `${fn}(${quoteIdent(step.field!)}, ${step.offset}${defArg}) OVER (${partClause}${ordClause})`;
+    } else {
+      winExpr = `SUM(CAST(${quoteIdent(step.field!)} AS DOUBLE)) OVER (${partClause}${ordClause} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
+    }
+    const baseProj = ['"__row_locator"', ...currentCols.map(quoteIdent)].join(', ');
+    const cteName = nextCteName();
+    return {
+      ctes: [
+        `${quoteIdent(cteName)} AS (SELECT ${baseProj}, ${winExpr} AS ${quoteIdent(step.as)} FROM ${quoteIdent(currentRelation)})`,
+      ],
+      state: {
+        relation: cteName,
+        cols: [...currentCols, step.as],
+        hasUnaccountedDrops: upstream.hasUnaccountedDrops,
+        isSetReducingOrExpanding: upstream.isSetReducingOrExpanding,
+      },
+    };
+  }
+
+  if (step.kind === 'union') {
+    if (!step.rightInput) return null;
+    const rightRel = resolveRightRelation(step.rightInput);
+    if (!rightRel) return null;
+    return compileMultiUnion(step.alignSchema ?? 'union', [upstream, { ...rightRel, hasUnaccountedDrops: false, isSetReducingOrExpanding: false }], nextCteName);
+  }
+
+  return null;
+}
+
+function compileBinaryJoin(
+  step: Extract<PipelineStep, { kind: 'join' }>,
+  left: RelationState,
+  right: { relation: string; cols: string[]; hasUnaccountedDrops?: boolean },
+  nextCteName: (suffix?: string) => string,
+): { ctes: string[]; state: RelationState } | null {
+  if (step.maxOutputRows !== undefined) return null;
+  if (step.onMissing && step.onMissing !== 'keep') return null;
+  const knownSet = new Set(left.cols);
+  if (!isTopLevelField(step.leftKey) || !isTopLevelField(step.rightKey) || !knownSet.has(step.leftKey)) {
+    return null;
+  }
+  const rightCols = right.cols;
+  if (rightCols.some(c => !isTopLevelField(c)) || !rightCols.includes(step.rightKey)) return null;
+
+  const how = (step.how ?? step.joinType ?? 'left').toUpperCase();
+  const joinKeyword =
+    how === 'INNER' ? 'INNER JOIN' : how === 'RIGHT' ? 'RIGHT JOIN' : how === 'FULL' ? 'FULL OUTER JOIN' : 'LEFT JOIN';
+
+  const nextCols = [...left.cols];
+  const exprs: string[] = [`COALESCE(l."__row_locator", r."__row_locator") AS "__row_locator"`];
+  for (const c of left.cols) {
+    exprs.push(`l.${quoteIdent(c)} AS ${quoteIdent(c)}`);
+  }
+  if (step.selectRight && Object.keys(step.selectRight).length > 0) {
+    for (const [rField, alias] of Object.entries(step.selectRight)) {
+      if (!rightCols.includes(rField) || !isTopLevelField(alias) || nextCols.includes(alias)) return null;
+      nextCols.push(alias);
+      exprs.push(`r.${quoteIdent(rField)} AS ${quoteIdent(alias)}`);
+    }
+  } else {
+    for (const rc of rightCols) {
+      let outName: string;
+      if (step.rightPrefix) {
+        outName = `${step.rightPrefix}${rc}`;
+      } else if (rc === step.rightKey && rc === step.leftKey) {
+        // Note: on RIGHT / FULL joins unmatched right rows populate leftKey from rightKey in JS;
+        // if rightKey === leftKey and how is RIGHT or FULL without selectRight, fallback to JS to preserve exact unmatched key promotion.
+        if (how === 'RIGHT' || how === 'FULL') return null;
+        continue;
+      } else if (knownSet.has(rc)) {
+        outName = `right_${rc}`;
+      } else {
+        outName = rc;
+      }
+      if (!isTopLevelField(outName) || nextCols.includes(outName)) return null;
+      nextCols.push(outName);
+      exprs.push(`r.${quoteIdent(rc)} AS ${quoteIdent(outName)}`);
+    }
+  }
+  const cteName = nextCteName();
+  const dropsLeft = how === 'INNER' || how === 'RIGHT';
+  return {
+    ctes: [
+      `${quoteIdent(cteName)} AS (SELECT ${exprs.join(', ')} FROM ${quoteIdent(left.relation)} l ${joinKeyword} ${quoteIdent(right.relation)} r ON l.${quoteIdent(step.leftKey)} = r.${quoteIdent(step.rightKey)})`,
+    ],
+    state: {
+      relation: cteName,
+      cols: nextCols,
+      hasUnaccountedDrops: Boolean(left.hasUnaccountedDrops || right.hasUnaccountedDrops || dropsLeft),
+      isSetReducingOrExpanding: true,
+    },
+  };
+}
+
+function compileMultiUnion(
+  alignSchema: 'union' | 'strict',
+  branches: readonly RelationState[],
+  nextCteName: (suffix?: string) => string,
+): { ctes: string[]; state: RelationState } | null {
+  if (branches.length < 1) return null;
+  if (branches.some(b => b.cols.some(c => !isTopLevelField(c)))) return null;
+  if (alignSchema === 'strict' && branches.length > 1) {
+    const firstSorted = JSON.stringify([...branches[0]!.cols].sort());
+    for (let i = 1; i < branches.length; i++) {
+      if (JSON.stringify([...branches[i]!.cols].sort()) !== firstSorted) {
+        // Fall back to JS evaluator so it throws the exact `InvalidInput` strict union schema mismatch message
+        return null;
+      }
+    }
+  }
+  const unionCols: string[] = [];
+  const seen = new Set<string>();
+  for (const b of branches) {
+    for (const c of b.cols) {
+      if (!seen.has(c)) {
+        seen.add(c);
+        unionCols.push(c);
+      }
+    }
+  }
+  const selects = branches.map(b => {
+    const colSet = new Set(b.cols);
+    const proj = [
+      '"__row_locator"',
+      ...unionCols.map(c => (colSet.has(c) ? quoteIdent(c) : `NULL AS ${quoteIdent(c)}`)),
+    ].join(', ');
+    return `SELECT ${proj} FROM ${quoteIdent(b.relation)}`;
+  });
+  const cteName = nextCteName();
+  return {
+    ctes: [`${quoteIdent(cteName)} AS (${selects.join(' UNION ALL ')})`],
+    state: {
+      relation: cteName,
+      cols: unionCols,
+      hasUnaccountedDrops: branches.some(b => b.hasUnaccountedDrops),
+      isSetReducingOrExpanding: true,
+    },
+  };
+}
+
+/**
+ * Attempts to compile a linear pipeline's declarative transform steps (`filter`, `normalize`,
+ * `map_fields`, `join`, `deduplicate` with `drop`, `aggregate`, `window`, `union`) into an out-of-core
+ * Apache DataFusion 56 SQL CTE pipeline over Parquet / NDJSON files.
+ */
+export function tryCompilePipelineToDataFusionSql(params: {
+  primaryAlias: string;
+  steps: readonly PipelineStep[];
+  inputsByAlias: ReadonlyMap<string, DataFusionPushdownInput>;
+  preserveOutcomeConservation?: boolean;
+}): CompiledDataFusionPipelinePlan | null {
+  const primary = params.inputsByAlias.get(params.primaryAlias);
+  if (!primary) return null;
+
+  const registeredTables = new Map<string, DataFusionBatchInputTable>();
+  const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[] } | null => {
+    const cols = inp.schema.columns.map(c => c.name);
+    if (cols.some(c => !isTopLevelField(c))) return null;
+    const tableName = `in_${inp.alias}`;
+    if (!registeredTables.has(inp.alias)) {
+      registeredTables.set(inp.alias, {
+        tableName,
+        format: inp.storageFormat,
+        path: inp.storageUri,
+        columns: inp.schema.columns.map(c => ({ name: c.name, type: c.type as ProbedColumnType })),
+        hasRowLocator: inp.hasRowLocator,
+      });
+    }
+    return { relation: tableName, cols };
+  };
+
+  const primaryRel = registerInput(primary);
+  if (!primaryRel) return null;
+
+  let currentState: RelationState = {
+    relation: primaryRel.relation,
+    cols: primaryRel.cols,
+    hasUnaccountedDrops: false,
+    isSetReducingOrExpanding: false,
+  };
+  const ctes: string[] = [];
+  let cteIdx = 0;
+  const nextCteName = (suffix = '') => `step_${++cteIdx}${suffix}`;
+
+  for (const step of params.steps) {
+    const compiled = compileSingleRelationStep(
+      step,
+      currentState,
+      nextCteName,
+      alias => {
+        const inp = params.inputsByAlias.get(alias);
+        return inp ? registerInput(inp) : null;
+      },
+    );
+    if (!compiled) return null;
+    ctes.push(...compiled.ctes);
+    currentState = compiled.state;
+  }
+
+  if (ctes.length === 0) return null;
+  if (params.preserveOutcomeConservation && currentState.hasUnaccountedDrops) {
+    return null;
+  }
+
+  const finalProj = ['"__row_locator"', ...currentState.cols.map(quoteIdent)].join(', ');
+  const sql = `WITH ${ctes.join(', ')} SELECT ${finalProj} FROM ${quoteIdent(currentState.relation)}`;
+  return {
+    inputs: [...registeredTables.values()],
+    sql,
+    isSetReducingOrExpanding: currentState.isSetReducingOrExpanding,
+  };
+}
+
+export interface CompiledDagSinkQuery {
+  sinkNodeId: string;
+  sinkKind: 'dataset_output' | 'ontology_output' | 'implicit_ontology';
+  primaryInputSnapshotId: string;
+  inputs: DataFusionBatchInputTable[];
+  sql: string;
+  columns: string[];
+}
+
+export interface CompiledDataFusionDagPlan {
+  sinks: CompiledDagSinkQuery[];
+  totalInputRows: number;
+}
+
+/**
+ * Compiles a multi-node Pipeline DAG (`input` [both `connection` and `dataset` Parquet inputs] ->
+ * `filter` / `normalize` / `map_fields` / `join` / `deduplicate(drop)` / `aggregate` / `window` / `union` ->
+ * `dataset_output` / `ontology_output`) into out-of-core Apache DataFusion 56 SQL queries.
+ */
+export function tryCompileDagToDataFusionSql(params: {
+  topoOrder: readonly DagNode[];
+  incoming: ReadonlyMap<string, readonly DagEdge[]>;
+  outgoing: ReadonlyMap<string, readonly DagEdge[]>;
+  inputsByAlias: ReadonlyMap<string, DataFusionPushdownInput>;
+  targetDatasource: string;
+  preserveOutcomeConservation?: boolean;
+}): CompiledDataFusionDagPlan | null {
+  const registeredTables = new Map<string, DataFusionBatchInputTable>();
+  const registerInput = (inp: DataFusionPushdownInput): { relation: string; cols: string[] } | null => {
+    const cols = inp.schema.columns.map(c => c.name);
+    if (cols.length === 0 || cols.some(c => !isTopLevelField(c))) return null;
+    const tableName = `in_${inp.alias}`;
+    if (!registeredTables.has(inp.alias)) {
+      registeredTables.set(inp.alias, {
+        tableName,
+        format: inp.storageFormat,
+        path: inp.storageUri,
+        columns: inp.schema.columns.map(c => ({ name: c.name, type: c.type as ProbedColumnType })),
+        hasRowLocator: inp.hasRowLocator,
+      });
+    }
+    return { relation: tableName, cols };
+  };
+
+  interface DagNodeCompileState extends RelationState {
+    primaryInputSnapshotId: string;
+  }
+
+  const stateByNodeId = new Map<string, DagNodeCompileState>();
+  const ctes: string[] = [];
+  let cteIdx = 0;
+  const nextCteName = (suffix = '') => `dag_${++cteIdx}${suffix}`;
+
+  let totalInputRows = 0;
+  let transformCount = 0;
+  const sinkSpecs: {
+    sinkNodeId: string;
+    sinkKind: 'dataset_output' | 'ontology_output' | 'implicit_ontology';
+    state: DagNodeCompileState;
+  }[] = [];
+
+  const hasExplicitOutputs = params.topoOrder.some(
+    n => n.kind === 'dataset_output' || n.kind === 'ontology_output',
+  );
+
+  for (const node of params.topoOrder) {
+    const inEdges = params.incoming.get(node.id) ?? [];
+
+    if (node.kind === 'input') {
+      const inp = params.inputsByAlias.get(node.inputAlias);
+      if (!inp) return null;
+      const reg = registerInput(inp);
+      if (!reg) return null;
+      totalInputRows += inp.rowCount;
+      stateByNodeId.set(node.id, {
+        relation: reg.relation,
+        cols: reg.cols,
+        hasUnaccountedDrops: false,
+        isSetReducingOrExpanding: false,
+        primaryInputSnapshotId: inp.snapshotId,
+      });
+      continue;
+    }
+
+    if (node.kind === 'dataset_output') {
+      const up = stateByNodeId.get(inEdges[0]!.from);
+      if (!up) return null;
+      sinkSpecs.push({ sinkNodeId: node.id, sinkKind: 'dataset_output', state: up });
+      // Intermediate dataset_output resets unaccounted drops for downstream consumers
+      stateByNodeId.set(node.id, {
+        ...up,
+        hasUnaccountedDrops: false,
+      });
+      continue;
+    }
+
+    if (node.kind === 'ontology_output') {
+      const up = stateByNodeId.get(inEdges[0]!.from);
+      if (!up) return null;
+      if (params.preserveOutcomeConservation && up.hasUnaccountedDrops) {
+        return null;
+      }
+      sinkSpecs.push({ sinkNodeId: node.id, sinkKind: 'ontology_output', state: up });
+      stateByNodeId.set(node.id, up);
+      continue;
+    }
+
+    if (node.kind === 'join') {
+      let leftState: DagNodeCompileState | undefined;
+      let rightState: { relation: string; cols: string[]; hasUnaccountedDrops?: boolean } | undefined;
+      if (inEdges.length === 2) {
+        const leftEdge =
+          inEdges.find(e => e.port === 'left') ??
+          (node.leftInput ? inEdges.find(e => e.from === node.leftInput) : undefined) ??
+          (node.rightInput ? inEdges.find(e => e.from !== node.rightInput) : undefined) ??
+          inEdges[0]!;
+        const rightEdge = inEdges.find(e => e !== leftEdge)!;
+        leftState = stateByNodeId.get(leftEdge.from);
+        rightState = stateByNodeId.get(rightEdge.from);
+      } else if (inEdges.length === 1 && node.rightInput) {
+        leftState = stateByNodeId.get(inEdges[0]!.from);
+        const inp = params.inputsByAlias.get(node.rightInput);
+        if (inp) {
+          const reg = registerInput(inp);
+          if (reg) rightState = reg;
+        }
+      }
+      if (!leftState || !rightState) return null;
+      const compiled = compileBinaryJoin(node, leftState, rightState, nextCteName);
+      if (!compiled) return null;
+      transformCount++;
+      ctes.push(...compiled.ctes);
+      stateByNodeId.set(node.id, {
+        ...compiled.state,
+        primaryInputSnapshotId: leftState.primaryInputSnapshotId,
+      });
+      continue;
+    }
+
+    if (node.kind === 'union') {
+      const orderedIds = node.inputs ?? inEdges.map(e => e.from);
+      const branches: RelationState[] = [];
+      let primaryId = '';
+      for (const id of orderedIds) {
+        const st = stateByNodeId.get(id);
+        if (!st) return null;
+        if (!primaryId) primaryId = st.primaryInputSnapshotId;
+        branches.push(st);
+      }
+      if (node.rightInput) {
+        const inp = params.inputsByAlias.get(node.rightInput);
+        if (!inp) return null;
+        const reg = registerInput(inp);
+        if (!reg) return null;
+        if (!primaryId) primaryId = inp.snapshotId;
+        branches.push({
+          relation: reg.relation,
+          cols: reg.cols,
+          hasUnaccountedDrops: false,
+          isSetReducingOrExpanding: false,
+        });
+      }
+      const compiled = compileMultiUnion(node.alignSchema ?? 'union', branches, nextCteName);
+      if (!compiled) return null;
+      transformCount++;
+      ctes.push(...compiled.ctes);
+      stateByNodeId.set(node.id, {
+        ...compiled.state,
+        primaryInputSnapshotId: primaryId,
+      });
+      continue;
+    }
+
+    // Unary transform node (`filter`, `normalize`, `map_fields`, `deduplicate`, `aggregate`, `window`)
+    if (inEdges.length !== 1) return null;
+    const up = stateByNodeId.get(inEdges[0]!.from);
+    if (!up) return null;
+    const compiled = compileSingleRelationStep(node as PipelineStep, up, nextCteName, () => null);
+    if (!compiled) return null;
+    transformCount++;
+    ctes.push(...compiled.ctes);
+    stateByNodeId.set(node.id, {
+      ...compiled.state,
+      primaryInputSnapshotId: up.primaryInputSnapshotId,
+    });
+  }
+
+  if (!hasExplicitOutputs && params.targetDatasource) {
+    const terminal = params.topoOrder.find(n => (params.outgoing.get(n.id)?.length ?? 0) === 0);
+    if (!terminal) return null;
+    const st = stateByNodeId.get(terminal.id);
+    if (!st) return null;
+    if (params.preserveOutcomeConservation && st.hasUnaccountedDrops) {
+      return null;
+    }
+    sinkSpecs.push({ sinkNodeId: terminal.id, sinkKind: 'implicit_ontology', state: st });
+  }
+
+  if (transformCount === 0 || sinkSpecs.length === 0 || ctes.length === 0) {
+    return null;
+  }
+
+  const allInputs = [...registeredTables.values()];
+  const sinks: CompiledDagSinkQuery[] = sinkSpecs.map(s => {
+    const proj = ['"__row_locator"', ...s.state.cols.map(quoteIdent)].join(', ');
+    return {
+      sinkNodeId: s.sinkNodeId,
+      sinkKind: s.sinkKind,
+      primaryInputSnapshotId: s.state.primaryInputSnapshotId,
+      inputs: allInputs,
+      sql: `WITH ${ctes.join(', ')} SELECT ${proj} FROM ${quoteIdent(s.state.relation)}`,
+      columns: [...s.state.cols],
+    };
+  });
+
+  return { sinks, totalInputRows };
+}
+
+function nextColCollision(cols: readonly string[], candidate: string): boolean {
+  return cols.includes(candidate);
+}
+
+export async function tryExecuteCompiledDataFusionPlan(
+  plan: { inputs: readonly DataFusionBatchInputTable[]; sql: string },
+  options: { memoryLimitBytes?: number; maxOutputRows?: number; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ rowLocator: string; data: Record<string, unknown> }[]> {
+  const res = await executeParquetBatchSql({
+    inputs: plan.inputs,
+    sql: plan.sql,
+    memoryLimitBytes: options.memoryLimitBytes,
+    maxOutputRows: options.maxOutputRows,
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+  });
+  return res.rows;
+}
+
+export function shouldUseDataFusionPushdown(
+  engine: PipelineExecutionEngine | undefined,
+  totalInputRows: number,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (engine === 'in_memory') return false;
+  if (!hasNativeParquetBatch(env)) return false;
+  if (engine === 'datafusion') return true;
+  return totalInputRows >= dataFusionMinRowsThreshold(env);
+}

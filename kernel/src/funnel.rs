@@ -13,8 +13,8 @@ use tokio_postgres::IsolationLevel;
 use crate::pg::{connect_listener, PgOpError, PgPool};
 use crate::server::{AppState, Shared};
 use crate::store::{
-  compact_link_owner, compact_type_owner, max_bytes, table_has_column, ChangedRow, OwnerLinkStore, OwnerTypeStore,
-  Snapshot,
+  compact_link_owner, compact_type_owner, evict_cold_scopes, max_bytes, table_has_column, ChangedRow, OwnerLinkStore,
+  OwnerTypeStore, Snapshot,
 };
 use crate::types::{internal, quote, stale, Failure};
 
@@ -258,6 +258,11 @@ pub async fn read_commits(
 pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: Option<i64>) -> Result<(), Failure> {
   let _writer = state.writer.lock().await;
   let Some(current) = state.snapshot.read().await.clone() else { return Ok(()) };
+  // Skip background catch-up for non-resident (evicted or unloaded lazy) cold owners;
+  // foreground queries reload them via `ensure_scopes_loaded` prior to calling `catch_up`.
+  if needed.is_none() && current.scope_needs_load(owner) {
+    return Ok(());
+  }
   let applied = current.position(owner);
   if needed.is_some_and(|n| applied >= n) { return Ok(()) };
 
@@ -383,6 +388,17 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
       }
       state.overlays.lock().await.clear();
       if next.bytes > limit {
+        let mut pinned = HashSet::from([owner.to_string()]);
+        if !actor_owner.is_empty() {
+          pinned.insert(actor_owner.to_string());
+        }
+        let lru_snapshot = state.scope_lru.lock().await.clone();
+        let evicted = evict_cold_scopes(&mut next, &lru_snapshot, limit, &pinned);
+        if evicted > 0 {
+          state.metrics.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
+        }
+      }
+      if next.bytes > limit {
         state.metrics.over_budget.store(true, Ordering::Relaxed);
         return Err(stale("memory budget exceeded"));
       }
@@ -390,6 +406,8 @@ pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: 
     state.metrics.over_budget.store(false, Ordering::Relaxed);
   }
 
+  next.evicted_scopes.remove(owner);
+  next.loaded_scopes.insert(owner.to_string());
   next.applied.insert(owner.to_string(), commits.latest);
   *state.snapshot.write().await = Some(Arc::new(next));
   Ok(())

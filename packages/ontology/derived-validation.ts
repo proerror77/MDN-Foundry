@@ -1,6 +1,6 @@
 import type { validator, Ontology } from './model.js';
 import { fieldSchema, propertyPathSchema, valueKinds } from './property-path.js';
-import type { DerivedExpression } from './schema.js';
+import { isDerivedFilterPredicate, type DerivedExpression, type DerivedFilterPredicate } from './schema.js';
 import { timeSeriesFormat } from './time-series.js';
 
 const isSchemaObject = (value: unknown): value is Record<string, unknown> =>
@@ -93,9 +93,36 @@ export function validateDerivedProperties(model: Ontology, validate: typeof vali
     return nonNull;
   }
 
+  function scalarKind(val: string | number | boolean | null): string {
+    if (val === null) return 'null';
+    if (typeof val === 'number') return Number.isInteger(val) ? 'integer' : 'number';
+    return typeof val;
+  }
+
+  function kindsCompatibleForEquality(leftKinds: string[], rightKinds: string[]): boolean {
+    const lNonNull = leftKinds.filter(k => k !== 'null');
+    const rNonNull = rightKinds.filter(k => k !== 'null');
+    if (!lNonNull.length || !rNonNull.length) return true;
+    const lNum = lNonNull.some(k => k === 'integer' || k === 'number');
+    const rNum = rNonNull.some(k => k === 'integer' || k === 'number');
+    if (lNum && rNum) return true;
+    return lNonNull.some(k => rNonNull.includes(k));
+  }
+
+  function kindsComparableForOrder(leftKinds: string[], rightKinds: string[]): boolean {
+    const lNonNull = leftKinds.filter(k => k !== 'null');
+    const rNonNull = rightKinds.filter(k => k !== 'null');
+    if (!lNonNull.length || !rNonNull.length) return false;
+    const bothNumeric =
+      lNonNull.every(k => k === 'integer' || k === 'number') &&
+      rNonNull.every(k => k === 'integer' || k === 'number');
+    const bothString = lNonNull.every(k => k === 'string') && rNonNull.every(k => k === 'string');
+    return bothNumeric || bothString;
+  }
+
   function expression(type: string, node: DerivedExpression, depth = 0): { kinds: string[]; depth: number } {
     if (depth > 16) throw new Error('Expression exceeds its depth limit');
-    if (node.op === 'literal') return { kinds: [Number.isInteger(node.value) ? 'integer' : 'number'], depth: 0 };
+    if (node.op === 'literal') return { kinds: [scalarKind(node.value)], depth: 0 };
     if (node.op === 'property') return property(type, node.property);
     if (node.op === 'timeseries') {
       const targetSchema = model.propertyPath(type, node.property);
@@ -115,14 +142,100 @@ export function validateDerivedProperties(model: Ontology, validate: typeof vali
           throw new Error('Linked select requires a to-one path');
         target = navigation.target;
       }
-      if (node.aggregate === 'count') return { kinds: ['integer'], depth: 0 };
+      let filterDepth = 0;
+      if (node.where) {
+        const validatePred = (pred: DerivedFilterPredicate, pDepth: number) => {
+          if (pDepth > 16) throw new Error('Linked filter predicate exceeds its depth limit');
+          if (pred.op === 'all' || pred.op === 'any') {
+            for (const child of pred.predicates) validatePred(child, pDepth + 1);
+            return;
+          }
+          if (pred.op === 'not') {
+            validatePred(pred.predicate, pDepth + 1);
+            return;
+          }
+          const wPropInfo = property(target, pred.field);
+          filterDepth = Math.max(filterDepth, wPropInfo.depth);
+          if (pred.op === 'eq' || pred.op === 'ne') {
+            const wKind = scalarKind(pred.value);
+            if (wKind !== 'null' && !kindsCompatibleForEquality(wPropInfo.kinds, [wKind])) {
+              throw new Error(`Linked filter value for ${target}.${pred.field} is incompatible with its property type`);
+            }
+          } else if (pred.op === 'in') {
+            for (const v of pred.values) {
+              const wKind = scalarKind(v);
+              if (wKind !== 'null' && !kindsCompatibleForEquality(wPropInfo.kinds, [wKind])) {
+                throw new Error(`Linked filter value for ${target}.${pred.field} is incompatible with its property type`);
+              }
+            }
+          } else {
+            const wKind = scalarKind(pred.value);
+            if (!kindsComparableForOrder(wPropInfo.kinds, [wKind])) {
+              throw new Error(`Linked ordered filter for ${target}.${pred.field} requires matching numeric or string types`);
+            }
+          }
+        };
+        if (isDerivedFilterPredicate(node.where)) {
+          validatePred(node.where, 0);
+        } else {
+          for (const [wProp, wVal] of Object.entries(node.where)) {
+            const wPropInfo = property(target, wProp);
+            filterDepth = Math.max(filterDepth, wPropInfo.depth);
+            const wKind = scalarKind(wVal);
+            if (wKind !== 'null' && !kindsCompatibleForEquality(wPropInfo.kinds, [wKind])) {
+              throw new Error(`Linked filter value for ${target}.${wProp} is incompatible with its property type`);
+            }
+          }
+        }
+      }
+      if (node.aggregate === 'count') return { kinds: ['integer'], depth: filterDepth };
       if (!node.property) throw new Error('Linked value aggregation requires a property');
       const result = property(target, node.property);
-      if (node.aggregate === 'select') return result;
+      const mergedDepth = Math.max(result.depth, filterDepth);
+      if (node.aggregate === 'select') {
+        return { kinds: result.kinds, depth: mergedDepth };
+      }
       const nonNull = numeric(result.kinds);
-      return node.aggregate === 'avg'
-        ? { depth: result.depth, kinds: ['integer', 'number'] }
-        : { depth: result.depth, kinds: nonNull };
+      const baseKinds = node.aggregate === 'avg' ? ['integer', 'number'] : nonNull;
+      return { depth: mergedDepth, kinds: baseKinds };
+    }
+    if (node.op === 'coalesce') {
+      const valRes = expression(type, node.value, depth + 1);
+      const fbRes = expression(type, node.fallback, depth + 1);
+      const outKinds = [...new Set([...valRes.kinds.filter(k => k !== 'null'), ...fbRes.kinds])].sort();
+      return { kinds: outKinds, depth: Math.max(valRes.depth, fbRes.depth) };
+    }
+    if (node.op === 'compare') {
+      const left = expression(type, node.left, depth + 1);
+      const right = expression(type, node.right, depth + 1);
+      if (node.comparator === 'eq' || node.comparator === 'ne') {
+        if (!kindsCompatibleForEquality(left.kinds, right.kinds)) {
+          throw new Error('Equality comparison requires compatible operand types');
+        }
+        return { kinds: ['boolean'], depth: Math.max(left.depth, right.depth) };
+      }
+      if (!kindsComparableForOrder(left.kinds, right.kinds)) {
+        throw new Error('Ordered comparison requires both operands to be numeric or both strings');
+      }
+      const nullable = left.kinds.includes('null') || right.kinds.includes('null');
+      return { kinds: nullable ? ['boolean', 'null'] : ['boolean'], depth: Math.max(left.depth, right.depth) };
+    }
+    if (node.op === 'case') {
+      const outKinds = new Set<string>();
+      let maxDepth = 0;
+      for (const branch of node.branches) {
+        const w = expression(type, branch.when, depth + 1);
+        if (!w.kinds.includes('boolean') || w.kinds.some(k => k !== 'boolean' && k !== 'null')) {
+          throw new Error('Case condition must evaluate to a boolean');
+        }
+        const t = expression(type, branch.then, depth + 1);
+        for (const k of t.kinds) outKinds.add(k);
+        maxDepth = Math.max(maxDepth, w.depth, t.depth);
+      }
+      const e = expression(type, node.else, depth + 1);
+      for (const k of e.kinds) outKinds.add(k);
+      maxDepth = Math.max(maxDepth, e.depth);
+      return { kinds: [...outKinds].sort(), depth: maxDepth };
     }
     const left = expression(type, node.left, depth + 1),
       right = expression(type, node.right, depth + 1);

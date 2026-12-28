@@ -156,10 +156,38 @@ export async function appendTrace(db: Database, anchor: TraceAnchor, data: Trace
     ?? (event.kind === 'external-run' ? event.pipelineBuildId ?? null : event.kind === 'pipeline-build' ? event.buildId : null);
   const write = (connection: Sql) => db.withTransactionOwner(connection, origin.owner, async () => {
     const recorded = await db.query(
-      `INSERT INTO ${db.schema}.execution_trace(owner,release,projection,task_id,scenario_id,request_id,external_run_id,pipeline_build_id,event,requirements)
+      `WITH RECURSIVE active_lineage(digest, projection, prepared_from, body_id) AS (
+         SELECT p.digest, p.projection, p.prepared_from, p.body->>'id'
+           FROM ${db.schema}.releases p
+          WHERE p.digest=$2 AND p.projection=$3
+         UNION ALL
+         SELECT prev.digest, prev.projection, prev.prepared_from, prev.body->>'id'
+           FROM active_lineage cur
+           JOIN ${db.schema}.releases prev
+             ON prev.digest = cur.prepared_from
+            AND prev.state = 'retired'
+            AND prev.projection = cur.projection
+            AND prev.body->>'id' = cur.body_id
+       )
+       INSERT INTO ${db.schema}.execution_trace(owner,release,projection,task_id,scenario_id,request_id,external_run_id,pipeline_build_id,event,requirements)
        SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 FROM ${db.schema}.releases p WHERE p.digest=$2 AND p.projection=$3
-       AND ($4::uuid IS NULL OR EXISTS(SELECT 1 FROM ${db.schema}.tasks t WHERE t.owner=$1 AND t.id=$4 AND t.release=$2))
-       AND ($5::uuid IS NULL OR EXISTS(SELECT 1 FROM ${db.schema}.scenarios s WHERE s.owner=$1 AND s.id=$5 AND s.release=$2))`,
+       AND ($4::uuid IS NULL OR EXISTS(
+         SELECT 1 FROM ${db.schema}.tasks t
+          WHERE t.owner=$1 AND t.id=$4
+            AND (t.release=$2 OR ($5::uuid IS NOT NULL AND t.state='completed' AND EXISTS(SELECT 1 FROM active_lineage al WHERE al.digest=t.release)))
+       ))
+       AND ($5::uuid IS NULL OR EXISTS(
+         SELECT 1 FROM ${db.schema}.scenarios s
+          WHERE s.owner=$1 AND s.id=$5
+            AND (
+              s.release=$2
+              OR (
+                s.kind='persisted'
+                AND (s.workflow_run_id IS NOT NULL OR jsonb_array_length(s.reviewers) > 0)
+                AND EXISTS(SELECT 1 FROM active_lineage al WHERE al.digest=s.release)
+              )
+            )
+       ))`,
       [
         origin.owner, origin.release, origin.projection, origin.taskId ?? null, origin.scenarioId ?? null,
         origin.requestId ?? null, externalRunId, pipelineBuildId, event, JSON.stringify(requirements),

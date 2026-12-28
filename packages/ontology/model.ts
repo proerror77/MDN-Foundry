@@ -12,7 +12,7 @@ import { fieldSchema, propertyPathSchema } from './property-path.js';
 import { compileMachineryExecution, processLogTarget, validateMachineryModel } from './process-definition.js';
 import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from './decision-definition.js';
 import { digest, InvalidInput, NotFound } from '../core/identity.js';
-import { ontologySchema, type NormalizedUniqueKey, type OntologyDocument, type ObjectRef, type UniqueKeyDefinition } from './schema.js';
+import { objectRefSchema, ontologySchema, type NormalizedUniqueKey, type OntologyDocument, type ObjectRef, type UniqueKeyDefinition } from './schema.js';
 import { parseOntologySql, type ParsedOntologySql, type SqlParamValue } from './sql.js';
 
 export { parseOntologySql, type ParsedOntologySql, type SqlParamValue };
@@ -616,11 +616,31 @@ export class Ontology {
     const contract = this.interfaces.get(interfaceName)?.actions[name];
     const mapping = this.object(ref.type).interfaces[interfaceName]?.actions[name];
     if (!contract || !mapping) throw new NotFound('Interface action is unavailable');
-    const supplied = validator(contract.parameters).parse(input) as Record<string, unknown>;
     const subjects = Object.keys(contract.objectParameters).filter(parameter => this.implements(ref.type, contract.objectParameters[parameter]!));
+    const hydratedInput =
+      subjects.length === 1 && input[subjects[0]!] === undefined
+        ? { ...input, [subjects[0]!]: ref }
+        : input;
+    const supplied = validator(contract.parameters).parse(hydratedInput) as Record<string, unknown>;
     if (!subjects.some(parameter => digest(supplied[parameter]) === digest(ref))) throw new InvalidInput('Interface action must bind the selected object');
     return { action: mapping.action, input: Object.fromEntries(Object.entries(mapping.parameters)
       .flatMap(([alias, local]) => supplied[alias] === undefined ? [] : [[local, supplied[alias]]])) };
+  }
+  inferInterfaceActionTarget(interfaceName: string, name: string, input: Record<string, unknown>): ObjectRef | undefined {
+    const contract = this.interfaces.get(interfaceName)?.actions[name];
+    if (!contract) throw new NotFound('Interface action is unavailable');
+    const candidates: ObjectRef[] = [];
+    for (const [param, expectedType] of Object.entries(contract.objectParameters)) {
+      const parsed = objectRefSchema.safeParse(input[param]);
+      if (!parsed.success) continue;
+      if (this.objects.has(parsed.data.type) && this.implements(parsed.data.type, expectedType) && this.implements(parsed.data.type, interfaceName)) {
+        candidates.push(parsed.data);
+      }
+    }
+    if (candidates.length === 0) return undefined;
+    const first = candidates[0]!;
+    if (candidates.every(c => c.type === first.type && c.id === first.id)) return first;
+    return undefined;
   }
   resolveTypeAction(type: string, interfaceName: string, name: string, input: Record<string, unknown>) {
     const contract = this.interfaces.get(interfaceName)?.actions[name];

@@ -6,7 +6,12 @@ import type { Ontology } from '../../ontology/model.js';
 import { geopointFormat, type Crs, type GeoPolygonInput } from '../../ontology/geospatial.js';
 import { processLogTarget } from '../../ontology/process-definition.js';
 import { valueKinds } from '../../ontology/property-path.js';
-import type { DerivedExpression, ObjectRef } from '../../ontology/schema.js';
+import {
+  isDerivedFilterPredicate,
+  type DerivedExpression,
+  type DerivedFilterPredicate,
+  type ObjectRef,
+} from '../../ontology/schema.js';
 import type { Access, RowRule } from '../access.js';
 import type { aggregateSetSchema, setExpressionSchema } from '../object-sets.js';
 import type { Objects } from '../objects.js';
@@ -74,10 +79,14 @@ export type KernelStep = { link: string; forward: boolean; target: string; visib
 /** A derived value as the kernel computes it; see `kernel/src/derived.rs`. */
 export type KernelDerived =
   | { op: 'literal'; value: number }
+  | { op: 'scalarLiteral'; kind?: Exclude<KernelKind, 'strings' | 'geopoint'>; value: string | boolean | null }
   | { op: 'field'; column: string; hidden?: boolean; policy?: KernelPredicate }
   | { op: 'derived'; column: string }
   | { op: 'arith'; kind: 'add' | 'subtract' | 'multiply' | 'divide'; left: KernelDerived; right: KernelDerived }
-  | { op: 'linked'; steps: KernelStep[]; aggregate: string; value?: KernelDerived };
+  | { op: 'coalesce'; kind: Exclude<KernelKind, 'strings' | 'geopoint'>; value: KernelDerived; fallback: KernelDerived }
+  | { op: 'compare'; comparator: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte'; numeric: boolean; left: KernelDerived; right: KernelDerived }
+  | { op: 'case'; kind: Exclude<KernelKind, 'strings' | 'geopoint'>; branches: { when: KernelDerived; then: KernelDerived }[]; elseExpr: KernelDerived }
+  | { op: 'linked'; steps: KernelStep[]; aggregate: string; value?: KernelDerived; filter?: KernelPredicate };
 const bounds = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum'] as const;
 /** A derived column with the numeric bounds of its property schema, which the reference validates each value against. */
 export type KernelDerivedSpec = { column: string; kind: Exclude<KernelKind, 'strings'>; expr: KernelDerived; hidden?: true; policy?: KernelPredicate }
@@ -456,16 +465,20 @@ class Scope {
       return kind;
     } finally { this.compiling.delete(key); }
   }
-  /** Whether a derived value is always an integer. */
+  /** Whether a derived value is always an integer (or null). */
   private integral(type: string, expr: KernelDerived): boolean {
     switch (expr.op) {
       case 'literal': return Number.isInteger(expr.value);
+      case 'scalarLiteral': return expr.value === null;
       case 'field': return expr.hidden || columnKind(this.model, type, expr.column) === 'integer';
       case 'derived': {
         const spec = this.derived[type]?.find(item => item.column === expr.column);
         return Boolean(spec?.hidden || spec?.kind === 'integer');
       }
       case 'arith': return expr.kind !== 'divide' && this.integral(type, expr.left) && this.integral(type, expr.right);
+      case 'coalesce': return this.integral(type, expr.value) && this.integral(type, expr.fallback);
+      case 'compare': return false;
+      case 'case': return expr.branches.every(b => this.integral(type, b.then)) && this.integral(type, expr.elseExpr);
       case 'linked': {
         if (expr.aggregate === 'count' || !expr.value) return true;
         if (expr.aggregate === 'avg') return false;
@@ -473,16 +486,81 @@ class Scope {
       }
     }
   }
+  private containsLinked(expr: KernelDerived): boolean {
+    switch (expr.op) {
+      case 'linked': return true;
+      case 'arith':
+      case 'compare': return this.containsLinked(expr.left) || this.containsLinked(expr.right);
+      case 'coalesce': return this.containsLinked(expr.value) || this.containsLinked(expr.fallback);
+      case 'case': return expr.branches.some(b => this.containsLinked(b.when) || this.containsLinked(b.then)) || this.containsLinked(expr.elseExpr);
+      case 'derived': {
+        // Check transitively on already-compiled derived columns of any type
+        for (const list of Object.values(this.derived)) {
+          for (const spec of list) if (spec.column === expr.column && this.containsLinked(spec.expr)) return true;
+        }
+        return false;
+      }
+      default: return false;
+    }
+  }
+  private exprScalarKind(type: string, expr: KernelDerived): Exclude<KernelKind, 'strings' | 'geopoint'> | 'null' | undefined {
+    switch (expr.op) {
+      case 'literal': return Number.isInteger(expr.value) ? 'integer' : 'number';
+      case 'scalarLiteral':
+        if (expr.value === null) return expr.kind ?? 'null';
+        return typeof expr.value === 'string' ? 'string' : 'boolean';
+      case 'field': {
+        const k = columnKind(this.model, type, expr.column);
+        return k && k !== 'strings' && k !== 'geopoint' ? k : undefined;
+      }
+      case 'derived': {
+        const k = this.derived[type]?.find(s => s.column === expr.column)?.kind;
+        return k && k !== 'geopoint' ? k : undefined;
+      }
+      case 'arith': return this.integral(type, expr) ? 'integer' : 'number';
+      case 'coalesce': return expr.kind;
+      case 'compare': return 'boolean';
+      case 'case': return expr.kind;
+      case 'linked': {
+        if (expr.aggregate === 'count') return 'integer';
+        if (!expr.value) return 'number';
+        const target = expr.steps.at(-1)?.target;
+        if (!target) return undefined;
+        if (expr.aggregate === 'select') return this.exprScalarKind(target, expr.value);
+        if (expr.aggregate === 'avg') return 'number';
+        return this.integral(target, expr.value) ? 'integer' : 'number';
+      }
+    }
+  }
+  private unifyKinds(
+    kinds: (Exclude<KernelKind, 'strings' | 'geopoint'> | 'null' | undefined)[],
+  ): Exclude<KernelKind, 'strings' | 'geopoint'> | undefined {
+    if (kinds.some(k => k === undefined)) return undefined;
+    const concrete = kinds.filter((k): k is Exclude<KernelKind, 'strings' | 'geopoint'> => k !== undefined && k !== 'null');
+    if (!concrete.length) return undefined;
+    if (concrete.every(k => k === 'integer')) return 'integer';
+    if (concrete.every(k => k === 'integer' || k === 'number')) return 'number';
+    if (concrete.every(k => k === 'string')) return 'string';
+    if (concrete.every(k => k === 'boolean')) return 'boolean';
+    return undefined;
+  }
   /** A derived expression over `type` as the kernel computes it, mirroring the reference evaluator. */
   private derivedExpression(type: string, expression: DerivedExpression): KernelDerived | undefined {
-    if (expression.op === 'literal') return { op: 'literal', value: expression.value };
+    if (expression.op === 'literal') {
+      if (typeof expression.value === 'number') return { op: 'literal', value: expression.value };
+      if (typeof expression.value === 'string') return { op: 'scalarLiteral', kind: 'string', value: expression.value };
+      if (typeof expression.value === 'boolean') return { op: 'scalarLiteral', kind: 'boolean', value: expression.value };
+      return { op: 'scalarLiteral', value: null };
+    }
     if (expression.op === 'property') return this.derivedValue(type, expression.property, false);
     if (expression.op === 'timeseries') return undefined;
     if (expression.op === 'linked') {
       let current = type, visible = true;
       const steps: KernelStep[] = [];
       for (const step of expression.path) {
+        if (!this.model.objects.has(current)) return undefined;
         const navigation = this.model.navigation(current, step.link, step.as);
+        if (!this.model.objects.has(navigation.target)) return undefined;
         if (visible) {
           // As the reference's relationship reads: the Interface, the target type, the link and its label, then the target rows.
           if (step.as) this.access.definition(this.model, 'interface', step.as);
@@ -500,22 +578,158 @@ class Scope {
         steps.push({ link: navigation.link, forward: navigation.forward, target: navigation.target, ...(visible ? {} : { visible: false as const }) });
         current = navigation.target;
       }
-      if (expression.aggregate === 'count') return { op: 'linked', steps, aggregate: 'count' };
+      let linkedFilter: KernelPredicate | undefined;
+      if (expression.where && visible) {
+        const compileLinkedPred = (pred: DerivedFilterPredicate): KernelPredicate | undefined => {
+          if (pred.op === 'all') {
+            const kids: KernelPredicate[] = [];
+            for (const c of pred.predicates) {
+              const compiled = compileLinkedPred(c);
+              if (!compiled) return undefined;
+              kids.push(compiled);
+            }
+            return conjunction(kids);
+          }
+          if (pred.op === 'any') {
+            const kids: KernelPredicate[] = [];
+            for (const c of pred.predicates) {
+              const compiled = compileLinkedPred(c);
+              if (!compiled) return undefined;
+              kids.push(compiled);
+            }
+            return { op: 'any', predicates: kids };
+          }
+          if (pred.op === 'not') {
+            const inner = compileLinkedPred(pred.predicate);
+            return inner ? { op: 'not', predicate: inner } : undefined;
+          }
+          const wField = pred.field;
+          if (wField.includes('.')) return undefined;
+          const wDef = this.model.object(current).properties[wField];
+          if (!wDef || wDef.derived || wDef.classification) return undefined;
+          const wKind = columnKind(this.model, current, wField);
+          if (!wKind || wKind === 'strings' || wKind === 'geopoint') return undefined;
+          const cell = this.cell(current, wField, false);
+          if (!cell) return undefined;
+          if (pred.op === 'eq' || pred.op === 'ne') {
+            if (!matchesKind(wKind, pred.value)) return undefined;
+            if (cell.hidden) {
+              return constant(pred.op === 'eq' ? pred.value === null : pred.value !== null);
+            }
+            if (cell.policy) {
+              if (pred.op === 'eq') {
+                return pred.value === null
+                  ? { op: 'any', predicates: [{ op: 'not', predicate: cell.policy }, { op: 'eq', column: wField, value: null }] }
+                  : { op: 'all', predicates: [cell.policy, { op: 'eq', column: wField, value: pred.value }] };
+              }
+              return pred.value === null
+                ? { op: 'all', predicates: [cell.policy, { op: 'ne', column: wField, value: null }] }
+                : { op: 'any', predicates: [{ op: 'not', predicate: cell.policy }, { op: 'ne', column: wField, value: pred.value }] };
+            }
+            return { op: pred.op, column: wField, value: pred.value };
+          }
+          if (pred.op === 'in') {
+            if (pred.values.some(v => !matchesKind(wKind, v))) return undefined;
+            const hasNull = pred.values.some(v => v === null);
+            if (cell.hidden) return constant(hasNull);
+            if (cell.policy) {
+              return hasNull
+                ? { op: 'any', predicates: [{ op: 'not', predicate: cell.policy }, { op: 'in', column: wField, values: pred.values }] }
+                : { op: 'all', predicates: [cell.policy, { op: 'in', column: wField, values: pred.values }] };
+            }
+            return { op: 'in', column: wField, values: pred.values };
+          }
+          if (!matchesKind(wKind, pred.value)) return undefined;
+          if (cell.hidden) return constant(false);
+          const leaf: KernelPredicate = { op: pred.op, column: wField, value: pred.value };
+          return cell.policy ? { op: 'all', predicates: [cell.policy, leaf] } : leaf;
+        };
+
+        if (isDerivedFilterPredicate(expression.where)) {
+          linkedFilter = compileLinkedPred(expression.where);
+          if (!linkedFilter) return undefined;
+        } else if (Object.keys(expression.where).length > 0) {
+          const parts: KernelPredicate[] = [];
+          for (const [wField, wVal] of Object.entries(expression.where)) {
+            const compiled = compileLinkedPred({ op: 'eq', field: wField, value: wVal });
+            if (!compiled) return undefined;
+            parts.push(compiled);
+          }
+          linkedFilter = conjunction(parts);
+        }
+      }
+      if (expression.aggregate === 'count') {
+        return { op: 'linked', steps, aggregate: 'count', ...(linkedFilter ? { filter: linkedFilter } : {}) };
+      }
       if (!expression.property) return undefined;
       // A path the principal cannot follow reaches nothing, so the reference never reads the value.
       if (!visible) return { op: 'linked', steps, aggregate: expression.aggregate };
       const value = this.derivedValue(current, expression.property, expression.aggregate !== 'select');
-      return value && { op: 'linked', steps, aggregate: expression.aggregate, value };
+      return value && { op: 'linked', steps, aggregate: expression.aggregate, value, ...(linkedFilter ? { filter: linkedFilter } : {}) };
+    }
+    if (expression.op === 'coalesce') {
+      const val = this.derivedExpression(type, expression.value);
+      const fb = this.derivedExpression(type, expression.fallback);
+      if (!val || !fb || this.containsLinked(fb)) return undefined;
+      const unified = this.unifyKinds([this.exprScalarKind(type, val), this.exprScalarKind(type, fb)]);
+      if (!unified) return undefined;
+      const bindNull = (e: KernelDerived): KernelDerived =>
+        e.op === 'scalarLiteral' && e.value === null ? { ...e, kind: unified } : e;
+      return { op: 'coalesce', kind: unified, value: bindNull(val), fallback: bindNull(fb) };
+    }
+    if (expression.op === 'compare') {
+      const left = this.derivedExpression(type, expression.left);
+      const right = this.derivedExpression(type, expression.right);
+      if (!left || !right) return undefined;
+      const lk = this.exprScalarKind(type, left);
+      const rk = this.exprScalarKind(type, right);
+      const unified = this.unifyKinds([lk, rk]);
+      if (!unified) return undefined;
+      if (expression.comparator !== 'eq' && expression.comparator !== 'ne' && unified === 'boolean') return undefined;
+      const isNum = unified === 'integer' || unified === 'number';
+      const bindNull = (e: KernelDerived): KernelDerived =>
+        e.op === 'scalarLiteral' && e.value === null ? { ...e, kind: unified } : e;
+      return { op: 'compare', comparator: expression.comparator, numeric: isNum, left: bindNull(left), right: bindNull(right) };
+    }
+    if (expression.op === 'case') {
+      const compiledBranches: { when: KernelDerived; then: KernelDerived }[] = [];
+      const branchKinds: (Exclude<KernelKind, 'strings' | 'geopoint'> | 'null' | undefined)[] = [];
+      for (let i = 0; i < expression.branches.length; i++) {
+        const b = expression.branches[i]!;
+        const w = this.derivedExpression(type, b.when);
+        const t = this.derivedExpression(type, b.then);
+        if (!w || !t) return undefined;
+        // Avoid short-circuit read-provenance divergence on delayed linked branches
+        if ((i > 0 && this.containsLinked(w)) || this.containsLinked(t)) return undefined;
+        const wk = this.exprScalarKind(type, w);
+        if (wk !== 'boolean' && wk !== 'null') return undefined;
+        compiledBranches.push({ when: w, then: t });
+        branchKinds.push(this.exprScalarKind(type, t));
+      }
+      const elseCompiled = this.derivedExpression(type, expression.else);
+      if (!elseCompiled || this.containsLinked(elseCompiled)) return undefined;
+      branchKinds.push(this.exprScalarKind(type, elseCompiled));
+      const unified = this.unifyKinds(branchKinds);
+      if (!unified) return undefined;
+      const bindNull = (e: KernelDerived): KernelDerived =>
+        e.op === 'scalarLiteral' && e.value === null ? { ...e, kind: unified } : e;
+      return {
+        op: 'case',
+        kind: unified,
+        branches: compiledBranches.map(b => ({
+          when: b.when.op === 'scalarLiteral' && b.when.value === null ? { ...b.when, kind: 'boolean' } : b.when,
+          then: bindNull(b.then),
+        })),
+        elseExpr: bindNull(elseCompiled),
+      };
     }
     const left = this.derivedExpression(type, expression.left), right = this.derivedExpression(type, expression.right);
     if (!left || !right || !this.numeric(type, left) || !this.numeric(type, right)) return undefined;
     return { op: 'arith', kind: expression.op, left, right };
   }
   private numeric(type: string, expr: KernelDerived): boolean {
-    if (expr.op === 'field') { const kind = columnKind(this.model, type, expr.column); return kind === 'integer' || kind === 'number'; }
-    if (expr.op === 'derived') { const kind = this.derived[type]?.find(spec => spec.column === expr.column)?.kind; return kind === 'integer' || kind === 'number'; }
-    if (expr.op === 'linked') return expr.aggregate !== 'select' || !expr.value || this.numeric(expr.steps.at(-1)!.target, expr.value);
-    return true;
+    const k = this.exprScalarKind(type, expr);
+    return k === 'integer' || k === 'number';
   }
   /**
    * A property read inside a derived expression: a stored field through its cell mask, or another derived column. The
@@ -922,15 +1136,24 @@ async function compile(scope: Scope, graph: Objects, node: SetExpression, depth:
     case 'traverse': {
       const start = await compile(scope, graph, node.set, depth + 1);
       if (!start) return undefined;
+      const rootInterfaceHint =
+        node.set.op === 'query' && model.interfaces.has(node.set.query.type)
+          ? node.set.query.type
+          : undefined;
       let types = start.types;
       const steps: KernelMove[][] = [];
-      for (const step of node.path) {
+      for (let stepIdx = 0; stepIdx < node.path.length; stepIdx++) {
+        const step = node.path[stepIdx]!;
         const moves: KernelMove[] = [], next = new Set<string>();
         for (const source of types) {
+          let effectiveAs = step.as;
+          if (!effectiveAs && stepIdx === 0 && rootInterfaceHint && model.implements(source, rootInterfaceHint)) {
+            if (model.interfaces.get(rootInterfaceHint)?.links[step.link]) effectiveAs = rootInterfaceHint;
+          }
           // A source type that does not implement the step's Interface fails in the reference, as it does here.
-          const navigation = model.navigation(source, step.link, step.as);
+          const navigation = model.navigation(source, step.link, effectiveAs);
           if (scope.hasAmbiguousLinkEndpoint(source) || scope.hasAmbiguousLinkEndpoint(navigation.target)) return undefined;
-          if (step.as) access.definition(model, 'interface', step.as);
+          if (effectiveAs) access.definition(model, 'interface', effectiveAs);
           access.read(model, source);
           access.read(model, navigation.target);
           access.definition(model, 'link', navigation.link);
