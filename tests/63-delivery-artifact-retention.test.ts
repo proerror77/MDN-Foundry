@@ -203,6 +203,26 @@ test('DeliveryArtifactRetention prunes expired D1/D2 rows while preserving lates
     await f.db.query(`LOCK TABLE ${f.db.schema}.candidate_bundles IN SHARE MODE`, [], tx);
     await assert.rejects(bundles.create(accessA, model, oldCandidate), { code: '55P03' });
   });
+  // A publisher may inspect builds but must not need the right to change them. Roll back
+  // this role and its test bundle together so neither leaks into the retention assertions.
+  const publishAsBuildReader = (isolation: 'READ COMMITTED' | 'REPEATABLE READ' | 'SERIALIZABLE') =>
+    f.db.transaction(async tx => {
+      const role = 'bundle_reader_' + randomUUID().replaceAll('-', '');
+      const schema = f.db.schema;
+      await f.db.query(`SET TRANSACTION ISOLATION LEVEL ${isolation};
+        SAVEPOINT before_role;
+        CREATE ROLE ${role} NOLOGIN;
+        GRANT USAGE ON SCHEMA ${schema} TO ${role};
+        GRANT SELECT ON ${schema}.releases, ${schema}.pipeline_definitions, ${schema}.pipeline_builds TO ${role};
+        GRANT SELECT, INSERT ON ${schema}.candidate_bundles TO ${role};
+        SET LOCAL ROLE ${role}`, [], tx);
+      const created = await bundles.create(accessA, model, oldCandidate, tx);
+      assert.equal(created.duplicate, false);
+      await f.db.query('ROLLBACK TO SAVEPOINT before_role', [], tx);
+    });
+  await publishAsBuildReader('READ COMMITTED');
+  await assert.rejects(publishAsBuildReader('REPEATABLE READ'), { code: '42501' });
+  await assert.rejects(publishAsBuildReader('SERIALIZABLE'), { code: '42501' });
   const supersededBundle = await f.db.transaction(async tx => {
     const created = await bundles.create(accessA, model, oldCandidate, tx);
     await assert.rejects(new DeliveryArtifactRetention(f.db).prune({ days: 90 }), { code: '55P03' });
