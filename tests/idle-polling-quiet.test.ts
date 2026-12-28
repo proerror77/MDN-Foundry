@@ -12,7 +12,13 @@ import { Functions } from '../packages/runtime/functions.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { PipelineSyncScheduler } from '../packages/runtime/pipeline-sync.js';
-import { PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, ProcessNotifications } from '../packages/runtime/process-notifications.js';
+import {
+  PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL,
+  PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL,
+  PROCESS_NOTIFICATIONS_WAKE_PAYLOAD,
+  ProcessNotifications,
+  queueNotifications,
+} from '../packages/runtime/process-notifications.js';
 import { Scenarios } from '../packages/runtime/scenarios.js';
 import { ScheduledActions } from '../packages/runtime/scheduled-actions.js';
 import { Tasks, type Task } from '../packages/runtime/tasks.js';
@@ -187,7 +193,7 @@ test('dispatchAutomation uses listenerIdleMs while LISTEN is healthy, wakes imme
     },
   }, controller.signal, 1000, {
     concurrency: 1,
-    notificationChannel: PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL,
+    notificationChannel: PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL,
     runnerListenerIdleMs: 5000,
     onAutomationNotification: () => { counts.effectWake++; },
     onListenerState: (healthy) => { listenerStates.push(healthy); },
@@ -200,7 +206,7 @@ test('dispatchAutomation uses listenerIdleMs while LISTEN is healthy, wakes imme
 
   try {
     await tick(0);
-    assert.deepEqual(listener.channels, ['eigos_automation', 'eigos_changes', PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL]);
+    assert.deepEqual(listener.channels, ['eigos_automation', 'eigos_changes', PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL]);
     assert.equal(listenerStates.at(-1), true);
 
     // 60 seconds completely idle with healthy LISTEN:
@@ -216,7 +222,7 @@ test('dispatchAutomation uses listenerIdleMs while LISTEN is healthy, wakes imme
     const beforeNotif = counts.notifScan;
     const beforeRunner = counts.runner;
     listener.emit('notification', { channel: 'eigos_changes', payload: new Date().toISOString() });
-    listener.emit('notification', { channel: PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, payload: 'wake' });
+    listener.emit('notification', { channel: PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL, payload: 'wake' });
     listener.emit('notification', { channel: 'eigos_automation', payload: 'effect' });
     await tick(0);
     assert.equal(counts.changeScan, beforeChange + 1);
@@ -386,5 +392,76 @@ test('Indexing.run idles at 5s while LISTEN eigos_indexing is healthy, wakes on 
   } finally {
     controller.abort();
     await loop;
+  }
+});
+
+test('queueNotifications emits inbox wake on eigos_process_notification_inbox without waking external egress prematurely', async () => {
+  const notifies: Array<[string, string]> = [];
+  const db = new Database('postgres://127.0.0.1:1/test', 'eigos', 'test', undefined, true);
+  try {
+    const fakeClient = {
+      async query(text: string, params: unknown[] = []) {
+        if (text.includes('to_regclass')) return { rows: [{ present: 'eigos.process_notification_dispatch' }], rowCount: 1 };
+        if (text.includes('pg_notify')) {
+          notifies.push([String(params[0]), String(params[1])]);
+          return { rows: [], rowCount: 1 };
+        }
+        if (text.includes('INSERT INTO') && text.includes('process_notifications')) {
+          return {
+            rows: [{
+              id: params[0],
+              owner: params[1],
+              actor_owner: params[2],
+              tenant_id: params[3],
+              ontology: params[4],
+              rule_id: params[5],
+              request_id: params[6],
+              object_ref: JSON.parse(String(params[7])),
+              trigger: JSON.parse(String(params[8])),
+              scopes: JSON.parse(String(params[9])),
+              message: params[10],
+              state: params[11],
+              available_at: params[12],
+              delivered_at: params[13],
+              created_at: new Date().toISOString(),
+              dedup_key: params[14],
+              collapse_window_seconds: params[15],
+              collapse_window_until: params[16],
+              occurrence_count: 1,
+              first_seen_at: params[17],
+              last_seen_at: params[17],
+              delivery_id: params[18],
+              delivery_state: params[19],
+              attempt_count: 0,
+              egress_target: params[20],
+              egress_type: params[21],
+              delivery_semantics: params[22],
+            }],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+    await queueNotifications(db, fakeClient as never, [{
+      owner: 'org:monday',
+      ontology: 'MondayV3',
+      ruleId: '11111111-1111-4111-8111-111111111111',
+      requestId: 'req-inbox-wake-1',
+      object: { type: 'Order', id: 'ord-1' },
+      trigger: {
+        ruleId: '11111111-1111-4111-8111-111111111111',
+        revision: 1,
+        sequence: '1',
+        process: { type: 'Order', to: 'open' },
+      },
+      scopes: ['ontology:read'],
+      message: 'Entered open',
+      availableAt: new Date(),
+    }]);
+    assert.deepEqual(notifies, [[PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD]]);
+    assert.equal(notifies.some(([ch]) => ch === PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL), false);
+  } finally {
+    await db.close();
   }
 });

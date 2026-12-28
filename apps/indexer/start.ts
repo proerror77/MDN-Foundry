@@ -4,7 +4,7 @@ import { FunctionInvocations } from '../../packages/runtime/function-invocations
 import type { Installation } from '../../packages/runtime/installation.js';
 import { checkInstallation, openInstallation } from '../../packages/runtime/open-installation.js';
 import { ObservationInterests } from '../../packages/runtime/observation-interests.js';
-import { PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, ProcessNotifications } from '../../packages/runtime/process-notifications.js';
+import { PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL, ProcessNotifications } from '../../packages/runtime/process-notifications.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { foundryEnv } from '../../packages/core/env-compat.js';
 import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js';
@@ -99,7 +99,7 @@ export async function startIndexer(installation: Installation, options: StartInd
     run: signal => automation.runOne(signal),
     pool: db.pool,
   }, controller.signal, 1000, {
-    notificationChannel: PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL,
+    notificationChannel: PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL,
     runnerListenerIdleMs: listenerIdleMs,
     onAutomationNotification: () => wakeEffects(),
     onListenerState: (healthy) => {

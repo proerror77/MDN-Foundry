@@ -36,6 +36,7 @@ export const MIN_COLLAPSE_WINDOW_SECONDS = 1;
 export const MAX_COLLAPSE_WINDOW_SECONDS = 86_400;
 
 export const PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL = 'eigos_process_notifications' as const;
+export const PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL = 'eigos_process_notification_inbox' as const;
 export const PROCESS_NOTIFICATIONS_WAKE_PAYLOAD = JSON.stringify({ type: 'process_notification_wake' });
 export const NOTIFICATION_DELIVERY_SEMANTICS = 'at_least_once' as const;
 
@@ -682,15 +683,23 @@ export async function emitCollapsedNotificationTx(
   });
 
   // Sensitive-free opaque PG NOTIFY wake signal (zero tenant PII / metadata).
-  // Only wake external egress immediately once inbox validation is already satisfied (`inboxState === 'delivered'`);
-  // pending process-rule notifications wake external egress from `ProcessNotifications.deliverOne()` AFTER passing
-  // object-read authorization and dwell-state validation.
-  if (item.emitWake !== false && egressTarget !== null && inboxState === 'delivered') {
-    await db.query(
-      `SELECT pg_notify($1, $2)`,
-      [PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD],
-      client,
-    );
+  // Pending process-rule notifications wake ONLY the local inbox validator (`eigos_process_notification_inbox`)
+  // so `ProcessNotifications.deliverOne()` runs immediately without waking external egress prematurely;
+  // external egress (`eigos_process_notifications`) wakes only once inbox validation is already satisfied.
+  if (item.emitWake !== false) {
+    if (inboxState === 'pending') {
+      await db.query(
+        `SELECT pg_notify($1, $2)`,
+        [PROCESS_NOTIFICATION_INBOX_NOTIFY_CHANNEL, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD],
+        client,
+      );
+    } else if (egressTarget !== null && inboxState === 'delivered') {
+      await db.query(
+        `SELECT pg_notify($1, $2)`,
+        [PROCESS_NOTIFICATIONS_NOTIFY_CHANNEL, PROCESS_NOTIFICATIONS_WAKE_PAYLOAD],
+        client,
+      );
+    }
   }
 
   return {
