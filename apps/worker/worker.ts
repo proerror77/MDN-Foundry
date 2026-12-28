@@ -35,10 +35,10 @@ export class Worker {
   constructor(
     private readonly tasks: Tasks,
     private readonly agent: { run(task: Task, signal: AbortSignal): Promise<unknown> },
-    private readonly schedules?: { promoteOne(): Promise<boolean> },
+    private readonly schedules?: { promoteOne(): Promise<boolean>; nextDelayMs?: (maxMs?: number) => Promise<number> },
     private readonly scheduledRunner?: { run(task: Task, signal: AbortSignal): Promise<unknown> },
     deadLetterReapIntervalMs = Math.max(100, Number(foundryEnv('TASK_REAP_INTERVAL_MS') ?? 5000) || 5000),
-    private readonly pipelineSync?: { tickOne(): Promise<unknown> },
+    private readonly pipelineSync?: { tickOne(): Promise<unknown>; nextDelayMs?: (maxMs?: number) => Promise<number> },
     private readonly monitors?: { tickOne(): Promise<boolean> },
     private readonly dataHealth?: {
       tickOne(): Promise<unknown>;
@@ -311,14 +311,15 @@ export class Worker {
       }
       // Each Worker runs FOUNDRY_WORKER_SLOTS (or legacy EIGOS_WORKER_SLOTS) tasks at once, 4 by default (runtime budget 06.1).
       const slots = Math.max(1, Number(foundryEnv('WORKER_SLOTS') ?? 4) || 4);
+      const isListenerHealthy = () => !listenerBroken;
       if (this.schedules && this.scheduledRunner) {
         // Provider-backed scheduled Actions have a slot even when every interactive slot is busy.
         consumers.push(
-          this.consume('scheduled', ensureListener),
-          ...Array.from({ length: slots }, () => this.consume('interactive', ensureListener)),
+          this.consume('scheduled', ensureListener, isListenerHealthy),
+          ...Array.from({ length: slots }, () => this.consume('interactive', ensureListener, isListenerHealthy)),
         );
       } else {
-        consumers.push(...Array.from({ length: slots }, () => this.consume(undefined, ensureListener)));
+        consumers.push(...Array.from({ length: slots }, () => this.consume(undefined, ensureListener, isListenerHealthy)));
       }
       if (this.pipelineSync) {
         // Pipeline syncs run on their own dedicated loop so slow data syncs never starve scheduled_actions or interactive tasks.
@@ -448,7 +449,7 @@ export class Worker {
     // non-conversation tasks even when batching takes time.
     return Math.min(delay, Math.max(10, 5000 - (Date.now() - started)));
   }
-  private async consume(lane?: TaskLane, ensureListener?: () => void) {
+  private async consume(lane?: TaskLane, ensureListener?: () => void, isListenerHealthy?: () => boolean) {
     let consecutiveErrors = 0;
     while (!this.controller.signal.aborted) {
       ensureListener?.();
@@ -460,7 +461,9 @@ export class Worker {
         }
         consecutiveErrors = 0;
         if (seen !== this.notifications || this.controller.signal.aborted) continue;
-        const delayMs = lane === 'scheduled' ? 1000 : await this.nextInboxDelay(seen);
+        const delayMs = lane === 'scheduled'
+          ? (this.schedules?.nextDelayMs ? await this.schedules.nextDelayMs(isListenerHealthy?.() ? 5000 : 1000) : 1000)
+          : await this.nextInboxDelay(seen);
         if (seen !== this.notifications || this.controller.signal.aborted) continue;
         await this.waitOrWake(delayMs);
       } catch (error) {
@@ -496,7 +499,8 @@ export class Worker {
         const ran = await this.runPipelineSyncOne();
         consecutiveErrors = 0;
         if (ran) continue;
-        await this.waitOrWake(1000);
+        const delayMs = this.pipelineSync?.nextDelayMs ? await this.pipelineSync.nextDelayMs(5000) : 1000;
+        await this.waitOrWake(delayMs);
       } catch (error) {
         if (this.controller.signal.aborted) break;
         consecutiveErrors++;

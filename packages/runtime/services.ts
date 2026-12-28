@@ -134,7 +134,7 @@ import {
   confirmDecisionOutcomeSchema,
   markDecisionReadySchema,
 } from './decision-loop.js';
-import { TimeSeriesSync, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
+import { TimeSeriesSync, ingestTimeSeriesBatchSchema, ingestTimeSeriesSchema, readTimeSeriesSchema } from './time-series-sync.js';
 import { asOfSchema } from './bitemporal.js';
 import { DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT, MAX_FOLLOW_CURSOR_BYTES, MAX_FOLLOW_LINKS_LIMIT } from './follow-cursor.js';
 import { orderSchema } from './query-filter.js';
@@ -513,6 +513,14 @@ const followLinksSchema = z.strictObject({
   as: z.string().min(1).optional(),
   scenarioId: z.uuid().optional(),
   ...followPageFields,
+});
+const followLinksBatchSchema = z.strictObject({
+  objects: z.array(objectRefSchema).min(1).max(100),
+  link: z.string(),
+  as: z.string().min(1).optional(),
+  scenarioId: z.uuid().optional(),
+  perSourceLimit: z.number().int().min(1).max(DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT).optional(),
+  truncate: z.boolean().optional(),
 });
 const followAsOfSchema = z.strictObject({
   object: objectRefSchema,
@@ -1163,6 +1171,13 @@ export function ontologyServices(
     async (a, input) => timeSeries.ingest(a, await active(), input),
   );
   register(
+    'ingest_time_series_batch',
+    'Ingest up to 200 numeric, string, or geotemporal (GTSR) series batches (max 10,000 total points) atomically in one transaction with strict CRS and authorization enforcement.',
+    ingestTimeSeriesBatchSchema,
+    true,
+    async (a, input) => timeSeries.ingestBatch(a, await active(), input),
+  );
+  register(
     'read_time_series',
     'Read and downsample an object-referenced TimeSeriesRef or GeotemporalSeriesRef via DataFusion or PostgreSQL under current permissions.',
     readTimeSeriesSchema,
@@ -1405,6 +1420,30 @@ export function ontologyServices(
       return Object.values(page).some(value => value !== undefined)
         ? graph.followPage(object, link, as, page)
         : graph.follow(object, link, as, DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT);
+    },
+  );
+  register(
+    'follow_links_batch',
+    'Read related objects for up to 100 authorized source objects of the same type in one batched query.',
+    followLinksBatchSchema,
+    false,
+    async (a, { objects, link, as, scenarioId, perSourceLimit, truncate }) => {
+      const sourceType = objects[0]!.type;
+      const graph = new Objects(db, await view(a, scenarioId), a);
+      const { bySource, truncated } = await graph.followBatch(
+        objects,
+        link,
+        sourceType,
+        as ?? sourceType,
+        {
+          ...(perSourceLimit !== undefined ? { perSourceLimit } : {}),
+          ...(truncate !== undefined ? { truncate } : {}),
+        },
+      );
+      return {
+        bySource: Object.fromEntries(bySource.entries()),
+        truncated,
+      };
     },
   );
   register(

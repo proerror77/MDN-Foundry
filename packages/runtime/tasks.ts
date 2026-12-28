@@ -452,6 +452,15 @@ export class Tasks {
       params.push([...skippedIds]);
       skipClause = ` AND NOT (t.id = ANY($${params.length}::uuid[]))`;
     }
+    if (!skippedIds?.size) {
+      const hasDue = (await this.db.query(
+        `SELECT 1 FROM ${table} t
+          WHERE ((t.state='submitted' AND t.available_at<=now())
+             OR (t.state='working' AND t.lease_until<now() AND t.attempts<t.max_attempts))${kind}
+          LIMIT 1`,
+      )).rows.length > 0;
+      if (!hasDue) return undefined;
+    }
     return this.db.transaction(async client => {
       // Owners take turns (06.2). Only interactive tasks are subject to the per-owner slot limit (06.1).
       const candidate = (await this.db.query<Pick<Task, 'id' | 'owner' | 'conversation_id'> & { scheduled: boolean; turn_served_at: string | null }>(

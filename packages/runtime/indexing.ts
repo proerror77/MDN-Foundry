@@ -1407,6 +1407,13 @@ export class Indexing {
     if (partitioned && (partitionId === undefined || !Number.isInteger(partitionId) || partitionId < 0 || partitionId >= partitionCount)) {
       throw new InvalidInput(`Partitioned indexing requires partitionId in [0, ${partitionCount - 1}]`);
     }
+    // Read-only probe avoids opening an objectScopedTransaction + complex LATERAL CTE on empty single-partition ticks.
+    if (!partitioned) {
+      const hasPending = (await this.db.query(
+        `SELECT 1 FROM ${this.db.schema}.index_transactions WHERE state IN ('pending', 'canceled') AND applied_at IS NULL LIMIT 1`,
+      )).rows.length > 0;
+      if (!hasPending) return false;
+    }
     const holderId = options?.holderId ?? `indexer-p${partitionId ?? 0}`;
     let leaseFenceToken: number | undefined;
     if (partitioned) {
@@ -2022,6 +2029,7 @@ export class Indexing {
       workerSlices[idx % workerConcurrency]!.push(pid);
     });
 
+    const connectedIdleMs = Math.max(1000, Number(foundryEnv('INDEXING_IDLE_MS') ?? 5000) || 5000);
     const runWorkerLoop = async (workerIndex: number, slice: number[]) => {
       const holderId = `${holderPrefix}-w${workerIndex}`;
       let consecutiveErrors = 0;
@@ -2047,7 +2055,7 @@ export class Indexing {
             }
             consecutiveErrors = 0;
             if (ranAny) continue;
-            await waitIdle(1000);
+            await waitIdle(listenerBroken ? 1000 : connectedIdleMs);
           } catch (error) {
             if (signal.aborted) break;
             consecutiveErrors++;

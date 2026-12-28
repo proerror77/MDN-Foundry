@@ -42,8 +42,18 @@ async fn main() {
   println!("{}", json!({ "event": "kernel_listening", "port": listener.local_addr().unwrap().port() }));
 
   let state = AppState::new();
-  let poll_ms = kernel_env("POLL_MS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000);
-  if poll_ms > 0 { tokio::spawn(follow(state.clone(), Duration::from_millis(poll_ms))); }
+  let explicit_poll_ms = kernel_env("POLL_MS").and_then(|v| v.parse::<u64>().ok());
+  let poll_ms = explicit_poll_ms.unwrap_or(1000);
+  let listener_sweep_ms = kernel_env("LISTENER_SWEEP_MS")
+    .and_then(|v| v.parse::<u64>().ok())
+    .unwrap_or_else(|| explicit_poll_ms.unwrap_or(15_000));
+  if poll_ms > 0 {
+    tokio::spawn(follow(
+      state.clone(),
+      Duration::from_millis(poll_ms),
+      Duration::from_millis(listener_sweep_ms.max(poll_ms)),
+    ));
+  }
 
   let ckpt_s = kernel_env("CHECKPOINT_S").and_then(|v| v.parse::<u64>().ok()).unwrap_or(300);
   if ckpt_s > 0 && data_dir().is_some() { tokio::spawn(checkpoints(state.clone(), Duration::from_secs(ckpt_s))); }

@@ -266,8 +266,10 @@ export interface DataConnectionOptions {
    * OR an explicit `ingest_source` grant on `connectionSecretResource(ontology, owner, kind, secretRef)`.
    */
   allowedSecretRefs?: readonly string[];
-  /** Allow loopback hosts (127.0.0.1, ::1, localhost) and plain HTTP/non-TLS PG to loopback for connections. Non-loopback private/link-local/metadata IPs remain strictly blocked. */
+  /** Allow loopback hosts (127.0.0.1, ::1, localhost) and plain HTTP/non-TLS PG to loopback for connections. Non-loopback private/link-local/metadata IPs remain strictly blocked unless explicitly allowlisted for postgres_readonly via allowedPrivateHosts. */
   allowLocalHttp?: boolean;
+  /** Explicit operator-configured private hostnames permitted for postgres_readonly connections (e.g. Docker/VPC internal DB hostnames). Link-local and cloud metadata IPs remain strictly blocked. */
+  allowedPrivateHosts?: readonly string[];
   /** Optional custom fetch implementation for http_json connections (bypasses built-in pinned HTTP client). */
   httpFetch?: typeof fetch;
   /** Optional custom DNS resolver for connect-time SSRF validation (defaults to `dns/promises.lookup`). */
@@ -357,6 +359,16 @@ export function configuredDataConnectionSecretAllowlist(
   return allowedSecretRefs?.length ? allowedSecretRefs : undefined;
 }
 
+export function configuredDataConnectionAllowedPrivateHosts(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] | undefined {
+  const raw = foundryEnvNonEmpty('DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS', env);
+  const hosts = raw
+    ? raw.split(',').map(s => normalizeHostForCompare(s)).filter(Boolean)
+    : undefined;
+  return hosts?.length ? hosts : undefined;
+}
+
 export function configuredDataConnectionOptions(
   env: NodeJS.ProcessEnv = process.env,
 ): DataConnectionOptions | undefined {
@@ -367,6 +379,7 @@ export function configuredDataConnectionOptions(
     ? rawInputRoots.split(',').map(s => s.trim()).filter(Boolean)
     : [];
   const allowedSecretRefs = configuredDataConnectionSecretAllowlist(env);
+  const allowedPrivateHosts = configuredDataConnectionAllowedPrivateHosts(env);
   const secrets = configuredComponentSourceSecrets(env);
   const hasAllowLocalHttpEnv =
     foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', env) !== undefined
@@ -376,6 +389,7 @@ export function configuredDataConnectionOptions(
     snapshotStorageRoot,
     allowedInputRoots,
     ...(allowedSecretRefs?.length ? { allowedSecretRefs } : {}),
+    ...(allowedPrivateHosts?.length ? { allowedPrivateHosts } : {}),
     ...(hasAllowLocalHttpEnv ? { allowLocalHttp } : {}),
     ...(secrets ? { secrets } : {}),
   };
@@ -1313,8 +1327,9 @@ async function validatePostgresHost(
   host: string,
   allowLocalHttp: boolean,
   dnsLookup: DataConnectionDnsLookup,
+  allowedPrivateHosts?: readonly string[],
 ): Promise<LookupAddress[]> {
-  return resolveValidatedAddresses(host, allowLocalHttp, dnsLookup, 'postgres_readonly connection');
+  return resolveValidatedAddresses(host, allowLocalHttp, dnsLookup, 'postgres_readonly connection', allowedPrivateHosts);
 }
 
 async function withReadOnlyPostgres<T>(
@@ -1323,6 +1338,7 @@ async function withReadOnlyPostgres<T>(
   secrets: DataConnectionSecretResolver | undefined,
   options: {
     allowLocalHttp: boolean;
+    allowedPrivateHosts?: readonly string[];
     dnsLookup?: DataConnectionDnsLookup;
   },
   fn: (client: pg.Client) => Promise<T>,
@@ -1332,10 +1348,11 @@ async function withReadOnlyPostgres<T>(
   }
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
   const cleanHost = config.host.trim().replace(/^\[|\]$/g, '');
-  const addresses = await validatePostgresHost(cleanHost, options.allowLocalHttp, dnsLookup);
+  const addresses = await validatePostgresHost(cleanHost, options.allowLocalHttp, dnsLookup, options.allowedPrivateHosts);
   const pinnedHost = addresses[0]!.address;
   const isLoopbackTarget = addresses.every(a => isLoopbackIp(a.address));
-  const allowPlaintextLoopback = options.allowLocalHttp && isLoopbackTarget;
+  const isAllowlistedPrivateTarget = isHostExplicitlyAllowedPrivate(cleanHost, options.allowedPrivateHosts);
+  const allowPlaintextLoopback = options.allowLocalHttp && (isLoopbackTarget || isAllowlistedPrivateTarget);
 
   const rawSecret = await secrets.get(secretRef);
   let parsedJson: unknown;
@@ -1573,23 +1590,71 @@ export function validateHttpJsonUrlBase(rawUrl: string, allowLocalHttp: boolean)
   return parsed;
 }
 
+function isAlwaysBlockedIp(address: string): boolean {
+  if (isLoopbackIp(address)) return false;
+  const family = isIP(address);
+  if (family === 4) {
+    const [a, b] = address.split('.').map(Number) as [number, number];
+    if (a === 0 || a >= 224) return true;
+    if (a === 169 && b === 254) return true; // link-local & cloud metadata (169.254.169.254)
+    return false;
+  }
+  if (family === 6) {
+    const groups = expandIpv6(address);
+    if (!groups) return true;
+    const isZeroPrefix = (count: number) => groups.slice(0, count).every(g => g === 0);
+    if (isZeroPrefix(8)) return true; // ::
+    if ((isZeroPrefix(5) && groups[5] === 0xffff) || isZeroPrefix(6)) {
+      const a = (groups[6]! >> 8) & 0xff;
+      const b = groups[6]! & 0xff;
+      const c = (groups[7]! >> 8) & 0xff;
+      const d = groups[7]! & 0xff;
+      return isAlwaysBlockedIp(`${a}.${b}.${c}.${d}`);
+    }
+    if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0)) {
+      const a = (groups[6]! >> 8) & 0xff;
+      const b = groups[6]! & 0xff;
+      const c = (groups[7]! >> 8) & 0xff;
+      const d = groups[7]! & 0xff;
+      return isAlwaysBlockedIp(`${a}.${b}.${c}.${d}`);
+    }
+    if ((groups[0]! & 0xffc0) === 0xfe80 || (groups[0]! & 0xffc0) === 0xfec0 || (groups[0]! & 0xff00) === 0xff00) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isHostExplicitlyAllowedPrivate(cleanHost: string, allowedPrivateHosts?: readonly string[]): boolean {
+  if (!allowedPrivateHosts?.length) return false;
+  const normalized = normalizeHostForCompare(cleanHost);
+  if (!normalized || normalized.endsWith('.local')) return false;
+  return allowedPrivateHosts.some(entry => normalizeHostForCompare(entry) === normalized);
+}
+
 export async function resolveValidatedAddresses(
   hostname: string,
   allowLocalHttp: boolean,
   dnsLookup: DataConnectionDnsLookup,
   label = 'http_json connection',
+  allowedPrivateHosts?: readonly string[],
 ): Promise<LookupAddress[]> {
   const cleanHost = hostname.replace(/^\[|\]$/g, '');
   const normalizedHost = cleanHost.toLowerCase().replace(/\.+$/, '');
   if (normalizedHost.endsWith('.local')) {
     throw new InvalidInput(`${label} cannot target localhost or local domains`);
   }
+  const explicitlyAllowedPrivate = isHostExplicitlyAllowedPrivate(cleanHost, allowedPrivateHosts);
   const loopbackHost = isLoopbackHostname(cleanHost);
   if (!allowLocalHttp && loopbackHost) {
     throw new InvalidInput(`${label} cannot target localhost or local domains`);
   }
   const ipFamily = isIP(cleanHost);
   if (ipFamily) {
+    if (explicitlyAllowedPrivate && !isAlwaysBlockedIp(cleanHost)) {
+      return [{ address: cleanHost, family: ipFamily }];
+    }
     if (isDisallowedIp(cleanHost, allowLocalHttp)) {
       throw new InvalidInput(
         allowLocalHttp
@@ -1607,6 +1672,13 @@ export async function resolveValidatedAddresses(
     // Even when allowLocalHttp is enabled, localhost must only resolve to loopback addresses (never metadata/RFC1918/external hijack).
     if (records.some(r => !isLoopbackIp(r.address))) {
       throw new InvalidInput(`${label} localhost resolved to a non-loopback IP address`);
+    }
+    return records;
+  }
+  if (explicitlyAllowedPrivate) {
+    // Operator-allowlisted private hosts may resolve to RFC1918/ULA/loopback, but link-local & cloud metadata IPs remain strictly blocked.
+    if (records.some(r => isAlwaysBlockedIp(r.address))) {
+      throw new InvalidInput(`${label} host resolved to a link-local or metadata IP address`);
     }
     return records;
   }
@@ -2424,12 +2496,13 @@ export class DataConnections {
   private readonly secrets?: DataConnectionSecretResolver;
   private readonly allowedSecretRefs?: readonly string[];
   private readonly allowLocalHttp: boolean;
+  private readonly allowedPrivateHosts?: readonly string[];
   private readonly httpFetch?: typeof fetch;
   private readonly dnsLookup?: DataConnectionDnsLookup;
 
   constructor(
     private readonly db: Database,
-    options: Partial<Pick<DataConnectionOptions, 'snapshotStorageRoot' | 'maxUploadBytes'>> & Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowedSecretRefs' | 'allowLocalHttp' | 'httpFetch' | 'dnsLookup'> = {},
+    options: Partial<Pick<DataConnectionOptions, 'snapshotStorageRoot' | 'maxUploadBytes'>> & Pick<DataConnectionOptions, 'allowedInputRoots' | 'secrets' | 'allowedSecretRefs' | 'allowLocalHttp' | 'allowedPrivateHosts' | 'httpFetch' | 'dnsLookup'> = {},
   ) {
     this.allowedInputRoots = options.allowedInputRoots ?? [];
     this.snapshotStorageRoot = options.snapshotStorageRoot ? resolve(options.snapshotStorageRoot) : undefined;
@@ -2437,6 +2510,7 @@ export class DataConnections {
     this.secrets = options.secrets;
     this.allowedSecretRefs = options.allowedSecretRefs ?? configuredDataConnectionSecretAllowlist();
     this.allowLocalHttp = options.allowLocalHttp ?? false;
+    this.allowedPrivateHosts = options.allowedPrivateHosts ?? configuredDataConnectionAllowedPrivateHosts();
     this.httpFetch = options.httpFetch;
     this.dnsLookup = options.dnsLookup;
   }
@@ -2678,7 +2752,7 @@ export class DataConnections {
       config,
       connection.secretRef!,
       this.secrets,
-      { allowLocalHttp: this.allowLocalHttp, dnsLookup: this.dnsLookup },
+      { allowLocalHttp: this.allowLocalHttp, allowedPrivateHosts: this.allowedPrivateHosts, dnsLookup: this.dnsLookup },
       async pgClient => {
         const res = await pgClient.query(`SELECT * FROM (${baseSql}) AS _src LIMIT $1`, [maxRows + 1]);
         if (res.rows.length > maxRows) {
@@ -2735,9 +2809,10 @@ export class DataConnections {
           'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
         );
       }
-      const addresses = await validatePostgresHost(input.config.host, this.allowLocalHttp, this.dnsLookup ?? defaultDnsLookup);
+      const addresses = await validatePostgresHost(input.config.host, this.allowLocalHttp, this.dnsLookup ?? defaultDnsLookup, this.allowedPrivateHosts);
       const isLoopbackTarget = addresses.every(a => isLoopbackIp(a.address));
-      if (input.config.ssl === false && !isLoopbackTarget) {
+      const isAllowlistedPrivateTarget = isHostExplicitlyAllowedPrivate(input.config.host, this.allowedPrivateHosts);
+      if (input.config.ssl === false && !(isLoopbackTarget || isAllowlistedPrivateTarget)) {
         throw new InvalidInput(
           'postgres_readonly connections require SSL (ssl: false is only permitted for loopback targets when allowLocalHttp is enabled)',
         );
@@ -2912,7 +2987,7 @@ export class DataConnections {
       config,
       connection.secretRef!,
       this.secrets,
-      { allowLocalHttp: this.allowLocalHttp, dnsLookup: this.dnsLookup },
+      { allowLocalHttp: this.allowLocalHttp, allowedPrivateHosts: this.allowedPrivateHosts, dnsLookup: this.dnsLookup },
       async pgClient => {
         const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 10`);
         const countRes = await pgClient.query<{ cnt: string }>(`SELECT count(*)::text AS cnt FROM (${baseSql}) AS _cnt`);
@@ -2947,6 +3022,7 @@ export class InputSnapshots {
   private readonly secrets?: DataConnectionSecretResolver;
   private readonly allowedSecretRefs?: readonly string[];
   private readonly allowLocalHttp: boolean;
+  private readonly allowedPrivateHosts?: readonly string[];
   private readonly httpFetch?: typeof fetch;
   private readonly dnsLookup?: DataConnectionDnsLookup;
 
@@ -2959,6 +3035,7 @@ export class InputSnapshots {
     this.secrets = options.secrets;
     this.allowedSecretRefs = options.allowedSecretRefs ?? configuredDataConnectionSecretAllowlist();
     this.allowLocalHttp = options.allowLocalHttp ?? false;
+    this.allowedPrivateHosts = options.allowedPrivateHosts ?? configuredDataConnectionAllowedPrivateHosts();
     this.httpFetch = options.httpFetch;
     this.dnsLookup = options.dnsLookup;
     this.connections = new DataConnections(db, options);
@@ -3188,7 +3265,7 @@ export class InputSnapshots {
         config,
         connection.secretRef!,
         this.secrets,
-        { allowLocalHttp: this.allowLocalHttp, dnsLookup: this.dnsLookup },
+        { allowLocalHttp: this.allowLocalHttp, allowedPrivateHosts: this.allowedPrivateHosts, dnsLookup: this.dnsLookup },
         async pgClient => {
           const probeRes = await pgClient.query(`SELECT * FROM (${baseSql}) AS _probe LIMIT 0`);
           const fieldTypes = new Map(probeRes.fields.map(field => [field.name, mapPgOidToColumnType(field.dataTypeID)]));

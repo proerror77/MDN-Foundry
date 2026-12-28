@@ -1428,6 +1428,10 @@ export class Scenarios<Memory = unknown> {
    */
   async syncOne(metadata: Metadata): Promise<boolean> {
     const s = this.db.schema;
+    const due = `FROM ${s}.scenarios
+      WHERE kind='persisted' AND state='open' AND expires_at>now() AND sync_state='current' AND principal IS NOT NULL
+        AND (synced_at IS NULL OR synced_at<=now()-interval '10 minutes')`;
+    if (!(await this.db.query(`SELECT 1 ${due} LIMIT 1`)).rows.length) return false;
     const claimed = await this.db.transaction(async client => {
       const row = (await this.db.query(`SELECT id,owner,created_by,release,revision,principal,sync_position::text FROM ${s}.scenarios
         WHERE kind='persisted' AND state='open' AND expires_at>now() AND sync_state='current' AND principal IS NOT NULL
