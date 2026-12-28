@@ -1355,6 +1355,14 @@ interface PendingOutcome {
   sourceQuarantinedRowId?: string;
 }
 
+// Keep the statement shape and bind count small even for very large builds.
+const OUTCOME_FIELD_COUNT = 14;
+const OUTCOME_BATCH_ROWS = Math.min(128, Math.floor(2048 / OUTCOME_FIELD_COUNT));
+const OUTCOME_BATCH_BYTES = 256 * 1024;
+const OUTCOME_TUPLES = Array.from({ length: OUTCOME_BATCH_ROWS }, (_, row) =>
+  '(' + Array.from({ length: OUTCOME_FIELD_COUNT }, (_, col) => `$${row * OUTCOME_FIELD_COUNT + col + 1}`).join(',') + ')',
+);
+
 interface PendingDatasetCommit {
   nodeId: string;
   datasetId: string;
@@ -5354,7 +5362,25 @@ export class Pipelines {
           await requireOpenSyncStream(this.db, client, pipeline, true);
         }
 
+        let outcomeValues: (string | number | null)[] = [];
+        let outcomeBytes = 0;
+        const flushOutcomes = async () => {
+          if (outcomeValues.length === 0) return;
+          const tuples = OUTCOME_TUPLES.slice(0, outcomeValues.length / OUTCOME_FIELD_COUNT);
+          await this.db.query(
+            `INSERT INTO ${this.db.schema}.pipeline_row_outcomes
+              (id, build_id, owner, ontology, input_snapshot_id, row_locator, outcome, object_type, object_id, index_tx_id, quarantined_row_id, entity_binding_revision, detail, index_payload)
+             VALUES ${tuples.join(',')}`,
+            outcomeValues,
+            client,
+          );
+          outcomeValues = [];
+          outcomeBytes = 0;
+        };
         for (const item of effectiveOutcomes) {
+          // Keep each quarantine insert / outcome / replay resolution in its original order.
+          const standalone = item.outcome === 'quarantined' || Boolean(item.sourceQuarantinedRowId);
+          if (standalone) await flushOutcomes();
           let quarantinedRowId: string | null = null;
           if (item.outcome === 'quarantined') {
             quarantinedRowId = randomUUID();
@@ -5385,28 +5411,34 @@ export class Pipelines {
             );
           }
 
-          await this.db.query(
-            `INSERT INTO ${this.db.schema}.pipeline_row_outcomes
-              (id, build_id, owner, ontology, input_snapshot_id, row_locator, outcome, object_type, object_id, index_tx_id, quarantined_row_id, entity_binding_revision, detail, index_payload)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-            [
-              randomUUID(),
-              buildId,
-              scopeOwner,
-              model.document.id,
-              item.inputSnapshotId,
-              item.rowLocator,
-              item.outcome,
-              item.objectType,
-              item.objectId,
-              txByOutcomeIndex.get(item) ?? null,
-              quarantinedRowId,
-              item.entityBindingRevision ?? null,
-              item.detail ?? item.reasonDetail ?? null,
-              replace && item.emittedData ? JSON.stringify(item.emittedData) : null,
-            ],
-            client,
-          );
+          const values = [
+            randomUUID(),
+            buildId,
+            scopeOwner,
+            model.document.id,
+            item.inputSnapshotId,
+            item.rowLocator,
+            item.outcome,
+            item.objectType,
+            item.objectId,
+            txByOutcomeIndex.get(item) ?? null,
+            quarantinedRowId,
+            item.entityBindingRevision ?? null,
+            item.detail ?? item.reasonDetail ?? null,
+            replace && item.emittedData ? JSON.stringify(item.emittedData) : null,
+          ];
+          // Count each encoded bind once, including length and format fields. A single
+          // indivisible row over budget still uses the original one-row statement.
+          let bytes = values.length * 6;
+          for (const value of values) {
+            if (value !== null) bytes += Buffer.byteLength(String(value));
+          }
+          if (outcomeBytes + bytes > OUTCOME_BATCH_BYTES) await flushOutcomes();
+          outcomeValues.push(...values);
+          outcomeBytes += bytes;
+          if (standalone || outcomeBytes >= OUTCOME_BATCH_BYTES || outcomeValues.length >= OUTCOME_BATCH_ROWS * OUTCOME_FIELD_COUNT) {
+            await flushOutcomes();
+          }
 
           // Update source quarantined row atomically: mark replayed on success, supersede on failed replay,
           // or dismiss when filtered/dropped during replay so no resolved row remains stuck open.
@@ -5441,6 +5473,8 @@ export class Pipelines {
             }
           }
         }
+
+        await flushOutcomes();
 
         if (!params.aborted) {
           for (const edge of lineageEdges) {
