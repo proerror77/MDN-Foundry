@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { digest } from '../packages/core/identity.js';
+import { Conflict, digest } from '../packages/core/identity.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
@@ -405,11 +405,56 @@ test('a follower never starts a replacement if its leader fails while it waits',
     }
     return query(sql, values, client);
   });
-  await assert.rejects(run(input.id), /in-flight.*failed/i);
+  await assert.rejects(run(input.id), /failed.*scheduler to retry/i);
   assert.ok(failed);
+  await assert.rejects(run(input.id), /failed.*scheduler to retry/i);
   assert.deepEqual(await counts(), { builds: 1, receipts: 0, outcomes: 0 });
-  // A subsequent independent attempt may recover.
-  assert.notEqual((await run(input.id)).id, leader);
+});
+
+for (const leader of ['client', 'schedule']) {
+  test(`only the scheduler retries the same input after a shared ${leader} failure`, async t => {
+    const { db, schedule, run, capture, counts, tick, verifySchedule } = await lab(t);
+    const failures = leader === 'client' ? 1 : 2;
+    t.mock.method(Indexing.prototype, 'submitNext', async () => {
+      throw new Error('synthetic build failure');
+    }, { times: failures });
+    if (leader === 'client') {
+      await assert.rejects(run((await capture()).id), /synthetic build failure/);
+    } else {
+      for (let n = 0; n < failures; n++) {
+        const attempt = await tick();
+        assert.equal(attempt?.ok, false);
+        assert.match(attempt?.error ?? '', /synthetic build failure/);
+      }
+    }
+    const scheduleState = async () => (await db.query(
+      `SELECT to_jsonb(sc) AS state FROM ${db.schema}.pipeline_sync_schedules sc WHERE id=$1`, [schedule.id],
+    )).rows;
+    const before = await scheduleState();
+    for (let n = 0; n < 2; n++) {
+      await assert.rejects(run((await capture()).id),
+        error => error instanceof Conflict && /failed.*scheduler to retry/i.test(error.message));
+    }
+    assert.deepEqual(await scheduleState(), before);
+    assert.deepEqual(await counts(), { builds: failures, receipts: 0, outcomes: 0 });
+    if (leader === 'schedule') assert.equal(await tick(), null, 'the second failure keeps its backoff');
+    const recovered = await tick();
+    assert.ok(recovered?.build, recovered?.error);
+    assert.equal(recovered.build.state, 'succeeded');
+    await verifySchedule(recovered.build.id);
+    assert.equal((await run((await capture()).id)).id, recovered.build.id);
+    assert.deepEqual(await counts(), { builds: failures + 1, receipts: 1, outcomes: 1 });
+  });
+}
+
+test('a failed shared build still permits explicit same-input recomputation', async t => {
+  const { run, capture, counts } = await lab(t);
+  const input = await capture();
+  t.mock.method(Indexing.prototype, 'submitNext', async () => { throw new Error('synthetic build failure'); }, { times: 1 });
+  await assert.rejects(run(input.id), /synthetic build failure/);
+  await assert.rejects(run(input.id), /failed.*scheduler to retry/i);
+  assert.equal((await run(input.id, { reuseScheduledBuild: false })).state, 'succeeded');
+  assert.deepEqual(await counts(), { builds: 2, receipts: 1, outcomes: 1 });
 });
 
 test('canceling an index transaction is not undone by either automatic entry', async t => {
