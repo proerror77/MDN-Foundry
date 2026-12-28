@@ -799,7 +799,7 @@ test('3. SemanticIndexer 32-64 concurrent batch embedding (bounded concurrency, 
   }
 });
 
-test('4. Zero residual idle polling UPDATE churn across object_rules (including dueAt clock rules), semantic_index_cursors, change_subscriptions, observation_interests, and data_health_checks', async () => {
+test('4. Zero residual idle polling UPDATE churn across object_rules (including dueAt clock rules), semantic_index_cursors, change_subscriptions, observation_interests, and data_health_checks', async (t) => {
   const embedFn: VersionedFunction = {
     definition: {
       apiName: 'IdleEmbed',
@@ -920,17 +920,53 @@ test('4. Zero residual idle polling UPDATE churn across object_rules (including 
       'data_health_checks',
       'data_health_check_dispatch',
     ];
-    const readPgUpdateStats = async () => {
-      await f.adminDb.query('SELECT pg_stat_force_next_flush()');
+    const readIdleSnapshot = async () => {
+      // A flush only covers its own backend. Hold each pool's existing clients together
+      // so LIFO reuse cannot leave a warm-up writer's counters pending until an idle tick.
+      for (const pool of [f.rlsDb.pool, f.adminDb.pool]) {
+        const count = pool.totalCount;
+        assert.equal(pool.idleCount, count, 'All fixture writes must finish before sampling');
+        const clients: import('pg').PoolClient[] = [];
+        let disconnect: Error | undefined;
+        const onError = (error: Error) => { disconnect ??= error; };
+        try {
+          for (let i = 0; i < count; i++) {
+            t.signal.throwIfAborted();
+            const client = await pool.connect();
+            clients.push(client);
+            client.on('error', onError);
+          }
+          for (const client of clients) {
+            t.signal.throwIfAborted();
+            if (disconnect) throw disconnect;
+            await client.query('SELECT pg_catalog.pg_stat_force_next_flush()');
+          }
+          if (disconnect) throw disconnect;
+        } finally {
+          for (const client of clients) {
+            client.removeListener('error', onError);
+            client.release(disconnect);
+          }
+        }
+      }
+      // Read only after releasing both pools, even when every slot was occupied.
+      t.signal.throwIfAborted();
       const { rows } = await f.adminDb.query<{ relname: string; n_tup_upd: string }>(
         `SELECT relname, n_tup_upd::text
          FROM pg_stat_user_tables
-         WHERE schemaname = $1 AND relname = ANY($2::text[])`,
+         WHERE schemaname = $1 AND relname = ANY($2::text[]) AND current_setting('track_counts') = 'on'`,
         [f.schema, auditedTables],
       );
-      return new Map(rows.map(r => [r.relname, Number(r.n_tup_upd)]));
+      assert.equal(rows.length, auditedTables.length, 'All audited tables require PostgreSQL update statistics');
+      const versions = await f.adminDb.query(
+        auditedTables.map(tbl =>
+          `SELECT '${tbl}' AS relname, ctid::text AS tid, xmin::text AS xmin FROM ${f.adminDb.schema}."${tbl}"`,
+        ).join(' UNION ALL ') + ' ORDER BY relname, tid',
+      );
+      return { updates: new Map(rows.map(r => [r.relname, Number(r.n_tup_upd)])), versions: versions.rows };
     };
 
+    const before = await readIdleSnapshot();
     const sqlUpdatesByTable = new Map<string, number>();
     const origQuery = f.rlsDb.query.bind(f.rlsDb);
     f.rlsDb.query = ((text: string, values?: unknown[], client?: Parameters<typeof origQuery>[2]) => {
@@ -944,11 +980,11 @@ test('4. Zero residual idle polling UPDATE churn across object_rules (including 
       return origQuery(text, values, client);
     }) as typeof f.rlsDb.query;
 
-    const beforeStats = await readPgUpdateStats();
     try {
       // Simulate 10 consecutive idle worker/indexer ticks (including fresh Automation instance after restart!)
       const restartedAutomation = new Automation(f.rlsDb, f.metadata, f.capabilities.actions);
       for (let tick = 0; tick < 10; tick++) {
+        t.signal.throwIfAborted();
         assert.equal(await restartedAutomation.scanObjectRules(), false, `Idle object-rule tick ${tick + 1}`);
         assert.equal(await restartedAutomation.scanProcessRules(), false, `Idle process-rule tick ${tick + 1}`);
         assert.equal(await semanticIndexer.scanOne(), false, `Idle semantic-indexer tick ${tick + 1}`);
@@ -967,9 +1003,10 @@ test('4. Zero residual idle polling UPDATE churn across object_rules (including 
     assert.equal(sqlUpdatesByTable.get('observation_interests') ?? 0, 0, '10 idle ticks must issue 0 UPDATE observation_interests');
     assert.equal(sqlUpdatesByTable.get('data_health_checks') ?? 0, 0, '10 idle ticks must issue 0 UPDATE data_health_checks');
 
-    const afterStats = await readPgUpdateStats();
+    const after = await readIdleSnapshot();
+    assert.deepEqual(after.versions, before.versions, '10 idle ticks must preserve every audited row version');
     for (const tbl of auditedTables) {
-      const delta = (afterStats.get(tbl) ?? 0) - (beforeStats.get(tbl) ?? 0);
+      const delta = after.updates.get(tbl)! - before.updates.get(tbl)!;
       assert.equal(delta, 0, `pg_stat_user_tables.n_tup_upd delta for ${tbl} over 10 idle ticks must be 0 (got ${delta})`);
     }
   } finally {
