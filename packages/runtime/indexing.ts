@@ -341,6 +341,9 @@ export async function initializeIndexing(db: Database) {
     CREATE INDEX IF NOT EXISTS index_transactions_pending_entity_keys
       ON ${db.schema}.index_transactions USING GIN (entity_keys)
       WHERE state IN ('pending', 'canceled');
+    CREATE INDEX IF NOT EXISTS index_transactions_replacement_scope
+      ON ${db.schema}.index_transactions(owner, ontology)
+      WHERE input ? 'replacement';
     ${indexPartitionLeasesTableDdl(db.schema)}`);
 }
 
