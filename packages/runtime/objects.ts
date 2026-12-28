@@ -972,8 +972,26 @@ export class Objects {
     if (!sourceType || sources.some(source => source.type !== sourceType) || processLogTarget(this.model, sourceType)) return undefined;
     const nav = this.model.navigation(sourceType, link, as), target = nav.target;
     if (!this.model.objects.has(target) || [scenarioMetadataType, documentChunkType].includes(target) || processLogTarget(this.model, target)) return undefined;
-    if (Object.values(this.model.object(target).properties).some(property => property.derived))
-      return arguments.length === 2 ? this.followDerivedTargets(sources, link, nav) : undefined;
+    const definitions = this.model.object(target).properties;
+    if (Object.values(definitions).some(property => property.derived)) {
+      if (arguments.length === 2) return this.followDerivedTargets(sources, link, nav);
+      // The evaluator normally uses queryStored for this hop. A derived property
+      // elsewhere on the target need not force a separate query per source.
+      if (arguments.length !== 4 || sources.length < 2 || as !== undefined || !this.model.objects.has(sourceType) || !linkedFields.length
+        || linkedFields.some(field => !Object.hasOwn(definitions, field) || definitions[field]!.derived)) return undefined;
+      // Only prefetch an edge the evaluator must traverse for every source. A
+      // conditional or masked expression alone must not add read requirements.
+      const alwaysRead = Object.entries(this.model.object(sourceType).properties).some(([field, { derived }]) => {
+        if (derived?.op !== 'linked' || derived.path.length !== 1 || derived.path[0]!.as || derived.path[0]!.link !== link) return false;
+        const rule = this.access.cellVisibility(this.model, sourceType, field);
+        return rule.visible && !rule.policy;
+      });
+      if (!alwaysRead || !await this.localDerivedBatch(sources, nav)) return undefined;
+      this.access.observeClassification(this.model.document.classification);
+      const stored = await this.storedLinkedTargets(sources, nav, as, linkedFields);
+      // A prefetched step is charged as one logical page. Keep per-page work limits.
+      return stored && [...stored.values()].every(items => items.length <= 100) ? stored : undefined;
+    }
     return this.storedLinkedTargets(sources, nav, as, linkedFields);
   }
   private async storedLinkedTargets(
