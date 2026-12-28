@@ -277,6 +277,31 @@ test('155.1 batched function_invocations rollup and lock-safe online operational
       [randomUUID(), buildIds[0], operator.owner, snapId],
     );
 
+    // Build 1 is not recent and has no unique lineage. Its release still needs the emitted row.
+    const pin = 'b'.repeat(64);
+    await db.query(
+      `INSERT INTO ${schema}.candidate_bundles
+         (bundle_digest,owner,ontology,name,ontology_release,projection_fingerprint,manifest,state,created_by)
+       VALUES ($1,$2,'FoundryOpt155','pinned',$3,'fingerprint',$4,'approved',$2)`,
+      [pin, operator.owner, model.release, JSON.stringify({ pipelines: {
+        PipeOne: { pipelineId: pipeId, buildId: buildIds[1] },
+        mismatch: { pipelineId: randomUUID(), buildId: buildIds[0] },
+      } })],
+    );
+    const compact = { days: 7, keepBuildsPerPipeline: 2 };
+    await db.transaction(async tx => {
+      await db.query(`LOCK TABLE ${schema}.candidate_bundles IN ROW EXCLUSIVE MODE`, [], tx);
+      await assert.rejects(compactSupersededPipelineOutcomes(db, compact), { code: '55P03' });
+      assert.equal((await compactSupersededPipelineOutcomes(db, { ...compact, dryRun: true })).deletedOutcomes, 1);
+    });
+    await db.query(`UPDATE ${schema}.candidate_bundles SET state='superseded' WHERE bundle_digest=$1`, [pin]);
+    assert.equal((await compactSupersededPipelineOutcomes(db, { ...compact, dryRun: true })).deletedOutcomes, 2);
+    await db.query(
+      `INSERT INTO ${schema}.bundle_activation_receipts
+         (release,bundle_digest,projection_fingerprint,verified_policies) VALUES ($1,$2,'fingerprint','[]')`,
+      [model.release, pin],
+    );
+
     // Dry-run first: zero mutations!
     const dryReport = await compactOperationalStorage(db, undefined, {
       dryRun: true,
@@ -289,7 +314,7 @@ test('155.1 batched function_invocations rollup and lock-safe online operational
     });
     assert.equal(dryReport.indexPayloads.compactedTransactions, 2);
     assert.ok(dryReport.indexPayloads.reclaimedPayloadBytes > 0);
-    assert.equal(dryReport.supersededOutcomes.deletedOutcomes, 2); // build 0 & build 1 acc-shared ONLY
+    assert.equal(dryReport.supersededOutcomes.deletedOutcomes, 1); // Only build 0 acc-shared
     assert.equal(dryReport.prunedFunctionInvocations, 1);
 
     // Apply compaction
@@ -303,7 +328,7 @@ test('155.1 batched function_invocations rollup and lock-safe online operational
       functionInvocationDays: 7,
     });
     assert.equal(applied.indexPayloads.compactedTransactions, 2);
-    assert.equal(applied.supersededOutcomes.deletedOutcomes, 2);
+    assert.equal(applied.supersededOutcomes.deletedOutcomes, 1);
     assert.equal(applied.prunedFunctionInvocations, 1);
 
     // Verify invariants:
@@ -320,12 +345,15 @@ test('155.1 batched function_invocations rollup and lock-safe online operational
     assert.equal(byId[txIds[2]!]!.input._compacted, undefined);
     assert.equal(byId[txIds[3]!]!.input._compacted, undefined);
 
-    const outcomeRows = (await db.query<{ outcome: string; object_id: string }>(
-      `SELECT outcome, object_id FROM ${schema}.pipeline_row_outcomes`,
+    const outcomeRows = (await db.query<{ outcome: string; object_id: string; build_id: string }>(
+      `SELECT outcome, object_id, build_id FROM ${schema}.pipeline_row_outcomes`,
     )).rows;
     assert.ok(outcomeRows.some(r => r.object_id === 'acc-unique-old'), 'Unique older object lineage must survive');
     assert.equal(outcomeRows.filter(r => r.outcome === 'quarantined').length, 4, 'All quarantined rows must survive');
-    assert.equal(outcomeRows.filter(r => r.object_id === 'acc-shared').length, 2, 'Only latest 2 builds of superseded acc-shared survive');
+    assert.deepEqual(
+      outcomeRows.filter(r => r.object_id === 'acc-shared').map(r => r.build_id).sort(),
+      buildIds.slice(1).sort(), 'The activated bundle and latest two builds retain their emitted rows',
+    );
 
     // Direct helper idempotence check
     const secondTx = await compactIndexTransactionPayloads(db, { days: 7 });

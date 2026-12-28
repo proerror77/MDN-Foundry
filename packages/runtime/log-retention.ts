@@ -399,16 +399,7 @@ export class DeliveryArtifactRetention {
            (SELECT DISTINCT ON (pipeline_id) id FROM observations WHERE indexed AND observed_at IS NOT NULL
             ORDER BY pipeline_id,observed_at DESC,started_at DESC,id DESC)
          ),
-         bundle_builds AS (
-           SELECT cb.owner, cb.ontology, lower(p.value->>'pipelineId'), lower(p.value->>'buildId')
-           FROM ${s}.candidate_bundles cb
-           CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(cb.manifest->'pipelines') = 'object'
-             THEN cb.manifest->'pipelines' ELSE '{}'::jsonb END) p
-           WHERE ($1::text IS NULL OR cb.owner = $1) AND p.value->>'buildId' IS NOT NULL
-             AND (cb.state <> 'superseded' OR EXISTS (
-               SELECT 1 FROM ${s}.bundle_activation_receipts ar WHERE ar.bundle_digest = cb.bundle_digest
-             ))
-         ),
+         bundle_builds AS (${bundleBuildsSql(s, true)}),
          directly_kept AS (
            SELECT r.id
            FROM ranked r
@@ -645,6 +636,18 @@ export class DeliveryArtifactRetention {
   }
 }
 
+/** Build references may come from legacy JSON. Compare normalized text rather than casting untrusted IDs. */
+function bundleBuildsSql(s: string, scoped = false) {
+  return `SELECT cb.owner, cb.ontology, lower(p.value->>'pipelineId'), lower(p.value->>'buildId')
+    FROM ${s}.candidate_bundles cb
+    CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(cb.manifest->'pipelines') = 'object'
+      THEN cb.manifest->'pipelines' ELSE '{}'::jsonb END) p
+    WHERE ${scoped ? '($1::text IS NULL OR cb.owner = $1) AND ' : ''}p.value->>'buildId' IS NOT NULL
+      AND (cb.state <> 'superseded' OR EXISTS (
+        SELECT 1 FROM ${s}.bundle_activation_receipts ar WHERE ar.bundle_digest = cb.bundle_digest
+      ))`;
+}
+
 /** A row outcome `o` that no object's lineage needs: it names no object, or a later build produced that object. */
 function supersededOutcome(schema: string) {
   return `(o.object_type IS NULL OR o.object_id IS NULL OR EXISTS (
@@ -765,6 +768,7 @@ export interface SupersededOutcomeCompactionResult {
  * Lock-safe batched compaction of superseded `emitted` `pipeline_row_outcomes` rows.
  * Always preserves:
  * - all `quarantined`, `dropped`, and `merged` outcomes;
+ * - all rows pinned by a current or previously activated bundle;
  * - all rows of the latest `keepBuildsPerPipeline` succeeded builds of each pipeline;
  * - the single latest outcome for every `(owner, ontology, object_type, object_id)` so object lineage stays intact;
  * - any row with non-null `index_payload` or belonging to a non-succeeded build.
@@ -802,16 +806,22 @@ export async function compactSupersededPipelineOutcomes(
     return { dryRun, cutoff: cutoff.toISOString(), keepBuildsPerPipeline, deletedOutcomes: 0 };
   }
 
+  // Publication can pin an old build after eligibility was computed, including between batches.
+  // Recheck the current references inside each short transaction before deleting any outcomes.
+  const eligible = `SELECT o.id
+    FROM ${s}.pipeline_row_outcomes o
+    WHERE o.build_id = ANY($1::uuid[])
+      AND o.build_id NOT IN (
+        SELECT b.id FROM ${s}.pipeline_builds b
+        WHERE (b.owner, b.ontology, b.pipeline_id::text, b.id::text) IN (${bundleBuildsSql(s)})
+      )
+      AND o.outcome = 'emitted'
+      AND o.quarantined_row_id IS NULL
+      AND o.index_payload IS NULL
+      AND ${supersededOutcome(s)}`;
   if (dryRun) {
     const { rows: [row] } = await db.query<{ n: number }>(
-      `SELECT count(*)::int AS n
-         FROM ${s}.pipeline_row_outcomes o
-        WHERE o.build_id = ANY($1::uuid[])
-          AND o.outcome = 'emitted'
-          AND o.quarantined_row_id IS NULL
-          AND o.index_payload IS NULL
-          AND ${supersededOutcome(s)}`,
-      [eligibleBuildIds],
+      `SELECT count(*)::int AS n FROM (${eligible}) doomed`, [eligibleBuildIds],
     );
     return {
       dryRun: true,
@@ -823,22 +833,16 @@ export async function compactSupersededPipelineOutcomes(
 
   let deletedOutcomes = 0;
   for (let i = 0; i < maxBatches; i++) {
-    const res = await db.query(
-      `WITH doomed AS (
-         SELECT o.id
-           FROM ${s}.pipeline_row_outcomes o
-          WHERE o.build_id = ANY($1::uuid[])
-            AND o.outcome = 'emitted'
-            AND o.quarantined_row_id IS NULL
-            AND o.index_payload IS NULL
-            AND ${supersededOutcome(s)}
-          LIMIT $2
-       )
-       DELETE FROM ${s}.pipeline_row_outcomes target
-       USING doomed
-       WHERE target.id = doomed.id`,
-      [eligibleBuildIds, batchSize],
-    );
+    const res = await db.transaction(async tx => {
+      await db.query(`LOCK TABLE ${s}.candidate_bundles IN SHARE MODE NOWAIT`, [], tx);
+      return db.query(
+        `WITH doomed AS (${eligible} LIMIT $2)
+         DELETE FROM ${s}.pipeline_row_outcomes target
+         USING doomed
+         WHERE target.id = doomed.id`,
+        [eligibleBuildIds, batchSize], tx,
+      );
+    });
     const count = res.rowCount ?? 0;
     deletedOutcomes += count;
     if (count < batchSize) break;
