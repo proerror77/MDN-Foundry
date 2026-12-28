@@ -36,6 +36,7 @@ async function lab(t: TestContext, csv: string, definition: Record<string, unkno
   });
   const query = db.query.bind(db);
   const batches: unknown[][] = [];
+  const quarantineBatches: unknown[][] = [];
   const events: string[] = [];
   t.mock.method(db, 'query', (sql: string, values: unknown[] = [], client?: Parameters<typeof query>[2]) => {
     if (sql.includes(`INSERT INTO ${db.schema}.pipeline_row_outcomes`)) {
@@ -44,13 +45,16 @@ async function lab(t: TestContext, csv: string, definition: Record<string, unkno
       batches.push(values);
       events.push(values.filter((_, i) => i % 14 === 6).join(','));
     } else if (sql.includes(`INSERT INTO ${db.schema}.quarantined_rows`)) {
+      assert.ok(client);
+      assert.equal(values.length % 15, 0);
+      quarantineBatches.push(values);
       events.push('quarantine');
     } else if (sql.includes(`UPDATE ${db.schema}.quarantined_rows`)) {
       events.push('resolve');
     }
     return query(sql, values, client);
   });
-  return { db, model, access, options, pipelines, pipe, snapshot, run, batches, events };
+  return { db, model, access, options, pipelines, pipe, snapshot, run, batches, quarantineBatches, events };
 }
 
 const inventory = (size: number) =>
@@ -139,4 +143,54 @@ test('a late outcome constraint failure rolls back earlier batches, quarantine, 
   for (const table of ['pipeline_row_outcomes', 'quarantined_rows', 'index_transactions', 'lineage_edges']) {
     assert.equal((await db.query(`SELECT 1 FROM ${db.schema}.${table} LIMIT 1`)).rowCount, 0, table);
   }
+});
+
+const missingIds = (names: string[]) => 'id,name\n' + names.map(name => `,${name}\n`).join('');
+
+test('a fully quarantined input writes paired batches and preserves each row identity', async t => {
+  const names = Array.from({ length: 260 }, (_, i) => `Item${i}`);
+  const { db, model, snapshot, run, batches, quarantineBatches, events } = await lab(t, missingIds(names));
+  const build = await run();
+  assert.equal(build.quarantinedRows, names.length);
+  assert.deepEqual(build.indexTxIds, []);
+  assert.deepEqual(quarantineBatches.map(v => v.length / 15), [128, 128, 4]);
+  assert.deepEqual(batches.map(v => v.length / 14), [128, 128, 4]);
+  assert.deepEqual(events, [128, 128, 4].flatMap(n => ['quarantine', Array(n).fill('quarantined').join(',')]));
+  const { rows } = await db.query(
+    `SELECT o.row_locator, q.raw_row->>'name' AS name, q.id
+     FROM ${db.schema}.pipeline_row_outcomes o JOIN ${db.schema}.quarantined_rows q
+       ON q.id=o.quarantined_row_id AND q.row_locator=o.row_locator AND q.input_snapshot_id=o.input_snapshot_id
+       AND q.build_id=o.build_id AND q.owner=o.owner AND q.tenant_id=o.owner AND q.ontology=o.ontology
+     WHERE o.build_id=$1 AND o.input_snapshot_id=$2 AND o.owner=$3 AND o.ontology=$4
+       AND o.outcome='quarantined' AND o.index_tx_id IS NULL AND q.state='open' AND q.reason_detail=o.detail
+     ORDER BY split_part(o.row_locator,'=',2)::int`, [build.id, snapshot.id, principal.owner, model.document.id],
+  );
+  assert.equal(new Set(rows.map(r => r.id)).size, names.length);
+  assert.deepEqual(rows.map(r => [r.row_locator, r.name]), names.map((name, i) => [`csv:line=${i + 2}`, name]));
+});
+
+test('quarantine raw rows have their own UTF-8 budget and oversized rows stay intact', async t => {
+  const names = ['small', '甲'.repeat(48_000), '乙'.repeat(48_000), '丙'.repeat(90_000), 'last', 'tail'];
+  const { db, run, batches, quarantineBatches } = await lab(t, missingIds(names));
+  const build = await run();
+  assert.deepEqual(quarantineBatches.map(v => v.length / 15), [2, 1, 1, 2]);
+  assert.deepEqual(batches.map(v => v.length / 14), [2, 1, 1, 2]);
+  const { rows } = await db.query(
+    `SELECT raw_row->>'name' AS name FROM ${db.schema}.quarantined_rows
+     WHERE build_id=$1 ORDER BY split_part(row_locator,'=',2)::int`, [build.id],
+  );
+  assert.deepEqual(rows.map(r => r.name), names);
+});
+
+test('a rejected final quarantine receipt rolls back all earlier pairs', async t => {
+  const { db, run, batches, quarantineBatches } = await lab(t, missingIds(Array(260).fill('bad')));
+  await db.query(`ALTER TABLE ${db.schema}.pipeline_row_outcomes
+    ADD CONSTRAINT reject_last_receipt CHECK (row_locator <> 'csv:line=261')`);
+  await assert.rejects(run(), /reject_last_receipt/);
+  assert.deepEqual(quarantineBatches.map(v => v.length / 15), [128, 128, 4]);
+  assert.deepEqual(batches.map(v => v.length / 14), [128, 128, 4]);
+  for (const table of ['quarantined_rows', 'pipeline_row_outcomes', 'index_transactions', 'lineage_edges']) {
+    assert.equal((await db.query(`SELECT 1 FROM ${db.schema}.${table} LIMIT 1`)).rowCount, 0, table);
+  }
+  assert.deepEqual((await db.query(`SELECT state FROM ${db.schema}.pipeline_builds`)).rows, [{ state: 'failed' }]);
 });
