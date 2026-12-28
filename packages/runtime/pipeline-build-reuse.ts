@@ -215,7 +215,12 @@ export async function sharedBuildDecision(
     throw new Conflict('Scheduled build is missing its original input receipt');
   if (!row.same_input || row.state === 'failed') {
     if (row.state === 'running') throw new Conflict('A different sync input is already in progress');
-    return start();
+    const decision = start(); // Reject stale captures before considering a retry.
+    // Only a scheduled tick observes the schedule's backoff. A new capture of
+    // the same bytes must not give the other automatic entry its own retry loop.
+    if (!scheduled && row.state === 'failed' && row.same_input)
+      throw new Conflict('Scheduled build failed on this input. Wait for the scheduler to retry or explicitly recompute');
+    return decision;
   }
   if (row.state === 'aborted')
     throw new Conflict(`Scheduled build ${row.id} aborted on this input. Change the input or explicitly recompute it`);
