@@ -371,11 +371,15 @@ export class DeliveryArtifactRetention {
     return this.db.transaction(async client => {
       await this.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', [], client);
 
+      // Acquire before the first REPEATABLE READ snapshot. Bundle build IDs live in JSON, so
+      // there is no FK to protect an in-flight publication. A busy publisher wins immediately.
+      if (!dryRun) await this.db.query(`LOCK TABLE ${s}.candidate_bundles IN SHARE MODE NOWAIT`, [], client);
+
       // 1. Identify builds eligible for pruning: older than cutoff, not in latest N per pipeline,
       //    not referenced by open/recent quarantined rows, recent execution_trace, or any kept descendant build.
       const { rows: buildRows } = await this.db.query<{ id: string }>(
         `WITH RECURSIVE ranked AS (
-           SELECT id, parent_build_id, owner, index_tx_ids,
+           SELECT id, parent_build_id, owner, ontology, pipeline_id, index_tx_ids,
              ROW_NUMBER() OVER (PARTITION BY owner, ontology, pipeline_id ORDER BY started_at DESC, id DESC) AS rn,
              coalesce(finished_at, started_at) AS completed_at
            FROM ${s}.pipeline_builds
@@ -395,10 +399,21 @@ export class DeliveryArtifactRetention {
            (SELECT DISTINCT ON (pipeline_id) id FROM observations WHERE indexed AND observed_at IS NOT NULL
             ORDER BY pipeline_id,observed_at DESC,started_at DESC,id DESC)
          ),
+         bundle_builds AS (
+           SELECT cb.owner, cb.ontology, lower(p.value->>'pipelineId'), lower(p.value->>'buildId')
+           FROM ${s}.candidate_bundles cb
+           CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(cb.manifest->'pipelines') = 'object'
+             THEN cb.manifest->'pipelines' ELSE '{}'::jsonb END) p
+           WHERE ($1::text IS NULL OR cb.owner = $1) AND p.value->>'buildId' IS NOT NULL
+             AND (cb.state <> 'superseded' OR EXISTS (
+               SELECT 1 FROM ${s}.bundle_activation_receipts ar WHERE ar.bundle_digest = cb.bundle_digest
+             ))
+         ),
          directly_kept AS (
            SELECT r.id
            FROM ranked r
            WHERE r.rn <= $2 OR r.id IN (SELECT id FROM freshness_evidence)
+             OR (r.owner, r.ontology, r.pipeline_id::text, r.id::text) IN (SELECT * FROM bundle_builds)
              OR r.completed_at >= $3
              OR EXISTS (
                SELECT 1 FROM ${s}.index_transactions i

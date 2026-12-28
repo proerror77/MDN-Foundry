@@ -2232,6 +2232,16 @@ export class CandidateBundles {
       throw new Conflict(`Bundle ontologyRelease (${input.ontologyRelease}) must match provided PublishedOntology (${model.release})`);
     }
 
+    // Keep build validation and manifest insertion in the same transaction. The retention
+    // sweep takes SHARE before its snapshot, so it cannot miss a publication in progress.
+    if (Object.values(input.pipelines).some(ref => ref.buildId)) {
+      if (!client || client === this.db.pool) {
+        return this.db.withOwner(access.actorOwner, () =>
+          this.db.transaction(tx => this.create(access, model, input, tx)));
+      }
+      await this.db.query(`LOCK TABLE ${this.db.schema}.candidate_bundles IN ROW EXCLUSIVE MODE NOWAIT`, [], client);
+    }
+
     // Resolve projectionFingerprint from prepared release if omitted
     const { rows: [releaseRow] } = await this.db.query<{ projection_fingerprint: string | null }>(
       `SELECT projection_fingerprint FROM ${this.db.schema}.releases WHERE digest=$1`,
@@ -2275,7 +2285,7 @@ export class CandidateBundles {
         if (pRef.buildId) {
           const { rows: [bRow] } = await this.db.query<{ id: string }>(
             `SELECT id FROM ${this.db.schema}.pipeline_builds
-             WHERE id=$1 AND pipeline_id=$2 AND owner=$3 AND ontology=$4`,
+             WHERE id=$1 AND pipeline_id=$2 AND owner=$3 AND ontology=$4 FOR KEY SHARE NOWAIT`,
             [pRef.buildId, pRef.pipelineId, scopeOwner, model.document.id],
             client,
           );
