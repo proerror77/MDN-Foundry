@@ -1357,11 +1357,24 @@ interface PendingOutcome {
 
 // Keep the statement shape and bind count small even for very large builds.
 const OUTCOME_FIELD_COUNT = 14;
-const OUTCOME_BATCH_ROWS = Math.min(128, Math.floor(2048 / OUTCOME_FIELD_COUNT));
+const QUARANTINE_FIELD_COUNT = 15;
+const OUTCOME_BATCH_ROWS = Math.min(128, Math.floor(2048 / Math.max(OUTCOME_FIELD_COUNT, QUARANTINE_FIELD_COUNT)));
 const OUTCOME_BATCH_BYTES = 256 * 1024;
 const OUTCOME_TUPLES = Array.from({ length: OUTCOME_BATCH_ROWS }, (_, row) =>
   '(' + Array.from({ length: OUTCOME_FIELD_COUNT }, (_, col) => `$${row * OUTCOME_FIELD_COUNT + col + 1}`).join(',') + ')',
 );
+const QUARANTINE_TUPLES = Array.from({ length: OUTCOME_BATCH_ROWS }, (_, row) => {
+  const fields = Array.from({ length: QUARANTINE_FIELD_COUNT }, (_, col) => `$${row * QUARANTINE_FIELD_COUNT + col + 1}`);
+  return `(${fields.slice(0, 5).join(',')},'pipeline',${fields.slice(5).join(',')},'open',1,now(),now())`;
+});
+
+function outcomeBindBytes(values: (string | number | null)[]) {
+  let bytes = values.length * 6; // Length and format fields per bind.
+  for (const value of values) {
+    if (value !== null) bytes += Buffer.byteLength(String(value));
+  }
+  return bytes;
+}
 
 interface PendingDatasetCommit {
   nodeId: string;
@@ -5322,6 +5335,7 @@ export class Pipelines {
           }
         }
 
+        const classificationJson = JSON.stringify(params.outputClassification);
         const buildRow = (await this.db.query(
           `WITH updated AS (
              UPDATE ${this.db.schema}.pipeline_builds
@@ -5350,7 +5364,7 @@ export class Pipelines {
             pureDatasetEmittedCount,
             JSON.stringify(params.expectationReport),
             indexTxIds,
-            JSON.stringify(params.outputClassification),
+            classificationJson,
           ],
           client,
         )).rows[0];
@@ -5363,14 +5377,27 @@ export class Pipelines {
         }
 
         let outcomeValues: (string | number | null)[] = [];
+        let quarantineValues: (string | null)[] = [];
         let outcomeBytes = 0;
+        let quarantineBytes = 0;
         const flushOutcomes = async () => {
           if (outcomeValues.length === 0) return;
-          const tuples = OUTCOME_TUPLES.slice(0, outcomeValues.length / OUTCOME_FIELD_COUNT);
+          const count = outcomeValues.length / OUTCOME_FIELD_COUNT;
+          if (quarantineValues.length) {
+            await this.db.query(
+              `INSERT INTO ${this.db.schema}.quarantined_rows
+                (id, build_id, owner, tenant_id, ontology, source_kind, source_id, datasource, object_type, row_key, input_snapshot_id, row_locator, raw_row, reason_code, reason_detail, classification, state, attempt_count, first_seen_at, last_seen_at)
+               VALUES ${QUARANTINE_TUPLES.slice(0, count).join(',')}`,
+              quarantineValues,
+              client,
+            );
+            quarantineValues = [];
+            quarantineBytes = 0;
+          }
           await this.db.query(
             `INSERT INTO ${this.db.schema}.pipeline_row_outcomes
               (id, build_id, owner, ontology, input_snapshot_id, row_locator, outcome, object_type, object_id, index_tx_id, quarantined_row_id, entity_binding_revision, detail, index_payload)
-             VALUES ${tuples.join(',')}`,
+             VALUES ${OUTCOME_TUPLES.slice(0, count).join(',')}`,
             outcomeValues,
             client,
           );
@@ -5378,37 +5405,34 @@ export class Pipelines {
           outcomeBytes = 0;
         };
         for (const item of effectiveOutcomes) {
-          // Keep each quarantine insert / outcome / replay resolution in its original order.
-          const standalone = item.outcome === 'quarantined' || Boolean(item.sourceQuarantinedRowId);
-          if (standalone) await flushOutcomes();
+          // Only consecutive fresh quarantines share a batch. Replay receipts must
+          // land before resolving their source and before processing the next row.
+          const replay = Boolean(item.sourceQuarantinedRowId);
+          const quarantine = item.outcome === 'quarantined';
+          if (replay || (outcomeValues.length && quarantine !== (quarantineValues.length > 0))) await flushOutcomes();
           let quarantinedRowId: string | null = null;
-          if (item.outcome === 'quarantined') {
+          let quarantineRow: (string | null)[] | undefined;
+          if (quarantine) {
             quarantinedRowId = randomUUID();
             const targetDs = item.targetDatasource ?? (pipeline.targetDatasource || 'dataset');
             const targetObjType = item.objectType ?? (model.sources.get(targetDs)?.objectType ?? null);
-            await this.db.query(
-              `INSERT INTO ${this.db.schema}.quarantined_rows
-                (id, build_id, owner, tenant_id, ontology, source_kind, source_id, datasource, object_type, row_key, input_snapshot_id, row_locator, raw_row, reason_code, reason_detail, classification, state, attempt_count, first_seen_at, last_seen_at)
-               VALUES ($1,$2,$3,$4,$5,'pipeline',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'open',1,now(),now())`,
-              [
-                quarantinedRowId,
-                buildId,
-                scopeOwner,
-                scopeOwner,
-                model.document.id,
-                buildId,
-                targetDs,
-                targetObjType,
-                item.objectId ?? item.rowLocator,
-                item.inputSnapshotId,
-                item.rowLocator,
-                JSON.stringify(item.rawRow),
-                item.reasonCode ?? 'quarantined',
-                item.reasonDetail ?? 'Row quarantined during pipeline build',
-                JSON.stringify(params.outputClassification),
-              ],
-              client,
-            );
+            quarantineRow = [
+              quarantinedRowId,
+              buildId,
+              scopeOwner,
+              scopeOwner,
+              model.document.id,
+              buildId,
+              targetDs,
+              targetObjType,
+              item.objectId ?? item.rowLocator,
+              item.inputSnapshotId,
+              item.rowLocator,
+              JSON.stringify(item.rawRow),
+              item.reasonCode ?? 'quarantined',
+              item.reasonDetail ?? 'Row quarantined during pipeline build',
+              classificationJson,
+            ];
           }
 
           const values = [
@@ -5427,16 +5451,18 @@ export class Pipelines {
             item.detail ?? item.reasonDetail ?? null,
             replace && item.emittedData ? JSON.stringify(item.emittedData) : null,
           ];
-          // Count each encoded bind once, including length and format fields. A single
-          // indivisible row over budget still uses the original one-row statement.
-          let bytes = values.length * 6;
-          for (const value of values) {
-            if (value !== null) bytes += Buffer.byteLength(String(value));
+          // Bound each statement independently and keep oversized pairs on their own.
+          const bytes = outcomeBindBytes(values);
+          const rawBytes = quarantineRow ? outcomeBindBytes(quarantineRow) : 0;
+          if (outcomeBytes + bytes > OUTCOME_BATCH_BYTES || quarantineBytes + rawBytes > OUTCOME_BATCH_BYTES) {
+            await flushOutcomes();
           }
-          if (outcomeBytes + bytes > OUTCOME_BATCH_BYTES) await flushOutcomes();
+          if (quarantineRow) quarantineValues.push(...quarantineRow);
+          quarantineBytes += rawBytes;
           outcomeValues.push(...values);
           outcomeBytes += bytes;
-          if (standalone || outcomeBytes >= OUTCOME_BATCH_BYTES || outcomeValues.length >= OUTCOME_BATCH_ROWS * OUTCOME_FIELD_COUNT) {
+          if (replay || quarantineBytes >= OUTCOME_BATCH_BYTES || outcomeBytes >= OUTCOME_BATCH_BYTES ||
+              outcomeValues.length >= OUTCOME_BATCH_ROWS * OUTCOME_FIELD_COUNT) {
             await flushOutcomes();
           }
 
