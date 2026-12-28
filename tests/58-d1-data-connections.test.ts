@@ -554,10 +554,17 @@ test('D1.7: resolveValidatedAddresses enforces default-deny on private hosts and
     /link-local or metadata IP address/,
   );
 
-  // Env helper parses CSV and normalizes case/trailing dots
+  // Env helper parses CSV, normalizes case/trailing dots, and falls through blank primary aliases consistently with gateway/worker
   assert.deepEqual(
     configuredDataConnectionAllowedPrivateHosts({ FOUNDRY_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: ' Postgres. , db-ro ' }),
     ['postgres', 'db-ro'],
+  );
+  assert.deepEqual(
+    configuredDataConnectionAllowedPrivateHosts({
+      FOUNDRY_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: '   ',
+      EIGOS_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: 'postgres',
+    }),
+    ['postgres'],
   );
   assert.equal(configuredDataConnectionAllowedPrivateHosts({}), undefined);
 });

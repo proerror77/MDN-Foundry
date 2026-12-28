@@ -349,7 +349,7 @@ export function configuredDataConnectionSecretAllowlist(
 export function configuredDataConnectionAllowedPrivateHosts(
   env: NodeJS.ProcessEnv = process.env,
 ): readonly string[] | undefined {
-  const raw = foundryEnv('DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS', env);
+  const raw = foundryEnvNonEmpty('DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS', env);
   const hosts = raw
     ? raw.split(',').map(s => normalizeHostForCompare(s)).filter(Boolean)
     : undefined;
