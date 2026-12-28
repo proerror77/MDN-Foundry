@@ -11,7 +11,12 @@ import { assertOwnerIsolation } from '../../packages/runtime/owner-isolation.js'
 import { configuredComponentSourceSecrets } from '../../packages/runtime/component-source-secrets.js';
 import { ComputeRegistry } from '../../packages/runtime/compute-registry.js';
 import { configuredModelEgress, type ModelEgressGateway } from '../../packages/runtime/model-egress.js';
-import { configuredAllowLocalHttp, configuredDataConnectionOptions, type DataConnectionOptions } from '../../packages/runtime/data-connections.js';
+import {
+  configuredAllowLocalHttp,
+  configuredDataConnectionAllowedPrivateHosts,
+  configuredDataConnectionOptions,
+  type DataConnectionOptions,
+} from '../../packages/runtime/data-connections.js';
 import {
   configuredDataHealthAlertDeliverer,
   DataHealthEngine,
@@ -57,6 +62,7 @@ export function createWorker(
   const connOpts = options?.dataConnections ?? configuredDataConnectionOptions(env);
   const computeSecrets = connOpts?.secrets ?? configuredComponentSourceSecrets(env);
   const resolvedAllowLocalHttp = connOpts?.allowLocalHttp ?? configuredAllowLocalHttp(env);
+  const resolvedAllowedPrivateHosts = connOpts?.allowedPrivateHosts ?? configuredDataConnectionAllowedPrivateHosts(env);
   capabilities.functions.attachRuntime({
     db,
     computeRegistry: new ComputeRegistry(db, {
@@ -71,6 +77,7 @@ export function createWorker(
     ? new PipelineSyncScheduler(db, {
         ...connOpts,
         allowLocalHttp: resolvedAllowLocalHttp,
+        ...(resolvedAllowedPrivateHosts?.length ? { allowedPrivateHosts: resolvedAllowedPrivateHosts } : {}),
         functions: capabilities.functions,
       })
     : undefined;

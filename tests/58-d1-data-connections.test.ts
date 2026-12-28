@@ -509,3 +509,62 @@ test('D1 PR-1 regressions: quoted empty CSV rows, CSV incremental watermarks, im
     /markings/i,
   );
 });
+
+test('D1.7: resolveValidatedAddresses enforces default-deny on private hosts and honors explicit allowedPrivateHosts while always blocking metadata IPs', async () => {
+  const { resolveValidatedAddresses, configuredDataConnectionAllowedPrivateHosts } = await import('../packages/runtime/data-connections.js');
+  const privateDns = async (host: string) => {
+    if (host === 'postgres') return [{ address: '172.18.0.2', family: 4 }];
+    if (host === 'metadata-spoof') return [{ address: '169.254.169.254', family: 4 }];
+    if (host === 'linklocal-v6') return [{ address: 'fe80::1', family: 6 }];
+    if (host === 'other-internal') return [{ address: '10.0.0.5', family: 4 }];
+    return [{ address: '93.184.216.34', family: 4 }];
+  };
+
+  // Default (no allowlist): RFC1918 hostnames remain strictly rejected even with allowLocalHttp=true
+  await assert.rejects(
+    () => resolveValidatedAddresses('postgres', true, privateDns, 'postgres_readonly connection'),
+    /private or loopback IP address/,
+  );
+
+  // Explicit allowlist permits named RFC1918 host
+  const allowed = await resolveValidatedAddresses('postgres', true, privateDns, 'postgres_readonly connection', ['postgres']);
+  assert.deepEqual(allowed, [{ address: '172.18.0.2', family: 4 }]);
+
+  // Non-allowlisted private host remains rejected
+  await assert.rejects(
+    () => resolveValidatedAddresses('other-internal', true, privateDns, 'postgres_readonly connection', ['postgres']),
+    /private or loopback IP address/,
+  );
+
+  // Cloud metadata (169.254.169.254, IPv4-mapped ::ffff:169.254.169.254) and IPv6 link-local (fe80::1) remain strictly blocked EVEN if explicitly listed
+  await assert.rejects(
+    () => resolveValidatedAddresses('metadata-spoof', true, privateDns, 'postgres_readonly connection', ['metadata-spoof']),
+    /link-local or metadata IP address/,
+  );
+  await assert.rejects(
+    () => resolveValidatedAddresses('169.254.169.254', true, privateDns, 'postgres_readonly connection', ['169.254.169.254']),
+    /private or link-local IP addresses/,
+  );
+  await assert.rejects(
+    () => resolveValidatedAddresses('::ffff:169.254.169.254', true, privateDns, 'postgres_readonly connection', ['::ffff:169.254.169.254']),
+    /private or link-local IP addresses/,
+  );
+  await assert.rejects(
+    () => resolveValidatedAddresses('linklocal-v6', true, privateDns, 'postgres_readonly connection', ['linklocal-v6']),
+    /link-local or metadata IP address/,
+  );
+
+  // Env helper parses CSV, normalizes case/trailing dots, and falls through blank primary aliases consistently with gateway/worker
+  assert.deepEqual(
+    configuredDataConnectionAllowedPrivateHosts({ FOUNDRY_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: ' Postgres. , db-ro ' }),
+    ['postgres', 'db-ro'],
+  );
+  assert.deepEqual(
+    configuredDataConnectionAllowedPrivateHosts({
+      FOUNDRY_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: '   ',
+      EIGOS_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: 'postgres',
+    }),
+    ['postgres'],
+  );
+  assert.equal(configuredDataConnectionAllowedPrivateHosts({}), undefined);
+});

@@ -27,6 +27,7 @@ import {
 } from './http-compression.js';
 import {
   configuredAllowLocalHttp,
+  configuredDataConnectionAllowedPrivateHosts,
   configuredDataConnectionOptions,
   DataConnections,
   DEFAULT_MAX_UPLOAD_BYTES,
@@ -356,6 +357,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const primaryAllowLocalHttp =
     nonEmptyEnvValue(config.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP)
     ?? foundryEnvNonEmpty('DATA_CONNECTION_ALLOW_LOCAL_HTTP', process.env);
+  const primaryAllowedPrivateHosts =
+    nonEmptyEnvValue(config.EIGOS_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS)
+    ?? foundryEnvNonEmpty('DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS', process.env);
   const fallbackAllowLocalHttp =
     nonEmptyEnvValue(config.MDN_COMPUTE_ALLOW_LOCAL_HTTP)
     ?? nonEmptyEnvValue(process.env.MDN_COMPUTE_ALLOW_LOCAL_HTTP);
@@ -363,6 +367,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     FOUNDRY_PIPELINE_SNAPSHOT_DIR: config.EIGOS_PIPELINE_SNAPSHOT_DIR,
     FOUNDRY_PIPELINE_INPUT_ROOTS: config.EIGOS_PIPELINE_INPUT_ROOTS,
     FOUNDRY_DATA_CONNECTION_SECRET_ALLOWLIST: foundryEnv('DATA_CONNECTION_SECRET_ALLOWLIST'),
+    ...(primaryAllowedPrivateHosts !== undefined
+      ? { FOUNDRY_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: primaryAllowedPrivateHosts }
+      : {}),
     FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_FILE'),
     FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: foundryEnv('COMPONENT_SOURCE_SECRETS_KEY_FILE'),
     ...(primaryAllowLocalHttp !== undefined
@@ -377,8 +384,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const resolvedAllowLocalHttp = options?.dataConnections?.allowLocalHttp
     ?? rawConfiguredDataConnections?.allowLocalHttp
     ?? configuredAllowLocalHttp(dataConnectionEnv);
+  const resolvedAllowedPrivateHosts = options?.dataConnections?.allowedPrivateHosts
+    ?? rawConfiguredDataConnections?.allowedPrivateHosts
+    ?? configuredDataConnectionAllowedPrivateHosts(dataConnectionEnv);
   const configuredDataConnections: DataConnectionOptions | undefined = rawConfiguredDataConnections
-    ? { ...rawConfiguredDataConnections, allowLocalHttp: resolvedAllowLocalHttp }
+    ? {
+        ...rawConfiguredDataConnections,
+        allowLocalHttp: resolvedAllowLocalHttp,
+        ...(resolvedAllowedPrivateHosts?.length ? { allowedPrivateHosts: resolvedAllowedPrivateHosts } : {}),
+      }
     : undefined;
   const listenerSecrets = configuredDataConnections?.secrets ?? configuredComponentSourceSecrets();
   const inboundListeners = new InboundListeners(db, metadata, capabilities.functions, listenerSecrets);
