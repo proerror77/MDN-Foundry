@@ -162,7 +162,40 @@ export class ScheduledActions {
     return ready;
   }
 
+  async nextDelayMs(maxMs = 5000): Promise<number> {
+    const cap = Math.max(10, Math.floor(maxMs));
+    const s = this.db.schema;
+    const { rows: [row] } = await this.db.query<{ delay_ms: number }>(
+      `SELECT GREATEST(10, LEAST(
+         CASE WHEN EXISTS (SELECT 1 FROM ${s}.scheduled_actions WHERE state='started') THEN LEAST($1::int, 1000) ELSE $1::int END,
+         COALESCE(CEIL(EXTRACT(EPOCH FROM (
+           LEAST(
+             (SELECT MIN(LEAST(deadline, GREATEST(run_at, COALESCE(machinery_retry_at, run_at))))
+                FROM ${s}.scheduled_actions WHERE state='scheduled'),
+             (SELECT MIN(deadline) FROM ${s}.scheduled_actions WHERE state='started'),
+             (SELECT MIN(available_at) FROM ${s}.tasks WHERE state='submitted' AND input ? 'scheduledAction'),
+             (SELECT MIN(lease_until) FROM ${s}.tasks WHERE state='working' AND input ? 'scheduledAction')
+           ) - now()
+         )) * 1000), $1::int)
+       ))::int AS delay_ms`,
+      [cap],
+    );
+    const raw = Number(row?.delay_ms);
+    return Math.max(10, Math.min(cap, Number.isFinite(raw) ? raw : cap));
+  }
+
   async promoteOne(): Promise<boolean> {
+    // Read-only probe skips BEGIN + three UPDATE statements + locking SELECT when nothing is started or due.
+    const hasWork = (await this.db.query(
+      `SELECT 1 FROM ${this.db.schema}.scheduled_actions
+        WHERE state='started'
+           OR (state='scheduled' AND (
+             deadline<=now()
+             OR (run_at<=now() AND (machinery_retry_at IS NULL OR machinery_retry_at<=now()))
+           ))
+        LIMIT 1`,
+    )).rows.length > 0;
+    if (!hasWork) return false;
     return this.db.transaction(async (client) => {
       const activeFor = async (release: string) => {
         const planned = await this.metadata.get(release, client);

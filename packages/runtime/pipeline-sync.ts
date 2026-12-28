@@ -676,6 +676,21 @@ export class PipelineSyncScheduler {
    * failed builds or unrelated snapshots), runs the pipeline under the configuring actor's live permissions,
    * and atomically updates checkpoints & schedule state fenced by `claim_token`.
    */
+  async nextDelayMs(maxMs = 5000): Promise<number> {
+    const cap = Math.max(100, Math.floor(maxMs));
+    const { rows: [row] } = await this.db.query<{ delay_ms: number }>(
+      `SELECT GREATEST(100, LEAST($1::int, COALESCE(
+         CEIL(EXTRACT(EPOCH FROM (
+           MIN(GREATEST(next_run_at, COALESCE(lease_until, next_run_at))) - clock_timestamp()
+         )) * 1000), $1::int)))::int AS delay_ms
+       FROM ${this.db.schema}.pipeline_sync_schedules
+       WHERE enabled = true`,
+      [cap],
+    );
+    const raw = Number(row?.delay_ms);
+    return Math.max(100, Math.min(cap, Number.isFinite(raw) ? raw : cap));
+  }
+
   async tickOne(
     metadata: Metadata,
     now?: Date,
@@ -686,6 +701,16 @@ export class PipelineSyncScheduler {
     const s = this.db.schema;
     const leaseDurationMs = Math.max(1000, options.leaseDurationMs ?? LEASE_DURATION_MS);
     const renewIntervalMs = Math.max(250, options.renewIntervalMs ?? LEASE_RENEW_INTERVAL_MS);
+    // Read-only probe avoids opening a BEGIN/COMMIT transaction on every idle tick when no schedule is due.
+    const hasDue = (await this.db.query(
+      `SELECT 1 FROM ${s}.pipeline_sync_schedules
+        WHERE enabled = true
+          AND next_run_at <= $1
+          AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+        LIMIT 1`,
+      [effectiveNow],
+    )).rows.length > 0;
+    if (!hasDue) return null;
     const claimToken = randomUUID();
 
     const claimed = await this.db.transaction(async client => {

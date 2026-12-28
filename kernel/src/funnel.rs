@@ -459,10 +459,32 @@ struct ChangeCommitNotification {
   commit: i64,
 }
 
+/// Fast O(1) index-only lookup of the highest commit_seq in `change_commits` (uses `change_commits_sequence`).
+async fn max_commit_seq(pool: &Arc<PgPool>, snapshot: &Snapshot) -> Result<i64, Failure> {
+  let req = snapshot.request.clone();
+  pool
+    .run(&snapshot.request.database, move |client| {
+      let req = req.clone();
+      Box::pin(async move {
+        let schema = quote(&req.schema);
+        let row = client
+          .query_one(
+            format!("SELECT coalesce(max(commit_seq), 0)::bigint FROM {schema}.change_commits").as_str(),
+            &[],
+          )
+          .await?;
+        Ok::<_, PgOpError>(row.get(0))
+      })
+    })
+    .await
+}
+
 /// Keeps every owner's rows current between queries: wakes immediately on `LISTEN eigos_change_commits` notifications
-/// and runs a periodic sweep every `every` as an unconditional safety net.
-pub async fn follow(state: Shared, every: Duration) {
+/// and runs a periodic sweep every `listener_every` while LISTEN is healthy (or `every` when disconnected).
+pub async fn follow(state: Shared, every: Duration, listener_every: Duration) {
   let mut floor: Option<i64> = None;
+  let mut last_highest: Option<i64> = None;
+  let mut settled_sweeps: u8 = 0;
   let mut seen_loads = 0usize;
   let mut listener: Option<(String, tokio_postgres::Client, UnboundedReceiver<String>)> = None;
 
@@ -480,6 +502,8 @@ pub async fn follow(state: Shared, every: Duration) {
     if loads != seen_loads {
       seen_loads = loads;
       floor = None;
+      last_highest = None;
+      settled_sweeps = 0;
       need_sweep = true;
     }
 
@@ -489,6 +513,7 @@ pub async fn follow(state: Shared, every: Duration) {
       .is_some_and(|(url, client, _)| url == &db_url && !client.is_closed());
     if !listener_valid {
       listener = None;
+      settled_sweeps = 0;
       if let Ok((client, rx)) = connect_listener(&db_url).await
         && client.batch_execute("LISTEN eigos_change_commits").await.is_ok()
       {
@@ -524,11 +549,12 @@ pub async fn follow(state: Shared, every: Duration) {
                 }
                 None => {
                   listener = None;
+                  settled_sweeps = 0;
                   need_sweep = true;
                 }
               }
             }
-            _ = tokio::time::sleep(every) => {
+            _ = tokio::time::sleep(listener_every) => {
               need_sweep = true;
             }
           }
@@ -544,6 +570,7 @@ pub async fn follow(state: Shared, every: Duration) {
 
     let Some(snapshot) = state.snapshot.read().await.clone() else { continue };
     if !notified_owners.is_empty() {
+      settled_sweeps = 0;
       for (owner, latest) in notified_owners {
         if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner) {
           let _ = catch_up(&state, &owner, &owner, Some(latest)).await;
@@ -555,6 +582,13 @@ pub async fn follow(state: Shared, every: Duration) {
     }
 
     if need_sweep {
+      if !snapshot.rls_restricted && settled_sweeps >= 2
+        && let Some(prev_highest) = last_highest
+        && let Ok(current_max) = max_commit_seq(&state.pool, &snapshot).await
+        && current_max <= prev_highest
+      {
+        continue;
+      }
       let from = if snapshot.rls_restricted {
         0
       } else {
@@ -569,6 +603,12 @@ pub async fn follow(state: Shared, every: Duration) {
         }
       }
       if !snapshot.rls_restricted {
+        if last_highest == Some(highest) {
+          settled_sweeps = settled_sweeps.saturating_add(1);
+        } else {
+          last_highest = Some(highest);
+          settled_sweeps = 0;
+        }
         floor = Some((highest - 1000).max(0));
       }
     }

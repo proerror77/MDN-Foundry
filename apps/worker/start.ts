@@ -123,7 +123,12 @@ export function createWorker(
     new ScheduledActions(db, metadata, capabilities.scheduledTerminals),
     new ScheduledActionRunner(db, metadata, tasks, capabilities.actions),
     undefined,
-    pipelineSync ? { tickOne: () => pipelineSync.tickOne(metadata) } : undefined,
+    pipelineSync
+      ? {
+          tickOne: () => pipelineSync.tickOne(metadata),
+          nextDelayMs: (maxMs?: number) => pipelineSync.nextDelayMs(maxMs),
+        }
+      : undefined,
     new WorkflowMonitors(db, metadata, metadata.ontologyId, new Automation(db,metadata,capabilities.actions)),
     dataHealthScheduler
       ? {

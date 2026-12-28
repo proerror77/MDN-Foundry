@@ -3593,6 +3593,18 @@ export class Automation {
   }
   async runOne(signal = AbortSignal.timeout(120000)): Promise<boolean> {
     signal.throwIfAborted();
+    // Read-only probe skips BEGIN, dead-letter UPDATE, SAVEPOINT, and locking SELECT on idle ticks.
+    const hasDue = (await this.db.query(
+      `SELECT 1 FROM ${this.db.schema}.workflow_runs r
+        WHERE (r.state='pending' AND r.available_at<=now())
+           OR (r.state='working' AND r.lease_until<now())
+           OR (r.state='waiting-proposal' AND EXISTS (
+             SELECT 1 FROM ${this.db.schema}.tasks task WHERE task.id=r.proposal_task
+             AND task.state IN ('completed','failed','canceled')))
+           OR (r.state IN ('waiting-proposal','waiting-approval') AND r.proposal_deadline<=now())
+        LIMIT 1`,
+    )).rows.length > 0;
+    if (!hasDue) return false;
     const token = randomUUID();
     const claim = await this.db.transaction(async (client) => {
       const deadLettered = await this.db.query<{ id: string; owner: string; ontology: string; proposal_task: string | null }>(

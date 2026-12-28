@@ -447,13 +447,20 @@ export function mapDeliveryAttemptRow(row: Record<string, unknown>): ProcessNoti
   };
 }
 
+const dispatchTableConfirmed = new WeakSet<Database>();
+
 async function hasDispatchTable(db: Database, client: Sql): Promise<boolean> {
+  if (dispatchTableConfirmed.has(db)) return true;
   const { rows: [row] } = await db.query<{ present: string | null }>(
     `SELECT to_regclass($1)::text AS present`,
     [`${db.schema}.process_notification_dispatch`],
     client,
   );
-  return Boolean(row?.present);
+  if (row?.present) {
+    dispatchTableConfirmed.add(db);
+    return true;
+  }
+  return false;
 }
 
 export async function syncProcessNotificationDispatchTx(
@@ -772,6 +779,26 @@ export class ProcessNotifications {
    */
   async deliverOne(): Promise<boolean> {
     const s = this.db.schema;
+    // Read-only probe skips BEGIN + locking UPDATE + COMMIT when no pending notification is due.
+    const useDispatch = await hasDispatchTable(this.db, this.db.pool);
+    const hasDispatchDue = useDispatch
+      ? (await this.db.query(
+          `SELECT 1 FROM ${s}.process_notification_dispatch
+            WHERE inbox_state = 'pending'
+              AND available_at <= now()
+              AND (lease_until IS NULL OR lease_until <= now())
+            LIMIT 1`,
+        )).rows.length > 0
+      : false;
+    if (!hasDispatchDue) {
+      if (this.db.ownerIsolation) return false;
+      const hasDirectDue = (await this.db.query(
+        `SELECT 1 FROM ${s}.process_notifications
+          WHERE state = 'pending' AND available_at <= now()
+          LIMIT 1`,
+      )).rows.length > 0;
+      if (!hasDirectDue) return false;
+    }
     const claimToken = randomUUID();
     const claimed = await this.db.transaction(async client => {
       if (await hasDispatchTable(this.db, client)) {
