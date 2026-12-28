@@ -160,6 +160,9 @@ test('a cross-scope source edge cannot be attributed to a same-id local root', a
   const g = await graph();
   assert.equal((await g.readBatch(refs('Parent', 3)))[2]!.properties.total, 0);
   assert.equal(await g.linkedTargets(refs('Root', 3), 'children'), undefined);
+  const projected = await g.followBatch(refs('Root', 3), 'children', 'Root', 'Root', { targetFields: ['label'] });
+  assert.deepEqual(projected.bySource.get('3'), []);
+  assert.deepEqual(projected.bySource.get('1')!.map(item => item.properties), [{ label: 'visible' }, { label: 'visible' }]);
 });
 
 test('batching keeps the complete relationship limit', async t => {
@@ -264,4 +267,85 @@ test('linked sums cannot share a derived child value across owners and pages', a
   for (const root of roots) result.push(batch ? batch.get(digest(root))! : await next.follow(root, 'mixed'));
   assert.deepEqual(result, expected);
   assert.deepEqual(permissions(next.access), permissions(old.access));
+});
+
+test('47 projected follows return only masked stored fields without reverse reads for linked sums', async t => {
+  const { db, graph, bind } = await seed(t);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'RootMixed','Root',n::text,'Mixed',n::text,false,false FROM generate_series(1,47) n`, bind);
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES ('LinkedReads','Mixed',$1::jsonb)`,
+    [JSON.stringify({ properties: { value: { all: [{ op: 'equals', property: 'id', value: '2' }] } } })]);
+  const old = await graph(), g = await graph(), roots = refs('Root', 47);
+  const reads = t.mock.method(db, 'readQuery');
+  const full = await old.followBatch(roots, 'mixed', 'Root', 'Root');
+  assert.equal(full.bySource.get('1')![0]!.properties.sum, 24);
+  const prior = reads.mock.callCount();
+  reads.mock.resetCalls();
+  const scope = createBoundedReadsScope(g);
+  t.after(() => scope.close());
+  assert.equal(scope.objects.supportsFollowBatchTargetFields, true);
+  const result = await scope.objects.followBatch([...roots, roots[0]!], 'mixed', 'Root', 'Root', { targetFields: ['value'] });
+  t.diagnostic(`47 linked roots: full SELECTs=${prior}, projected SELECTs=${reads.mock.callCount()}`);
+  assert.ok(reads.mock.callCount() > 0 && reads.mock.callCount() <= 4 && reads.mock.callCount() < prior);
+  for (const [id, items] of full.bySource) {
+    assert.deepEqual(result.bySource.get(id), items.map(item => ({ ...item, properties: { value: item.properties.value } })));
+  }
+  assert.deepEqual(result.targetOwners, full.targetOwners);
+  assert.deepEqual(result.bySource.get('1')![0]!.properties, { value: null });
+  assert.deepEqual(result.bySource.get('2')![0]!.properties, { value: 2 });
+  assert.equal(result.bySource.size, 47);
+  assert.equal(result.truncated, false);
+  const masked = await g.query({ type: 'Mixed', where: { id: '1' }, select: ['value'] });
+  assert.deepEqual(masked.items[0]!.properties, { value: null });
+  const denied = await graph(), fork = await denied.access.fork();
+  t.mock.method(denied.access, 'fork', async () => fork);
+  t.mock.method(fork, 'canReturn', async () => false);
+  await assert.rejects(denied.followBatch(roots, 'mixed', 'Root', 'Root', { targetFields: ['label'] }), /permissions changed/);
+});
+
+test('projected follow preserves row filtering, empty roots, truncation, source access and capture', async t => {
+  const { graph } = await seed(t);
+  const g = await graph(), roots = refs('Root', 3);
+  const options = { targetFields: ['id'] };
+  const result = await g.followBatch(roots, 'children', 'Root', 'Root', options);
+  assert.deepEqual(result.bySource.get('1')!.map(item => item.properties), [{ id: '10' }, { id: '2' }]);
+  assert.deepEqual(result.bySource.get('3'), []);
+  const limited = await g.followBatch(roots, 'children', 'Root', 'Root', { ...options, perSourceLimit: 1, truncate: true });
+  assert.equal(limited.truncated, true);
+  assert.deepEqual(limited.bySource.get('1'), result.bySource.get('1')!.slice(0, 1));
+  await assert.rejects(g.followBatch([{ type: 'Root', id: '0' }], 'children', 'Root', 'Root', options), PermissionDenied);
+  for (const field of ['double', 'foo', 'label.x']) {
+    await assert.rejects(g.followBatch(roots, 'children', 'Root', 'Root', { targetFields: [field] }), /stored properties/);
+  }
+  await assert.rejects(g.followBatch(roots, 'children', 'Root', 'Root', { ...options, sourcesVerified: true }), /standalone/);
+  g.access.enableObjectReadCapture();
+  const captured = await g.followBatch(roots, 'children', 'Root', 'Root', options);
+  assert.deepEqual(captured.bySource, result.bySource);
+  assert.ok(g.access.capturedObjectReadsSnapshot().some(item => item.type === 'Child'));
+});
+
+test('simple stored selections avoid linked enrichment but derived inputs and cursor identity retain it', async t => {
+  const { graph, db, bind } = await seed(t);
+  const g = await graph(), reads = t.mock.method(db, 'readQuery');
+  const args = { type: 'Mixed', select: ['label'], filter: { op: 'lte' as const, property: 'value', value: 47 } };
+  const selected = await g.queryAll(args);
+  assert.equal(selected.length, 48);
+  assert.deepEqual(selected[0]!.properties, { label: 'hidden' });
+  assert.equal(reads.mock.callCount(), 1);
+  reads.mock.resetCalls();
+  const page = await g.query({ type: 'Mixed', where: { id: '1' }, select: ['label'] });
+  assert.deepEqual(page.items, [selected[1]]);
+  assert.equal(reads.mock.callCount(), 1);
+  const derived = await g.query({ type: 'Mixed', where: { id: '1' }, select: ['sum'] });
+  assert.deepEqual(derived.items[0]!.properties, { sum: 24 });
+  assert.deepEqual(await g.queryAll({ type: 'Mixed', where: { sum: 24 }, select: ['label'] }), page.items);
+  const small = { ...args, filter: { ...args.filter, value: 2 }, limit: 1 };
+  const first = await g.query(small);
+  assert.ok(first.cursor);
+  assert.deepEqual((await g.query({ ...small, cursor: first.cursor })).items, page.items);
+  await db.query(`DELETE FROM ${db.schema}.links WHERE projection=$1 AND owner=$2 AND type='MixedChildren' AND to_id='10'`, bind);
+  await assert.rejects(g.query({ ...small, cursor: first.cursor }), { name: 'ZodError' });
+  g.access.enableObjectReadCapture();
+  await g.query({ type: 'Mixed', where: { id: '1' }, select: ['label'] });
+  assert.ok(g.access.capturedObjectReadsSnapshot().some(item => item.type === 'Child'));
 });

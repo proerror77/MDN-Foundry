@@ -181,9 +181,11 @@ export interface FollowBatchOptions {
   sourcesVerified?: boolean;
   /** Request the visible link fields too. An unsupported traversal omits edgesBySource. */
   includeLinkProperties?: boolean;
+  /** Return only these top-level stored fields of each masked target. Omit for complete targets. */
+  targetFields?: readonly string[];
 }
 export interface FollowBatchResult {
-  /** Authorized, masked, derived-enriched targets keyed by `source.id` in deterministic `id COLLATE "C"` order. */
+  /** Authorized, masked targets (derived-enriched unless projected) keyed by `source.id` in deterministic `id COLLATE "C"` order. */
   bySource: Map<string, ObjectData[]>;
   /** Same keys and target order as bySource. If absent, callers needing properties must use readLinks. */
   edgesBySource?: Map<string, { target: ObjectData; properties: Record<string, unknown> }[]>;
@@ -1317,6 +1319,22 @@ export class Objects {
       return { ...enriched, properties };
     };
     const pushed = await this.scalarCandidates(args, among);
+    // Extended cursors bind the full enriched result, including unselected derived values.
+    // Only skip enrichment when authorization and ordering are complete and no cursor is involved.
+    const selected = args.select;
+    if (derived && selected && pushed?.ordered && !args.cursor && (complete || pushed.objects.length <= args.limit)
+      && !among && !args.from && !args.asOf && !this.model.scenario && !this.model.evaluation
+      && !this.change && !this.overriddenOwner && !this.db.objectScoped(this.client)
+      && !this.model.interfaces.has(args.type) && !processLogTarget(this.model, args.type)
+      && ![scenarioMetadataType, documentType, documentChunkType].includes(args.type)
+      && !this.access.capturingObjectReads && !capturingDecisionReads()
+      && fields.every(field => !field.includes('.') && Object.hasOwn(definitions, field) && !definitions[field]?.derived)) {
+      return { items: pushed.objects.map(object => ({
+        ...object,
+        properties: Object.fromEntries(selected.map(field =>
+          [field, this.visibleViewField(args.type, field) ? object.properties[field] ?? null : null])),
+      })), cursor: undefined };
+    }
     let matching: ObjectData[];
     if (pushed) {
       matching = [];
@@ -2524,6 +2542,7 @@ export class Objects {
     if (eligible) this.access.adoptReads(access);
     return eligible;
   }
+  get supportsFollowBatchTargetFields(): true { return true; }
   /**
    * Expands one `(sourceType, link)` across many sources in batches under the same security rules
    * as `follow()`. Additional checks and database round trips depend on the model, available
@@ -2558,7 +2577,35 @@ export class Objects {
       throw new InvalidInput('Relationship read limit is out of range');
     }
     const effectiveView = view ?? sourceType;
-    if (capturingDecisionReads()) {
+    const targetFields = options.targetFields === undefined ? undefined
+      : z.array(propertyPathSchema).min(1).max(30).parse(options.targetFields);
+    let projectedNav: ReturnType<PublishedOntology['navigation']> | undefined;
+    if (targetFields) {
+      if (options.sourcesVerified || options.sourceOwners || options.includeLinkProperties) {
+        throw new InvalidInput('Target fields require a standalone relationship read');
+      }
+      if (effectiveView !== sourceType) this.access.definition(this.model, 'interface', effectiveView);
+      this.access.read(this.model, sourceType);
+      projectedNav = this.model.navigation(sourceType, link, effectiveView);
+      this.access.definition(this.model, 'link', projectedNav.link);
+      this.access.read(this.model, projectedNav.target);
+      const properties = this.model.object(projectedNav.target).properties;
+      if (targetFields.some(field => field.includes('.') || !Object.hasOwn(properties, field) || properties[field]?.derived)) {
+        throw new InvalidInput('Target fields must be top-level stored properties');
+      }
+      sources = uniqueIds.map(id => ({ type: sourceType, id }));
+      options = { perSourceLimit: maximum, truncate: options.truncate, targetFields };
+    }
+    const projectTarget = targetFields && ((object: ObjectData): ObjectData => ({
+      ...object,
+      properties: Object.fromEntries(targetFields.filter(field => Object.hasOwn(object.properties, field))
+        .map(field => [field, object.properties[field]])),
+    }));
+    // Ownerless refs can only share the batch after checking all source rows and scopes in this snapshot.
+    const individual = capturingDecisionReads() || (projectedNav && (effectiveView !== sourceType
+      || !this.canBatchDerived(sources, projectedNav.target)
+      || (this.client !== this.db.pool && !await this.localDerivedBatch(sources, projectedNav))));
+    if (individual) {
       let truncated = false;
       for (const id of uniqueIds) {
         const ref = { type: sourceType, id };
@@ -2584,10 +2631,11 @@ export class Objects {
           bySource.set(id, items);
         }
       }
+      if (projectTarget) for (const [id, items] of bySource) bySource.set(id, items.map(projectTarget));
       return { bySource, targetOwners, truncated };
     }
     if (effectiveView !== sourceType) this.access.definition(this.model, 'interface', effectiveView);
-    const nav = this.model.navigation(sourceType, link, effectiveView);
+    const nav = projectedNav ?? this.model.navigation(sourceType, link, effectiveView);
     const targetHasDerived = nav.target !== scenarioMetadataType
       && Object.values(this.model.object(nav.target).properties).some(property => property.derived);
     const sourceHasDerived = sourceType !== scenarioMetadataType
@@ -2596,7 +2644,7 @@ export class Objects {
     const requestEdges = options.includeLinkProperties === true && this.canBatchDerived(sources, nav.target)
       && this.access.canSeeModelData(label)
       && (!options.sourceOwners || uniqueIds.every(id => options.sourceOwners!.get(id) === this.owner));
-    if (this.client === this.db.pool && (requestEdges || targetHasDerived || (!options.sourcesVerified && sourceHasDerived))) {
+    if (this.client === this.db.pool && (targetFields || requestEdges || targetHasDerived || (!options.sourcesVerified && sourceHasDerived))) {
       const access = await this.access.fork();
       let adopted = false;
       try {
@@ -2808,7 +2856,9 @@ export class Objects {
     await this.linkedSecurityReads(rawList);
     const visibleList = rawList.map(record => this.visible(record));
     let enrichedList = visibleList;
-    if (targetHasDerived && visibleList.length) {
+    if (projectTarget) {
+      enrichedList = visibleList.map(projectTarget);
+    } else if (targetHasDerived && visibleList.length) {
       const evaluator = this.derivedProperties();
       await evaluator.prefetch(visibleList);
       enrichedList = await Promise.all(visibleList.map(object => evaluator.enrich(object)));
