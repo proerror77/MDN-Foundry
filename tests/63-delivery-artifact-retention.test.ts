@@ -193,10 +193,40 @@ test('DeliveryArtifactRetention prunes expired D1/D2 rows while preserving lates
     checks: [{ name: 'second', passed: true }],
   });
 
-  const supersededBundle = await bundles.create(accessA, model, {
+  const oldCandidate = {
     name: 'superseded-bundle',
     ontologyRelease: model.release,
     agentConfigDigest: sha256Hex('agent-old'),
+    pipelines: { feed: { pipelineId: pipeA.id, version: pipeA.version, definitionDigest: pipeA.definitionDigest, buildId: b1.id } },
+  };
+  await f.db.transaction(async tx => {
+    await f.db.query(`LOCK TABLE ${f.db.schema}.candidate_bundles IN SHARE MODE`, [], tx);
+    await assert.rejects(bundles.create(accessA, model, oldCandidate), { code: '55P03' });
+  });
+  // A publisher may inspect builds but must not need the right to change them. Roll back
+  // this role and its test bundle together so neither leaks into the retention assertions.
+  const publishAsBuildReader = (isolation: 'READ COMMITTED' | 'REPEATABLE READ' | 'SERIALIZABLE') =>
+    f.db.transaction(async tx => {
+      const role = 'bundle_reader_' + randomUUID().replaceAll('-', '');
+      const schema = f.db.schema;
+      await f.db.query(`SET TRANSACTION ISOLATION LEVEL ${isolation};
+        SAVEPOINT before_role;
+        CREATE ROLE ${role} NOLOGIN;
+        GRANT USAGE ON SCHEMA ${schema} TO ${role};
+        GRANT SELECT ON ${schema}.releases, ${schema}.pipeline_definitions, ${schema}.pipeline_builds TO ${role};
+        GRANT SELECT, INSERT ON ${schema}.candidate_bundles TO ${role};
+        SET LOCAL ROLE ${role}`, [], tx);
+      const created = await bundles.create(accessA, model, oldCandidate, tx);
+      assert.equal(created.duplicate, false);
+      await f.db.query('ROLLBACK TO SAVEPOINT before_role', [], tx);
+    });
+  await publishAsBuildReader('READ COMMITTED');
+  await assert.rejects(publishAsBuildReader('REPEATABLE READ'), { code: '42501' });
+  await assert.rejects(publishAsBuildReader('SERIALIZABLE'), { code: '42501' });
+  const supersededBundle = await f.db.transaction(async tx => {
+    const created = await bundles.create(accessA, model, oldCandidate, tx);
+    await assert.rejects(new DeliveryArtifactRetention(f.db).prune({ days: 90 }), { code: '55P03' });
+    return created;
   });
   const evalSuperseded = await bundles.recordEvaluation(accessA, model, {
     bundleDigest: supersededBundle.bundleDigest,
@@ -270,4 +300,72 @@ test('DeliveryArtifactRetention prunes expired D1/D2 rows while preserving lates
 
   // Owner B completely untouched
   assert.equal((await f.db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [bOtherOld.id])).rowCount, 1, 'other owner untouched');
+});
+
+test('retention protects scoped release evidence beyond the last three builds and follows replay parents', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const { db, model } = f;
+  const s = db.schema, owner = 'bundle-owner', ontology = model.document.id;
+  const pipelineId = randomUUID();
+  const ids = Array.from({length: 11}, () => randomUUID());
+  const [one, two, three, pinned, parent, rollback, old, foreign, otherOntology, wrongPipe, orphan] = ids;
+  await db.query(
+    `INSERT INTO ${s}.pipeline_definitions
+      (id,owner,ontology,name,version,definition_digest,definition,target_datasource,created_by)
+     VALUES ($1,$2,$3,'feed','1','test','{}','TestInventory',$2)`, [pipelineId, owner, ontology],
+  );
+  await db.query(
+    `INSERT INTO ${s}.pipeline_builds
+      (id,owner,ontology,release,pipeline_id,input_snapshot_ids,parent_build_id,mode,state,
+       expectation_report,output_classification,started_by,started_at,finished_at)
+     SELECT id,$2,$3,$4,$5,'{}',CASE WHEN i=4 THEN $6::uuid END,
+       CASE WHEN i=4 THEN 'replay_quarantined' ELSE 'full' END,'succeeded','[]','{}',$2,
+       date '2026-01-20' - i::int,date '2026-01-20' - i::int
+     FROM unnest($1::uuid[]) WITH ORDINALITY x(id,i)`,
+    [ids, owner, ontology, model.release, pipelineId, parent],
+  );
+  await db.query(
+    `INSERT INTO ${s}.pipeline_row_outcomes
+      (id,build_id,owner,ontology,input_snapshot_id,row_locator,outcome,created_at)
+     SELECT gen_random_uuid(),id,$2,$3,gen_random_uuid(),'1','emitted',started_at
+     FROM ${s}.pipeline_builds WHERE id=ANY($1::uuid[])`, [ids, owner, ontology],
+  );
+  const bundle = async (state: string, pipelines: unknown, actor = owner, domain = ontology) => {
+    const key = sha256Hex(randomUUID());
+    await db.query(
+      `INSERT INTO ${s}.candidate_bundles
+        (bundle_digest,owner,ontology,name,ontology_release,projection_fingerprint,manifest,state,created_by)
+       VALUES ($1,$2,$3,'fixture',$4,'fingerprint',$5,$6,$2)`,
+      [key, actor, domain, model.release, JSON.stringify({ pipelines }), state],
+    );
+    return key;
+  };
+  const ref = (buildId: string) => ({ feed: { pipelineId, buildId } });
+  await bundle('approved', {
+    ...ref(pinned!.toUpperCase()), wrong: { pipelineId: randomUUID(), buildId: wrongPipe },
+    legacy: { pipelineId }, invalid: { pipelineId, buildId: 'malformed' },
+  });
+  await bundle('draft', null);
+  await bundle('draft', []);
+  await bundle('draft', ref(foreign!), 'other-owner');
+  await bundle('draft', ref(otherOntology!), owner, 'OtherOntology');
+  await bundle('superseded', ref(old!));
+  const activated = await bundle('superseded', ref(rollback!));
+  await db.query(
+    `INSERT INTO ${s}.bundle_activation_receipts
+      (release,bundle_digest,projection_fingerprint,verified_policies) VALUES ($1,$2,'fingerprint','[]')`,
+    [model.release, activated],
+  );
+  const options = { days: 7, now: new Date('2026-02-01'), preserveLatestBuildsPerPipeline: 3, preserveLatestObjectOutcomes: true };
+  const retention = new DeliveryArtifactRetention(db);
+  const preview = await retention.prune({ ...options, dryRun: true });
+  assert.equal(preview.deleted.pipelineBuilds, 5);
+  assert.equal(preview.deleted.pipelineRowOutcomes, 5);
+  assert.equal((await db.query(`SELECT 1 FROM ${s}.pipeline_builds WHERE id=$1`, [orphan])).rowCount, 1);
+  assert.deepEqual(await retention.prune(options), { ...preview, dryRun: false });
+  const { rows } = await db.query<{id: string}>(
+    `SELECT b.id FROM ${s}.pipeline_builds b JOIN ${s}.pipeline_row_outcomes o ON o.build_id=b.id ORDER BY b.id`,
+  );
+  assert.deepEqual(rows.map(r => r.id), [one, two, three, pinned, parent, rollback].sort());
 });
