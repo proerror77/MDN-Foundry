@@ -2065,6 +2065,37 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }, opts);
     },
   },
+  {
+    id: 'time-series-points-metadata-indexes-v1',
+    phase: 'expand',
+    description: 'Partial indexes on time_series_points for O(1) CRS, object binding, classification, and markings checks during ingestion',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const table = 'time_series_points';
+      const present = await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`]);
+      if (!present.rows[0]?.reg) return;
+      await createIndexConcurrently(db, {
+        name: 'time_series_points_crs_meta',
+        table,
+        definition: `(owner, projection, sync, series_id) WHERE crs IS NOT NULL`,
+      }, opts);
+      await createIndexConcurrently(db, {
+        name: 'time_series_points_bound_object',
+        table,
+        definition: `(owner, projection, sync, series_id, recorded_at DESC) WHERE object_type IS NOT NULL AND object_id IS NOT NULL`,
+      }, opts);
+      await createIndexConcurrently(db, {
+        name: 'time_series_points_classification',
+        table,
+        definition: `(owner, projection, sync, series_id, recorded_at DESC) WHERE classification IS NOT NULL`,
+      }, opts);
+      await createIndexConcurrently(db, {
+        name: 'time_series_points_markings',
+        table,
+        definition: `(owner, projection, sync, series_id, recorded_at DESC) WHERE markings IS NOT NULL`,
+      }, opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {

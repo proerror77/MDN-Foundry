@@ -69,6 +69,15 @@ export const ingestTimeSeriesSchema = z.strictObject({
   points: z.array(timeSeriesPointInputSchema).min(1).max(10_000),
 });
 
+export const ingestTimeSeriesBatchSchema = z
+  .strictObject({
+    items: z.array(ingestTimeSeriesSchema).min(1).max(200),
+  })
+  .refine(
+    batch => batch.items.reduce((sum, item) => sum + item.points.length, 0) <= 10_000,
+    'Total points across a time series batch cannot exceed 10,000',
+  );
+
 export const timeSeriesWindowSchema = z.strictObject({
   kind: z.enum(['tumbling', 'sliding']).default('tumbling'),
   sizeMs: z.number().int().min(1_000).max(365 * 86_400_000),
@@ -164,7 +173,19 @@ export async function initializeTimeSeries(db: Database) {
     ALTER TABLE ${db.schema}.time_series_points ADD COLUMN IF NOT EXISTS classification jsonb;
     ALTER TABLE ${db.schema}.time_series_points ADD COLUMN IF NOT EXISTS markings jsonb;
     CREATE INDEX IF NOT EXISTS time_series_points_range
-      ON ${db.schema}.time_series_points(owner, projection, sync, series_id, ts DESC);`);
+      ON ${db.schema}.time_series_points(owner, projection, sync, series_id, ts DESC);
+    CREATE INDEX IF NOT EXISTS time_series_points_crs_meta
+      ON ${db.schema}.time_series_points(owner, projection, sync, series_id)
+      WHERE crs IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS time_series_points_bound_object
+      ON ${db.schema}.time_series_points(owner, projection, sync, series_id, recorded_at DESC)
+      WHERE object_type IS NOT NULL AND object_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS time_series_points_classification
+      ON ${db.schema}.time_series_points(owner, projection, sync, series_id, recorded_at DESC)
+      WHERE classification IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS time_series_points_markings
+      ON ${db.schema}.time_series_points(owner, projection, sync, series_id, recorded_at DESC)
+      WHERE markings IS NOT NULL;`);
 }
 
 const MAX_TIME_SERIES_SCAN_ROWS = 250_000;
@@ -414,6 +435,49 @@ export class TimeSeriesSync {
     return rows;
   }
 
+  private async findSeriesReferrersBatch(
+    model: PublishedOntology,
+    owner: string,
+    pairs: readonly { sync: string; seriesId: string }[],
+    client?: Sql,
+  ): Promise<Map<string, { type: string; id: string; prop: string; properties: Record<string, unknown> }[]>> {
+    const bySeries = new Map<string, { type: string; id: string; prop: string; properties: Record<string, unknown> }[]>();
+    if (!pairs.length) return bySeries;
+    const columns = timeSeriesRefColumns(model);
+    if (!columns.length) return bySeries;
+    const { rows } = await this.db.query<{
+      sync: string;
+      series_id: string;
+      type: string;
+      id: string;
+      prop: string;
+      properties: Record<string, unknown>;
+    }>(
+      `SELECT p.sync, p.series_id, o.type, o.id, r.prop, o.properties
+       FROM ${this.db.schema}.objects o
+       JOIN jsonb_to_recordset($3::jsonb) AS r(type text, prop text) ON r.type=o.type
+       JOIN jsonb_to_recordset($4::jsonb) AS p(sync text, series_id text)
+         ON jsonb_typeof(o.properties->r.prop)='object'
+        AND o.properties->r.prop->>'sync'=p.sync
+        AND o.properties->r.prop->>'seriesId'=p.series_id
+       WHERE o.projection=$1 AND o.owner=$2`,
+      [
+        model.projection,
+        owner,
+        JSON.stringify(columns),
+        JSON.stringify(pairs.map(p => ({ sync: p.sync, series_id: p.seriesId }))),
+      ],
+      client,
+    );
+    for (const row of rows) {
+      const key = `${row.sync}\0${row.series_id}`;
+      const list = bySeries.get(key) ?? [];
+      list.push({ type: row.type, id: row.id, prop: row.prop, properties: row.properties });
+      bySeries.set(key, list);
+    }
+    return bySeries;
+  }
+
   private assertMarkingsAuthorized(access: Access, markings: readonly string[]) {
     for (const marking of markings) {
       if (!access.securityMarkings.includes(marking)) {
@@ -657,6 +721,370 @@ export class TimeSeriesSync {
         this.db.recordTouchedScope(client, targetOwner);
         await access.refresh(client);
         return { sync: input.sync, seriesId: input.seriesId, written: rows.length };
+      }),
+    );
+  }
+
+  async ingestBatch(access: Access, model: PublishedOntology, raw: unknown) {
+    if (model.scenario) throw new Conflict('Time series ingestion requires a live publication');
+    const batch = ingestTimeSeriesBatchSchema.parse(raw);
+    await access.refresh();
+    access.require(model.document.id, 'view_definition', model.document.id);
+
+    const authorizedDatasources = new Set<string>();
+    const authorizedSyncs = new Set<string>();
+    const incomingCrsBySeries = new Map<string, Crs>();
+    const incomingObjectBySeries = new Map<string, { type: string; id: string }>();
+    const incomingClsBySeries = new Map<string, Classification>();
+    const incomingMarkingsBySeries = new Map<string, Set<string>>();
+    const distinctSeries = new Map<string, { sync: string; seriesId: string }>();
+
+    for (const item of batch.items) {
+      if (item.datasource) {
+        if (!authorizedDatasources.has(item.datasource)) {
+          access.definition(model, 'datasource', item.datasource);
+          access.require(model.document.id, 'ingest_source' as Permission, `${model.document.id}/datasource/${item.datasource}`);
+          const source = model.sources.get(item.datasource);
+          if (!source) throw new NotFound('Datasource mapping is unavailable');
+          const provider = model.functions.get(source.function)?.source;
+          if (provider) access.source(model, provider);
+          authorizedDatasources.add(item.datasource);
+        }
+      } else if (!authorizedSyncs.has(item.sync)) {
+        access.require(model.document.id, 'ingest_source' as Permission, `${model.document.id}/timeseries/${item.sync}`);
+        authorizedSyncs.add(item.sync);
+      }
+
+      const itemMarkings = normalizeMarkings(item.markings);
+      if (item.classification) {
+        access.requireDataClassification(item.classification);
+      }
+      if (itemMarkings) {
+        this.assertMarkingsAuthorized(access, itemMarkings);
+      }
+
+      const crsSet = new Set(item.points.flatMap(p => (p.crs ? [p.crs] : [])));
+      if (crsSet.size > 1) throw new Conflict('Cross-CRS geotemporal series points are forbidden within one batch');
+      const incomingCrs = [...crsSet][0];
+      const seriesKey = `${item.sync}\0${item.seriesId}`;
+      distinctSeries.set(seriesKey, { sync: item.sync, seriesId: item.seriesId });
+
+      if (incomingCrs) {
+        const prevCrs = incomingCrsBySeries.get(seriesKey);
+        if (prevCrs && prevCrs !== incomingCrs) {
+          throw new Conflict('Cross-CRS geotemporal series points are forbidden within one batch');
+        }
+        incomingCrsBySeries.set(seriesKey, incomingCrs);
+      }
+      if (item.object) {
+        const prevObj = incomingObjectBySeries.get(seriesKey);
+        if (prevObj && (prevObj.type !== item.object.type || prevObj.id !== item.object.id)) {
+          throw new Conflict('Time series is already bound to another object');
+        }
+        incomingObjectBySeries.set(seriesKey, item.object);
+      }
+      if (item.classification) {
+        const prevCls = incomingClsBySeries.get(seriesKey);
+        incomingClsBySeries.set(
+          seriesKey,
+          prevCls ? combineClassification(prevCls, item.classification)! : item.classification,
+        );
+      }
+      if (itemMarkings) {
+        const set = incomingMarkingsBySeries.get(seriesKey) ?? new Set<string>();
+        for (const m of itemMarkings) set.add(m);
+        incomingMarkingsBySeries.set(seriesKey, set);
+      }
+    }
+
+    const targetOwner = access.principal.owner;
+    const actorOwner = access.actorOwner;
+    access.requireWriteScope(targetOwner);
+
+    const orderedSeries = [...distinctSeries.values()].sort((a, b) =>
+      a.sync.localeCompare(b.sync) || a.seriesId.localeCompare(b.seriesId),
+    );
+    const lockKeys = orderedSeries.map(s =>
+      this.db.lockKey('time-series-crs', targetOwner, model.document.id, s.sync, s.seriesId),
+    );
+
+    return this.db.withOwner(actorOwner, () =>
+      this.db.transaction(async client => {
+        await this.db.setOwner(client, actorOwner);
+        await this.db.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))', [
+          this.db.lockKey('publication', model.document.id),
+        ], client);
+        const activeRelease = (
+          await this.db.query<{ release: string }>(
+            `SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`,
+            [model.document.id],
+            client,
+          )
+        ).rows[0]?.release;
+        if (activeRelease !== model.release) {
+          throw new Conflict('Time series ingestion requires the current active publication');
+        }
+        await this.db.query(
+          `SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM unnest($1::text[]) AS k`,
+          [lockKeys],
+          client,
+        );
+        const projections = await this.projectionLineage(model, client);
+
+        if (incomingCrsBySeries.size > 0) {
+          const crsPairs = [...incomingCrsBySeries.keys()].map(key => distinctSeries.get(key)!);
+          const { rows: crsRows } = await this.db.query<{ sync: string; series_id: string; crs: string }>(
+            `SELECT p.sync, p.series_id, hit.crs
+             FROM jsonb_to_recordset($3::jsonb) AS p(sync text, series_id text)
+             CROSS JOIN LATERAL (
+               SELECT t.crs
+               FROM ${this.db.schema}.time_series_points t
+               WHERE t.owner=$1 AND t.projection=ANY($2::text[])
+                 AND t.sync=p.sync AND t.series_id=p.series_id
+                 AND t.crs IS NOT NULL
+               LIMIT 1
+             ) hit`,
+            [
+              targetOwner,
+              projections,
+              JSON.stringify(crsPairs.map(p => ({ sync: p.sync, series_id: p.seriesId }))),
+            ],
+            client,
+          );
+          for (const row of crsRows) {
+            const incomingCrs = incomingCrsBySeries.get(`${row.sync}\0${row.series_id}`);
+            if (incomingCrs && row.crs !== incomingCrs) {
+              throw new Conflict(`Cross-CRS geotemporal series points are forbidden: stored ${row.crs} vs incoming ${incomingCrs}`);
+            }
+          }
+        }
+
+        const { rows: priorRows } = await this.db.query<{
+          sync: string;
+          series_id: string;
+          bound_object: { type: string; id: string } | null;
+          prior_classification: unknown;
+          prior_markings: unknown;
+        }>(
+          `SELECT p.sync, p.series_id,
+            (SELECT jsonb_build_object('type', t.object_type, 'id', t.object_id)
+             FROM ${this.db.schema}.time_series_points t
+             WHERE t.owner=$1 AND t.projection=ANY($2::text[]) AND t.sync=p.sync AND t.series_id=p.series_id
+               AND t.object_type IS NOT NULL AND t.object_id IS NOT NULL
+             ORDER BY t.recorded_at DESC LIMIT 1) AS bound_object,
+            (SELECT t.classification
+             FROM ${this.db.schema}.time_series_points t
+             WHERE t.owner=$1 AND t.projection=ANY($2::text[]) AND t.sync=p.sync AND t.series_id=p.series_id
+               AND t.classification IS NOT NULL
+             ORDER BY t.recorded_at DESC LIMIT 1) AS prior_classification,
+            (SELECT t.markings
+             FROM ${this.db.schema}.time_series_points t
+             WHERE t.owner=$1 AND t.projection=ANY($2::text[]) AND t.sync=p.sync AND t.series_id=p.series_id
+               AND t.markings IS NOT NULL
+             ORDER BY t.recorded_at DESC LIMIT 1) AS prior_markings
+           FROM jsonb_to_recordset($3::jsonb) AS p(sync text, series_id text)`,
+          [
+            targetOwner,
+            projections,
+            JSON.stringify(orderedSeries.map(s => ({ sync: s.sync, series_id: s.seriesId }))),
+          ],
+          client,
+        );
+        const priorBySeries = new Map(priorRows.map(r => [`${r.sync}\0${r.series_id}`, r]));
+
+        const unboundPairs: { sync: string; seriesId: string }[] = [];
+        for (const s of orderedSeries) {
+          const key = `${s.sync}\0${s.seriesId}`;
+          const prior = priorBySeries.get(key);
+          if (!incomingObjectBySeries.has(key) && !prior?.bound_object) {
+            unboundPairs.push(s);
+          }
+        }
+        const referrersBySeries = unboundPairs.length
+          ? await this.findSeriesReferrersBatch(model, targetOwner, unboundPairs, client)
+          : new Map();
+
+        const resolvedMetaBySeries = new Map<
+          string,
+          {
+            boundObjectType: string | null;
+            boundObjectId: string | null;
+            effectiveClassification: Classification | null;
+            effectiveMarkings: string[] | null;
+          }
+        >();
+        const graph = new Objects(this.db, model, access, client);
+        const verifiedObjects = new Set<string>();
+
+        for (const s of orderedSeries) {
+          const key = `${s.sync}\0${s.seriesId}`;
+          const prior = priorBySeries.get(key);
+          const priorClsParsed = prior?.prior_classification != null
+            ? classificationSchema.safeParse(prior.prior_classification)
+            : undefined;
+          const priorClassification = priorClsParsed?.success ? priorClsParsed.data : undefined;
+          if (priorClassification) {
+            access.requireDataClassification(priorClassification);
+          }
+          const priorMarkingsParsed = prior?.prior_markings != null
+            ? z.array(z.string()).safeParse(prior.prior_markings)
+            : undefined;
+          const priorMarkings = normalizeMarkings(priorMarkingsParsed?.success ? priorMarkingsParsed.data : undefined);
+          if (priorMarkings) {
+            this.assertMarkingsAuthorized(access, priorMarkings);
+          }
+
+          const boundObject = prior?.bound_object ?? null;
+          const incomingObject = incomingObjectBySeries.get(key);
+          let boundObjectType: string | null = boundObject?.type ?? null;
+          let boundObjectId: string | null = boundObject?.id ?? null;
+          let autoClassification: Classification | undefined;
+
+          if (incomingObject) {
+            if (boundObject && (boundObject.type !== incomingObject.type || boundObject.id !== incomingObject.id)) {
+              throw new Conflict('Time series is already bound to another object');
+            }
+            const objKey = `${incomingObject.type}\0${incomingObject.id}`;
+            if (!verifiedObjects.has(objKey)) {
+              await graph.read(incomingObject);
+              const objOwner = await graph.readScopeOwner(incomingObject);
+              if (objOwner !== targetOwner) {
+                throw new Conflict('Time series target scope differs from bound object scope');
+              }
+              verifiedObjects.add(objKey);
+            }
+            boundObjectType = incomingObject.type;
+            boundObjectId = incomingObject.id;
+          } else if (boundObject) {
+            const objKey = `${boundObject.type}\0${boundObject.id}`;
+            if (!verifiedObjects.has(objKey) && model.objects.has(boundObject.type) && access.canRead(model, boundObject.type)) {
+              await graph.read(boundObject).catch(err => {
+                if (err instanceof NotFound) return;
+                throw err;
+              });
+              verifiedObjects.add(objKey);
+            }
+          } else {
+            const referrers = referrersBySeries.get(key) ?? [];
+            const uniqueObjects = [...new Map(referrers.map((r: { type: string; id: string; prop: string; properties: Record<string, unknown> }) => [`${r.type}\0${r.id}`, r])).values()] as { type: string; id: string; prop: string; properties: Record<string, unknown> }[];
+            if (uniqueObjects.length === 1) {
+              const ownerObj = uniqueObjects[0]!;
+              boundObjectType = ownerObj.type;
+              boundObjectId = ownerObj.id;
+              const objCls = extractObjectClassification(model, ownerObj.type, ownerObj.properties);
+              if (objCls && isProtected(objCls)) {
+                autoClassification = objCls;
+              }
+            }
+          }
+
+          const itemCls = incomingClsBySeries.get(key);
+          const effectiveClassification =
+            priorClassification || itemCls || autoClassification
+              ? combineClassification(priorClassification, itemCls, autoClassification) ?? null
+              : null;
+          const itemMks = incomingMarkingsBySeries.get(key);
+          const effectiveMarkings =
+            normalizeMarkings([...(priorMarkings ?? []), ...(itemMks ? [...itemMks] : [])]) ?? null;
+
+          resolvedMetaBySeries.set(key, {
+            boundObjectType,
+            boundObjectId,
+            effectiveClassification,
+            effectiveMarkings,
+          });
+        }
+
+        const commitSeq = await latestCommit(this.db, targetOwner, client);
+        const now = new Date().toISOString();
+        const dedupedAll = new Map<
+          string,
+          {
+            obsMicros: bigint;
+            row: {
+              sync: string;
+              series_id: string;
+              ts: string;
+              value_num: number | null;
+              value_str: string | null;
+              lat: number | null;
+              lng: number | null;
+              altitude: number | null;
+              speed: number | null;
+              crs: Crs | null;
+              observed_at: string;
+              object_type: string | null;
+              object_id: string | null;
+              classification: Classification | null;
+              markings: string[] | null;
+            };
+          }
+        >();
+        const receipts: { sync: string; seriesId: string; written: number }[] = [];
+
+        for (const item of batch.items) {
+          const seriesKey = `${item.sync}\0${item.seriesId}`;
+          const meta = resolvedMetaBySeries.get(seriesKey)!;
+          const itemTsKeys = new Set<bigint>();
+          for (const p of item.points) {
+            const observedAt = p.observedAt ?? now;
+            const tsKey = canonicalTimestamptzMicros(p.ts);
+            itemTsKeys.add(tsKey);
+            const obsMicros = canonicalTimestamptzMicros(observedAt);
+            const dedupKey = `${seriesKey}\0${tsKey.toString()}`;
+            const existing = dedupedAll.get(dedupKey);
+            if (!existing || obsMicros >= existing.obsMicros) {
+              dedupedAll.set(dedupKey, {
+                obsMicros,
+                row: {
+                  sync: item.sync,
+                  series_id: item.seriesId,
+                  ts: p.ts,
+                  value_num: p.value ?? null,
+                  value_str: p.valueStr ?? null,
+                  lat: p.lat ?? null,
+                  lng: p.lng ?? null,
+                  altitude: p.altitude ?? null,
+                  speed: p.speed ?? null,
+                  crs: p.crs ?? null,
+                  observed_at: observedAt,
+                  object_type: meta.boundObjectType,
+                  object_id: meta.boundObjectId,
+                  classification: meta.effectiveClassification,
+                  markings: meta.effectiveMarkings,
+                },
+              });
+            }
+          }
+          receipts.push({ sync: item.sync, seriesId: item.seriesId, written: itemTsKeys.size });
+        }
+
+        const rows = [...dedupedAll.values()].map(entry => entry.row);
+        await this.db.query(
+          `INSERT INTO ${this.db.schema}.time_series_points(
+              owner,projection,sync,series_id,ts,value_num,value_str,lat,lng,altitude,speed,crs,observed_at,commit_seq,
+              object_type,object_id,classification,markings)
+            SELECT $1,$2,r.sync,r.series_id,r.ts,r.value_num,r.value_str,r.lat,r.lng,r.altitude,r.speed,r.crs,r.observed_at,$3::bigint,
+              r.object_type,r.object_id,r.classification,r.markings
+            FROM jsonb_to_recordset($4::jsonb) AS r(
+              sync text,series_id text,ts timestamptz,value_num double precision,value_str text,lat double precision,lng double precision,
+              altitude double precision,speed double precision,crs text,observed_at timestamptz,
+              object_type text,object_id text,classification jsonb,markings jsonb)
+            ON CONFLICT (owner,projection,sync,series_id,ts) DO UPDATE SET
+              value_num=excluded.value_num,value_str=excluded.value_str,lat=excluded.lat,lng=excluded.lng,
+              altitude=excluded.altitude,speed=excluded.speed,crs=excluded.crs,
+              observed_at=excluded.observed_at,recorded_at=clock_timestamp(),commit_seq=excluded.commit_seq,
+              object_type=COALESCE(excluded.object_type, ${this.db.schema}.time_series_points.object_type),
+              object_id=COALESCE(excluded.object_id, ${this.db.schema}.time_series_points.object_id),
+              classification=COALESCE(excluded.classification, ${this.db.schema}.time_series_points.classification),
+              markings=COALESCE(excluded.markings, ${this.db.schema}.time_series_points.markings)
+            WHERE excluded.observed_at >= ${this.db.schema}.time_series_points.observed_at`,
+          [targetOwner, model.projection, commitSeq, JSON.stringify(rows)],
+          client,
+        );
+        this.db.recordTouchedScope(client, targetOwner);
+        await access.refresh(client);
+        return { items: receipts, totalWritten: rows.length };
       }),
     );
   }
