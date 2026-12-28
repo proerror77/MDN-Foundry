@@ -747,11 +747,15 @@ export class ObservationInterests {
     });
   }
   async scanOne() {
+    // Most ticks have nothing due. Use the primary and keep the same polling cadence:
+    // a failed SKIP LOCKED claim can mean a competing transaction, even near a deadline.
+    const due = `FROM ${this.db.schema}.observation_interests WHERE state='watching' AND next_scan<=now()`;
+    if (!(await this.db.query(`SELECT 1 ${due} LIMIT 1`)).rows.length) return false;
     return this.db.transaction(async (client) => {
+      // The probe grants no claim. Recheck the entire queue under the original lock.
       const row = (
         await this.db.query<Row>(
-          `SELECT * FROM ${this.db.schema}.observation_interests WHERE state='watching' AND next_scan<=now()
-        ORDER BY next_scan,id FOR UPDATE SKIP LOCKED LIMIT 1`,
+          `SELECT * ${due} ORDER BY next_scan,id FOR UPDATE SKIP LOCKED LIMIT 1`,
           [],
           client,
         )
