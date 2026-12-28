@@ -96,6 +96,9 @@ export class DerivedProperties {
     };
     for (const type of new Set(pending.map(object => object.ref.type)))
       for (const [name, property] of derivedOf(type)) collect(type, property.derived!, name);
+    // A prefetched first hop can also feed a longer path whose expression is
+    // masked. Keep the original fallback for derived targets in mixed plans.
+    const singleHop = [...paths.values()].every(({ path }) => path.length === 1);
     for (const { type, path, fields, countField } of paths.values()) {
       let frontier = pending.filter(object => object.ref.type === type).map(object => object.ref);
       for (let stepIndex = 0; stepIndex < path.length; stepIndex++) {
@@ -103,6 +106,10 @@ export class DerivedProperties {
         const stepFields = stepIndex === path.length - 1 ? [...fields] : [];
         const unseen = frontier.filter(ref => !this.linked.has(this.linkKey(ref, step)));
         if (unseen.length) {
+          if (!singleHop && stepFields.length) {
+            const target = this.graph.model.navigation(unseen[0]!.type, step.link, step.as).target;
+            if (this.graph.model.objects.has(target) && derivedOf(target).length) break;
+          }
           const targets = await this.graph.linkedTargets(unseen, step.link, step.as, stepFields);
           if (!targets) {
             if (countField && !fields.size && this.linkedCounts) {
