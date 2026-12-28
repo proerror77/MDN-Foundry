@@ -89,6 +89,7 @@ export const configSchema = z.object({
   EIGOS_PIPELINE_INPUT_ROOTS: z.string().optional(),
   EIGOS_PIPELINE_SNAPSHOT_DIR: z.string().optional(),
   EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP: z.string().optional(),
+  EIGOS_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS: z.string().optional(),
   MDN_COMPUTE_ALLOW_LOCAL_HTTP: z.string().optional(),
   EIGOS_AGENTS_BUDGET_URL: z.string().min(1).optional(),
   EIGOS_AGENTS_BUDGET_TOKEN: z.string().min(1).optional(),
@@ -124,6 +125,12 @@ export function readConfig(env = process.env): Config {
     normalizedEnv.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP = effectiveAllowLocalHttp;
   } else if (normalizedEnv.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP?.trim() === '') {
     delete normalizedEnv.EIGOS_DATA_CONNECTION_ALLOW_LOCAL_HTTP;
+  }
+  const effectiveAllowedPrivateHosts = foundryEnvNonEmpty('DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS', env);
+  if (effectiveAllowedPrivateHosts !== undefined) {
+    normalizedEnv.EIGOS_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS = effectiveAllowedPrivateHosts;
+  } else if (normalizedEnv.EIGOS_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS?.trim() === '') {
+    delete normalizedEnv.EIGOS_DATA_CONNECTION_ALLOWED_PRIVATE_HOSTS;
   }
   if (normalizedEnv.MDN_COMPUTE_ALLOW_LOCAL_HTTP?.trim() === '') {
     delete normalizedEnv.MDN_COMPUTE_ALLOW_LOCAL_HTTP;
