@@ -535,20 +535,29 @@ export class Tasks {
   /**
    * Puts a task back in the queue until `until`, as when its owner's budget for a provider is used up. It then runs again
    * from the start, as a task whose lease expired does; its Actions are idempotent by request.
-   * When `refundAttempt` is true (e.g. cooperative `worker.stop()`), the attempt increment from `claim()` is refunded
+   * When `refundAttempt` is true, the attempt increment from `claim()` is refunded
    * up to `maxCooperativeRefunds` (default 5) so rolling restarts do not exhaust the task's retry budget while still
    * preventing infinite abort loops.
    */
   async postpone(task: Task, until: string, options?: { refundAttempt?: boolean; maxCooperativeRefunds?: number }) {
     if (!Number.isFinite(Date.parse(until))) throw new Conflict('Invalid task retry time');
-    const refundCap = Math.max(0, Math.floor(options?.maxCooperativeRefunds ?? DEFAULT_MAX_COOPERATIVE_REFUNDS));
+    const refundCap = options?.refundAttempt
+      ? Math.max(0, Math.floor(options.maxCooperativeRefunds ?? DEFAULT_MAX_COOPERATIVE_REFUNDS))
+      : undefined;
+    return this.requeue(task, until, refundCap);
+  }
+  requeueAfterStop(task: Task) {
+    // Immediate handoff uses the same database clock as claim(), even if the worker runs ahead.
+    return this.requeue(task, null, DEFAULT_MAX_COOPERATIVE_REFUNDS);
+  }
+  private async requeue(task: Task, until: string | null, refundCap?: number) {
     await this.db.transaction(async client => {
       await this.current(task, client, true);
-      if (options?.refundAttempt) {
+      if (refundCap !== undefined) {
         await this.db.query(
           `UPDATE ${this.db.schema}.tasks
            SET state='submitted',
-               available_at=$2,
+               available_at=COALESCE($2::timestamptz,clock_timestamp()),
                attempts=CASE WHEN cooperative_refunds < $3 THEN GREATEST(0, attempts-1) ELSE attempts END,
                cooperative_refunds=CASE WHEN cooperative_refunds < $3 THEN cooperative_refunds+1 ELSE cooperative_refunds END,
                token=NULL,

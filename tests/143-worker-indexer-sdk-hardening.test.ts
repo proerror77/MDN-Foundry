@@ -167,12 +167,16 @@ test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marki
   });
   const run1 = worker1.runOne();
   await entered1.promise;
+  // A worker clock ahead of PostgreSQL must not delay the next claim on shutdown.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 30_000 });
   worker1.stop();
   assert.equal(await run1, true);
+  t.mock.timers.reset();
 
   const row1 = (
-    await f.db.query<{ state: string; attempts: number; cooperative_refunds: number; error: string | null }>(
-      `SELECT state, attempts, cooperative_refunds, error FROM ${f.db.schema}.tasks WHERE id=$1`,
+    await f.db.query<{ state: string; attempts: number; cooperative_refunds: number; error: string | null; ready: boolean }>(
+      `SELECT state, attempts, cooperative_refunds, error, available_at<=clock_timestamp() AS ready
+       FROM ${f.db.schema}.tasks WHERE id=$1`,
       [task1.id],
     )
   ).rows[0]!;
@@ -180,6 +184,7 @@ test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marki
   assert.equal(row1.attempts, 0, 'Graceful shutdown must refund attempt count');
   assert.equal(row1.cooperative_refunds, 1);
   assert.equal(row1.error, null);
+  assert.equal(row1.ready, true, 'Shutdown must make the task immediately available on the database clock');
 
   // Case 2: agent.run() returns normally after worker.stop() -> signal.throwIfAborted() triggers requeue, NOT failed
   const entered2 = deferred<void>();
@@ -223,6 +228,24 @@ test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marki
   ).rows[0]!;
   assert.equal(row3.state, 'failed');
   assert.ok(row3.error);
+});
+
+test('Refunding an attempt keeps an explicit retry deadline', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const tasks = new Tasks(f.db, f.metadata);
+  await tasks.submit(principal, { requestId: 'retry-deadline', message: 'retry later' });
+  const task = await tasks.claim();
+  assert.ok(task);
+  await assert.rejects(tasks.postpone(task, 'invalid', { refundAttempt: true }), /Invalid task retry time/);
+  const until = new Date(Date.now() + 60_000).toISOString();
+  await tasks.postpone(task, until, { refundAttempt: true });
+  const row = (await f.db.query<{ available_at: Date; attempts: number }>(
+    `SELECT available_at, attempts FROM ${f.db.schema}.tasks WHERE id=$1`, [task.id],
+  )).rows[0]!;
+  assert.equal(row.available_at.toISOString(), until);
+  assert.equal(row.attempts, 0);
+  assert.equal(await tasks.claim(), undefined);
 });
 
 test('Worker.run() survives initial LISTEN connection failures with retry/backoff and processes tasks after recovery', async t => {
