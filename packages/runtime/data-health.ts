@@ -5,7 +5,7 @@ import https from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { z } from 'zod';
 import { foundryEnv } from '../core/env-compat.js';
-import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
+import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
 import { classificationSchema } from '../ontology/classification.js';
 import { ontologyName } from '../ontology/schema.js';
 import type { TimeSeriesRef } from '../ontology/time-series.js';
@@ -567,7 +567,10 @@ export const getDataHealthCheckSchema = z
   })
   .refine(v => Boolean(v.checkId) !== Boolean(v.name), 'Provide exactly one of checkId or name');
 
+const checkPosition = z.strictObject({ created: z.iso.datetime({ precision: 6 }), id: z.uuid() });
+
 export const listDataHealthChecksSchema = z.strictObject({
+  cursor: z.base64url().min(1).max(1024).optional(),
   kind: dataHealthKindSchema.optional(),
   status: dataHealthStatusSchema.optional(),
   enabled: z.boolean().optional(),
@@ -1370,6 +1373,12 @@ export const PIPELINE_FRESHNESS_INDEXES = [
   },
 ] as const;
 
+export const DATA_HEALTH_PAGE_INDEX = {
+  name: 'data_health_checks_page',
+  table: 'data_health_checks',
+  definition: '(owner, ontology, created_at DESC, id DESC)',
+};
+
 export const DATA_HEALTH_INDEXES: readonly { name: string; table: string; definition: string }[] = [
   {
     name: 'data_health_checks_lookup',
@@ -1451,7 +1460,7 @@ export async function initializeDataHealth(db: Database): Promise<void> {
     ...dataHealthSchedulerExpandColumns().map(
       col => `ALTER TABLE ${s}.data_health_checks ADD COLUMN IF NOT EXISTS ${col.column} ${col.definition}`,
     ),
-    ...[...DATA_HEALTH_INDEXES, ...PIPELINE_FRESHNESS_INDEXES].map(
+    ...[...DATA_HEALTH_INDEXES, DATA_HEALTH_PAGE_INDEX, ...PIPELINE_FRESHNESS_INDEXES].map(
       idx => `CREATE INDEX IF NOT EXISTS ${idx.name} ON ${s}.${idx.table} ${idx.definition}`,
     ),
     ...dataHealthDispatchTableStatements(s),
@@ -2720,6 +2729,10 @@ export class DataHealthEngine {
     model: PublishedOntology,
     raw: unknown = {},
   ): Promise<DataHealthCheckRecord[]> {
+    return (await this.listCheckPage(access, model, raw)).items;
+  }
+
+  async listCheckPage(access: Access, model: PublishedOntology, raw: unknown = {}) {
     this.assertLive(model);
     const input = listDataHealthChecksSchema.parse(raw);
     const scopeOwner = access.principal.owner;
@@ -2740,22 +2753,46 @@ export class DataHealthEngine {
       values.push(input.enabled);
       clauses.push(`enabled=$${values.length}`);
     }
-    return this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `SELECT * FROM ${this.db.schema}.data_health_checks
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY created_at DESC, id DESC`,
-        values,
-      );
-      const cache = new Map<string, boolean>();
-      const out: DataHealthCheckRecord[] = [];
-      for (const row of res.rows) {
-        if (await this.canAccessCheckTarget(access, model, scopeOwner, String(row.kind), row.target, cache)) {
-          out.push(mapCheckRow(row));
-          if (out.length >= input.limit) break;
-        }
+    const scope = digest({ owner: scopeOwner, actor: access.actorOwner, release: model.release, ontology: model.document.id,
+      enabled: input.enabled, kind: input.kind, status: input.status });
+    let position: z.infer<typeof checkPosition> | undefined;
+    if (input.cursor) {
+      try {
+        position = checkPosition.extend({ scope: z.literal(scope) }).parse(
+          JSON.parse(Buffer.from(input.cursor, 'base64url').toString('utf8')),
+        );
+      } catch {
+        throw new InvalidInput('Invalid data health check cursor');
       }
-      return out;
+    }
+
+    return this.db.withOwner(access.actorOwner, async () => {
+      const cache = new Map<string, boolean>();
+      const items: DataHealthCheckRecord[] = [];
+      // Scan past hidden targets. Only a further visible row can justify exposing a cursor.
+      // PostgreSQL timestamps have microsecond precision, which JS Date would truncate.
+      let lastVisible: z.infer<typeof checkPosition> | undefined;
+      const batch = Math.max(100, input.limit + 1);
+      for (;;) {
+        const after = position ? `AND (created_at, id) < ($${values.length + 1}::timestamptz, $${values.length + 2}::uuid)` : '';
+        const { rows } = await this.db.query<Record<string, unknown> & { created: string; id: string }>(
+          `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created
+           FROM ${this.db.schema}.data_health_checks
+           WHERE ${clauses.join(' AND ')} ${after}
+           ORDER BY created_at DESC, id DESC LIMIT ${batch}`,
+          position ? [...values, position.created, position.id] : values,
+        );
+        for (const row of rows) {
+          position = { created: row.created, id: row.id };
+          if (!(await this.canAccessCheckTarget(access, model, scopeOwner, String(row.kind), row.target, cache))) continue;
+          if (items.length === input.limit) {
+            return { items, cursor: Buffer.from(JSON.stringify({ scope, ...lastVisible })).toString('base64url') };
+          }
+          items.push(mapCheckRow(row));
+          lastVisible = position;
+        }
+        if (rows.length < batch) return { items, cursor: null };
+      }
     });
   }
 

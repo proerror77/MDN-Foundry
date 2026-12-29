@@ -639,7 +639,7 @@ export class ObjectSets {
   }
   /** One page from the kernel, or undefined when the reference evaluates it. */
   private async routedEvaluate(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>, cursor?: KernelCursor) {
-    const kernel = await this.kernels.registry.kernelFor(this.db, model, false);
+    const kernel = await this.kernels.registry.kernelFor(this.db, model, 'route');
     if (!kernel) return undefined;
     const identity = this.kernelIdentity(access, model, input);
     if (cursor && cursor.identity !== identity) throw new InvalidInput('Object set cursor belongs to another evaluation');
@@ -733,7 +733,7 @@ export class ObjectSets {
   private async aggregateSet(access: Access, model: PublishedOntology, input: z.output<typeof aggregateSetSchema>, existing?: Sql) {
     if (!this.kernelAllowed(access, model, existing)) return this.referenceAggregate(access, model, input, existing);
     if (this.kernels.mode === 'route') {
-      const kernel = await this.kernels.registry.kernelFor(this.db, model, false);
+      const kernel = await this.kernels.registry.kernelFor(this.db, model, 'route');
       if (kernel) {
         await access.refresh();
         const result = await this.kernelAnswer(model, () => aggregateWithKernel(kernel, model, access, new Objects(this.db, model, access), input));

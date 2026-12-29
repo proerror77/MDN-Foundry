@@ -156,7 +156,7 @@ export class Worker {
         && !(error instanceof PermanentDeliveryError)
         && !(error instanceof Clarification)
       ) {
-        return await this.tasks.postpone(task, new Date().toISOString(), { refundAttempt: true }).then(() => 'deferred', () => 'uncommitted');
+        return await this.tasks.requeueAfterStop(task).then(() => 'deferred', () => 'uncommitted');
       }
       const clarification = error instanceof Clarification;
       const state = clarification ? 'input-required' : 'failed';
