@@ -10,7 +10,7 @@ import type { Database, Sql } from './database.js';
 import type { Metadata } from './metadata.js';
 import { Objects } from './objects.js';
 import { isSharedScopeOwner } from './organizations.js';
-import { inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
+import { adjudicationPair, inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
 
 const id = z.uuid().transform(s => s.toLowerCase());
 export const workflowMonitorSchema = inspectWorkflowAdoptionSchema.safeExtend({
@@ -83,8 +83,8 @@ export class WorkflowMonitors {
     return db.transaction(async client => {
       const owner = await this.scope(access, client, true);
       // Hold the publication lock through insertion, including on re-publication of the same revision.
-      const report = await inspectWorkflowAdoption(db, this.metadata, this.ontology, access, target, client);
-      if (!report.baseline || !report.candidate) throw new Conflict('Requires adjacent verified publications');
+      const pair = await adjudicationPair(db, this.metadata, this.ontology, access, target, client);
+      if (!pair) throw new Conflict('Requires adjacent verified publications');
       const { rows: [run] } = await db.query<{
         executor: string;
         publisher: string;
@@ -100,7 +100,7 @@ export class WorkflowMonitors {
         WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.id=$4
           AND p.generation IN ($5::bigint,$6::bigint) AND p.release=$7
           AND r.state='completed' AND r.attempts>0 AND p.kind IN ('publish','rollback') FOR SHARE OF r`,
-      [owner, this.ontology, target.workflowId, runId, report.baseline.generation, report.candidate.generation, report.release], client);
+      [owner, this.ontology, target.workflowId, runId, pair.baseGeneration, pair.candidateGeneration, pair.release], client);
       if (!run) throw new NotFound('Completed published run unavailable');
       const model = await this.metadata.active(this.ontology,client,true);
       const { origin } = await publicationHistory(db,client,owner,model,target.workflowId,target.expectedGeneration);
