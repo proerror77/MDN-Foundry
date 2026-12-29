@@ -512,9 +512,14 @@ export class Tasks {
     if (!result.rowCount) throw new Conflict('Task was canceled or its execution lease ended');
   }
   async renew(task: Task) {
+    // A lock wait can outlast the lease. Check database time only after acquiring the row.
     const result = await this.db.taskRenewalTransaction(client => this.db.query(
-      `UPDATE ${this.db.schema}.tasks SET lease_until=statement_timestamp()+interval '30 seconds'
-       WHERE id=$1 AND owner=$2 AND token=$3 AND state='working' AND lease_until>statement_timestamp()`,
+      `WITH locked AS MATERIALIZED (
+         SELECT id, lease_until FROM ${this.db.schema}.tasks
+         WHERE id=$1 AND owner=$2 AND token=$3 AND state='working' FOR NO KEY UPDATE
+       )
+       UPDATE ${this.db.schema}.tasks AS t SET lease_until=clock_timestamp()+interval '30 seconds'
+       FROM locked WHERE t.id=locked.id AND locked.lease_until>clock_timestamp()`,
       [task.id, task.owner, task.token], client,
     ));
     if (!result.rowCount) throw new Conflict('Execution lease ended');

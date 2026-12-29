@@ -116,6 +116,38 @@ test('renewals share one primary connection without carrying owner permissions o
   await assert.rejects(db.taskRenewalTransaction(async () => {}), /closed/);
 });
 
+test('renewal cannot revive a lease that expires while waiting for the task row lock', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const tasks = new Tasks(f.db, f.metadata);
+  await tasks.submit(principal, { requestId: 'locked-renewal', message: 'renew during contention' });
+  const task = await tasks.claim('interactive');
+  assert.ok(task);
+  await tasks.renew(task); // Warm the dedicated connection before shortening the lease.
+  const table = `${f.db.schema}.tasks`;
+  await f.db.query(`UPDATE ${table} SET lease_until=clock_timestamp()+interval '1 second' WHERE id=$1`, [task.id]);
+  const { renewal } = await f.db.transaction(async blocker => {
+    await blocker.query(`SELECT id FROM ${table} WHERE id=$1 FOR UPDATE`, [task.id]);
+    const renewal = tasks.renew(task).catch(error => error);
+    // Confirm contention while the lease is still valid, then hold the lock past its database deadline.
+    for (;;) {
+      const { rows } = await blocker.query(`
+        SELECT lease_until > clock_timestamp() AS valid,
+          EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting
+        FROM ${table} WHERE id=$1`, [task.id]);
+      assert.ok(rows[0].valid, 'renewal must be blocked before expiry');
+      if (rows[0].waiting) break;
+      await delay(10);
+    }
+    await blocker.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM lease_until-clock_timestamp())))
+      FROM ${table} WHERE id=$1`, [task.id]);
+    return { renewal };
+  });
+  assert.match((await renewal)?.message ?? '', /Execution lease ended/);
+  const result = await f.db.query(`SELECT lease_until <= clock_timestamp() AS expired FROM ${table} WHERE id=$1`, [task.id]);
+  assert.equal(result.rows[0]!.expired, true);
+});
+
 test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marking them failed', async t => {
   const f = await fixture();
   t.after(() => f.close());
