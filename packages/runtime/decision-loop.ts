@@ -258,12 +258,15 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
       }
       requireVisibleRecord(graph, reviewer, observation);
       if (digest(observation.properties) !== outcome.observationDigest) return undefined;
-      if (outcome.actualMetrics && Object.hasOwn(outcome.actualMetrics, 'evidenceRefs')) {
+      // A plain observation metric cannot opt into source binding. Keep validating
+      // an engine-stamped outcome even if its evaluator is later removed.
+      if (Object.hasOwn(outcome, 'evidenceDigest') ||
+          (policy.evaluateOutcomeFunction && outcome.actualMetrics && Object.hasOwn(outcome.actualMetrics, 'evidenceRefs'))) {
         if (policy.evaluateOutcomeFunction) {
           reviewer.function(model, policy.evaluateOutcomeFunction);
           graph.access.function(model, policy.evaluateOutcomeFunction);
         }
-        const currentDigest = await sourceEvidenceDigest(graph, reviewer, outcome.actualMetrics.evidenceRefs);
+        const currentDigest = await sourceEvidenceDigest(graph, reviewer, outcome.actualMetrics?.evidenceRefs);
         if (!currentDigest || currentDigest !== outcome.evidenceDigest) return undefined;
       }
       return {

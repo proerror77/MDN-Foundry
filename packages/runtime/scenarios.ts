@@ -405,7 +405,7 @@ export class Scenarios<Memory = unknown> {
         throw new Conflict('A rejected Scenario revision must be submitted again before approval');
       const inserted = await this.db.withTransactionOwner(client, row.owner, () => this.db.query<{ approved_at: Date }>(
         `INSERT INTO ${this.db.schema}.scenario_approvals(scenario_id,owner,revision,reviewer,snapshot,reviewer_member_access) VALUES($1,$2,$3,$4,$5,$6)
-        ON CONFLICT(scenario_id,revision,reviewer) DO UPDATE SET snapshot=excluded.snapshot,reviewer_member_access=excluded.reviewer_member_access,decision_id=NULL,approved_at=clock_timestamp()
+        ON CONFLICT(scenario_id,revision,reviewer) DO UPDATE SET snapshot=excluded.snapshot,reviewer_member_access=excluded.reviewer_member_access,decision_id=NULL,decision_verify_by=NULL,approved_at=clock_timestamp()
           WHERE scenario_approvals.snapshot IS DISTINCT FROM excluded.snapshot OR scenario_approvals.reviewer_member_access IS DISTINCT FROM excluded.reviewer_member_access RETURNING approved_at`,
         [id, row.owner, revision, reviewer, snapshot, Boolean(access.principal.memberAccess)], client,
       ));
