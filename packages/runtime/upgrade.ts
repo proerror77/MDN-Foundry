@@ -2108,6 +2108,20 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       for (const idx of PIPELINE_FRESHNESS_INDEXES) await createIndexConcurrently(db, idx, opts);
     },
   },
+  {
+    id: 'scenario-approval-decision-id-v1',
+    phase: 'expand',
+    description: 'Bind newly captured decisions to their original Scenario approvals',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const table = 'scenario_approvals';
+      if (!(await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`])).rows[0]?.reg) return;
+      await ensureColumnOnline(db, { table, column: 'decision_id', definition: 'text' }, opts);
+      await createIndexConcurrently(db, {
+        name: 'scenario_approvals_decision_id', table, unique: true, definition: '(decision_id) WHERE decision_id IS NOT NULL',
+      }, opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {

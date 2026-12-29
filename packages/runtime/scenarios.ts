@@ -134,6 +134,9 @@ export async function initializeScenarioLifecycle(db: Database) {
     ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision text NOT NULL DEFAULT 'approved'
       CHECK (decision IN ('approved','rejected'));
     ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS reviewer_member_access boolean NOT NULL DEFAULT false;
+    ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision_id text;
+    CREATE UNIQUE INDEX IF NOT EXISTS scenario_approvals_decision_id
+      ON ${db.schema}.scenario_approvals(decision_id) WHERE decision_id IS NOT NULL;
     UPDATE ${db.schema}.scenarios s SET review_status='approved',reviewed_revision=s.revision
       WHERE s.review_status IS NULL AND EXISTS (SELECT 1 FROM ${db.schema}.scenario_approvals a
         WHERE a.owner=s.owner AND a.scenario_id=s.id AND a.revision=s.revision AND a.decision='approved');
@@ -399,7 +402,7 @@ export class Scenarios<Memory = unknown> {
         throw new Conflict('A rejected Scenario revision must be submitted again before approval');
       const inserted = await this.db.withTransactionOwner(client, row.owner, () => this.db.query<{ approved_at: Date }>(
         `INSERT INTO ${this.db.schema}.scenario_approvals(scenario_id,owner,revision,reviewer,snapshot,reviewer_member_access) VALUES($1,$2,$3,$4,$5,$6)
-        ON CONFLICT(scenario_id,revision,reviewer) DO UPDATE SET snapshot=excluded.snapshot,reviewer_member_access=excluded.reviewer_member_access,approved_at=clock_timestamp()
+        ON CONFLICT(scenario_id,revision,reviewer) DO UPDATE SET snapshot=excluded.snapshot,reviewer_member_access=excluded.reviewer_member_access,decision_id=NULL,approved_at=clock_timestamp()
           WHERE scenario_approvals.snapshot IS DISTINCT FROM excluded.snapshot OR scenario_approvals.reviewer_member_access IS DISTINCT FROM excluded.reviewer_member_access RETURNING approved_at`,
         [id, row.owner, revision, reviewer, snapshot, Boolean(access.principal.memberAccess)], client,
       ));
