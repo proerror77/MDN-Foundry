@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { digest, LimitExceededError, NotFound } from '../packages/core/identity.js';
+import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { SHARED_PUBLIC_SCOPE } from '../packages/runtime/organizations.js';
@@ -81,4 +82,34 @@ test('scenario key lookups preserve scope and policy without scanning all live o
       assert.equal(bulk.get(key), visible.get(key));
     }
   });
+});
+
+test('scenario process links do not force a history lookup per edge', async t => {
+  const { db, metadata, model, publisher, capabilities, close } = await fixture();
+  t.after(close);
+  const doc = structuredClone(model.document);
+  doc.version = '2';
+  doc.objectTypes[0]!.properties.name!.schema = { type: 'string', enum: ['draft', 'done'] };
+  addProcessLogs(doc, [{ type: 'TestRecord', property: 'name' }]);
+  const published = await metadata.publish(doc, capabilities, publisher);
+  await setGrants(db, principal.owner, businessGrants(published));
+  const access = await Access.load(db, principal);
+  const params = [published.projection, principal.owner];
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    VALUES ($1,$2,'TestRecord','1','{"id":"1","name":"done"}')`, params);
+  await db.query(`INSERT INTO ${db.schema}.edit_history(projection,owner,type,id,release,operation,actor,before_values,after_values)
+    VALUES ($1,$2,'TestRecord','1',$3,'create',$2,NULL,'{"name":"draft"}'),
+           ($1,$2,'TestRecord','1',$3,'update',$2,'{"name":"draft"}','{"name":"done"}')`, [...params, published.release]);
+  const scenarios = new Scenarios(db);
+  const trial = await scenarios.create(access, published, { requestId: 'history', name: 'History' });
+  const view = await scenarios.view(access, published, trial.id);
+  const graph = new Objects(db, view, access);
+  const reads = t.mock.method(db, 'readQuery');
+  const ref = { type: 'TestRecord', id: '1' };
+  const logs = await graph.follow(ref, 'nameLogs');
+  assert.deepEqual(logs.map(log => log.properties.newState), ['draft', 'done']);
+  assert.deepEqual((await graph.follow(logs[0]!.ref, 'process')).map(record => record.ref), [ref]);
+  const joins = reads.mock.calls.map(call => call.arguments[0]).filter(sql => sql.includes('FROM process_view_links l'));
+  assert.equal(joins.length, 2);
+  for (const sql of joins) assert.match(sql, /FROM process_view_links l\s+JOIN process_view_objects o ON/);
 });

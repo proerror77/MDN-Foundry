@@ -2083,7 +2083,8 @@ export class Objects {
     const limit = values.push(maximum + 1);
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
     const targetMatch = `o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.owner=ANY($6::text[]) AND o.type=l.${to}_type AND o.id=l.${to}_id`;
-    const targetJoin = this.model.scenario
+    // Process views also join materialized history, which must not be rescanned per edge.
+    const targetJoin = tables.objects === 'view_objects'
       ? `CROSS JOIN LATERAL (SELECT o.* FROM ${tables.objects} o WHERE ${targetMatch} OFFSET 0) o`
       : `JOIN ${tables.objects} o ON ${targetMatch}`;
     const result = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties FROM ${tables.links} l
