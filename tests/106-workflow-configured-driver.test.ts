@@ -12,6 +12,7 @@ import { canonical, digest } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { OntologyAgent } from '../packages/runtime/agent.js';
+import { describeAgentResources } from '../packages/runtime/agent-catalogue.js';
 import { Tasks } from '../packages/runtime/tasks.js';
 import { Automation } from '../packages/runtime/automation.js';
 import { pinWorkflowLlm } from '../packages/runtime/configured-workflow.js';
@@ -710,6 +711,22 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
     accessBlockedTask: accessBlocked.id, retryDeniedTask: retryDenied.id, retryCaseSends: 1 }));
 });
 
+test('exact Agent source discovery only maps readable object properties', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const document = structuredClone(f.model.document);
+  document.version = '2';
+  document.objectTypes[0]!.properties.secretField = {
+    description: 'Restricted attribute', required: false, schema: { type: 'string' },
+  };
+  document.dataSources[0]!.properties.secretField = 'private.source.path';
+  const model = await f.metadata.publish(document, f.capabilities, f.publisher);
+  await f.db.query(`INSERT INTO ${f.db.schema}.property_security VALUES ($1, $2, 'secretField')`, [document.id, targetType]);
+  const exact = describeAgentResources(model, await Access.load(f.db, principal), false, ['TestInventory']);
+  assert.deepEqual(exact, [{ apiName: 'TestInventory', objectType: targetType, function: 'ReadInventory',
+    properties: { id: 'id', name: 'name' } }]);
+});
+
 test('an ordinary Agent needs a delivered Action contract before its first mutation', async t => {
   const f = await fixture();
   t.after(f.close);
@@ -726,7 +743,7 @@ test('an ordinary Agent needs a delivered Action contract before its first mutat
   document.actionTypes = [{ apiName: 'Rename', description: 'Rename one record',
     parameters: { type: 'object', properties: { object: objectParameter, revision: { type: 'integer' } },
       required: ['object', 'revision'], additionalProperties: false },
-    objectParameters: { object: targetType }, submissionCriteria: [],
+    objectParameters: { object: targetType }, submissionCriteria: [], effects: [],
     result: { type: targetType, id: { parameter: 'object', path: ['id'] } },
     rules: [{ op: 'editObject', object: { parameter: 'object' }, expectedRevision: { parameter: 'revision' },
       properties: { name: { literal: 'renamed' } } }] }];
@@ -783,7 +800,11 @@ test('an ordinary Agent needs a delivered Action contract before its first mutat
       await tools.get('describe_ontology')!.invoke({ names: ['ReadName'] });
       await assert.rejects(rename(), /describe_ontology/);
       assert.equal((await objects.read(record)).revision, 1);
-      await tools.get('describe_ontology')!.invoke({ names: ['Rename'] });
+      const actions = await tools.get('describe_ontology')!.invoke({ names: ['Rename'] });
+      assert.ok(Array.isArray(actions));
+      const { parameters, objectParameters, submissionCriteria, result } = document.actionTypes[0]!;
+      assert.deepEqual(JSON.parse(JSON.stringify(actions)), [{ apiName: 'Rename', description: 'Rename one record',
+        parameters, objectParameters, submissionCriteria, result }]);
       await rename();
       await tools.get('complete_with_function')!.invoke({ function: 'ReadName', input: {} });
     },

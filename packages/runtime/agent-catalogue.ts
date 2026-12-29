@@ -155,6 +155,7 @@ export function ontologyIndex(model: Ontology, document: OntologyDocument) {
 // access.describe returns an isolated definition snapshot. Both prompt summaries and
 // exact discovery must intersect its metadata with the same concrete field grants.
 function filterAgentProperties(model: Ontology, access: Access, document: OntologyDocument, limit = Infinity) {
+  const visibleByType = new Map<string, Set<string>>();
   const mapped = new Map<string, Set<string>>();
   const truncated = new Set<string>();
   for (const type of document.objectTypes) {
@@ -165,6 +166,7 @@ function filterAgentProperties(model: Ontology, access: Access, document: Ontolo
     }) : [];
     if (fields.length > limit) truncated.add(type.apiName);
     const visible = new Set(fields.slice(0, limit));
+    visibleByType.set(type.apiName, visible);
     type.properties = Object.fromEntries(Object.entries(type.properties).filter(([key]) => visible.has(key)));
     for (const [name, mapping] of Object.entries(type.interfaces)) {
       const names = mapped.get(name) ?? new Set<string>();
@@ -182,12 +184,21 @@ function filterAgentProperties(model: Ontology, access: Access, document: Ontolo
       (Array.isArray(key) ? key : key.fields).every(field => visible.has(field)));
     if (visible.size < Object.keys(model.objects.get(type.apiName)!.properties).length) delete type.machinery;
   }
+  for (const source of document.dataSources) {
+    const visible = visibleByType.get(source.objectType);
+    source.properties = Object.fromEntries(Object.entries(source.properties).filter(([name]) => visible?.has(name)));
+  }
   for (const iface of document.interfaceTypes) {
     const names = mapped.get(iface.apiName);
     iface.properties = Object.fromEntries(Object.entries(iface.properties).filter(([name]) => names?.has(name)));
     iface.optionalProperties = iface.optionalProperties.filter(name => names?.has(name));
   }
   return truncated;
+}
+
+function actionContract(action: OntologyDocument['actionTypes'][number]) {
+  const { apiName, description, parameters, objectParameters, objectListParameters, submissionCriteria, result } = action;
+  return { apiName, description, parameters, objectParameters, objectListParameters, submissionCriteria, result };
 }
 
 export function catalogue(model: Ontology, access: Access, sandbox: boolean,
@@ -210,9 +221,7 @@ export function catalogue(model: Ontology, access: Access, sandbox: boolean,
     objects,
     functions: compact ? document.functionTypes.filter(fn => !fn.edits).map(summary) :
       document.functionTypes.filter(fn => !fn.edits).map(({ apiName, description, parameters }) => ({ apiName, description, parameters })),
-    actions: compact ? document.actionTypes.map(summary) :
-      document.actionTypes.map(({ apiName, description, parameters, objectParameters, objectListParameters, submissionCriteria, result }) =>
-        ({ apiName, description, parameters, objectParameters, objectListParameters, submissionCriteria, result })),
+    actions: compact ? document.actionTypes.map(summary) : document.actionTypes.map(actionContract),
     dataSources: compact ? document.dataSources.map(summary) :
       document.dataSources.map(({ apiName, objectType, function: fn }) => ({ apiName, objectType, function: fn })),
   };
@@ -224,8 +233,10 @@ export function describeAgentResources(model: Ontology, access: Access, sandbox:
   const document = access.describe(model, true, (kind, name) =>
     include(kind, name) && supporting(kind, name) && (sandbox || !isSandboxResource(model, kind, name)));
   filterAgentProperties(model, access, document);
-  return Object.values(resourceGroups).flatMap(field =>
-    (document[field] as Candidate[] | undefined)?.filter(item => selected.has(item.apiName)) ?? []);
+  return Object.values(resourceGroups).flatMap(field => {
+    const definitions: Candidate[] = field === 'actionTypes' ? document.actionTypes.map(actionContract) : document[field] ?? [];
+    return definitions.filter(item => selected.has(item.apiName));
+  });
 }
 
 /** Only the scenario target, declared dependencies and its immediate navigation are useful to a proposal. */
