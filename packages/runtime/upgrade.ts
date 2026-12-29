@@ -8,6 +8,7 @@ import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDd
 import {
   DATA_HEALTH_DISPATCH_TABLES,
   DATA_HEALTH_INDEXES,
+  DATA_HEALTH_PAGE_INDEX,
   DATA_HEALTH_SCHEDULER_INDEXES,
   DATA_HEALTH_TABLES,
   PIPELINE_FRESHNESS_INDEXES,
@@ -2095,6 +2096,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
         table,
         definition: `(owner, projection, sync, series_id, recorded_at DESC) WHERE markings IS NOT NULL`,
       }, opts);
+    },
+  },
+  {
+    id: 'data-health-check-pages-v1',
+    phase: 'expand',
+    description: 'Index owner-scoped health checks for timestamp and ID pagination',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await createIndexConcurrently(db, DATA_HEALTH_PAGE_INDEX, opts);
     },
   },
   {
