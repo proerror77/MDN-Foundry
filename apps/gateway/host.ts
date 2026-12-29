@@ -21,6 +21,7 @@ import { unprofiled } from '../../packages/core/database-profile.js';
 import {
   BoundedLruCache,
   httpCompressionMiddleware,
+  matchesIfNoneMatch,
   precompressBuffer,
   sendPrecompressed,
   type PrecompressedPayload,
@@ -1138,6 +1139,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.get('/tasks/:id', async (req, res) => res.json(publicTask(await tasks.get(principal(req), String(req.params.id)))));
   app.post('/tasks/:id/cancel', async (req, res) => res.json(publicTask(await tasks.cancel(principal(req), String(req.params.id)))));
   business?.mountTasks(app, tasks, metadata, principal, publicTask);
+  const authorizeMemberRequest = async (req: Request) => {
+    if (memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
+  };
+  const singleQueryString = (req: Request, key: string): string | undefined => {
+    const raw = req.query[key];
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'string') throw new InvalidInput(`Query parameter ${key} must be a single string`);
+    return raw.length > 0 ? raw : undefined;
+  };
   app.get('/ontology',async(req,res)=>{
     const p=principal(req);requireScope(p,'ontology:read');
     const ontology=typeof req.query.ontology==='string'?req.query.ontology:ontologyId;
@@ -1165,14 +1175,65 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       cacheControl: 'private, no-cache',
     });
   });
+  app.get('/ontology/watermarks', async (req, res) => {
+    const p = principal(req);
+    requireScope(p, 'ontology:read');
+    await authorizeMemberRequest(req);
+    const rawOntology = singleQueryString(req, 'ontology');
+    const ontology = rawOntology !== undefined ? ontologyName.parse(rawOntology) : ontologyId;
+    const rawOrganizationId = singleQueryString(req, 'organizationId');
+    const rawOrganization = singleQueryString(req, 'organization');
+    if (rawOrganizationId !== undefined && rawOrganization !== undefined && rawOrganizationId !== rawOrganization) {
+      throw new InvalidInput('Conflicting organization and organizationId query parameters');
+    }
+    const rawOrg = rawOrganizationId ?? rawOrganization;
+    const org = rawOrg !== undefined ? organizationIdSchema.parse(rawOrg) : undefined;
+    const [loadedAccess, model] = await Promise.all([
+      Access.load(db, p, undefined, [ontology]),
+      metadata.active(ontology),
+    ]);
+    const access = org !== undefined ? loadedAccess.forOrganization(org) : loadedAccess;
+    if (org !== undefined) access.requireReadScope(access.principal.owner);
+    const sortedScopes = [...new Set(access.readableScopes)].sort((a, b) => a.localeCompare(b, 'en'));
+    const rawWatermarks = await db.getCommitWatermarks(sortedScopes);
+    const watermarks: Record<string, number> = {};
+    let maxCommitSeq = 0;
+    for (const scope of sortedScopes) {
+      const seq = rawWatermarks[scope] ?? 0;
+      watermarks[scope] = seq;
+      if (seq > maxCommitSeq) maxCommitSeq = seq;
+    }
+    const introspectionSeq = db.introspectionMutationSeq;
+    const etag = `W/"wm-${digest({
+      ontology: model.document.id,
+      release: model.release,
+      definitionDigest: model.digest,
+      introspectionSeq,
+      organizationId: org ?? null,
+      watermarks,
+    })}"`;
+    await authorizeMemberRequest(req);
+    res.setHeader('Cache-Control', 'private, no-cache');
+    res.setHeader('ETag', etag);
+    if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+      res.status(304).end();
+      return;
+    }
+    res.json({
+      ontology: model.document.id,
+      release: model.release,
+      definitionDigest: model.digest,
+      introspectionSeq,
+      watermarks,
+      maxCommitSeq,
+      watermarkToken: etag,
+    });
+  });
   app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body, req)));
   app.post('/api/v2/ontologies/:ontology/sql/query', async (req, res) => {
     const ontology = ontologyName.parse(String(req.params.ontology));
     res.json(await sqlQuery(principal(req), req.body, ontology, req));
   });
-  const authorizeMemberRequest = async (req: Request) => {
-    if (memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
-  };
   mountDatasetRoutes(app, {
     db,
     metadata,
