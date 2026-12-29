@@ -144,9 +144,8 @@ function compileSingleRelationStep(
         if (rule.lowercase) expr = `LOWER(${expr})`;
         if (rule.uppercase) expr = `UPPER(${expr})`;
       }
-      if (rule.defaultValue !== undefined) {
-        expr = `COALESCE(NULLIF(CAST(${expr} AS VARCHAR), ''), CAST(${sqlLiteral(rule.defaultValue)} AS VARCHAR))`;
-      }
+      // The source expression can be a different scalar type. Preserve JS fallback semantics.
+      if (rule.defaultValue !== undefined) return null;
       if (!workingCols.includes(target)) workingCols = [...workingCols, target];
       exprByCol.set(target, expr);
     }
@@ -188,9 +187,8 @@ function compileSingleRelationStep(
         if (m.lowercase) expr = `LOWER(${expr})`;
         if (m.uppercase) expr = `UPPER(${expr})`;
       }
-      if (m.defaultValue !== undefined) {
-        expr = `COALESCE(NULLIF(CAST(${expr} AS VARCHAR), ''), CAST(${sqlLiteral(m.defaultValue)} AS VARCHAR))`;
-      }
+      // The source expression can be a different scalar type. Preserve JS fallback semantics.
+      if (m.defaultValue !== undefined) return null;
       if (m.cast === 'string') {
         expr = `CAST(${expr} AS VARCHAR)`;
       } else if (m.cast === 'integer') {

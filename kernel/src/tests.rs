@@ -209,6 +209,27 @@ fn build_snapshot_with_edge_scopes(
   }
 }
 
+#[tokio::test]
+async fn catch_up_skips_cold_owners_even_with_a_target_commit() {
+  let state = crate::server::AppState::with_auth(None, None);
+  for lazy in [true, false] {
+    let mut snapshot = build_snapshot(HashMap::new(), HashMap::new());
+    snapshot.lazy_tiering = lazy;
+    if !lazy {
+      snapshot.evicted_scopes.insert("alice".into());
+    }
+    let original = Arc::new(snapshot);
+    *state.snapshot.write().await = Some(original.clone());
+    // The fixture has no usable database. No delta read should be attempted.
+    crate::funnel::catch_up(&state, "alice", "alice", Some(11))
+      .await
+      .unwrap();
+    let current = state.snapshot.read().await.clone().unwrap();
+    assert!(Arc::ptr_eq(&original, &current));
+    assert!(current.scope_needs_load("alice"));
+  }
+}
+
 #[test]
 fn direct_arrow_to_json_handles_all_types_and_nulls() {
   let mut list_builder = ListBuilder::new(StringBuilder::new());

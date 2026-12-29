@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -502,6 +503,17 @@ test(
         },
       ],
     });
+    // A later conversion must not truncate an inode still being read by an earlier build.
+    const first = await datasets.resolveBranchParquetInput(access, fx.model, { datasetId: ordersDs.id });
+    assert.ok(first);
+    const reader = await open(first.parquetPath, 'r');
+    try {
+      const second = await datasets.resolveBranchParquetInput(access, fx.model, { datasetId: ordersDs.id });
+      assert.equal(second?.parquetPath, first.parquetPath);
+      assert.notEqual((await reader.stat()).ino, (await stat(first.parquetPath)).ino);
+    } finally {
+      await reader.close();
+    }
     const merged = await datasets.mergeBranch(access, fx.model, {
       datasetId: ordersDs.id,
       sourceBranch: 'feat-extra',

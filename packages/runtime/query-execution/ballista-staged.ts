@@ -88,6 +88,7 @@ export interface StagedDeclaredInterfaceSchema {
 }
 
 export interface BallistaCollectedOutput extends Pick<QueryResultOutput, 'schema' | 'partitions'> {
+  releaseAfterPublish?: () => Promise<unknown>;
   partitionCount?: number;
   usage?: Partial<Omit<QueryUsage, 'resultRows' | 'resultBytes'>>;
 }
@@ -434,6 +435,8 @@ export class BallistaStagedAdapter {
       },
       normalizedUsage,
     );
+    // Until publication is durable the worker owns the only retryable copy.
+    if (output.releaseAfterPublish) await output.releaseAfterPublish().catch(() => {});
     return { status, resultId };
   }
 }

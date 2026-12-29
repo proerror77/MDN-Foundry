@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { foundryEnv } from '../../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, digest } from '../../core/identity.js';
 import { parseOntologySql, type SqlParamValue } from '../../ontology/model.js';
+import { stagedSqlFieldNames } from '../../ontology/sql.js';
 import type { Access } from '../access.js';
 import type { BlobStore } from '../blob-store.js';
 import type { Database } from '../database.js';
@@ -477,14 +478,28 @@ export class StagedOntologySqlService {
     }
     const sortedLinks = [...new Set(parsed.linkTypes)].sort();
 
+    let fieldNames: Set<string> | null | undefined;
     const objectsSelection = sortedObjects.map(typeName => {
       const def = model.object(typeName);
       const scalarFields = Object.entries(def.properties)
         .filter(([, prop]) => !prop.derived && snapshotCellType.safeParse(prop.schema.type).success)
         .map(([name]) => name)
-        .sort()
-        .slice(0, 30);
-      return { type: typeName, fields: scalarFields };
+        .sort();
+      if (scalarFields.length <= 30) return { type: typeName, fields: scalarFields };
+
+      if (fieldNames === undefined) fieldNames = stagedSqlFieldNames(parsed.sql);
+      const required = new Set(fieldNames);
+      for (const ifaceName of parsed.interfaces) {
+        const aliases = def.interfaces[ifaceName]?.properties ?? {};
+        for (const [alias, name] of Object.entries(aliases)) {
+          if (fieldNames?.has(alias.toLowerCase())) required.add(name.toLowerCase());
+        }
+      }
+      const fields = scalarFields.filter(name => required.has(name.toLowerCase()));
+      if (!fieldNames || fields.length > 30) {
+        throw new InvalidInput(`Ballista snapshot for ${typeName} requires an explicit selection of at most 30 stored scalar fields`);
+      }
+      return { type: typeName, fields };
     });
 
     const idempotencyKey = input.idempotencyKey ?? `staged-ballista:${randomUUID()}`;

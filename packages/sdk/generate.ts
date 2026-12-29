@@ -216,16 +216,26 @@ function compileOntologyArtifacts(
     ...group('functions', functions),
     '};',
   ];
-  return { publication, sortedTargetMap, typeLines };
+  // Keep the enumerable link map and its public types intact, including for leaf Interfaces.
+  const names = JSON.stringify([...chosenInterfaceNames].sort());
+  const markInterfaces = (value: string) => chosenInterfaceNames.size
+    ? `Object.defineProperty(${value}, Symbol.for("mdn.sdk.interfaceNames"), { value: Object.freeze(${names}) })`
+    : value;
+  const typedTargets = markInterfaces(`${JSON.stringify(sortedTargetMap)} as const`);
+  const frozenTargets = frozenValue(sortedTargetMap);
+  const runtimeTargets = chosenInterfaceNames.size
+    ? `Object.freeze(${markInterfaces(`{ ...${frozenTargets} }`)})`
+    : frozenTargets;
+  return { publication, sortedTargetMap, typedTargets, runtimeTargets, typeLines };
 }
 
 /** Select resources from an already authorized definition. Keep the server's access check on every call. */
 export function generateOntologyTypes(document: OntologyDocument, selection?: SDKSelection): string {
-  const { publication, sortedTargetMap, typeLines } = compileOntologyArtifacts(document, selection);
+  const { publication, typedTargets, typeLines } = compileOntologyArtifacts(document, selection);
   return [
     '// Generated from a published Ontology definition.',
     `export const publication = ${JSON.stringify(publication)} as const;`,
-    `export const linkTargets = ${JSON.stringify(sortedTargetMap)} as const;`,
+    `export const linkTargets = ${typedTargets};`,
     ...typeLines,
     '',
   ].join('\n');
@@ -237,12 +247,12 @@ export function generateOntologyModulePair(
   selection?: SDKSelection,
   options?: OntologyModuleOptions,
 ): OntologyModulePair {
-  const { publication, sortedTargetMap, typeLines } = compileOntologyArtifacts(document, selection, options);
+  const { publication, sortedTargetMap, runtimeTargets, typeLines } = compileOntologyArtifacts(document, selection, options);
   const header = '// Generated from a published Ontology definition.';
   const js = [
     header,
     `export const publication = ${frozenValue(publication)};`,
-    `export const linkTargets = ${frozenValue(sortedTargetMap)};`,
+    `export const linkTargets = ${runtimeTargets};`,
     '',
   ].join('\n');
   const dts = [

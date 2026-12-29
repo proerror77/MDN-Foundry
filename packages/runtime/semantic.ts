@@ -27,7 +27,7 @@ import {
   semanticIndexBinding,
   semanticIndexName as indexName,
 } from './semantic-publication.js';
-import { matchesPredicate, nestedValue, predicateFields, propertyPathSchema, type Predicate } from './query-filter.js';
+import { regexMatches, matchesPredicate, nestedValue, predicateFields, propertyPathSchema, type Predicate } from './query-filter.js';
 export const semanticConfigureSchema = z.strictObject({
   name: indexName,
   type: z.string().min(1),
@@ -847,8 +847,20 @@ export class SemanticSearch {
           candidates.push({ object, citation, textDigest: digest(text), tie: digest(object.ref) });
         }
       };
-      if (from) accept(await this.documentChunks(graph, from));
-      else if (filter) {
+      if (from) {
+        if (filter) {
+          for (const field of predicateFields(filter)) {
+            model.propertyPath(configuration.type, field);
+            access.property(model, configuration.type, field.split('.')[0]!);
+          }
+        }
+        let chunks = await this.documentChunks(graph, from);
+        if (filter && chunks.length) {
+          const regex = await regexMatches(filter, chunks);
+          chunks = chunks.filter(chunk => matchesPredicate(filter, chunk.properties, regex));
+        }
+        accept(chunks);
+      } else if (filter) {
         let cursor: string | undefined;
         do {
           const page = await graph.query({ type: configuration.type, filter, limit: 100, cursor });

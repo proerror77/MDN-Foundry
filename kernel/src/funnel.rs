@@ -258,9 +258,9 @@ pub async fn read_commits(
 pub async fn catch_up(state: &AppState, actor_owner: &str, owner: &str, needed: Option<i64>) -> Result<(), Failure> {
   let _writer = state.writer.lock().await;
   let Some(current) = state.snapshot.read().await.clone() else { return Ok(()) };
-  // Skip background catch-up for non-resident (evicted or unloaded lazy) cold owners;
-  // foreground queries reload them via `ensure_scopes_loaded` prior to calling `catch_up`.
-  if needed.is_none() && current.scope_needs_load(owner) {
+  // Both follower paths supply a high-water mark. Recheck residency under the writer lock:
+  // archived journal deltas cannot rebuild cold owners. Foreground reads load a full base first.
+  if current.scope_needs_load(owner) {
     return Ok(());
   }
   let applied = current.position(owner);
@@ -630,7 +630,8 @@ pub async fn follow(state: Shared, every: Duration, listener_every: Duration) {
     if !notified_owners.is_empty() {
       settlement.clear_settled();
       for (owner, latest) in notified_owners {
-        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner)
+        if !snapshot.scope_needs_load(&owner)
+          && latest > snapshot.position(&owner)
           && catch_up(&state, &owner, &owner, Some(latest)).await.is_err()
         {
           settlement.last_highest = None;
@@ -658,7 +659,8 @@ pub async fn follow(state: Shared, every: Duration, listener_every: Duration) {
       let mut all_caught_up = true;
       for (owner, latest) in found {
         highest = highest.max(latest);
-        if (!snapshot.rls_restricted || snapshot.loaded_scopes.contains(&owner)) && latest > snapshot.position(&owner)
+        if !snapshot.scope_needs_load(&owner)
+          && latest > snapshot.position(&owner)
           && catch_up(&state, &owner, &owner, Some(latest)).await.is_err()
         {
           all_caught_up = false;

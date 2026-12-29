@@ -81,7 +81,7 @@ export interface NativeBallistaTransportOptions {
   fetchImpl?: typeof fetch;
   /** Send raw Parquet bytes in `FBW1` binary framing instead of JSON Base64 (default `true`). */
   useBinaryFraming?: boolean;
-  /** Automatically delete worker scratch artifacts once `collect()` finishes streaming all partitions (default `true`). */
+  /** Automatically delete worker scratch artifacts once collected partitions are durably published (default `true`). */
   releaseOnCollect?: boolean;
 }
 
@@ -397,8 +397,6 @@ export class NativeBallistaStagedTransport implements BallistaStagedTransport {
     const firstPartitionBytes = await this.fetchPartitionBytes(endpoint, jobId, 0);
     const schema = parquetMetadata(firstPartitionBytes, { geoparquet: false }).schema;
     const fetchMore = (ordinal: number) => this.fetchPartitionBytes(endpoint, jobId, ordinal);
-    const shouldRelease = this.releaseOnCollect;
-    const release = () => this.releaseJob(jobId);
 
     async function* streamPartitions() {
       yield { ordinal: 0, source: firstPartitionBytes };
@@ -406,15 +404,13 @@ export class NativeBallistaStagedTransport implements BallistaStagedTransport {
         const bytes = await fetchMore(ordinal);
         yield { ordinal, source: bytes };
       }
-      if (shouldRelease) {
-        await release().catch(() => {});
-      }
     }
 
     return {
       schema,
       partitionCount,
       partitions: streamPartitions(),
+      ...(this.releaseOnCollect ? { releaseAfterPublish: () => this.releaseJob(jobId) } : {}),
       usage: {
         scannedBytes: info.scannedBytes ?? null,
         wallMilliseconds: info.wallMilliseconds ?? null,

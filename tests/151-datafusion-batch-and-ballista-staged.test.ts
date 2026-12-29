@@ -504,6 +504,21 @@ test(
     );
     assert.ok(freshReconciliation);
 
+    // A failed ledger commit after staging must leave the worker output available for the retry.
+    const publicationError = new Error('transient publish failure');
+    const failOnce = t.mock.method(results['store'], 'publish', async () => { throw publicationError; }, { times: 1 });
+    const failedDeadline = Date.now() + 15_000;
+    while (!failOnce.mock.callCount() && Date.now() < failedDeadline) {
+      try {
+        await observerAdapter.observe(context, job.id);
+      } catch (error) {
+        assert.equal(error, publicationError);
+      }
+      await delay(30);
+    }
+    assert.equal(failOnce.mock.callCount(), 1);
+    assert.equal(await freshTransport.status(receipt.executorJobId), 'successful');
+
     let resultId: string | undefined;
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {

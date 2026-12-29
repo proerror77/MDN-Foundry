@@ -10,7 +10,7 @@ import { isListLike, isMapLike } from 'hyparquet/src/schema.js';
 import { compressors } from 'hyparquet-compressors';
 import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput } from '../core/identity.js';
-import type { ProbedColumnType, ProbedSchema } from './data-connections.js';
+import { compareWatermark, type ProbedColumnType, type ProbedSchema } from './data-connections.js';
 
 const jsFallbackMaxFileBytes = 64 * 1024 * 1024;
 const jsFallbackMaxDecodedBytes = 128 * 1024 * 1024;
@@ -231,22 +231,23 @@ export async function scanParquetFile(
       const wm = options.watermark;
       const col = probed.schema.columns.find(c => c.name === wm.column);
       if (!col) throw new InvalidInput('Missing Parquet watermark column: ' + wm.column);
+      const wmType = wm.columnType ?? col.type;
       if (wm.bounded) {
         selected = allRows.filter(({ data }) => {
           if (data[wm.column] == null) return false;
           const val = String(data[wm.column]);
           if (wm.from != null) {
-            const cmp = val.localeCompare(wm.from);
+            const cmp = compareWatermark(val, wm.from, wmType);
             if (wm.inclusive ? cmp < 0 : cmp <= 0) return false;
           }
-          if (wm.to != null && val.localeCompare(wm.to) > 0) return false;
+          if (wm.to != null && compareWatermark(val, wm.to, wmType) > 0) return false;
           return true;
         });
       }
       const marks = selected
         .filter(({ data }) => data[wm.column] != null)
         .map(({ data }) => String(data[wm.column]))
-        .sort();
+        .sort((a, b) => compareWatermark(a, b, wmType));
       if (marks.length) {
         wmMin = marks[0]!;
         wmMax = marks[marks.length - 1]!;

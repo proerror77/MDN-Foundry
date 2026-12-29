@@ -2732,6 +2732,7 @@ export class Pipelines {
       client?: Sql;
       isPreview?: boolean;
       skipTransformSteps?: boolean;
+      originalPrimaryInputRows?: number;
     },
   ): Promise<{
     outcomes: PendingOutcome[];
@@ -3229,7 +3230,7 @@ export class Pipelines {
     // Evaluate build-level expectations (row_count_bounds)
     const emittedCount = finalized.filter(o => o.outcome === 'emitted').length;
     const quarantinedCount = finalized.filter(o => o.outcome === 'quarantined').length;
-    const totalCount = primaryRows.length;
+    const totalCount = options.originalPrimaryInputRows ?? primaryRows.length;
     for (const exp of pipeline.definition.expectations) {
       if (exp.kind !== 'row_count_bounds') continue;
       const issues: string[] = [];
@@ -5000,7 +5001,7 @@ export class Pipelines {
       pipeline,
       primaryRows,
       rightRowsByAlias,
-      { outputClassification, client, isPreview: true, skipTransformSteps: stepsPushedDownToDataFusion },
+      { outputClassification, client, isPreview: true, skipTransformSteps: stepsPushedDownToDataFusion, originalPrimaryInputRows },
     );
     const replacementFailure = replacementExpectation(pipeline.definition, mode, snapshotsByAlias, outcomes);
     if (replacementFailure) expectationReport.push(replacementFailure);
@@ -5866,6 +5867,7 @@ export class Pipelines {
       rightRowsByAlias,
       outputClassification,
       stepsPushedDownToDataFusion,
+      originalPrimaryInputRows,
       precomputedDagSinks,
     } = await this.loadPipelineInputs(access, model, pipeline, input.inputSnapshots, input.datasetTransactions, undefined, {
       executionEngine: input.executionEngine,
@@ -5929,7 +5931,7 @@ export class Pipelines {
         pipeline,
         primaryRows,
         rightRowsByAlias,
-        { outputClassification, skipTransformSteps: stepsPushedDownToDataFusion },
+        { outputClassification, skipTransformSteps: stepsPushedDownToDataFusion, originalPrimaryInputRows },
       );
 
       const replace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && input.mode === 'full';

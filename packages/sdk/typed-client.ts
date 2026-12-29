@@ -732,8 +732,8 @@ export class TypedInterfaceObjectSet<
       { link, as: this.interfaceName },
       options.frontierLimit,
     );
-    const targetIsInterface = options.isInterfaceTarget
-      ?? Boolean(resolvedTarget && this.linkTargets?.[resolvedTarget] && false);
+    const interfaces: unknown = this.linkTargets && Reflect.get(this.linkTargets, Symbol.for('mdn.sdk.interfaceNames'));
+    const targetIsInterface = options.isInterfaceTarget ?? (Array.isArray(interfaces) && interfaces.includes(resolvedTarget));
     if (targetIsInterface) {
       return new TypedInterfaceObjectSet(
         this.client,

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
@@ -2649,7 +2649,9 @@ export class Datasets {
           this.localCacheDir,
           `view-${headTx.id}-${headTx.contentDigest.slice(0, 16)}.parquet`,
         );
-        const workDir = await mkdtemp(join(tmpdir(), 'foundry-ds-view-pq-'));
+        // Stage on the cache filesystem so concurrent readers only ever open a complete file.
+        const workDir = await mkdtemp(join(this.localCacheDir, '.foundry-ds-view-pq-'));
+        const stagedPath = join(workDir, 'view.parquet');
         const ndjsonPath = join(workDir, 'view.ndjson');
         try {
           await new Promise<void>((resolveWrite, rejectWrite) => {
@@ -2666,12 +2668,13 @@ export class Datasets {
           });
           await convertNdjsonToParquet({
             ndjsonPath,
-            parquetPath: cacheParquetPath,
+            parquetPath: stagedPath,
             columns: headTx.schema.columns.map(c => ({
               name: c.name,
               type: (c.type === 'unknown' ? 'string' : c.type) as ProbedColumnType,
             })),
           });
+          await rename(stagedPath, cacheParquetPath);
         } finally {
           await rm(workDir, { recursive: true, force: true });
         }

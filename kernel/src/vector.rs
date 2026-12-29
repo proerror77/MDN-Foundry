@@ -317,6 +317,52 @@ async fn load_or_refresh_index(
   Ok((loaded, false))
 }
 
+// Match SQL scope precedence only among fresh entries. Scenario revisions may differ.
+fn fresh_entry<'a>(
+  entries: &'a HashMap<(String, String, String), VectorEntry>,
+  cand: &VectorCandidate,
+  scopes: &[String],
+  scenario: bool,
+) -> Option<&'a VectorEntry> {
+  std::iter::once(&cand.owner)
+    .chain(scopes.iter().filter(|scope| *scope != &cand.owner))
+    .find_map(|scope| {
+      entries
+        .get(&(scope.clone(), cand.obj_type.clone(), cand.id.clone()))
+        .filter(|entry| entry.text_digest == cand.text_digest && (scenario || entry.revision == cand.revision))
+    })
+}
+
+#[test]
+fn vector_precedence_ignores_stale_entries() {
+  let cand = VectorCandidate {
+    owner: "owner".into(),
+    obj_type: "item".into(),
+    id: "id".into(),
+    revision: 2,
+    text_digest: "current".into(),
+  };
+  let mut entries = HashMap::new();
+  for (offset, scope, revision, digest) in [
+    (0, "owner", 1, "current"),
+    (1, "group", 2, "old"),
+    (2, "public", 2, "current"),
+  ] {
+    entries.insert(
+      (scope.into(), cand.obj_type.clone(), cand.id.clone()),
+      VectorEntry {
+        offset,
+        revision,
+        text_digest: digest.into(),
+      },
+    );
+  }
+  let scopes = ["group".into(), "public".into()];
+  assert_eq!(fresh_entry(&entries, &cand, &scopes, false).unwrap().offset, 2);
+  assert_eq!(fresh_entry(&entries, &cand, &scopes, true).unwrap().offset, 0);
+  assert!(fresh_entry(&entries, &cand, &scopes[..1], false).is_none());
+}
+
 pub async fn execute_vector_search(
   pool: &Arc<PgPool>,
   cache: &VectorCache,
@@ -354,34 +400,9 @@ pub async fn execute_vector_search(
   let mut matched_count: usize = 0;
 
   for cand in &request.candidates {
-    // Priority 1: vector owned by the object's own scope; Priority 2: fallback scopes in caller's precedence order.
-    let mut found: Option<&VectorEntry> = index
-      .entries
-      .get(&(cand.owner.clone(), cand.obj_type.clone(), cand.id.clone()));
-    if found.is_none() {
-      for scope in &request.scopes {
-        if scope == &cand.owner {
-          continue;
-        }
-        if let Some(entry) = index
-          .entries
-          .get(&(scope.clone(), cand.obj_type.clone(), cand.id.clone()))
-        {
-          found = Some(entry);
-          break;
-        }
-      }
-    }
-
-    let Some(entry) = found else {
+    let Some(entry) = fresh_entry(&index.entries, cand, &request.scopes, request.scenario) else {
       continue;
     };
-    if entry.text_digest != cand.text_digest {
-      continue;
-    }
-    if !request.scenario && entry.revision != cand.revision {
-      continue;
-    }
     let slice = &index.flat_vectors[entry.offset..entry.offset + dims];
     let score = dot_f32_unrolled(slice, &q_unit);
     if !score.is_finite() {

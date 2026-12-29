@@ -173,6 +173,27 @@ function tokenizeOntologySql(input: string, preserveParamPrefix = false): SqlTok
   return tokens;
 }
 
+/** Conservative projection for wide staged snapshots. Dynamic column sets need the full schema. */
+export function stagedSqlFieldNames(sql: string): Set<string> | null {
+  const tokens = tokenizeOntologySql(sql);
+  const fields = new Set<string>();
+  for (const [i, token] of tokens.entries()) {
+    if (token.raw === '*') {
+      const left = tokens[i - 1], right = tokens[i + 1];
+      if (tokens[i - 2]?.upper === 'COUNT' && left?.raw === '(' && right?.raw === ')') continue;
+      // A multiplication operator has a left operand and a following expression.
+      // SELECT *, alias.* and wildcard modifiers still require a full snapshot.
+      const afterValue = left && (left.raw === ')' || ['number', 'param', 'string', 'dquote', 'bquote'].includes(left.kind)
+        || (left.kind === 'word' && !['SELECT', 'ALL', 'DISTINCT'].includes(left.upper)));
+      if (!afterValue || !right || [',', ')', ';'].includes(right.raw)
+        || (right.kind === 'word' && ['FROM', 'EXCEPT', 'EXCLUDE', 'REPLACE', 'RENAME'].includes(right.upper))) return null;
+    }
+    if (token.kind === 'word' && (token.upper === 'NATURAL' || token.upper === 'COLUMNS')) return null;
+    if (isIdentToken(token)) fields.add(token.value.toLowerCase());
+  }
+  return fields;
+}
+
 function quoteIdent(name: string): string {
   return '"' + name.replaceAll('"', '""') + '"';
 }
