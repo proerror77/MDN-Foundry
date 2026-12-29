@@ -127,7 +127,9 @@ function regressions(base: Metrics, candidate: Metrics) {
   return reasons;
 }
 
-export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown, tx?: Sql) {
+// Validate before acquiring a connection. The caller holds the publication lock
+// until its inspection or individual adjudication has finished.
+function selectPublications(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown) {
   const input = inspectWorkflowAdoptionSchema.parse(raw);
   const { workflowId, baseRevision, candidateRevision } = input;
   requireScope(access.principal, 'ontology:read');
@@ -135,7 +137,7 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
   const { owner } = access.principal;
   access.require(ontology, 'manage_definition', ontology, true);
   access.requireWriteScope(owner);
-  const inspect = async (client: Sql) => {
+  return async (client: Sql) => {
     await db.setOwner(client, access.actorOwner);
     const model = await metadata.active(ontology, client, true);
     const { release } = model;
@@ -158,7 +160,7 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
     };
     if (head.revision !== candidateRevision || head.release !== release || !head.target
         || (input.expectedGeneration && head.generation !== input.expectedGeneration))
-      return { ...report, status: 'stale_publication' };
+      return { report, status: 'stale_publication' as const };
     access.readMetadata(model, head.target);
     const { rows } = await db.query<Publication>(`
       SELECT p.generation::text, p.kind, p.revision, p.actor, r.source_ref,p.request_id,p.request_digest, p.previous_revision AS previous,
@@ -177,17 +179,44 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
     const [current, previous] = rows;
     if (!current || current.generation !== head.generation || current.revision !== candidateRevision
         || current.bodyDigest !== digest(current.body) || current.bodyDigest !== digest(head.body))
-      return { ...report, status: 'insufficient_evidence' };
+      return { report, status: 'insufficient_evidence' as const };
     const source = current.kind === 'publish' ? readProvenance(current) : null;
+    const baseline = current.kind === 'publish' && current.previous === baseRevision
+      && previous?.revision === baseRevision && previous.bodyDigest === digest(previous.body) ? previous : null;
+    return { report, model, scope, current, baseline, source };
+  };
+}
+
+async function recheckAccess(access: Access, client: Sql, owner: string) {
+  await access.refresh(client);
+  access.requireWriteScope(owner);
+  if (!await access.canReturn(access.dataRequirements(), client))
+    throw new PermissionDenied('Workflow adoption permissions changed');
+}
+
+// Adjudication reads and authorizes the selected object and steps separately.
+// The decision only requires verified publication pins, never cohort statistics.
+export async function adjudicationPair(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown, client: Sql) {
+  const pair = await selectPublications(db, metadata, ontology, access, raw)(client);
+  if (pair.status) return null;
+  // Building the row predicate records policy and classification dependencies,
+  // including related types. Both revisions are pinned to this same target.
+  access.rowSql(pair.model, pair.current.target, []);
+  await recheckAccess(access, client, pair.scope.owner);
+  if (!pair.baseline) return null;
+  return { release: pair.scope.release, baseGeneration: pair.baseline.generation, candidateGeneration: pair.current.generation };
+}
+
+export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown, tx?: Sql) {
+  const select = selectPublications(db, metadata, ontology, access, raw);
+  const inspect = async (client: Sql) => {
+    const pair = await select(client);
+    if (pair.status) return { ...pair.report, status: pair.status };
+    const { report, scope, model, current, source } = pair;
     const excluded = source ? [source.proposer,source.publisher,source.approvedBy] : null;
     const candidate = await measure(db, client, scope, model, access, current, excluded);
-    const baseline = current.kind === 'publish' && current.previous === baseRevision
-      && previous?.revision === baseRevision && previous.bodyDigest === digest(previous.body)
-      ? await measure(db, client, scope, model, access, previous, excluded) : null;
-    await access.refresh(client);
-    access.requireWriteScope(owner);
-    if (!await access.canReturn(access.dataRequirements(), client))
-      throw new PermissionDenied('Workflow adoption permissions changed');
+    const baseline = pair.baseline ? await measure(db, client, scope, model, access, pair.baseline, excluded) : null;
+    await recheckAccess(access, client, scope.owner);
     if (!candidate.started) return { ...report, candidate, baseline, status: 'published' };
     if (!baseline || Math.min(baseline.outcomes, candidate.outcomes) < minOutcomes)
       return { ...report, candidate, baseline, status: 'insufficient_evidence' };
@@ -200,7 +229,7 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
       rollback: reasons.length ? {
         service: 'rollback_workflow', requiresHumanApproval: true,
         // An authorized operator must add a fresh requestId and execute the separately guarded service.
-        input: { id: workflowId, revision: baseRevision, targetType: head.target, expectedGeneration: head.generation },
+        input: { id: report.workflowId, revision: report.baseRevision, targetType: current.target, expectedGeneration: current.generation },
       } : null,
     };
   };

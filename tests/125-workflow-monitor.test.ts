@@ -74,7 +74,8 @@ async function setup(t: TestContext) {
     assert.equal(await automation.runOne(), true);
     return admitted.id;
   };
-  return { db, model, id, input, configure, inspect, label, worker, due, run, candidate, publish, grants, submit };
+  const adoption = () => services.get('inspect_workflow_adoption')!.invoke(reviewer, input, org);
+  return { db, model, id, input, configure, inspect, label, worker, due, run, candidate, publish, grants, submit, adoption };
 }
 
 test('Worker monitors business outcomes across restarts and reports one internal alert per generation', async t => {
@@ -147,6 +148,25 @@ test('Worker monitors business outcomes across restarts and reports one internal
   assert.equal(await tick(), false);
 });
 
+test('Reviewing one run skips cohort metrics while adoption still measures both publications', async t => {
+  const { db, label, run, candidate, adoption } = await setup(t);
+  const base = await run(1);
+  await candidate();
+  const current = await run(2);
+  const sql = t.mock.method(db, 'query').mock;
+  const metrics = () => sql.calls.filter(({ arguments: [statement] }) =>
+    statement.includes('workflow_runs') && statement.includes('execution_trace')).length;
+  await label(base, true);
+  await label(current, false);
+  const judgments = metrics();
+  sql.resetCalls();
+  const report = await adoption();
+  t.diagnostic(`Metric queries for two judgments: ${judgments}, adoption: ${metrics()}`);
+  assert.equal(judgments, 0);
+  assert.equal(metrics(), 2);
+  assert.partialDeepStrictEqual(report, { baseline: { accepted: 1 }, candidate: { adjudicated: 1, accepted: 0 } });
+});
+
 test('Human judgments require the displayed pair and exclude older runs of the same revision', async t => {
   const { id, input, label, run, candidate, publish } = await setup(t);
   const prior = await run(1);
@@ -156,7 +176,12 @@ test('Human judgments require the displayed pair and exclude older runs of the s
   const current = await run(2);
   const pair = { ...input, expectedGeneration:'3' };
   await assert.rejects(label(baseline, true), Conflict);
+  // A mismatched baseline cannot reach the individual object read. Policy
+  // dependencies must still be collected for the publication check.
+  const policies = t.mock.method(Access.prototype, 'rowSql').mock;
   await assert.rejects(label(current, true, { ...pair, baseRevision:4 }), Conflict);
+  assert.ok(policies.calls.some(({ arguments: [, type] }) => type === targetType));
+  policies.restore();
   await assert.rejects(label(prior, true, pair), NotFound);
   await assert.rejects(label(baseline, true, pair, principal), PermissionDenied);
   assert.deepEqual(await label(baseline, true, pair), {
