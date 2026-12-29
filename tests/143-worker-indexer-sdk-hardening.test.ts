@@ -116,36 +116,57 @@ test('renewals share one primary connection without carrying owner permissions o
   await assert.rejects(db.taskRenewalTransaction(async () => {}), /closed/);
 });
 
-test('renewal cannot revive a lease that expires while waiting for the task row lock', async t => {
+test('renewal cannot revive a lease that expires while waiting for the task row lock, nor can stale writes commit', async t => {
   const f = await fixture();
   t.after(() => f.close());
-  const tasks = new Tasks(f.db, f.metadata);
-  await tasks.submit(principal, { requestId: 'locked-renewal', message: 'renew during contention' });
-  const task = await tasks.claim('interactive');
-  assert.ok(task);
-  await tasks.renew(task); // Warm the dedicated connection before shortening the lease.
+  const tasks = new Tasks(f.db, f.metadata, 4);
+  const claim = async (requestId: string) => {
+    await tasks.submit(principal, { requestId, message: 'write during contention' });
+    const task = await tasks.claim('interactive');
+    assert.ok(task);
+    return task;
+  };
+  const renew = await claim('locked-renewal');
+  const stop = await claim('locked-stop');
+  const finish = await claim('locked-finish');
+  const postpone = await claim('locked-postpone');
+  await tasks.renew(renew); // Warm the dedicated connection before shortening the leases.
   const table = `${f.db.schema}.tasks`;
-  await f.db.query(`UPDATE ${table} SET lease_until=clock_timestamp()+interval '1 second' WHERE id=$1`, [task.id]);
-  const { renewal } = await f.db.transaction(async blocker => {
-    await blocker.query(`SELECT id FROM ${table} WHERE id=$1 FOR UPDATE`, [task.id]);
-    const renewal = tasks.renew(task).catch(error => error);
-    // Confirm contention while the lease is still valid, then hold the lock past its database deadline.
+  const ids = [renew.id, stop.id, finish.id, postpone.id];
+  await f.db.query(`UPDATE ${table} SET lease_until=statement_timestamp()+interval '1 second' WHERE id=ANY($1)`, [ids]);
+  const { writes, staleRead } = await f.db.transaction(async blocker => {
+    await blocker.query(`SELECT id FROM ${table} WHERE id=ANY($1) FOR UPDATE`, [ids]);
+    const writes = Promise.allSettled([
+      tasks.renew(renew), tasks.requeueAfterStop(stop), tasks.finish(finish, 'completed', null),
+      tasks.postpone(postpone, new Date(Date.now() + 60_000).toISOString()),
+    ]);
+    // Each write waits on a distinct row behind this same transaction and deadline.
     for (;;) {
       const { rows } = await blocker.query(`
         SELECT lease_until > clock_timestamp() AS valid,
-          EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting
-        FROM ${table} WHERE id=$1`, [task.id]);
-      assert.ok(rows[0].valid, 'renewal must be blocked before expiry');
-      if (rows[0].waiting) break;
+          (SELECT count(DISTINCT pid)::int FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting
+        FROM ${table} WHERE id=$1`, [renew.id]);
+      assert.ok(rows[0].valid, 'all writes must be blocked before expiry');
+      if (rows[0].waiting === ids.length) break;
       await delay(10);
     }
     await blocker.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM lease_until-clock_timestamp())))
-      FROM ${table} WHERE id=$1`, [task.id]);
-    return { renewal };
+      FROM ${table} WHERE id=$1`, [renew.id]);
+    // This transaction began before expiry. An unlocked read must still check the current time.
+    const staleRead = await tasks.current(renew, blocker).catch(error => error);
+    return { writes, staleRead };
   });
-  assert.match((await renewal)?.message ?? '', /Execution lease ended/);
-  const result = await f.db.query(`SELECT lease_until <= clock_timestamp() AS expired FROM ${table} WHERE id=$1`, [task.id]);
-  assert.equal(result.rows[0]!.expired, true);
+  for (const result of await writes) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /execution lease ended/i);
+  }
+  assert.match(staleRead?.message ?? '', /execution lease ended/i);
+  const result = await f.db.query(`SELECT id FROM ${table} WHERE id=ANY($1) AND state='working'
+    AND lease_until<=clock_timestamp() AND attempts=1 AND cooperative_refunds=0`, [ids]);
+  assert.equal(result.rowCount, ids.length);
+  const next = await new Tasks(f.db, f.metadata).claim('interactive');
+  assert.ok(next && ids.includes(next.id));
+  assert.equal(next.attempts, 2);
 });
 
 test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marking them failed', async t => {

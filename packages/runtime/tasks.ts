@@ -507,17 +507,22 @@ export class Tasks {
       FROM ${table} t WHERE t.conversation_id IS NOT NULL AND t.state='submitted' AND ${headOfConversation(table)}`);
     return result.rows[0]!.delay_ms;
   }
+  private leaseRow() {
+    return `SELECT id, lease_until FROM ${this.db.schema}.tasks
+      WHERE id=$1 AND owner=$2 AND token=$3 AND state='working'`;
+  }
   async current(task: Task, client: Sql = this.db.pool, lock = false) {
-    const result = await this.db.query(`SELECT 1 FROM ${this.db.schema}.tasks WHERE id=$1 AND owner=$2 AND state='working' AND token=$3 AND lease_until>now()${lock ? ' FOR UPDATE' : ''}`, [task.id, task.owner, task.token], client);
+    // A lock wait can outlast the lease. Check database time only after acquiring the row.
+    const sql = lock
+      ? `WITH locked AS MATERIALIZED (${this.leaseRow()} FOR UPDATE)
+         SELECT 1 FROM locked WHERE lease_until>clock_timestamp()`
+      : `SELECT 1 FROM (${this.leaseRow()}) AS candidate WHERE lease_until>clock_timestamp()`;
+    const result = await this.db.query(sql, [task.id, task.owner, task.token], client);
     if (!result.rowCount) throw new Conflict('Task was canceled or its execution lease ended');
   }
   async renew(task: Task) {
-    // A lock wait can outlast the lease. Check database time only after acquiring the row.
     const result = await this.db.taskRenewalTransaction(client => this.db.query(
-      `WITH locked AS MATERIALIZED (
-         SELECT id, lease_until FROM ${this.db.schema}.tasks
-         WHERE id=$1 AND owner=$2 AND token=$3 AND state='working' FOR NO KEY UPDATE
-       )
+      `WITH locked AS MATERIALIZED (${this.leaseRow()} FOR NO KEY UPDATE)
        UPDATE ${this.db.schema}.tasks AS t SET lease_until=clock_timestamp()+interval '30 seconds'
        FROM locked WHERE t.id=locked.id AND locked.lease_until>clock_timestamp()`,
       [task.id, task.owner, task.token], client,
