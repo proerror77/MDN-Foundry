@@ -19,11 +19,13 @@ import {
   type GeoDistanceInput,
   type GeoIntersectsInput,
   type GeoPolygonFilterInput,
+  type GetWatermarksOptions,
   type ObjectSetSubscribeHandlers,
   type ObjectSetSubscribeOptions,
   type ObjectSetSubscriptionEvent,
   type ObjectSetSubscriptionHandle,
   type OntologyClient,
+  type OntologyWatermarks,
   type QueryPredicate,
   type QueryResult,
   type SavedObjectSet,
@@ -1077,6 +1079,11 @@ export interface TypedOntologyClient<
     input: ScenarioComparisonInput,
     options?: ServiceCallOptions,
   ): Promise<ScenarioComparison>;
+
+  getWatermarks(
+    options?: Omit<GetWatermarksOptions, 'ifNoneMatch'> & { ifNoneMatch?: undefined },
+  ): Promise<OntologyWatermarks>;
+  getWatermarks(options: GetWatermarksOptions): Promise<OntologyWatermarks | null>;
 }
 
 export interface TypedOntologyClientConstructor {
@@ -1234,6 +1241,14 @@ class TypedOntologyClientImpl<T extends OntologyBindings> {
 
   compareScenarios(input: ScenarioComparisonInput, options?: ServiceCallOptions) {
     return this.client.compareScenarios(input, options);
+  }
+
+  getWatermarks(
+    options?: Omit<GetWatermarksOptions, 'ifNoneMatch'> & { ifNoneMatch?: undefined },
+  ): Promise<OntologyWatermarks>;
+  getWatermarks(options: GetWatermarksOptions): Promise<OntologyWatermarks | null>;
+  getWatermarks(options?: GetWatermarksOptions): Promise<OntologyWatermarks | null> {
+    return this.client.getWatermarks(options as GetWatermarksOptions);
   }
 }
 

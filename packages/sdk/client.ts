@@ -144,6 +144,26 @@ export interface ClientOptions {
 export type ServiceCallOptions = AbortSignal | { signal?: AbortSignal; organization?: string };
 export type QueryCallOptions = { scenarioId?: string; taskId?: string; organization?: string; signal?: AbortSignal };
 
+export interface OntologyWatermarks {
+  ontology: string;
+  release: string;
+  definitionDigest: string;
+  introspectionSeq: number;
+  watermarks: Record<string, number>;
+  maxCommitSeq: number;
+  watermarkToken: string;
+}
+
+export interface GetWatermarksOptions {
+  /** Weak ETag (`watermarkToken`) for conditional revalidation; returns `null` on HTTP `304 Not Modified`. */
+  ifNoneMatch?: string;
+  /** Optional Organization ID override (also accepts `organization` or falls back to `client.organization`). */
+  organizationId?: string;
+  organization?: string;
+  ontology?: string;
+  signal?: AbortSignal;
+}
+
 export type ObjectSetSubscriptionEvent<T = ObjectData> =
   | { type: 'initial'; commit: string; ontology: string; objectType: string; items: T[] }
   | { type: 'added'; commit: string; object: T }
@@ -981,6 +1001,51 @@ export class OntologyClient {
       undefined,
       signal,
     );
+  }
+  getWatermarks(
+    options?: Omit<GetWatermarksOptions, 'ifNoneMatch'> & { ifNoneMatch?: undefined },
+  ): Promise<OntologyWatermarks>;
+  getWatermarks(options: GetWatermarksOptions): Promise<OntologyWatermarks | null>;
+  async getWatermarks(options?: GetWatermarksOptions): Promise<OntologyWatermarks | null> {
+    if (
+      options?.organizationId !== undefined
+      && options?.organization !== undefined
+      && options.organizationId !== options.organization
+    ) {
+      throw new Error('Conflicting organization and organizationId options');
+    }
+    const org = options?.organizationId ?? options?.organization ?? this.options.organization;
+    const targetOntology = options?.ontology ?? this.ontology;
+    const params = new URLSearchParams();
+    if (targetOntology) params.set('ontology', targetOntology);
+    if (org !== undefined) params.set('organizationId', org);
+    const path = 'ontology/watermarks' + (params.size ? '?' + params : '');
+    const url = new URL(path, this.base);
+    if (url.origin !== this.base.origin || !url.pathname.startsWith(this.base.pathname)) {
+      throw new Error('Request must target the configured gateway');
+    }
+    const token = typeof this.options.token === 'function' ? await this.options.token() : this.options.token;
+    const response = await this.fetcher(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        ...(options?.ifNoneMatch !== undefined ? { 'If-None-Match': options.ifNoneMatch } : {}),
+      },
+      signal: options?.signal,
+    });
+    if (response.status === 304) {
+      return null;
+    }
+    const text = await response.text();
+    let value: unknown;
+    try {
+      value = text ? JSON.parse(text) : null;
+    } catch {
+      throw new OntologyHttpError(response.status, { error: 'Ontology response was not JSON' }, { headers: response.headers });
+    }
+    if (!response.ok) throw new OntologyHttpError(response.status, value, { headers: response.headers });
+    return value as OntologyWatermarks;
   }
   async listScenarios(cursor?: string, signal?: AbortSignal): Promise<QueryResult<ScenarioInfo>> {
     const parameters = new URLSearchParams();

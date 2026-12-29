@@ -769,18 +769,19 @@ export class Database {
     return this.commitListenerConnecting;
   }
   /**
-   * Returns each requested scope's latest `change_commits.commit_seq` with 0 PostgreSQL round-trips whenever the
-   * `eigos_change_commits` listener is live, seeded for `scopes`, and synchronized with local writes.
+   * Synchronizes the persistent `eigos_change_commits` listener socket via an O(1) `SELECT 1` barrier
+   * (serializing concurrent callers onto at most one in-flight flush) so queued `NOTIFY` frames are
+   * processed before reading `this.commitWatermarks` without scanning `change_commits`.
    */
   private syncCommitListener(): Promise<boolean> {
     if (!this.commitListenerReady || !this.commitListener || this.closed) return Promise.resolve(false);
     if (!this.commitListenerSyncNext) {
       this.commitListenerSyncNext = (async () => {
         await Promise.resolve();
-        this.commitListenerSyncNext = undefined;
         if (this.commitListenerSyncInFlight) {
           await this.commitListenerSyncInFlight.catch(() => {});
         }
+        this.commitListenerSyncNext = undefined;
         const client = this.commitListener;
         if (!this.commitListenerReady || !client || this.closed) return false;
         const stream = (client as unknown as { connection?: { stream?: { ref?: () => void; unref?: () => void } } }).connection?.stream;

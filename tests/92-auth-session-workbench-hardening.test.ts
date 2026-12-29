@@ -23,6 +23,65 @@ import { createHostApp } from '../apps/gateway/host.js';
 import { mountOntologyWorkbench } from '../apps/gateway/ontology-workbench.js';
 import { fixture, platformRuntime } from './platform-fixture.js';
 
+test('0. Database.syncCommitListener() coalesces staggered concurrent callers without overlapping queries on single pg.Client (no-docker)', async () => {
+  const db = new Database('postgres://127.0.0.1:5432/unused', 'eigos_test');
+  try {
+    const events: string[] = [];
+    let inFlightQueries = 0;
+    let maxConcurrentQueries = 0;
+    let releaseFirstQuery!: () => void;
+    const fakeStream = {
+      ref: () => { events.push('ref'); },
+      unref: () => { events.push('unref'); },
+    };
+    const firstQueryStarted = new Promise<void>(resolve => {
+      const fakeClient = {
+        connection: { stream: fakeStream },
+        end: async () => {},
+        query: async (sql: string) => {
+          inFlightQueries++;
+          maxConcurrentQueries = Math.max(maxConcurrentQueries, inFlightQueries);
+          events.push(`query:${sql}`);
+          try {
+            if (events.filter(e => e.startsWith('query:')).length === 1) {
+              resolve();
+              await new Promise<void>(r => { releaseFirstQuery = r; });
+            } else {
+              await Promise.resolve();
+            }
+            return { rows: [{ '?column?': 1 }] };
+          } finally {
+            inFlightQueries--;
+          }
+        },
+      };
+      const internal = db as unknown as {
+        commitListener: unknown;
+        commitListenerReady: boolean;
+      };
+      internal.commitListener = fakeClient;
+      internal.commitListenerReady = true;
+    });
+
+    const internal = db as unknown as { syncCommitListener(): Promise<boolean> };
+    const p1 = internal.syncCommitListener();
+    await firstQueryStarted;
+    // Callers arriving across distinct microtasks while p1's SELECT 1 is in-flight
+    const p2 = internal.syncCommitListener();
+    await Promise.resolve();
+    const p3 = internal.syncCommitListener();
+    await Promise.resolve();
+    const p4 = internal.syncCommitListener();
+    releaseFirstQuery();
+    const results = await Promise.all([p1, p2, p3, p4]);
+    assert.deepEqual(results, [true, true, true, true]);
+    assert.equal(maxConcurrentQueries, 1, 'single commitListener pg.Client must never execute overlapping queries');
+    assert.deepEqual(events, ['ref', 'query:SELECT 1', 'unref', 'ref', 'query:SELECT 1', 'unref']);
+  } finally {
+    await db.close();
+  }
+});
+
 test('1. Database.syncCommitListener() refs listener socket during SELECT 1 and unrefs afterward (success and error)', async () => {
   const f = await fixture();
   try {
