@@ -270,10 +270,13 @@ function createSyntheticTrialDriver(options?: {
       await options?.beforeSend?.(configuration);
       await authorizeSend();
       const context = JSON.parse(prompt.split('\n').at(-1)!) as {
+        ontology: { objects: { apiName: string }[]; actions: { apiName: string }[] };
         scenarioId: string;
         object: { type: string; id: string };
         revision: number;
       };
+      assert.ok(context.ontology.objects.some(type => type.apiName === context.object.type));
+      assert.deepEqual(context.ontology.actions.map(action => action.apiName), ['StageEdit']);
       await tools.get('apply_action')!.invoke({
         action: 'StageEdit',
         scenarioId: context.scenarioId,

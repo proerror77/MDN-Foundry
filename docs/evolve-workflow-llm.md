@@ -2,6 +2,12 @@
 
 A cognitive proposal step can declare `llm: { model: { provider, name }, systemPrompt, noToolReminder? }`. The optional `noToolReminder` accepts a nonblank string. Omit the field to leave it absent. Both text fields preserve their original characters, including leading and trailing whitespace. The proposal's `goal` supplies the task prompt in the existing Scenario instructions and context.
 
+## Ontology context before execution
+
+At the start of each model task the runtime builds a catalogue from that task’s published Ontology, grants and model clearance. Production proposals and both trial paths share this step. The model receives the target, mapped Interface attributes, both ends of relevant Links and the workflow’s permitted Functions and Actions. The context includes up to 64 visible field names per type and up to 16 nearby navigation links in addition to links between declared targets. A proposal must stay within its assigned Scenario and visible capability list.
+
+Ordinary model tasks may use an Action in the initial catalogue or first request its exact definition through `describe_ontology`. A compact list of names does not establish the contract. Exact discovery applies the same property grants and Interface mapping filters without the 64-field summary limit. An explicit empty `actions: []` on a matching profile selects read-only tools, even when another term matches a broader profile. Omit the field to preserve open discovery. The runtime still enforces the caller’s permissions at execution. These model-tool checks do not apply to direct, non-model requests.
+
 ## Staged installation
 
 To switch Rule workflow resolution for individual Ontologies hosted by one process, set `FOUNDRY_RULE_PUBLISHED_WORKFLOW_ONTOLOGIES` to their comma-separated Ontology IDs with process-wide resolution unset or `legacy`. Set it on every role that saves, previews or scans Rules. Publish and verify the exact bound workflow revisions beforehand. The setting applies to Rules bound to a Workflow. Other Ontologies retain legacy resolution, and configured-model admission and workflow history remain governed by the process-wide mode. Remove the scoped setting and restart the affected roles to resume legacy resolution. Queued runs keep their stored bodies.
