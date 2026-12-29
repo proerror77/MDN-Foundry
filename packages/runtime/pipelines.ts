@@ -26,6 +26,14 @@ import type { PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
 import { canShareFullBuild, confirmSharedCapture, requireOpenSyncStream, sharedBuildDecision } from './pipeline-build-reuse.js';
 import { buildVisibility, captureTimeSql, indexCountsSql, type BuildVisibility } from './pipeline-visibility.js';
+import {
+  shouldUseDataFusionPushdown,
+  tryCompileDagToDataFusionSql,
+  tryCompilePipelineToDataFusionSql,
+  tryExecuteCompiledDataFusionPlan,
+  type DataFusionPushdownInput,
+  type PipelineExecutionEngine,
+} from './pipeline-datafusion.js';
 
 /**
  * Palantir Pipeline Builder + Data Expectations + Lineage aligned runtime (D1 PR-2 & PR-3).
@@ -354,8 +362,11 @@ export const pipelineInputSchema = z.strictObject({
 });
 export type PipelineInputSpec = z.output<typeof pipelineInputSchema>;
 
+export const pipelineExecutionEngineSchema = z.enum(['auto', 'datafusion', 'in_memory']);
+
 export const pipelineDefinitionBodySchema = z.strictObject({
   fullSyncBehavior: z.enum(['upsert', 'replace_datasource']).optional(),
+  executionEngine: pipelineExecutionEngineSchema.optional(),
   upsertUniqueKey: z.string().min(1).max(80).optional(),
   onUnchanged: z.enum(['noop', 'touch']).optional(),
   primaryInput: aliasSchema.optional(),
@@ -380,6 +391,7 @@ export const runPipelineSchema = z.strictObject({
   inputSnapshots: z.record(aliasSchema, z.uuid()).default({}),
   datasetTransactions: z.record(aliasSchema, z.uuid()).optional(),
   mode: z.enum(['full', 'incremental']).default('full'),
+  executionEngine: pipelineExecutionEngineSchema.optional(),
   observedAt: z.iso.datetime({ offset: true }).optional(),
   stream: z.string().min(1).max(128).optional(),
 });
@@ -399,6 +411,7 @@ const draftPreviewInputSchema = z.discriminatedUnion('kind', [
 
 export const previewPipelineSchema = z.strictObject({
   mode: z.enum(['full', 'incremental']).default('full'),
+  executionEngine: pipelineExecutionEngineSchema.optional(),
   pipelineId: z.uuid().optional(),
   targetDatasource: z.string().min(1).max(80).optional(),
   definition: pipelineDefinitionBodySchema.optional(),
@@ -609,6 +622,9 @@ export async function initializePipelines(db: Database): Promise<void> {
       ON ${s}.pipeline_row_outcomes (owner, ontology, object_type, object_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS pipeline_row_outcomes_build
       ON ${s}.pipeline_row_outcomes (build_id, outcome);
+    CREATE INDEX IF NOT EXISTS pipeline_row_outcomes_quarantined_row_idx
+      ON ${s}.pipeline_row_outcomes (quarantined_row_id)
+      WHERE quarantined_row_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS ${s}.lineage_edges (
       id uuid PRIMARY KEY,
       owner text NOT NULL,
@@ -1393,6 +1409,7 @@ interface LoadedPipelineInput {
   snapshot?: InputSnapshotRecord;
   datasetView?: DatasetBranchView;
   rows: WorkingRow[];
+  rowCount?: number;
   classification: Classification;
   sourceRefPrefix: string;
   schemaColumns: string[];
@@ -2714,6 +2731,8 @@ export class Pipelines {
       parentAmbiguousValues?: ReadonlySet<string>;
       client?: Sql;
       isPreview?: boolean;
+      skipTransformSteps?: boolean;
+      originalPrimaryInputRows?: number;
     },
   ): Promise<{
     outcomes: PendingOutcome[];
@@ -2795,8 +2814,8 @@ export class Pipelines {
       }
     };
 
-    // Execute declarative + Wasm transform steps
-    for (const step of pipeline.definition.steps) {
+    // Execute declarative + Wasm transform steps (skipped when already pushed down to Rust DataFusion)
+    for (const step of options.skipTransformSteps ? [] : pipeline.definition.steps) {
       if (step.kind === 'filter') {
         const next: WorkingRow[] = [];
         for (const row of active) {
@@ -3211,7 +3230,7 @@ export class Pipelines {
     // Evaluate build-level expectations (row_count_bounds)
     const emittedCount = finalized.filter(o => o.outcome === 'emitted').length;
     const quarantinedCount = finalized.filter(o => o.outcome === 'quarantined').length;
-    const totalCount = primaryRows.length;
+    const totalCount = options.originalPrimaryInputRows ?? primaryRows.length;
     for (const exp of pipeline.definition.expectations) {
       if (exp.kind !== 'row_count_bounds') continue;
       const issues: string[] = [];
@@ -3432,6 +3451,10 @@ export class Pipelines {
         }
       }
     } else {
+      const batchStartedAt = new Date();
+      const batchT0 = performance.now();
+      let batchRowCount = 0;
+      let batchFailedCount = 0;
       for (let offset = 0; offset < active.length; offset += WASM_ROW_TRANSFORM_BATCH_SIZE) {
         const chunk = active.slice(offset, offset + WASM_ROW_TRANSFORM_BATCH_SIZE);
         await access.refresh(options.client);
@@ -3440,6 +3463,7 @@ export class Pipelines {
           const payload = step.inputFields
             ? Object.fromEntries(step.inputFields.map(f => [f, row.data[f]]))
             : row.data;
+          batchRowCount += 1;
           try {
             const out = await this.functions.invoke(
               model,
@@ -3450,7 +3474,7 @@ export class Pipelines {
                 objects: fnGraph,
                 signal: fnSignal,
               },
-              { accessFresh: true, deferPostRefresh: true },
+              { accessFresh: true, deferPostRefresh: true, skipInvocationLog: true },
             );
             buildDeadline?.throwIfAborted();
             if (!out || typeof out !== 'object' || Array.isArray(out)) {
@@ -3464,6 +3488,7 @@ export class Pipelines {
             next.push(row);
           } catch (error) {
             rethrowFatalError(error);
+            batchFailedCount += 1;
             quarantineRow(
               row,
               'wasm_transform_error',
@@ -3473,6 +3498,13 @@ export class Pipelines {
         }
         await access.refresh(options.client);
       }
+      this.functions.recordBatchInvocation(model, step.functionName, access.principal, {
+        startedAt: batchStartedAt,
+        durationMs: performance.now() - batchT0,
+        rowCount: batchRowCount,
+        failedCount: batchFailedCount,
+        errorCode: batchFailedCount > 0 && batchFailedCount === batchRowCount ? 'wasm_transform_error' : null,
+      });
     }
     buildDeadline?.throwIfAborted();
     return next;
@@ -3808,7 +3840,7 @@ export class Pipelines {
     model: PublishedOntology,
     pipeline: PipelineDefinitionRecord,
     loadedInputsByAlias: Map<string, LoadedPipelineInput>,
-    options: { client?: Sql; isPreview?: boolean },
+    options: { client?: Sql; isPreview?: boolean; precomputedDagSinks?: ReadonlyMap<string, WorkingRow[]> },
   ): Promise<{
     outcomes: PendingOutcome[];
     datasetCommits: PendingDatasetCommit[];
@@ -3918,8 +3950,9 @@ export class Pipelines {
       const nodeRef = `pipeline:${pipeline.name}@${pipeline.version}:node:${node.id}`;
 
       if (node.kind === 'input') {
+        const loaded = loadedInputsByAlias.get(node.inputAlias)!;
         const state = inputStateFromAlias(node.inputAlias);
-        totalInputRows += state.rows.length;
+        totalInputRows += loaded?.rowCount ?? state.rows.length;
         outputClassifications.push(state.classification);
         nodeStates.set(node.id, state);
       } else if (node.kind === 'filter') {
@@ -4274,7 +4307,7 @@ export class Pipelines {
         access.requireDataClassification(dsCls);
         outputClassifications.push(dsCls);
 
-        let survivingRows = up.rows;
+        let survivingRows = options.precomputedDagSinks?.get(node.id) ?? up.rows;
         if (!hasExplicitOntologyOutput && !pipeline.targetDatasource && pipeline.definition.expectations.length > 0) {
           for (const exp of pipeline.definition.expectations) {
             if (exp.kind === 'row_count_bounds') continue;
@@ -4362,11 +4395,12 @@ export class Pipelines {
         const effectiveDs = node.targetDatasource ?? pipeline.targetDatasource;
         outputClassifications.push(up.classification);
 
-        const sinkRes = await this.evaluateOntologySink(access, model, pipeline, effectiveDs, up.rows, {
+        const sinkInputRows = options.precomputedDagSinks?.get(node.id) ?? up.rows;
+        const sinkRes = await this.evaluateOntologySink(access, model, pipeline, effectiveDs, sinkInputRows, {
           outputClassification: up.classification,
           entityResolution: node.entityResolution ?? pipeline.definition.entityResolution,
           expectations: node.expectations ?? pipeline.definition.expectations,
-          totalInputRows: Math.max(totalInputRows, up.rows.length),
+          totalInputRows: Math.max(totalInputRows, sinkInputRows.length),
           client: options.client,
           regexCache,
         });
@@ -4401,11 +4435,12 @@ export class Pipelines {
     if (!hasExplicitOntologyOutput && !hasExplicitDatasetOutput && pipeline.targetDatasource) {
       const sinkNode = plan.topoOrder.find(n => (plan.outgoing.get(n.id)?.length ?? 0) === 0)!;
       const up = nodeStates.get(sinkNode.id)!;
-      const sinkRes = await this.evaluateOntologySink(access, model, pipeline, pipeline.targetDatasource, up.rows, {
+      const sinkInputRows = options.precomputedDagSinks?.get(sinkNode.id) ?? up.rows;
+      const sinkRes = await this.evaluateOntologySink(access, model, pipeline, pipeline.targetDatasource, sinkInputRows, {
         outputClassification: up.classification,
         entityResolution: pipeline.definition.entityResolution,
         expectations: pipeline.definition.expectations,
-        totalInputRows: Math.max(totalInputRows, up.rows.length),
+        totalInputRows: Math.max(totalInputRows, sinkInputRows.length),
         client: options.client,
         regexCache,
       });
@@ -4518,18 +4553,259 @@ export class Pipelines {
     snapshotIdsByAlias: Record<string, string>,
     datasetTransactionsByAlias?: Record<string, string>,
     client?: Sql,
+    pushdownOptions?: { executionEngine?: PipelineExecutionEngine; isPreview?: boolean },
   ): Promise<{
     snapshotsByAlias: Map<string, InputSnapshotRecord>;
     loadedInputsByAlias: Map<string, LoadedPipelineInput>;
     primaryRows: WorkingRow[];
     rightRowsByAlias: Map<string, Record<string, unknown>[]>;
     outputClassification: Classification;
+    stepsPushedDownToDataFusion?: boolean;
+    originalPrimaryInputRows?: number;
+    precomputedDagSinks?: Map<string, WorkingRow[]>;
   }> {
     const snapshotsByAlias = new Map<string, InputSnapshotRecord>();
     const loadedInputsByAlias = new Map<string, LoadedPipelineInput>();
     const rightRowsByAlias = new Map<string, Record<string, unknown>[]>();
     let primaryRows: WorkingRow[] = [];
     const classifications: (Classification | undefined)[] = [model.document.classification];
+
+    // Zero-JS-heap-decode fast path: push eligible linear & multi-node DAG batch transforms directly into Rust DataFusion 56
+    const effectiveEngine = pushdownOptions?.executionEngine ?? pipeline.definition.executionEngine ?? 'auto';
+    const hasLinearTransforms = !pipeline.definition.dag && pipeline.definition.steps.length > 0 && Boolean(pipeline.definition.primaryInput);
+    const hasDagTransforms = Boolean(
+      pipeline.definition.dag?.nodes.some(
+        n => n.kind !== 'input' && n.kind !== 'dataset_output' && n.kind !== 'ontology_output',
+      ),
+    );
+
+    if (effectiveEngine !== 'in_memory' && (hasLinearTransforms || hasDagTransforms)) {
+      let allEligible = true;
+      let totalEstimatedRows = 0;
+      const connInputs = new Map<string, { snapshot: InputSnapshotRecord; storageUri: string; storageFormat: 'parquet' | 'ndjson'; hasRowLocator: boolean }>();
+      const dsPeeks = new Map<string, Awaited<ReturnType<Datasets['peekBranchMetadata']>>>();
+
+      for (const inputDecl of pipeline.definition.inputs) {
+        if (inputDecl.kind === 'dataset') {
+          const peek = await this.datasets.peekBranchMetadata(
+            access,
+            model,
+            {
+              datasetId: inputDecl.datasetId!,
+              branch: inputDecl.branch,
+              ...(datasetTransactionsByAlias?.[inputDecl.alias]
+                ? { asOfTransactionId: datasetTransactionsByAlias[inputDecl.alias] }
+                : {}),
+            },
+            client,
+          );
+          if (!peek.headTransactionId || peek.estimatedRows === 0 || peek.schema.columns.length === 0) {
+            allEligible = false;
+            break;
+          }
+          dsPeeks.set(inputDecl.alias, peek);
+          totalEstimatedRows += peek.estimatedRows;
+        } else {
+          const snapId = snapshotIdsByAlias[inputDecl.alias];
+          if (!snapId) {
+            throw new InvalidInput(`Missing input snapshot for alias "${inputDecl.alias}"`);
+          }
+          const resolved = await this.snapshots.resolveVerifiedPushdownInput(access, model, snapId, client);
+          if (!resolved) {
+            allEligible = false;
+            break;
+          }
+          if (resolved.snapshot.connectionName !== inputDecl.connectionName) {
+            throw new Conflict(
+              `Snapshot ${snapId} belongs to connection "${resolved.snapshot.connectionName}", expected "${inputDecl.connectionName}"`,
+            );
+          }
+          connInputs.set(inputDecl.alias, resolved);
+          totalEstimatedRows += resolved.snapshot.rowCount;
+        }
+      }
+
+      if (allEligible && shouldUseDataFusionPushdown(effectiveEngine, totalEstimatedRows)) {
+        const pushdownInputs = new Map<string, DataFusionPushdownInput>();
+        const pushdownClassifications: (Classification | undefined)[] = [model.document.classification];
+        const resolvedDatasets = new Map<string, NonNullable<Awaited<ReturnType<Datasets['resolveBranchParquetInput']>>>>();
+
+        for (const inputDecl of pipeline.definition.inputs) {
+          if (inputDecl.kind === 'dataset') {
+            const resolvedDs = await this.datasets.resolveBranchParquetInput(
+              access,
+              model,
+              {
+                datasetId: inputDecl.datasetId!,
+                branch: inputDecl.branch,
+                ...(datasetTransactionsByAlias?.[inputDecl.alias]
+                  ? { asOfTransactionId: datasetTransactionsByAlias[inputDecl.alias] }
+                  : {}),
+              },
+              client,
+            );
+            if (!resolvedDs) {
+              allEligible = false;
+              break;
+            }
+            resolvedDatasets.set(inputDecl.alias, resolvedDs);
+            pushdownClassifications.push(resolvedDs.classification);
+            pushdownInputs.set(inputDecl.alias, {
+              alias: inputDecl.alias,
+              snapshotId: resolvedDs.headTransactionId,
+              storageUri: resolvedDs.parquetPath,
+              storageFormat: 'parquet',
+              hasRowLocator: false,
+              schema: {
+                format: 'parquet',
+                columns: resolvedDs.schema.columns.map(c => ({
+                  name: c.name,
+                  type: (c.type === 'unknown' ? 'string' : c.type) as InputSnapshotRecord['schema']['columns'][number]['type'],
+                  nullable: c.nullable,
+                })),
+              },
+              rowCount: resolvedDs.rowCount,
+            });
+          } else {
+            const resolved = connInputs.get(inputDecl.alias)!;
+            pushdownClassifications.push(resolved.snapshot.classification);
+            pushdownInputs.set(inputDecl.alias, {
+              alias: inputDecl.alias,
+              snapshotId: resolved.snapshot.id,
+              storageUri: resolved.storageUri,
+              storageFormat: resolved.storageFormat,
+              hasRowLocator: resolved.hasRowLocator,
+              schema: resolved.snapshot.schema,
+              rowCount: resolved.snapshot.rowCount,
+            });
+          }
+        }
+
+        if (allEligible && hasLinearTransforms) {
+          const plan = tryCompilePipelineToDataFusionSql({
+            primaryAlias: pipeline.definition.primaryInput!,
+            steps: pipeline.definition.steps,
+            inputsByAlias: pushdownInputs,
+            preserveOutcomeConservation: !pushdownOptions?.isPreview,
+          });
+          if (plan) {
+            const outputClassification = combineClassification(...pushdownClassifications);
+            access.requireDataClassification(outputClassification);
+            const dfRows = await tryExecuteCompiledDataFusionPlan(plan);
+            const primaryPush = pushdownInputs.get(pipeline.definition.primaryInput!)!;
+            primaryRows = dfRows.map(r => ({
+              inputSnapshotId: primaryPush.snapshotId,
+              rowLocator: r.rowLocator,
+              rawRow: structuredClone(r.data),
+              data: r.data,
+            }));
+            for (const inputDecl of pipeline.definition.inputs) {
+              if (inputDecl.kind === 'dataset') {
+                const ds = resolvedDatasets.get(inputDecl.alias)!;
+                loadedInputsByAlias.set(inputDecl.alias, {
+                  alias: inputDecl.alias,
+                  kind: 'dataset',
+                  rows: inputDecl.alias === pipeline.definition.primaryInput ? primaryRows : [],
+                  rowCount: ds.rowCount,
+                  classification: ds.classification,
+                  sourceRefPrefix: `dataset:${ds.datasetId}@${ds.branch}:tx:${ds.headTransactionId}`,
+                  schemaColumns: ds.schema.columns.map(c => c.name),
+                  inputRefId: ds.headTransactionId,
+                });
+              } else {
+                const snap = connInputs.get(inputDecl.alias)!.snapshot;
+                snapshotsByAlias.set(inputDecl.alias, snap);
+                loadedInputsByAlias.set(inputDecl.alias, {
+                  alias: inputDecl.alias,
+                  kind: 'connection',
+                  snapshot: snap,
+                  rows: inputDecl.alias === pipeline.definition.primaryInput ? primaryRows : [],
+                  rowCount: snap.rowCount,
+                  classification: snap.classification,
+                  sourceRefPrefix: `snapshot:${snap.id}`,
+                  schemaColumns: snap.schema.columns.map(c => c.name),
+                  inputRefId: snap.id,
+                });
+              }
+            }
+            return {
+              snapshotsByAlias,
+              loadedInputsByAlias,
+              primaryRows,
+              rightRowsByAlias,
+              outputClassification,
+              stepsPushedDownToDataFusion: true,
+              originalPrimaryInputRows: primaryPush.rowCount,
+            };
+          }
+        } else if (allEligible && hasDagTransforms && pipeline.definition.dag) {
+          const dagPlan = validateAndSortDag(model, pipeline.definition, pipeline.targetDatasource);
+          const compiledDag = tryCompileDagToDataFusionSql({
+            topoOrder: dagPlan.topoOrder,
+            incoming: dagPlan.incoming,
+            outgoing: dagPlan.outgoing,
+            inputsByAlias: pushdownInputs,
+            targetDatasource: pipeline.targetDatasource,
+            preserveOutcomeConservation: !pushdownOptions?.isPreview,
+          });
+          if (compiledDag) {
+            const outputClassification = combineClassification(...pushdownClassifications);
+            access.requireDataClassification(outputClassification);
+            const precomputedDagSinks = new Map<string, WorkingRow[]>();
+            for (const sink of compiledDag.sinks) {
+              const dfRows = await tryExecuteCompiledDataFusionPlan(sink);
+              precomputedDagSinks.set(
+                sink.sinkNodeId,
+                dfRows.map(r => ({
+                  inputSnapshotId: sink.primaryInputSnapshotId,
+                  rowLocator: r.rowLocator,
+                  rawRow: structuredClone(r.data),
+                  data: r.data,
+                })),
+              );
+            }
+            for (const inputDecl of pipeline.definition.inputs) {
+              if (inputDecl.kind === 'dataset') {
+                const ds = resolvedDatasets.get(inputDecl.alias)!;
+                loadedInputsByAlias.set(inputDecl.alias, {
+                  alias: inputDecl.alias,
+                  kind: 'dataset',
+                  rows: [],
+                  rowCount: ds.rowCount,
+                  classification: ds.classification,
+                  sourceRefPrefix: `dataset:${ds.datasetId}@${ds.branch}:tx:${ds.headTransactionId}`,
+                  schemaColumns: ds.schema.columns.map(c => c.name),
+                  inputRefId: ds.headTransactionId,
+                });
+              } else {
+                const snap = connInputs.get(inputDecl.alias)!.snapshot;
+                snapshotsByAlias.set(inputDecl.alias, snap);
+                loadedInputsByAlias.set(inputDecl.alias, {
+                  alias: inputDecl.alias,
+                  kind: 'connection',
+                  snapshot: snap,
+                  rows: [],
+                  rowCount: snap.rowCount,
+                  classification: snap.classification,
+                  sourceRefPrefix: `snapshot:${snap.id}`,
+                  schemaColumns: snap.schema.columns.map(c => c.name),
+                  inputRefId: snap.id,
+                });
+              }
+            }
+            return {
+              snapshotsByAlias,
+              loadedInputsByAlias,
+              primaryRows,
+              rightRowsByAlias,
+              outputClassification,
+              stepsPushedDownToDataFusion: true,
+              precomputedDagSinks,
+            };
+          }
+        }
+      }
+    }
 
     for (const inputDecl of pipeline.definition.inputs) {
       if (inputDecl.kind === 'dataset') {
@@ -4644,6 +4920,7 @@ export class Pipelines {
     client?: Sql,
     mode: 'full' | 'incremental' = 'full',
     datasetTransactions?: Record<string, string>,
+    executionEngine?: PipelineExecutionEngine,
   ): Promise<{
     pipeline: PipelineDefinitionRecord;
     inputRows: number;
@@ -4658,13 +4935,25 @@ export class Pipelines {
     quarantined: { rowLocator: string; reasonCode: string; reasonDetail: string; rawRow: Record<string, unknown> }[];
   }> {
     const pipeline = await this.get(access, model, pipelineId, client);
-    const { snapshotsByAlias, loadedInputsByAlias, primaryRows, rightRowsByAlias, outputClassification } =
-      await this.loadPipelineInputs(access, model, pipeline, inputSnapshots, datasetTransactions, client);
+    const {
+      snapshotsByAlias,
+      loadedInputsByAlias,
+      primaryRows,
+      rightRowsByAlias,
+      outputClassification,
+      stepsPushedDownToDataFusion,
+      originalPrimaryInputRows,
+      precomputedDagSinks,
+    } = await this.loadPipelineInputs(access, model, pipeline, inputSnapshots, datasetTransactions, client, {
+      executionEngine,
+      isPreview: true,
+    });
 
     if (pipeline.definition.dag) {
       const dagRes = await this.evaluateDagPipeline(access, model, pipeline, loadedInputsByAlias, {
         client,
         isPreview: true,
+        precomputedDagSinks,
       });
       const emitted = dagRes.outcomes.filter(o => o.outcome === 'emitted');
       const merged = dagRes.outcomes.filter(o => o.outcome === 'merged');
@@ -4712,7 +5001,7 @@ export class Pipelines {
       pipeline,
       primaryRows,
       rightRowsByAlias,
-      { outputClassification, client, isPreview: true },
+      { outputClassification, client, isPreview: true, skipTransformSteps: stepsPushedDownToDataFusion, originalPrimaryInputRows },
     );
     const replacementFailure = replacementExpectation(pipeline.definition, mode, snapshotsByAlias, outcomes);
     if (replacementFailure) expectationReport.push(replacementFailure);
@@ -4722,7 +5011,7 @@ export class Pipelines {
     const quarantined = outcomes.filter(o => o.outcome === 'quarantined');
     return {
       pipeline,
-      inputRows: primaryRows.length,
+      inputRows: originalPrimaryInputRows ?? primaryRows.length,
       emittedRows: emitted.length,
       mergedRows: merged.length,
       droppedRows: dropped.length,
@@ -4772,6 +5061,7 @@ export class Pipelines {
           client,
           input.mode,
           input.datasetTransactions,
+          input.executionEngine,
         );
         return {
           pipeline: result.pipeline,
@@ -5306,9 +5596,14 @@ export class Pipelines {
             if (list) list.push(item);
             else emittedByDatasource.set(ds, [item]);
           }
+          const BULK_INDEX_CHUNK = 10_000;
+          const STANDARD_INDEX_CHUNK = 1_000;
           for (const [dsName, dsItems] of emittedByDatasource.entries()) {
-            for (let i = 0; i < dsItems.length; i += 1000) {
-              const slice = dsItems.slice(i, i + 1000);
+            const useBulkBatch = dsItems.length >= BULK_INDEX_CHUNK;
+            const chunkSize = useBulkBatch ? BULK_INDEX_CHUNK : STANDARD_INDEX_CHUNK;
+            for (let i = 0; i < dsItems.length; i += chunkSize) {
+              const slice = dsItems.slice(i, i + chunkSize);
+              const isLastSlice = i + chunkSize >= dsItems.length;
               const submitted = await this.indexing.submitNext(
                 access,
                 model,
@@ -5327,7 +5622,13 @@ export class Pipelines {
                       }
                     : {}),
                 },
-                { client, provenance: `pipeline_build:${buildId}` },
+                {
+                  client,
+                  provenance: `pipeline_build:${buildId}`,
+                  pipelineChunk: true,
+                  bulkBatch: useBulkBatch,
+                  suppressNotify: useBulkBatch && !isLastSlice,
+                },
               );
               indexTxIds.push(submitted.id);
               for (const item of slice) txByOutcomeIndex.set(item, submitted.id);
@@ -5559,8 +5860,19 @@ export class Pipelines {
       throw new InvalidInput('Scheduled reuse requires a single full CSV upsert without overrides');
     }
 
-    const { snapshotsByAlias, loadedInputsByAlias, primaryRows, rightRowsByAlias, outputClassification } =
-      await this.loadPipelineInputs(access, model, pipeline, input.inputSnapshots, input.datasetTransactions);
+    const {
+      snapshotsByAlias,
+      loadedInputsByAlias,
+      primaryRows,
+      rightRowsByAlias,
+      outputClassification,
+      stepsPushedDownToDataFusion,
+      originalPrimaryInputRows,
+      precomputedDagSinks,
+    } = await this.loadPipelineInputs(access, model, pipeline, input.inputSnapshots, input.datasetTransactions, undefined, {
+      executionEngine: input.executionEngine,
+      isPreview: false,
+    });
 
     if (!pipeline.definition.dag) {
       this.checkTargetClassificationPreservation(model, pipeline, outputClassification);
@@ -5582,7 +5894,9 @@ export class Pipelines {
 
     try {
       if (pipeline.definition.dag) {
-        const dagRes = await this.evaluateDagPipeline(access, model, pipeline, loadedInputsByAlias, {});
+        const dagRes = await this.evaluateDagPipeline(access, model, pipeline, loadedInputsByAlias, {
+          precomputedDagSinks,
+        });
         const replacementFailure = replacementExpectation(pipeline.definition, input.mode, snapshotsByAlias, dagRes.outcomes);
         if (replacementFailure) dagRes.expectationReport.push(replacementFailure);
         const dagReplace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && input.mode === 'full';
@@ -5617,7 +5931,7 @@ export class Pipelines {
         pipeline,
         primaryRows,
         rightRowsByAlias,
-        { outputClassification },
+        { outputClassification, skipTransformSteps: stepsPushedDownToDataFusion, originalPrimaryInputRows },
       );
 
       const replace = pipeline.definition.fullSyncBehavior === 'replace_datasource' && input.mode === 'full';

@@ -308,8 +308,8 @@ test('1. Compiled dist/engine parity, Automate platform safe defaults, extreme c
   assert.equal(saved.dailyRunLimit, AUTOMATE_PLATFORM_LIMITS.dailyRunLimit.max);
   assert.equal(saved.maxInFlightRuns, AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max);
 
-  // Verify MCP agent-core tool budget is strictly preserved (17 tools, no admin/egress tool bleed).
-  assert.equal(MCP_AGENT_CORE_TOOLS.size, 17);
+  // Verify MCP agent-core tool budget is strictly preserved (21 tools: 17 base + 4 OSv2, no admin/egress tool bleed).
+  assert.equal(MCP_AGENT_CORE_TOOLS.size, 21);
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_resume_rule'), false);
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_sweep_process_notifications'), false);
 });

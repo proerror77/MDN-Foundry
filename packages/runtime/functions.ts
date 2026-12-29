@@ -63,6 +63,8 @@ export interface InvokeOptions {
   allowReadReconcile?: boolean;
   /** Optional request-scoped ComputeRegistry override for `context.compute` (inherits attached runtime registry when omitted). */
   computeRegistry?: ComputeRegistry;
+  /** Skip per-call `function_invocations` DB insert when caller emits a single batch telemetry summary (e.g. pipeline rowTransform). */
+  skipInvocationLog?: boolean;
 }
 
 export interface FunctionContext {
@@ -561,7 +563,7 @@ export class Functions {
         if (result.success) return result.data;
         if (definition.source) throw new SourceReadFailure('Source result does not match its published contract', { cause: result.error });
         throw new Error('Function result does not match its published contract', { cause: result.error });
-      });
+      }, options?.skipInvocationLog);
     };
     if (!definition.source) return executeHandler();
     const outerScope = activeProviderResilienceScope.getStore();
@@ -696,9 +698,20 @@ export class Functions {
     });
   }
 
+  /** Record one aggregated `function_invocations` telemetry row for a batched pipeline row transform step. */
+  recordBatchInvocation(
+    model: PublishedOntology,
+    name: string,
+    principal: Principal,
+    summary: { startedAt: Date; durationMs: number; rowCount: number; failedCount: number; errorCode?: string | null },
+  ) {
+    const version = model.functions.get(name)?.version;
+    this.invocations?.recordBatch(model, name, version, principal, summary);
+  }
+
   private measure<T>(model: PublishedOntology, definition: Definition, context: FunctionContext,
-    run: (metrics?: FunctionInvocationMetrics) => Promise<T>) {
-    return this.invocations
+    run: (metrics?: FunctionInvocationMetrics) => Promise<T>, skipInvocationLog = false) {
+    return this.invocations && !skipInvocationLog
       ? this.invocations.measure(
           model,
           definition.apiName,
@@ -810,6 +823,6 @@ export class Functions {
       }
       if (result.success) return result.data;
       throw new FunctionFailed(`${name} returned a result that does not match its published contract`, 'contract', { cause: result.error });
-    });
+    }, options?.skipInvocationLog);
   }
 }
