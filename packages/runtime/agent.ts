@@ -1104,7 +1104,7 @@ export class OntologyAgent {
       signal.throwIfAborted(); await this.tasks.current(task);
       return completedResult(result);
     });
-    add('describe_ontology', 'Discover authorized Ontology resources, or pass exact API names for their full definitions.',
+    add('describe_ontology', 'Discover authorized Ontology resources, or pass exact API names for their authorized contracts.',
       z.strictObject({ names: z.array(z.string()).min(1).max(16).optional() }),
       async ({ names }) => names ? describeAgentResources(model, access, sandbox, names, discoveryScope)
         : catalogue(model, access, sandbox, discoveryScope, true));
