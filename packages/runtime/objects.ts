@@ -795,6 +795,29 @@ export class Objects {
       && digest(object.properties[field]) === digest(value)));
     return { matches, version: baseline, revision: object.revision };
   }
+  private async scopedRowsByKey(refs: readonly ObjectRef[]) {
+    if (!refs.length) return [];
+    const types = [...new Set(refs.map(ref => ref.type))];
+    const scopes = this.scopesForTypes(types);
+    if (!scopes.length) return [];
+    await this.lockObjectsAcrossScopes(refs, scopes, 'shared');
+    await checkScopedScenario(this.db, this.model, this.access, this.client);
+    const values: unknown[] = [scopes, this.model.projection, JSON.stringify(refs.map(({ type, id }) => ({ type, id })))];
+    const tables = this.viewTables(scopes, values, types);
+    const keys = 'jsonb_to_recordset($3::jsonb) AS k(type text,id text)';
+    const match = 'o.type=k.type AND o.id=k.id';
+    const scope = 'o.owner=ANY($1::text[]) AND o.projection=$2';
+    // OFFSET 0 keeps small key lookups parameterized across the scenario UNION ALL.
+    // For larger sets, let the planner choose a bulk join.
+    const source = this.model.scenario && refs.length <= 100
+      ? `${keys} CROSS JOIN LATERAL (SELECT o.* FROM ${tables.objects} o WHERE ${scope} AND ${match} OFFSET 0) o`
+      : `${tables.objects} o JOIN ${keys} ON ${match} WHERE ${scope}`;
+    const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
+        o.owner,o.type,o.id,o.revision,o.properties
+      FROM ${source}
+      ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($1::text[], o.owner)`, values, this.client);
+    return rows;
+  }
   /**
    * For objects this graph has read, whether each named property is visible, as propertyVisible decides, from
    * one read. Objects whose rows need a row policy or cannot be read here are left to the per-object check.
@@ -803,19 +826,7 @@ export class Objects {
     const visibility = new Map<string, boolean>();
     const plain = items.filter(({ ref }) => ref.type !== documentChunkType && !processLogTarget(this.model, ref.type));
     if (!plain.length) return visibility;
-    const types = [...new Set(plain.map(({ ref }) => ref.type))];
-    const scopes = this.scopesForTypes(types);
-    if (!scopes.length) return visibility;
-    await this.lockObjectsAcrossScopes(plain.map(item => item.ref), scopes, 'shared');
-    await checkScopedScenario(this.db, this.model, this.access, this.client);
-    const values: unknown[] = [scopes, this.model.projection, JSON.stringify(plain.map(({ ref }) => ({ type: ref.type, id: ref.id })))];
-    const tables = this.viewTables(scopes, values, types);
-    const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
-        o.owner,o.type,o.id,o.revision,o.properties
-      FROM ${tables.objects} o
-      JOIN jsonb_to_recordset($3::jsonb) AS k(type text,id text) ON o.type=k.type AND o.id=k.id
-      WHERE o.owner=ANY($1::text[]) AND o.projection=$2
-      ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($1::text[], o.owner)`, values, this.client);
+    const rows = await this.scopedRowsByKey(plain.map(item => item.ref));
     const names = new Map(plain.map(item => [digest({ type: item.ref.type, id: item.ref.id }), item.names]));
     for (const row of rows) {
       if (!this.scopesForType(String(row.type)).includes(String(row.owner))) continue;
@@ -1482,7 +1493,9 @@ export class Objects {
     if (!scopes.length) return undefined;
     const values: unknown[] = [scopes, types, this.model.projection];
     const bind = (value: unknown) => { values.push(value); return '$' + values.length; };
-    const tables = this.viewTables(linkScopes, values, [...types, ...(args.from ? [args.from.object.type] : [])], inlineView);
+    // The shadow check references the view twice. Push filters into both branches.
+    const checkShadow = scopes.length > 1 && !(args.from && navigation);
+    const tables = this.viewTables(linkScopes, values, [...types, ...(args.from ? [args.from.object.type] : [])], inlineView || checkShadow);
     const policies = types.map(type => {
       this.access.read(this.model, type);
       const typeScopes = this.scopesForType(type);
@@ -1490,7 +1503,7 @@ export class Objects {
       return `(o.type=${bind(type)} AND ${scopeCheck}${this.access.rowSql(this.model, type, values, 'o.properties')})`;
     });
     const clauses = ['o.owner=ANY($1::text[])', 'o.type=ANY($2::text[])', 'o.projection=$3', '(' + policies.join(' OR ') + ')'];
-    if (scopes.length > 1 && !(args.from && navigation)) {
+    if (checkShadow) {
       clauses.push(`(o.owner=${bind(scopes[0]!)} OR NOT EXISTS (
         SELECT 1 FROM ${tables.objects} shadow
         WHERE shadow.projection=o.projection AND shadow.type=o.type AND shadow.id=o.id
@@ -2074,8 +2087,12 @@ export class Objects {
     const tables = this.viewTables(linkScopes, values, [ref.type, nav.target]);
     const limit = values.push(maximum + 1);
     const sourceScopeClause = sourceOwner ? ` AND COALESCE(l.${from}_scope, l.owner)=$7` : '';
+    const targetMatch = `o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.owner=ANY($6::text[]) AND o.type=l.${to}_type AND o.id=l.${to}_id`;
+    const targetJoin = this.model.scenario
+      ? `CROSS JOIN LATERAL (SELECT o.* FROM ${tables.objects} o WHERE ${targetMatch} OFFSET 0) o`
+      : `JOIN ${tables.objects} o ON ${targetMatch}`;
     const result = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.id COLLATE "C") o.type,o.id,o.revision,o.properties FROM ${tables.links} l
-      JOIN ${tables.objects} o ON o.projection=l.projection AND o.owner=COALESCE(l.${to}_scope, l.owner) AND o.owner=ANY($6::text[]) AND o.type=l.${to}_type AND o.id=l.${to}_id
+      ${targetJoin}
       WHERE l.owner=ANY($1::text[]) AND l.type=$2 AND l.${from}_type=$3 AND l.${from}_id=$4${sourceScopeClause} AND l.projection=$5 AND ${policy}
       ORDER BY o.id COLLATE "C", array_position($1::text[], l.owner) LIMIT $${limit}`, values, this.client);
     if (result.rows.length > maximum) throw new LimitExceededError('Relationship exceeds the complete read limit. Use a paginated query through the Link.', { details: { limit: maximum, returned: maximum, truncated: true } });
@@ -4278,25 +4295,9 @@ export class Objects {
       && !HotEditBuffer.for(this.client, this.model, this.owner, ref)
       && this.access.canRead(this.model, ref.type));
     const fetched = new Map<string, Record<string, unknown>>();
-    if (prefetchable.length) {
-      const types = [...new Set(prefetchable.map(ref => ref.type))];
-      const scopes = this.scopesForTypes(types);
-      if (scopes.length) {
-        await this.lockObjectsAcrossScopes(prefetchable, scopes, 'shared');
-        await checkScopedScenario(this.db, this.model, this.access, this.client);
-        const values: unknown[] = [scopes, this.model.projection, JSON.stringify(prefetchable.map(({ type, id }) => ({ type, id })))];
-        const tables = this.viewTables(scopes, values, types);
-        const { rows } = await this.db.readQuery(`${tables.prefix}SELECT DISTINCT ON (o.type COLLATE "C", o.id COLLATE "C")
-            o.owner,o.type,o.id,o.revision,o.properties
-          FROM ${tables.objects} o
-          JOIN jsonb_to_recordset($3::jsonb) AS k(type text,id text) ON o.type=k.type AND o.id=k.id
-          WHERE o.owner=ANY($1::text[]) AND o.projection=$2
-          ORDER BY o.type COLLATE "C", o.id COLLATE "C", array_position($1::text[], o.owner)`, values, this.client);
-        for (const row of rows) {
-          if (!this.scopesForType(String(row.type)).includes(String(row.owner))) continue;
-          fetched.set(digest({ type: String(row.type), id: String(row.id) }), row);
-        }
-      }
+    for (const row of await this.scopedRowsByKey(prefetchable)) {
+      if (!this.scopesForType(String(row.type)).includes(String(row.owner))) continue;
+      fetched.set(digest({ type: String(row.type), id: String(row.id) }), row);
     }
     const prefetchedKeys = new Set(prefetchable.map(ref => digest(ref)));
     for (const ref of unique) {
