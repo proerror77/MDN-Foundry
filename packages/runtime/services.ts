@@ -2830,7 +2830,7 @@ export function ontologyServices(
     'List registered Data Health checks in the active owner or Organization and Ontology scope.',
     listDataHealthChecksSchema,
     false,
-    async (a, input) => ({ items: await dataHealth.listChecks(a, await active(), input) }),
+    async (a, input) => dataHealth.listCheckPage(a, await active(), input),
   );
   register(
     'delete_data_health_check',

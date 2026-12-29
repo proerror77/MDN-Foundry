@@ -14,6 +14,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { DATA_HEALTH_NOTIFY_CHANNEL, DataHealthEngine } from '../packages/runtime/data-health.js';
+import { Database } from '../packages/runtime/database.js';
 import { ModelEgressGateway } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Tasks } from '../packages/runtime/tasks.js';
@@ -41,6 +42,133 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
+test('Worker renews an active task while every normal connection is checked out', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const tasks = new Tasks(f.db, f.metadata);
+  const task = await tasks.submit(principal, { requestId: 'saturated', message: 'hold normal connections' });
+  const renew = t.mock.method(tasks, 'renew');
+  // Advance only the heartbeat. Connection acquisition and PostgreSQL clocks stay real.
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const worker = new Worker(tasks, {
+    async run(_task, signal) {
+      const held: pg.PoolClient[] = [];
+      try {
+        while (held.length < f.db.pool.options.max) held.push(await f.db.pool.connect());
+        assert.equal(f.db.pool.idleCount, 0);
+        t.mock.timers.tick(10_000);
+        await renew.mock.calls[0]!.result;
+        signal.throwIfAborted();
+        return { ok: true };
+      } finally {
+        for (const connection of held) connection.release();
+      }
+    },
+  });
+  await worker.runOne('interactive');
+  assert.equal(renew.mock.callCount(), 1);
+  const result = await f.db.query(`SELECT state, attempts FROM ${f.db.schema}.tasks WHERE id=$1`, [task.id]);
+  assert.deepEqual(result.rows, [{ state: 'completed', attempts: 1 }]);
+});
+
+test('renewals share one primary connection without carrying owner permissions or reviving lost leases', async () => {
+  const f = await fixture();
+  const role = 'eigos_renew_' + f.schema.slice(-24);
+  const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  url.username = role;
+  const db = new Database(url.href, f.schema, f.db.runtimeId, undefined, true);
+  const pool = () => db['taskRenewalPool'];
+  let roleCreated = false;
+  try {
+    const queue = new Tasks(f.db, f.metadata);
+    await queue.submit(principal, { requestId: 'renew', message: 'scoped renewal' });
+    const task = await queue.claim('interactive');
+    assert.ok(task);
+    await f.db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
+      GRANT SELECT, UPDATE ON ${f.db.schema}.tasks TO "${role}";
+      ALTER TABLE ${f.db.schema}.tasks ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY renew_scope ON ${f.db.schema}.tasks USING (owner=current_setting('eigos.owner',true))`);
+    roleCreated = true;
+    const tasks = new Tasks(db, f.metadata);
+    const renew = () => db.withOwner(task.owner, () => tasks.renew(task));
+    const lease = async () => (await f.db.query<{ until: Date }>(
+      `SELECT lease_until AS until FROM ${f.db.schema}.tasks WHERE id=$1`, [task.id],
+    )).rows[0]!.until;
+    const initial = await lease();
+    assert.equal(pool(), undefined);
+    await Promise.all([renew(), renew(), renew()]);
+    assert.ok(await lease() > initial);
+    assert.equal(pool()?.totalCount, 1);
+    await assert.rejects(tasks.renew(task), /Execution lease ended/);
+    await assert.rejects(db.withOwner('other', () => tasks.renew(task)), /Execution lease ended/);
+    await assert.rejects(db.withOwner(task.owner, () => tasks.renew({ ...task, token: null })), /Execution lease ended/);
+    await renew();
+    await f.db.query(`UPDATE ${f.db.schema}.tasks SET lease_until=now()-interval '1 second' WHERE id=$1`, [task.id]);
+    await assert.rejects(renew(), /Execution lease ended/);
+  } finally {
+    await db.close();
+    try {
+      if (roleCreated) await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+    } finally { await f.close(); }
+  }
+  assert.equal(pool()?.totalCount, 0);
+  await assert.rejects(db.taskRenewalTransaction(async () => {}), /closed/);
+});
+
+test('renewal cannot revive a lease that expires while waiting for the task row lock, nor can stale writes commit', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const tasks = new Tasks(f.db, f.metadata, 4);
+  const claim = async (requestId: string) => {
+    await tasks.submit(principal, { requestId, message: 'write during contention' });
+    const task = await tasks.claim('interactive');
+    assert.ok(task);
+    return task;
+  };
+  const renew = await claim('locked-renewal');
+  const stop = await claim('locked-stop');
+  const finish = await claim('locked-finish');
+  const postpone = await claim('locked-postpone');
+  await tasks.renew(renew); // Warm the dedicated connection before shortening the leases.
+  const table = `${f.db.schema}.tasks`;
+  const ids = [renew.id, stop.id, finish.id, postpone.id];
+  await f.db.query(`UPDATE ${table} SET lease_until=statement_timestamp()+interval '1 second' WHERE id=ANY($1)`, [ids]);
+  const { writes, staleRead } = await f.db.transaction(async blocker => {
+    await blocker.query(`SELECT id FROM ${table} WHERE id=ANY($1) FOR UPDATE`, [ids]);
+    const writes = Promise.allSettled([
+      tasks.renew(renew), tasks.requeueAfterStop(stop), tasks.finish(finish, 'completed', null),
+      tasks.postpone(postpone, new Date(Date.now() + 60_000).toISOString()),
+    ]);
+    // Each write waits on a distinct row behind this same transaction and deadline.
+    for (;;) {
+      const { rows } = await blocker.query(`
+        SELECT lease_until > clock_timestamp() AS valid,
+          (SELECT count(DISTINCT pid)::int FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting
+        FROM ${table} WHERE id=$1`, [renew.id]);
+      assert.ok(rows[0].valid, 'all writes must be blocked before expiry');
+      if (rows[0].waiting === ids.length) break;
+      await delay(10);
+    }
+    await blocker.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM lease_until-clock_timestamp())))
+      FROM ${table} WHERE id=$1`, [renew.id]);
+    // This transaction began before expiry. An unlocked read must still check the current time.
+    const staleRead = await tasks.current(renew, blocker).catch(error => error);
+    return { writes, staleRead };
+  });
+  for (const result of await writes) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /execution lease ended/i);
+  }
+  assert.match(staleRead?.message ?? '', /execution lease ended/i);
+  const result = await f.db.query(`SELECT id FROM ${table} WHERE id=ANY($1) AND state='working'
+    AND lease_until<=clock_timestamp() AND attempts=1 AND cooperative_refunds=0`, [ids]);
+  assert.equal(result.rowCount, ids.length);
+  const next = await new Tasks(f.db, f.metadata).claim('interactive');
+  assert.ok(next && ids.includes(next.id));
+  assert.equal(next.attempts, 2);
+});
+
 test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marking them failed', async t => {
   const f = await fixture();
   t.after(() => f.close());
@@ -60,12 +188,16 @@ test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marki
   });
   const run1 = worker1.runOne();
   await entered1.promise;
+  // A worker clock ahead of PostgreSQL must not delay the next claim on shutdown.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 30_000 });
   worker1.stop();
   assert.equal(await run1, true);
+  t.mock.timers.reset();
 
   const row1 = (
-    await f.db.query<{ state: string; attempts: number; cooperative_refunds: number; error: string | null }>(
-      `SELECT state, attempts, cooperative_refunds, error FROM ${f.db.schema}.tasks WHERE id=$1`,
+    await f.db.query<{ state: string; attempts: number; cooperative_refunds: number; error: string | null; ready: boolean }>(
+      `SELECT state, attempts, cooperative_refunds, error, available_at<=clock_timestamp() AS ready
+       FROM ${f.db.schema}.tasks WHERE id=$1`,
       [task1.id],
     )
   ).rows[0]!;
@@ -73,6 +205,7 @@ test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marki
   assert.equal(row1.attempts, 0, 'Graceful shutdown must refund attempt count');
   assert.equal(row1.cooperative_refunds, 1);
   assert.equal(row1.error, null);
+  assert.equal(row1.ready, true, 'Shutdown must make the task immediately available on the database clock');
 
   // Case 2: agent.run() returns normally after worker.stop() -> signal.throwIfAborted() triggers requeue, NOT failed
   const entered2 = deferred<void>();
@@ -116,6 +249,24 @@ test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marki
   ).rows[0]!;
   assert.equal(row3.state, 'failed');
   assert.ok(row3.error);
+});
+
+test('Refunding an attempt keeps an explicit retry deadline', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const tasks = new Tasks(f.db, f.metadata);
+  await tasks.submit(principal, { requestId: 'retry-deadline', message: 'retry later' });
+  const task = await tasks.claim();
+  assert.ok(task);
+  await assert.rejects(tasks.postpone(task, 'invalid', { refundAttempt: true }), /Invalid task retry time/);
+  const until = new Date(Date.now() + 60_000).toISOString();
+  await tasks.postpone(task, until, { refundAttempt: true });
+  const row = (await f.db.query<{ available_at: Date; attempts: number }>(
+    `SELECT available_at, attempts FROM ${f.db.schema}.tasks WHERE id=$1`, [task.id],
+  )).rows[0]!;
+  assert.equal(row.available_at.toISOString(), until);
+  assert.equal(row.attempts, 0);
+  assert.equal(await tasks.claim(), undefined);
 });
 
 test('Worker.run() survives initial LISTEN connection failures with retry/backoff and processes tasks after recovery', async t => {

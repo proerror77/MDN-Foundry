@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { valueKinds } from '../ontology/property-path.js';
 import { scenarioInterfaceName } from '../ontology/scenario-definition.js';
 import { HotEditBuffer } from './hot-edit-buffer.js';
 import type { CognitiveStep } from './cognitive-workflow.js';
@@ -1307,12 +1308,12 @@ export class Objects {
     const types = this.model.concreteTypes(args.type);
     for (const field of fields) this.model.propertyPath(args.type, field);
     const derived=types.some(type=>Object.values(this.model.object(type).properties).some(property=>property.derived));
-    const batchStored = complete && !among && !derived && !args.from && !args.asOf && !this.model.scenario
+    const plainStored = !among && !derived && !args.from && !args.asOf && !this.model.scenario
       && !this.model.interfaces.has(args.type) && args.type !== scenarioMetadataType && !processLogTarget(this.model, args.type)
       && args.type !== documentType && args.type !== documentChunkType
       && !this.access.capturingObjectReads && !capturingDecisionReads();
     if (!args.filter && !args.orderBy && !derived && !fields.some(field => field.includes('.'))) {
-      return batchStored ? this.queryStoredWithFields(args, among, [], remaining) : this.queryStored(args, among);
+      return complete && plainStored ? this.queryStoredWithFields(args, among, [], remaining) : this.queryStored(args, among);
     }
     if(this.client===this.db.pool) {
       const access=await this.access.fork();
@@ -1342,7 +1343,10 @@ export class Objects {
       }));
       return { ...enriched, properties };
     };
-    const pushed = await this.scalarCandidates(args, among);
+    const pageStored = plainStored && !complete && !!args.orderBy && !this.model.evaluation
+      && !this.change && !this.overriddenOwner && !this.db.objectScoped(this.client)
+      && fields.every(field => !field.includes('.'));
+    const pushed = await this.scalarCandidates(args, among, pageStored);
     // Extended cursors bind the full enriched result, including unselected derived values.
     // Only skip enrichment when authorization and ordering are complete and no cursor is involved.
     const selected = args.select;
@@ -1372,7 +1376,7 @@ export class Objects {
           { type: args.type, from: args.from, intervalOverlap: args.intervalOverlap, limit: 100, cursor },
           among,
           fields,
-          batchStored ? 10000 - candidates.length : undefined,
+          complete && plainStored ? 10000 - candidates.length : undefined,
         );
         for (const item of page.items) {
           candidates.push(args.type === item.ref.type ? item : await this.readStored(item.ref));
@@ -1396,10 +1400,14 @@ export class Objects {
       }
       return Buffer.compare(Buffer.from(JSON.stringify(left.ref)), Buffer.from(JSON.stringify(right.ref)));
     });
+    const select = (object: ObjectData) => args.select
+      ? { ...object, properties: Object.fromEntries(args.select.map(field => [field, nestedValue(object.properties, field)])) }
+      : object;
+    if (pushed?.page) return { items: matching.map(select), cursor: pushed.page.cursor };
     const identity=digest({owner:this.owner,scopes:this.effectiveReadScopes,release:this.model.release,scenario:this.model.scenario ?? null,args:{...args,cursor:undefined,limit:undefined},objects:matching});
     const offset=args.cursor?z.strictObject({query:z.literal(identity),offset:z.number().int().min(0).max(matching.length)}).parse(decodeQueryCursor(args.cursor)).offset:0;
     const end=complete?matching.length:offset+args.limit;
-    const items=matching.slice(offset,end).map(object=>args.select?{...object,properties:Object.fromEntries(args.select.map(field=>[field,nestedValue(object.properties,field)]))}:object);
+    const items=matching.slice(offset,end).map(select);
     return {items,cursor:end<matching.length?Buffer.from(JSON.stringify({query:identity,offset:end})).toString('base64url'):undefined};
   }
   private storedViewValue(object: ObjectData, view: string, field: string, local: string) {
@@ -1601,7 +1609,25 @@ export class Objects {
   recordsStoredOrderFields(args: z.output<typeof querySchema>) {
     return Boolean(args.orderBy?.length);
   }
-  private async scalarCandidates(args: z.output<typeof querySchema>, among?: readonly string[]) {
+  private storedPageOrder(args: z.output<typeof querySchema>, property: (path: string) => string) {
+    const keys = args.orderBy!.map(item => ({ ...item, schema: this.model.propertyPath(args.type, item.property) }));
+    // Check the whole ordering before binding any extra SQL parameters.
+    if (!keys.every(({ schema }) => supportsStoredOrder(schema)
+      || valueKinds(schema).every(kind => kind === 'string' || kind === 'null'))) return undefined;
+    return keys.map(({ property: field, direction, schema }) => {
+      const suffix = direction.toUpperCase() + ' NULLS LAST';
+      if (supportsStoredOrder(schema)) return `NULLIF(${property(field)},'null'::jsonb) ${suffix}`;
+      // JS orders UTF-16 surrogate pairs before U+E000, unlike UTF-8 byte order.
+      // Tag both ranges, including literal tag characters, to preserve JS order.
+      const text = `(${property(field)}#>>'{}') COLLATE "C"`;
+      return String.raw`CASE WHEN ${text} ~ U&'[\E000-\+10FFFF]' THEN
+        regexp_replace(regexp_replace(${text}, U&'([\E000-\FFFF])', U&'\E001\005C1', 'g'),
+          U&'([\+010000-\+10FFFF])', U&'\E000\005C1', 'g')
+        ELSE ${text} END ${suffix}`;
+    });
+  }
+
+  private async scalarCandidates(args: z.output<typeof querySchema>, among: readonly string[] | undefined, pageStored: boolean) {
     const types = this.model.concreteTypes(args.type);
     if (!this.supportsScalarFilter(args, types)) return undefined;
     const selection = await this.storedSelection(args, false, among);
@@ -1611,14 +1637,49 @@ export class Objects {
     this.recordSetQueryFields(args.type, selection.types, fields);
     const { values, bind, clauses, property, tables } = selection;
     if (args.filter) clauses.push(storedPredicate(args.filter, property, bind));
-    const ordered = this.supportsScalarOrder(args, types);
-    const order = ordered ? (args.orderBy ?? []).map(item =>
-      `NULLIF(${property(item.property)},'null'::jsonb) ${item.direction.toUpperCase()} NULLS LAST`) : [];
+    // Only skip per-row checks when the entire stored snapshot is visible and
+    // no policy or provenance needs to record the rows outside the page.
+    const cursor = pageStored && args.cursor
+      ? z.strictObject({query: z.string(), offset: z.number().int().min(0).max(10000)}).parse(decodeQueryCursor(args.cursor))
+      : undefined;
+    const names = pageStored ? Object.keys(this.model.object(args.type).properties) : [];
+    const pageOrder = pageStored && (!cursor || cursor.query.startsWith('sorted:'))
+      && !this.access.needsEgressRead(this.model, args.type)
+      && names.every(field => !this.access.hasPropertySecurity(this.model, args.type, field)
+        && this.access.cellVisibility(this.model, args.type, field).visible)
+      ? this.storedPageOrder(args, property) : undefined;
+    const ordered = !!pageOrder || this.supportsScalarOrder(args, types);
+    const order = pageOrder ?? (ordered ? (args.orderBy ?? []).map(item =>
+      `NULLIF(${property(item.property)},'null'::jsonb) ${item.direction.toUpperCase()} NULLS LAST`) : []);
     order.push('to_json(o.type)::text COLLATE "C"', 'to_json(o.id)::text COLLATE "C"');
-    const result = await this.db.readQuery(`${tables.prefix}SELECT o.type,o.id,o.revision,o.properties FROM ${tables.objects} o
-      WHERE ${clauses.join(' AND ')} ORDER BY ${order.join(', ')} LIMIT 10001`, values, this.client);
-    if (result.rows.length > 10000) throw new LimitExceededError('Extended query exceeds 10000 matching objects', { details: { limit: 10000 } });
-    const records = result.rows.map(row => this.row(row));
+    const source = `SELECT o.type,o.id,o.revision,o.properties FROM ${tables.objects} o WHERE ${clauses.join(' AND ')}`;
+    let rows: Record<string, unknown>[], total: number, page: { cursor?: string } | undefined;
+    if (pageOrder) {
+      // One bounded snapshot for both the page and the full membership check.
+      // Hash whole rows (even unselected cells), not just revisions that may be reused.
+      const offset = cursor?.offset ?? 0;
+      const { rows: [snapshot] } = await this.db.readQuery<{ total: number; membership: string | null; page: Record<string,unknown>[] }>(
+        `WITH candidates AS MATERIALIZED (${source} LIMIT 10001)
+         SELECT count(*)::int AS total,
+           encode(sha256(string_agg(sha256(record_send(row(c.id,c.revision,c.properties))),
+             ''::bytea ORDER BY c.id COLLATE "C")), 'hex') AS membership,
+           ARRAY(SELECT row_to_json(o) FROM candidates o ORDER BY ${order.join(', ')}
+             LIMIT ${bind(args.limit)} OFFSET ${bind(offset)}) AS page
+         FROM candidates c`, values, this.client);
+      total = snapshot!.total;
+      rows = snapshot!.page;
+      const query = 'sorted:' + digest({ owner: this.owner, scopes: this.effectiveReadScopes, release: this.model.release,
+        projection: this.model.projection, args: { ...args, cursor: undefined, limit: undefined }, membership: snapshot!.membership });
+      if (total <= 10000 && cursor && (cursor.query !== query || offset > total)) throw new InvalidInput('Query cursor expired; query again from the first page');
+      const next = offset + args.limit;
+      page = { cursor: next < total ? Buffer.from(JSON.stringify({ query, offset: next })).toString('base64url') : undefined };
+      if (total) this.observeQueryFields(args.type, selection.types, names);
+    } else {
+      rows = (await this.db.readQuery(`${tables.prefix}${source} ORDER BY ${order.join(', ')} LIMIT 10001`, values, this.client)).rows;
+      total = rows.length;
+    }
+    if (total > 10000) throw new LimitExceededError('Extended query exceeds 10000 matching objects', { details: { limit: 10000 } });
+    const records = rows.map(row => this.row(row));
     await this.linkedSecurityReads(records);
     return {
       objects: records.map(record => {
@@ -1626,7 +1687,7 @@ export class Objects {
         this.checkQueryCells(record, args.type, fields);
         return visible;
       }),
-      ordered,
+      ordered, page,
     };
   }
   /** `among` restricts the query to those object ids of its type. */

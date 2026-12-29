@@ -2926,3 +2926,53 @@ test('pipeline freshness uses the same indexed completion and running history on
   assert.equal(plans.filter(plan => plan.includes('pipeline_builds_health_completed')).length, 2);
   assert.equal(plans.filter(plan => plan.includes('pipeline_builds_health_running')).length, 1);
 });
+
+test('Data health pages preserve microsecond order, skip hidden targets and bind the cursor to its scope', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+  const { db, model, metadata, capabilities } = env;
+  const s = db.schema;
+  const step = 'data-health-check-pages-v1';
+  const pageIndex = async () => (await db.query(
+    'SELECT pg_get_indexdef(indexrelid) AS ddl FROM pg_index WHERE indexrelid=to_regclass($1) AND indisvalid AND indisready',
+    [`${s}.data_health_checks_page`],
+  )).rows;
+  const fresh = await pageIndex();
+  assert.equal(fresh.length, 1);
+  await db.query(`DROP INDEX ${s}.data_health_checks_page`);
+  await db.query(`DELETE FROM ${s}.schema_migrations WHERE id=$1`, [step]);
+  assert.ok((await upgradePublicationStorage(db, { mode: 'online' })).applied.includes(step));
+  assert.deepEqual(await pageIndex(), fresh);
+  assert.ok((await upgradePublicationStorage(db, { mode: 'online' })).skipped.includes(step));
+
+  // One full batch is hidden, and hidden rows separate and follow the two full visible pages.
+  await db.query(
+    `INSERT INTO ${s}.data_health_checks
+       (id, owner, ontology, name, kind, target, config, created_by, created_at, last_status)
+     SELECT ('00000000-0000-4000-8000-' || lpad((1000-n)::text,12,'0'))::uuid, $1, $2, 'check-'||n,
+       CASE WHEN hidden THEN 'freshness' ELSE 'consumer_lag' END,
+       CASE WHEN hidden THEN '{"kind":"object_type","objectType":"SensorAsset"}' ELSE '{"kind":"all_consumers"}' END::jsonb,
+       '{}', $1, '2026-12-01 01:02:03.123999+00'::timestamptz - (n/3) * interval '1 microsecond',
+       CASE WHEN n=403 THEN 'critical' ELSE 'healthy' END
+     FROM (SELECT n, n<=201 OR n IN (402,603) AS hidden FROM generate_series(1,603) n) checks`,
+    [testPrincipal.owner, model.document.id],
+  );
+  await setGrants(db, testPrincipal.owner, businessGrants(model).filter(g => g.permission !== 'view_objects'));
+  const service = ontologyServices(db, metadata, capabilities, capabilities.functions, capabilities.effects,
+    capabilities.actions, healthOntology.id).get('list_data_health_checks')!;
+  const request = { enabled: true, limit: 200 };
+  type Page = { items: { name: string; lastStatus: string }[]; cursor: string | null };
+  const first = await service.invoke(testPrincipal, request) as Page;
+  assert.deepEqual(first.items.map(c => c.name), Array.from({ length: 200 }, (_, i) => 'check-' + (i + 202)));
+  assert.ok(first.cursor);
+  const next = { ...request, cursor: first.cursor };
+  await assert.rejects(service.invoke(secondPrincipal, next), /cursor/i);
+  await assert.rejects(service.invoke(testPrincipal, { ...next, status: 'healthy' }), /cursor/i);
+  await assert.rejects(service.invoke(testPrincipal, { ...next, cursor: 'AAAA' }), /cursor/i);
+  const second = await service.invoke(testPrincipal, next) as Page;
+  assert.deepEqual(second.items.map(c => c.name), Array.from({ length: 200 }, (_, i) => 'check-' + (i + 403)));
+  assert.equal(second.items[0]!.lastStatus, 'critical');
+  assert.equal(second.cursor, null);
+  const health = new DataHealthEngine(db);
+  assert.deepEqual(await health.listChecks(await Access.load(db, testPrincipal), model, next), second.items);
+});

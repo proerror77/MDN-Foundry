@@ -180,6 +180,7 @@ const defaultReadReplicaConsistency = (): ReadReplicaConsistency =>
 
 export class Database {
   readonly pool: pg.Pool;
+  private taskRenewalPool?: pg.Pool;
   readonly schema: string;
   readonly queryPool?: pg.Pool;
   queries = 0;
@@ -238,19 +239,20 @@ export class Database {
     this.rawSchema = schema;
     this.schema = `"${schema}"`;
     // Each process sizes its own pool (runtime budget 06.3): EIGOS_DB_POOL_MAX, 8 by default.
-    // Session lock_timeout matches the 2s write-transaction budget so transaction() needs no extra SET LOCAL RTT.
-    this.pool = new pg.Pool({
-      connectionString,
-      max: poolSize(),
-      connectionTimeoutMillis: 5000,
-      statement_timeout: 10000,
-      lock_timeout: defaultLockTimeoutMs(),
-    });
+    this.pool = this.primaryPool(poolSize());
     if (queryConnectionString) {
       this.queryPool = new pg.Pool({connectionString:queryConnectionString,max:8,connectionTimeoutMillis:1000,statement_timeout:10000,options:'-c default_transaction_read_only=on'});
       this.queryPool.on('error',()=>{});
     }
-    this.pool.on('error', error => process.stderr.write(`PostgreSQL connection error: ${error.name}\n`));
+  }
+  private primaryPool(max: number, idleTimeoutMillis = 10_000) {
+    // Session lock_timeout matches the 2s write-transaction budget so transaction() needs no extra SET LOCAL RTT.
+    const pool = new pg.Pool({
+      connectionString: this.connectionString, max, idleTimeoutMillis,
+      connectionTimeoutMillis: 5000, statement_timeout: 10000, lock_timeout: defaultLockTimeoutMs(),
+    });
+    pool.on('error', error => process.stderr.write(`PostgreSQL connection error: ${error.name}\n`));
+    return pool;
   }
   /** Snapshot of configured per-ontology runtimeIds (empty when only the host default `runtimeId` is used). */
   get ontologyRuntimeIds(): ReadonlyMap<string, string> {
@@ -862,7 +864,15 @@ export class Database {
     return state ? { id: state.id, repeatableRead: state.repeatableRead, securityVersion: state.securityVersion } : undefined;
   }
   async transaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect();
+    return this.runTransaction(this.pool, action);
+  }
+  /** One lazy primary connection per Database, shared across tasks and kept warm between 10s renewals. */
+  async taskRenewalTransaction<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
+    if (this.closed) throw new Error('Database is closed');
+    return this.runTransaction(this.taskRenewalPool ??= this.primaryPool(1, 30_000), action);
+  }
+  private async runTransaction<T>(pool: pg.Pool, action: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await pool.connect();
     const guard = guardTransactionClient(client);
     try {
       const session = this.ownerIsolation ? this.ownerContext.getStore() : undefined;
@@ -1041,6 +1051,7 @@ export class Database {
     this.writeWatermarks.clear();
     this.storageIdentityId = undefined;
     await flushFunctionInvocations(this);
+    await this.taskRenewalPool?.end();
     await this.queryPool?.end();
     await this.pool.end();
   }
