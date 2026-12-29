@@ -12,7 +12,7 @@ import {
   type DecisionPolicy,
 } from '../ontology/decision-definition.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
-import { Access } from './access.js';
+import { Access, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import { isPrivateOwner } from './organizations.js';
 import type { Functions } from './functions.js';
@@ -98,18 +98,24 @@ function requireVisibleRecord(graph: Objects, reviewer: Access, item: ObjectData
   }
 }
 
-async function sourcesCurrent(graph: Objects, reviewer: Access, evidence: unknown) {
+// Deleting and re-creating a source can reset its revision. Pin the actual content
+// read under both principals' permissions, independently of evaluator-supplied metrics.
+async function sourceEvidenceDigest(graph: Objects, reviewer: Access, evidence: unknown) {
   const refs = evidenceRefs.safeParse(evidence);
-  if (!refs.success || refs.data.some(({ ref }) => !graph.model.objects.has(ref.type))) return false;
-  const expected = new Map(refs.data.map(({ ref, revision }) => [JSON.stringify([ref.type, ref.id]), revision]));
-  if (expected.size !== refs.data.length) return false;
+  if (!refs.success || refs.data.some(({ ref }) => !graph.model.objects.has(ref.type))) return undefined;
+  const key = (ref: ObjectRef) => JSON.stringify([ref.type, ref.id]);
+  const expected = new Map(refs.data.map(({ ref, revision }) => [key(ref), revision]));
+  if (expected.size !== refs.data.length) return undefined;
   const rows = await graph.withAllowedScopes([graph.owner]).readBatch(refs.data.map(entry => entry.ref));
-  if (rows.length !== refs.data.length) return false;
+  if (rows.length !== refs.data.length) return undefined;
+  const contents: Record<string, unknown> = {};
   for (const row of rows) {
     requireVisibleRecord(graph, reviewer, row);
-    if (expected.get(JSON.stringify([row.ref.type, row.ref.id])) !== row.revision) return false;
+    const id = key(row.ref);
+    if (expected.get(id) !== row.revision) return undefined;
+    contents[id] = [row.revision, row.properties];
   }
-  return true;
+  return digest(contents);
 }
 
 function mappedProp(model: PublishedOntology, type: string, iface: string, alias: string): string | undefined {
@@ -162,9 +168,10 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
   private async matchPolicy(context: ScenarioDecisionContext): Promise<MatchedPolicy | undefined> {
     const { model, owner, reviewer, client, review } = context;
     if (!model.decisionPolicies.size) return undefined;
-    const author = reviewer.principal.owner === owner
+    const principal: ScopedPrincipal = { owner: context.scenarioOwner ?? owner, actorOwner: owner, scopes: [] };
+    const author = principal.owner === owner && reviewer.principal.owner === owner
       ? reviewer
-      : await Access.load(this.db, { owner, scopes: [] }, client);
+      : await Access.load(this.db, principal, client);
     const graph = new Objects(this.db, model, author, client);
     for (const policy of model.decisionPolicies.values()) {
       if (policy.sandboxOnly && !this.db.sandboxEnabled) continue;
@@ -256,7 +263,8 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
           reviewer.function(model, policy.evaluateOutcomeFunction);
           graph.access.function(model, policy.evaluateOutcomeFunction);
         }
-        if (!(await sourcesCurrent(graph, reviewer, outcome.actualMetrics.evidenceRefs))) return undefined;
+        const currentDigest = await sourceEvidenceDigest(graph, reviewer, outcome.actualMetrics.evidenceRefs);
+        if (!currentDigest || currentDigest !== outcome.evidenceDigest) return undefined;
       }
       return {
         decision: item.ref,
@@ -395,7 +403,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     Object.assign(properties, recorded);
 
     await writer.create(decisionRef, properties);
-    if (isPrivateOwner(context.owner) && context.owner !== context.reviewer.actorOwner) {
+    if (context.scenarioOwner === context.owner && isPrivateOwner(context.owner) && context.owner !== context.reviewer.actorOwner) {
       // This is the only routing key for cross-owner confirmation. The caller never supplies an owner.
       const bound = await this.db.query(
         `UPDATE ${this.db.schema}.scenario_approvals SET decision_id=$6
@@ -449,7 +457,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
       const recorded = await this.db.query(
         `SELECT 1 FROM ${this.db.schema}.objects
           WHERE projection=$1 AND owner=$2 AND type=$3 AND id=$4 AND properties ? $5`,
-        [model.projection, owner, ref.type, ref.id, adoptedField],
+        [model.projection, context.scenarioOwner ?? owner, ref.type, ref.id, adoptedField],
         client,
       );
       if (!recorded.rowCount) continue;
@@ -641,6 +649,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
           }
         }
 
+        let evidenceDigest: string | undefined;
         if (policy.evaluateOutcomeFunction && actualMetrics && Object.hasOwn(actualMetrics, 'evidenceRefs')) {
           const reviewerField = requiredMappedProp(model, policy.decisionType, decisionRecordInterfaceName, 'reviewer');
           if (isPrivateOwner(graph.owner)) {
@@ -653,7 +662,8 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
               throw new PermissionDenied('Only the approving reviewer can confirm source-bound outcomes');
             }
           }
-          if (!(await sourcesCurrent(graph, access, actualMetrics.evidenceRefs))) throw new Conflict('Decision source evidence is no longer current');
+          evidenceDigest = await sourceEvidenceDigest(graph, access, actualMetrics.evidenceRefs);
+          if (!evidenceDigest) throw new Conflict('Decision source evidence is no longer current');
         } else if (graph.access !== access) {
           throw new PermissionDenied('Cross-owner confirmation requires source evidence');
         }
@@ -662,6 +672,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
           lesson: input.lesson,
           appliesWhen: input.appliesWhen,
           ...(actualMetrics ? { actualMetrics } : {}),
+          ...(evidenceDigest ? { evidenceDigest } : {}),
           observationRevision: observation.revision,
           observationDigest: digest(observation.properties),
           reviewer: access.principal.owner,

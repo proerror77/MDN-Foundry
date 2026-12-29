@@ -46,6 +46,8 @@ type DecisionCheckpoint = (prefix: Objects, step: number, offset: number) => Pro
 export interface ScenarioDecisionContext {
   model: PublishedOntology;
   owner: string;
+  /** Scenario data scope. For a shared Scenario, owner identifies the author instead. */
+  scenarioOwner?: string;
   reviewer: Access;
   client: Sql;
   review: {
@@ -385,7 +387,7 @@ export class Scenarios<Memory = unknown> {
       if (!this.decisions) return review;
       const authorActor = this.authorActorFor(row);
       const decisionMemory = await this.db.withTransactionOwner(client, row.owner, async () =>
-        this.decisions?.inspect({ model, owner: authorActor, reviewer: access, client, review }));
+        this.decisions?.inspect({ model, owner: authorActor, scenarioOwner: row.owner, reviewer: access, client, review }));
       await access.refresh(client);
       return { ...review, ...(decisionMemory ? { decisionMemory } : {}) };
     });
@@ -413,7 +415,7 @@ export class Scenarios<Memory = unknown> {
         const parsed = support.parseDecision(decision);
         const authorActor = this.authorActorFor(row);
         await this.db.withTransactionOwner(client, row.owner, () => support.capture(
-          { model, owner: authorActor, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
+          { model, owner: authorActor, scenarioOwner: row.owner, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
       }
       await this.setReviewStatus(model, row, revision, 'approved', client);
       if (inserted.rowCount) await appendTrace(this.db, {
@@ -1600,7 +1602,7 @@ export class Scenarios<Memory = unknown> {
                 ...(approval.reviewer_member_access ? { memberAccess: true } : {}),
               }, client);
               const authorActor = this.authorActorFor(row);
-              if (!await this.decisions.validateApproval({ model, owner: authorActor, reviewer, client, review })) continue;
+              if (!await this.decisions.validateApproval({ model, owner: authorActor, scenarioOwner: row.owner, reviewer, client, review })) continue;
             }
             approvalSnapshot = approval.snapshot;
             if (proposalTask && graph.change) {

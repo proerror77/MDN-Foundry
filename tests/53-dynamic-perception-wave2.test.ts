@@ -1299,12 +1299,21 @@ test('P3.2: only the approving reviewer can confirm a source-bound decision and 
     await setGrants(db, reviewer.owner, grants);
     assert.deepEqual((await next.inspect()).prior, [prior]);
     await next.approve(adoption);
+    const assertStale = async () => {
+      assert.deepEqual(await graph.read(observation), original);
+      assert.deepEqual((await next.inspect()).prior, []);
+      await assert.rejects(next.approve(adoption), /no longer applicable or verified/);
+      await assert.rejects(next.merge(), /requires approval/i);
+      assert.equal((await graph.read(next.plan)).properties.plannedMinutes, 30);
+    };
     await graph.edit(source, 1, { value: 19 });
-    assert.deepEqual(await graph.read(observation), original);
-    assert.deepEqual((await next.inspect()).prior, []);
-    await assert.rejects(next.approve(adoption), /no longer applicable or verified/);
-    await assert.rejects(next.merge(), /requires approval/i);
-    assert.equal((await graph.read(next.plan)).properties.plannedMinutes, 30);
+    await assertStale();
+    await graph.remove(source, 2);
+    await assertStale();
+    // A replacement can reuse both the source ID and its original revision.
+    await graph.create(source, { ...reading, value: 20 });
+    assert.equal((await graph.read(source)).revision, 1);
+    await assertStale();
   } finally {
     await f.close();
   }
