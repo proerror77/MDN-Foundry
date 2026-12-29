@@ -1225,7 +1225,7 @@ export class Objects {
     } catch { return false; }
   }
   private async routedQuery(kernels: KernelUse, args: z.output<typeof querySchema>, cursor?: KernelCursor) {
-    const kernel = await kernels.registry.kernelFor(this.db, this.model, false);
+    const kernel = await kernels.registry.kernelFor(this.db, this.model, 'route');
     if (!kernel) return undefined;
     const identity = digest({
       owner: this.owner,
