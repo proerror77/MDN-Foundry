@@ -1217,7 +1217,7 @@ test('P3.2: only the approving reviewer can confirm a source-bound decision and 
       await graph.create(plan, {
         id: plan.id, name: plan.id, corridor: 'PVG-CBD', plannedMinutes: 30, date: '2026-12-0' + day,
       });
-      const { id } = await scenarios.create(f.access, model, { requestId: plan.id, name: plan.id });
+      const { id } = await scenarios.create(f.access, model, { requestId: plan.id, name: plan.id, ttlSeconds: 60 });
       const view = await scenarios.view(f.access, model, id);
       await capabilities.actions.apply(f.access, view, 'UpdateRoutePlan', {
         plan, revision: 1, plannedMinutes: 38,
@@ -1226,7 +1226,7 @@ test('P3.2: only the approving reviewer can confirm a source-bound decision and 
       await scenarios.inviteReviewers(f.access, model, id, info.revision, [reviewer.owner, other.owner]);
       const { revision, snapshot, prior } = await inspect(id);
       return {
-        plan, prior, inspect: () => inspect(id),
+        id, plan, prior, inspect: () => inspect(id),
         approve: async (extra = {}) => scenarios.approveReview(
           await Access.load(db, reviewer), model, id, revision, snapshot, { ...judgment, ...extra }),
         merge: () => capabilities.actions.apply(f.access, model, 'MergeRoutePlan', {
@@ -1239,6 +1239,9 @@ test('P3.2: only the approving reviewer can confirm a source-bound decision and 
     await first.merge();
     const [decision] = await graph.follow(first.plan, 'decisions');
     assert.ok(decision);
+    // Advance beyond the proposal's one-minute TTL but remain inside its two-hour verification window.
+    await db.query(`UPDATE ${db.schema}.scenarios SET expires_at=expires_at-interval '2 minutes' WHERE id=$1`, [first.id]);
+    assert.equal((await scenarios.cleanup()).deleted, 0);
     const observation = { type: 'RouteObservation', id: 'summary' };
     const reading = { id: source.id, name: 'Traffic', status: 'live', value: 38 };
     await graph.create(source, reading);
@@ -1285,6 +1288,10 @@ test('P3.2: only the approving reviewer can confirm a source-bound decision and 
       [model.projection, decision.ref.type, decision.ref.id],
     );
     assert.deepEqual(audit.rows, [{ owner: principal.owner, executor_id: reviewer.owner }]);
+
+    // The merged proposal can still be collected after the verification window.
+    await db.query(`UPDATE ${db.schema}.scenarios SET expires_at=expires_at-interval '2 hours' WHERE id=$1`, [first.id]);
+    assert.equal((await scenarios.cleanup()).deleted, 1);
 
     // Independent new activity cannot invalidate the original evidence.
     await graph.create({ ...source, id: 'unrelated' }, { ...reading, id: 'unrelated' });

@@ -137,6 +137,7 @@ export async function initializeScenarioLifecycle(db: Database) {
       CHECK (decision IN ('approved','rejected'));
     ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS reviewer_member_access boolean NOT NULL DEFAULT false;
     ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision_id text;
+    ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision_verify_by timestamptz;
     CREATE UNIQUE INDEX IF NOT EXISTS scenario_approvals_decision_id
       ON ${db.schema}.scenario_approvals(decision_id) WHERE decision_id IS NOT NULL;
     UPDATE ${db.schema}.scenarios s SET review_status='approved',reviewed_revision=s.revision
@@ -1586,9 +1587,13 @@ export class Scenarios<Memory = unknown> {
       proposalTask = run.proposal_task;
     }
     let approvalSnapshot: string | undefined;
+    let retainApprovalUntil: Date | null = null;
     if (row.reviewers.length) {
-      const approvals = (await this.db.query<{ reviewer: string; snapshot: string; reviewer_member_access: boolean }>(
-        `SELECT reviewer,snapshot,coalesce(reviewer_member_access,false) AS reviewer_member_access FROM ${this.db.schema}.scenario_approvals WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=ANY($4::text[]) AND decision='approved'`,
+      const approvals = (await this.db.query<{ reviewer: string; snapshot: string; reviewer_member_access: boolean; verify_by: Date | null }>(
+        `SELECT reviewer,snapshot,coalesce(reviewer_member_access,false) AS reviewer_member_access,
+                max(decision_verify_by) OVER () AS verify_by
+           FROM ${this.db.schema}.scenario_approvals
+          WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=ANY($4::text[]) AND decision='approved'`,
         [owner, id, revision, row.reviewers], client,
       )).rows;
       for (const approval of approvals) {
@@ -1605,6 +1610,7 @@ export class Scenarios<Memory = unknown> {
               if (!await this.decisions.validateApproval({ model, owner: authorActor, scenarioOwner: row.owner, reviewer, client, review })) continue;
             }
             approvalSnapshot = approval.snapshot;
+            retainApprovalUntil = approval.verify_by;
             if (proposalTask && graph.change) {
               graph.change.reviewedChangeDigest = changeDigest(review.objects,
                 review.links.map(({ type, from, to, removed }) => ({ edge: { type, from, to }, removed })));
@@ -1722,7 +1728,9 @@ export class Scenarios<Memory = unknown> {
       if (!step.input) throw new Conflict('A reserved Scenario Action needs its original input');
       await new ResourceReservations(this.db).forAction(mergeGraph,step.action,step.input,step.request_id,'merge');
     }
-    await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='merged',revision=revision+1 WHERE owner=$1 AND id=$2`, [owner, id], client);
+    // Cleanup cascades to approvals. Extend only merged proposals through their bound verification windows.
+    await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='merged',revision=revision+1,
+      expires_at=GREATEST(expires_at,$3::timestamptz) WHERE owner=$1 AND id=$2`, [owner, id, retainApprovalUntil], client);
     if (row.workflow_run_id && !(await this.db.query(
       `UPDATE ${this.db.schema}.workflow_runs SET state='completed',step=step+1,updated_at=now() WHERE id=$1 AND proposal_deadline>clock_timestamp()`,
       [row.workflow_run_id], client,

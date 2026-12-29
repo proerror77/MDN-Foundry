@@ -406,9 +406,10 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     if (context.scenarioOwner === context.owner && isPrivateOwner(context.owner) && context.owner !== context.reviewer.actorOwner) {
       // This is the only routing key for cross-owner confirmation. The caller never supplies an owner.
       const bound = await this.db.query(
-        `UPDATE ${this.db.schema}.scenario_approvals SET decision_id=$6
+        `UPDATE ${this.db.schema}.scenario_approvals SET decision_id=$6,decision_verify_by=$7
          WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=$4 AND snapshot=$5 AND decision='approved'`,
-        [context.owner, context.review.id, context.review.revision, context.reviewer.actorOwner, context.review.snapshot, decisionRef.id],
+        [context.owner, context.review.id, context.review.revision, context.reviewer.actorOwner, context.review.snapshot,
+          decisionRef.id, policy.evaluateOutcomeFunction ? verifyBy : null],
         context.client,
       );
       if (bound.rowCount !== 1) throw new Conflict('Decision requires a matching Scenario approval');

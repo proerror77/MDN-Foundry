@@ -2117,6 +2117,7 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       const table = 'scenario_approvals';
       if (!(await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`])).rows[0]?.reg) return;
       await ensureColumnOnline(db, { table, column: 'decision_id', definition: 'text' }, opts);
+      await ensureColumnOnline(db, { table, column: 'decision_verify_by', definition: 'timestamptz' }, opts);
       await createIndexConcurrently(db, {
         name: 'scenario_approvals_decision_id', table, unique: true, definition: '(decision_id) WHERE decision_id IS NOT NULL',
       }, opts);

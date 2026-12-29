@@ -537,23 +537,27 @@ test('online expansion preserves historical Scenario approvals without granting 
   const { id } = await new Scenarios(db).create(access, model, { requestId: 'prior-review', name: 'Prior review' });
   await upgrade();
   await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id=$1`, [migration]);
-  await db.query(`ALTER TABLE ${approvals} DROP COLUMN decision_id`);
+  await db.query(`ALTER TABLE ${approvals} DROP COLUMN decision_id, DROP COLUMN decision_verify_by`);
   await db.query(`INSERT INTO ${approvals} (scenario_id,owner,revision,reviewer,snapshot,decision)
     VALUES ($1,$2,1,'alice','first','approved'), ($1,$2,1,'bob','second','rejected')`, [id, access.actorOwner]);
   const read = async () => (await db.query(`SELECT * FROM ${approvals} ORDER BY reviewer`)).rows;
   const before = await read();
 
   assert.deepEqual((await upgrade()).applied, [migration]);
-  assert.deepEqual(await read(), before.map(row => ({ ...row, decision_id: null })));
+  const migrated = before.map(row => ({ ...row, decision_id: null, decision_verify_by: null }));
+  assert.deepEqual(await read(), migrated);
   const index = await db.query(`SELECT indisvalid, indisunique, pg_get_expr(indpred, indrelid) AS predicate
     FROM pg_index WHERE indexrelid=$1::regclass AND indrelid=$2::regclass`,
     [`${db.schema}.scenario_approvals_decision_id`, approvals]);
   assert.deepEqual(index.rows, [{ indisvalid: true, indisunique: true, predicate: '(decision_id IS NOT NULL)' }]);
-  const bind = (reviewer: string) => db.query(`UPDATE ${approvals} SET decision_id='same-id' WHERE reviewer=$1`, [reviewer]);
+  const bind = (reviewer: string) => db.query(`UPDATE ${approvals} SET decision_id='same-id', decision_verify_by=approved_at+interval '1 hour' WHERE reviewer=$1`, [reviewer]);
   await bind('alice');
   await assert.rejects(bind('bob'), { code: '23505' });
   assert.deepEqual((await upgrade()).applied, []);
-  assert.deepEqual(await read(), [{ ...before[0], decision_id: 'same-id' }, { ...before[1], decision_id: null }]);
+  assert.deepEqual(await read(), [
+    { ...migrated[0], decision_id: 'same-id', decision_verify_by: new Date(before[0]!.approved_at.getTime() + 3_600_000) },
+    migrated[1],
+  ]);
 });
 
 test('Evolve online expansion preserves unpinned runs and isolates monitor data without enabling schedules', async t => {
