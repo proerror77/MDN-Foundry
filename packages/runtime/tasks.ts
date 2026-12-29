@@ -512,7 +512,11 @@ export class Tasks {
     if (!result.rowCount) throw new Conflict('Task was canceled or its execution lease ended');
   }
   async renew(task: Task) {
-    const result = await this.db.query(`UPDATE ${this.db.schema}.tasks SET lease_until=now()+interval '30 seconds' WHERE id=$1 AND token=$2 AND state='working' AND lease_until>now()`, [task.id, task.token]);
+    const result = await this.db.taskRenewalTransaction(client => this.db.query(
+      `UPDATE ${this.db.schema}.tasks SET lease_until=statement_timestamp()+interval '30 seconds'
+       WHERE id=$1 AND owner=$2 AND token=$3 AND state='working' AND lease_until>statement_timestamp()`,
+      [task.id, task.owner, task.token], client,
+    ));
     if (!result.rowCount) throw new Conflict('Execution lease ended');
   }
   async defer(task:Task,until:string){

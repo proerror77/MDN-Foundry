@@ -14,6 +14,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { DATA_HEALTH_NOTIFY_CHANNEL, DataHealthEngine } from '../packages/runtime/data-health.js';
+import { Database } from '../packages/runtime/database.js';
 import { ModelEgressGateway } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Tasks } from '../packages/runtime/tasks.js';
@@ -40,6 +41,80 @@ function deferred<T = void>() {
   });
   return { promise, resolve, reject };
 }
+
+test('Worker renews an active task while every normal connection is checked out', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const tasks = new Tasks(f.db, f.metadata);
+  const task = await tasks.submit(principal, { requestId: 'saturated', message: 'hold normal connections' });
+  const renew = t.mock.method(tasks, 'renew');
+  // Advance only the heartbeat. Connection acquisition and PostgreSQL clocks stay real.
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const worker = new Worker(tasks, {
+    async run(_task, signal) {
+      const held: pg.PoolClient[] = [];
+      try {
+        while (held.length < f.db.pool.options.max) held.push(await f.db.pool.connect());
+        assert.equal(f.db.pool.idleCount, 0);
+        t.mock.timers.tick(10_000);
+        await renew.mock.calls[0]!.result;
+        signal.throwIfAborted();
+        return { ok: true };
+      } finally {
+        for (const connection of held) connection.release();
+      }
+    },
+  });
+  await worker.runOne('interactive');
+  assert.equal(renew.mock.callCount(), 1);
+  const result = await f.db.query(`SELECT state, attempts FROM ${f.db.schema}.tasks WHERE id=$1`, [task.id]);
+  assert.deepEqual(result.rows, [{ state: 'completed', attempts: 1 }]);
+});
+
+test('renewals share one primary connection without carrying owner permissions or reviving lost leases', async () => {
+  const f = await fixture();
+  const role = 'eigos_renew_' + f.schema.slice(-24);
+  const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  url.username = role;
+  const db = new Database(url.href, f.schema, f.db.runtimeId, undefined, true);
+  const pool = () => db['taskRenewalPool'];
+  let roleCreated = false;
+  try {
+    const queue = new Tasks(f.db, f.metadata);
+    await queue.submit(principal, { requestId: 'renew', message: 'scoped renewal' });
+    const task = await queue.claim('interactive');
+    assert.ok(task);
+    await f.db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS;
+      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
+      GRANT SELECT, UPDATE ON ${f.db.schema}.tasks TO "${role}";
+      ALTER TABLE ${f.db.schema}.tasks ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY renew_scope ON ${f.db.schema}.tasks USING (owner=current_setting('eigos.owner',true))`);
+    roleCreated = true;
+    const tasks = new Tasks(db, f.metadata);
+    const renew = () => db.withOwner(task.owner, () => tasks.renew(task));
+    const lease = async () => (await f.db.query<{ until: Date }>(
+      `SELECT lease_until AS until FROM ${f.db.schema}.tasks WHERE id=$1`, [task.id],
+    )).rows[0]!.until;
+    const initial = await lease();
+    assert.equal(pool(), undefined);
+    await Promise.all([renew(), renew(), renew()]);
+    assert.ok(await lease() > initial);
+    assert.equal(pool()?.totalCount, 1);
+    await assert.rejects(tasks.renew(task), /Execution lease ended/);
+    await assert.rejects(db.withOwner('other', () => tasks.renew(task)), /Execution lease ended/);
+    await assert.rejects(db.withOwner(task.owner, () => tasks.renew({ ...task, token: null })), /Execution lease ended/);
+    await renew();
+    await f.db.query(`UPDATE ${f.db.schema}.tasks SET lease_until=now()-interval '1 second' WHERE id=$1`, [task.id]);
+    await assert.rejects(renew(), /Execution lease ended/);
+  } finally {
+    await db.close();
+    try {
+      if (roleCreated) await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+    } finally { await f.close(); }
+  }
+  assert.equal(pool()?.totalCount, 0);
+  await assert.rejects(db.taskRenewalTransaction(async () => {}), /closed/);
+});
 
 test('Worker requeues in-flight tasks cleanly on SIGTERM/stop() instead of marking them failed', async t => {
   const f = await fixture();
