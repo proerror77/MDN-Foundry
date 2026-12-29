@@ -2057,6 +2057,149 @@ test('16. [R3-P0] Objects.storedSelection (objects.ts:1029) tracks security on n
   }
 });
 
+function watchRecords(count: number, offset = 0) {
+  return Array.from({ length: count }, (_, i) => {
+    const id = 'watch-' + String(offset + i).padStart(4, '0');
+    return { ref: { type: 'TestRecord', id }, properties: { id, name: 'Name-' + id, status: 'active' } };
+  });
+}
+
+async function watchState(db: Database, id: string) {
+  return (await db.query(
+    `SELECT enabled,status,error,match_commit,
+       (SELECT count(*)::int FROM ${db.schema}.rule_matches WHERE rule_id=r.id AND matched) AS matches,
+       (SELECT count(*)::int FROM ${db.schema}.workflow_runs WHERE rule_id=r.id) AS runs
+     FROM ${db.schema}.object_rules r WHERE id=$1`, [id])).rows[0]!;
+}
+
+test('live field watch crosses 100 members and keeps triggering on earlier objects', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = watchRecords(101);
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'All organizations', workflow: f.workflow.id, enabled: true, cooldownSeconds: 0,
+    query: { type: 'TestRecord' }, onModified: { watch: [{ path: [], properties: ['name'] }], includeAdded: true },
+  });
+  for (const [start, end] of [[0, 88], [88, 100], [100, 101]] as const) {
+    await f.objects.createBatch(records.slice(start, end));
+    assert.equal(await f.automation.scanObjectRules(), true);
+    const state = await watchState(f.db, rule.id);
+    assert.deepEqual(state, { enabled: true, status: 'active', error: null, matches: end, runs: end,
+      match_commit: await latestCommit(f.db, principal.owner, f.db.pool) });
+  }
+  await f.objects.edit(records[0]!.ref, 1, { name: 'Updated' });
+  assert.equal(await f.automation.scanObjectRules(), true);
+  assert.equal(await f.automation.scanObjectRules(true), false);
+  assert.equal((await watchState(f.db, rule.id)).runs, 102);
+});
+
+test('live field watch drains initial and incremental bursts in bounded batches across worker restarts', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = watchRecords(202);
+  await f.objects.createBatch(records.slice(0, 101));
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'Burst', workflow: f.workflow.id, enabled: true, cooldownSeconds: 0,
+    rateLimit: { maxTriggers: 250, windowSeconds: 60 },
+    query: { type: 'TestRecord' }, onModified: { watch: [{ path: [], properties: ['name'] }], includeAdded: true },
+  });
+  let worker = f.automation;
+  for (const start of [0, 101]) {
+    const before = await watchState(f.db, rule.id);
+    if (start) await f.objects.createBatch(records.slice(start));
+    assert.equal(await worker.scanObjectRules(), true);
+    assert.deepEqual(await watchState(f.db, rule.id), { ...before, matches: start + 100, runs: start + 100 });
+    worker = new Automation(f.db, f.metadata, f.actions);
+    assert.equal(await worker.scanObjectRules(), true);
+    assert.deepEqual(await watchState(f.db, rule.id), { ...before, matches: start + 101, runs: start + 101,
+      match_commit: await latestCommit(f.db, principal.owner, f.db.pool) });
+    assert.equal(await worker.scanObjectRules(true), false);
+  }
+  const ids = (await f.db.query(`SELECT object_ref->>'id' AS id FROM ${f.db.schema}.workflow_runs WHERE rule_id=$1`,
+    [rule.id])).rows.map(row => row.id).sort();
+  assert.deepEqual(ids, records.map(item => item.ref.id));
+});
+
+test('a resumed watch drains removals before replacements without replaying prior matches', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = watchRecords(101);
+  await f.objects.createBatch(records);
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'Departures', workflow: f.workflow.id, enabled: false, cooldownSeconds: 0,
+    query: { type: 'TestRecord', where: { status: 'active' } },
+    onModified: { watch: [{ path: [], properties: ['name'] }] }, onRemoved: true,
+  });
+  assert.equal(await f.automation.scanObjectRules(), false);
+  await f.automation.resumeRule(f.access, f.model, { id: rule.id });
+  assert.equal(await f.automation.scanObjectRules(), true);
+  const initial = await watchState(f.db, rule.id);
+  assert.equal(initial.matches, 101);
+  assert.equal(initial.runs, 0);
+  await f.db.transaction(async client => {
+    const objects = new Objects(f.db, f.model, f.access, client);
+    for (const record of records) await objects.edit(record.ref, 1, { status: 'closed' });
+    await objects.createBatch(watchRecords(3, 101));
+  });
+  assert.equal(await f.automation.scanObjectRules(), true);
+  assert.deepEqual(await watchState(f.db, rule.id), { ...initial, matches: 1, runs: 100 });
+  assert.equal(await f.automation.scanObjectRules(), true);
+  assert.deepEqual(await watchState(f.db, rule.id), { ...initial, matches: 3, runs: 101,
+    match_commit: await latestCommit(f.db, principal.owner, f.db.pool) });
+  assert.equal(await f.automation.scanObjectRules(), false);
+});
+
+test('batched field visibility denies a masked member before committing even the first batch', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = watchRecords(101);
+  records[100]!.properties.status = 'closed';
+  await f.objects.createBatch(records);
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'Visibility', workflow: f.workflow.id, enabled: true, query: { type: 'TestRecord' },
+    onModified: { watch: [{ path: [], properties: ['name'] }], includeAdded: true },
+  });
+  await f.db.query(`INSERT INTO ${f.db.schema}.object_policies(ontology,type,policy) VALUES ($1,'TestRecord',$2)`,
+    [f.model.document.id, objectPolicySchema.parse({ properties: { name: { all: [{ op: 'equals', property: 'status', value: 'active' }] } } })]);
+  assert.equal(await f.automation.scanObjectRules(), true);
+  const state = await watchState(f.db, rule.id);
+  assert.match(state.error, /FORBIDDEN/);
+  assert.deepEqual(state, { enabled: false, status: 'disabled', error: state.error, matches: 0, runs: 0, match_commit: null });
+});
+
+test('full sorted rule scan reads the 600 candidates once and preserves order and identity', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const records = watchRecords(600);
+  await f.objects.createBatch(records);
+  const rule = await f.automation.rule(f.access, f.model, {
+    name: 'All sorted', workflow: f.workflow.id, enabled: true,
+    query: { type: 'TestRecord', orderBy: [{ property: 'name', direction: 'desc' }] },
+  });
+  if (!('query' in rule)) assert.fail('Expected an object rule');
+  await f.db.transaction(async client => {
+    await f.db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY', [], client);
+    const graph = new Objects(f.db, f.model, f.access, client);
+    const { definition } = await f.automation['ruleDefinition'](rule, graph);
+    const read = f.db.readQuery.bind(f.db);
+    let reads = 0, rows = 0;
+    f.db.readQuery = (async (...args: Parameters<typeof read>) => {
+      const result = await read(...args);
+      if (args[0].includes('.objects o') && args[0].includes('LIMIT 10001')) {
+        reads++;
+        rows += result.rows.length;
+      }
+      return result;
+    }) as typeof read;
+    try {
+      const plan = await f.automation['planEvaluateMatches'](graph, rule.id, rule.revision, rule, definition);
+      assert.deepEqual(plan.matchesToUpsert.map(item => item.id), records.map(item => item.ref.id).reverse());
+      t.diagnostic(JSON.stringify({ candidates: records.length, reads, rows }));
+      assert.deepEqual({ reads, rows }, { reads: 1, rows: 600 });
+    } finally { f.db.readQuery = read; }
+  });
+});
+
 test('frozen root watch counts 936 matches without dispatch or raising full and incremental scan limits', async t => {
   const f = await setupProcessFixture(buildRelatedProcessDocument);
   t.after(f.close);

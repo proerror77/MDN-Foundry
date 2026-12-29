@@ -225,6 +225,7 @@ const ruleQuerySchema = querySchema.omit({ cursor: true, limit: true, select: tr
 const objectRuleSeconds = 30;
 /** An object-set rule re-reads its whole set at least this often, besides the changes it consumes. */
 const reconcileSeconds = 600;
+// A live field watch can observe the normal object-set limit, but one scan may request at most this many runs.
 const fieldMatchLimit = 100;
 const objectMatchLimit = 10000;
 const onModified = z.strictObject({
@@ -472,7 +473,7 @@ async function fieldWatchSnapshot(
   graph: Objects,
   root: ObjectData,
   watches: FieldWatch,
-  context?: { ruleId?: string; defaultMaxFanOut?: number },
+  context?: { ruleId?: string; defaultMaxFanOut?: number; rootVisibility?: ReadonlyMap<string, boolean> },
 ): Promise<{ digest: string; touchedRefs: ObjectRef[] }> {
   const snapshots = [];
   const touchedRefs: ObjectRef[] = [];
@@ -502,7 +503,8 @@ async function fieldWatchSnapshot(
       const item = watch.path.length ? await graph.read(target) : root;
       const values = [];
       for (const field of watch.properties) {
-        if (!await graph.propertyVisible(item.ref, field)) throw new PermissionDenied('A watched field is unavailable');
+        const visible = watch.path.length ? undefined : context?.rootVisibility?.get(digest([item.ref, field]));
+        if (!(visible ?? await graph.propertyVisible(item.ref, field))) throw new PermissionDenied('A watched field is unavailable');
         values.push(Object.hasOwn(item.properties, field) ? { value: item.properties[field] } : {});
       }
       entries.push({ ref: item.ref, values });
@@ -1394,7 +1396,7 @@ export class Automation {
           requireScope(branch.principal, 'ontology:read');
           branch.requireWriteScope(owner);
           const { plan } = await this.#evaluateMatches(graph, input.rule, input.revision,
-            configuration, definition, fieldMatchLimit, undefined, { evaluatedAt, waiting });
+            configuration, definition, fieldMatchLimit, undefined, { preview: { evaluatedAt, waiting } });
           entered = plan.runsToInsert.map(run => run.objectRef);
         } else if('query' in configuration){
           entered = [];
@@ -2409,7 +2411,7 @@ export class Automation {
       if (permanent) {
         const res = await this.db.query(
           `UPDATE ${this.db.schema}.object_rules
-            SET last_scan=now(),enabled=false,consecutive_failures=consecutive_failures+1,error=$2
+            SET last_scan=now(),enabled=false,status='disabled',consecutive_failures=consecutive_failures+1,error=$2
             WHERE id=$1 AND revision=$3 AND enabled AND $4::boolean
               ${casWhere}`,
           [ruleId, storedError, cas.revision, true, ...casParams],
@@ -2422,6 +2424,7 @@ export class Automation {
           SET last_scan=now(),
               consecutive_failures=consecutive_failures+1,
               enabled=CASE WHEN consecutive_failures+1>=$4 THEN false ELSE enabled END,
+              status=CASE WHEN consecutive_failures+1>=$4 THEN 'disabled' ELSE status END,
               error=$2
           WHERE id=$1 AND revision=$3 AND enabled
             ${casWhere}`,
@@ -2594,7 +2597,8 @@ export class Automation {
                 { commit: String(rule.process_commit), sequence: String(rule.process_cursor) },
                 input, body,
               )
-            : await this.planMatchScan(graph, rule, input, body);
+            // Pause/resume can change enabled without rewriting the saved body.
+            : await this.planMatchScan(graph, rule, { ...input, enabled: rule.enabled }, body);
           await access.refresh(client);
           return {
             ...mutations,
@@ -3048,6 +3052,9 @@ export class Automation {
     const latest = await latestCommitForScopes(this.db, scopes, client), visibility = access.visibilityDigest;
     const full = async (): Promise<RuleScanMutations> => {
       const evaluated = await this.planEvaluateMatches(graph, ruleId, revision, input, body);
+      // Keep the previous checkpoint until all batches finish. Only committed observations
+      // suppress duplicates on a new snapshot. Change last_scan for the Phase 2 CAS.
+      if (evaluated.moreBacklog) return { ...evaluated, setLastScan: 'now' };
       const hasWork =
         evaluated.matchesToUpsert.length > 0
         || evaluated.matchesToUnmatch.length > 0
@@ -3095,7 +3102,7 @@ export class Automation {
     }
     const footprint = queryFootprint(model, input.query, input.onModified?.watch);
     let end: string;
-    let evaluated: Pick<RuleScanMutations, 'matchesToUpsert' | 'matchesToUnmatch' | 'runsToInsert' | 'notificationsToInsert' | 'checkMatchLimit'> = {
+    let evaluated: Pick<RuleScanMutations, 'matchesToUpsert' | 'matchesToUnmatch' | 'runsToInsert' | 'notificationsToInsert' | 'checkMatchLimit' | 'moreBacklog'> = {
       matchesToUpsert: [],
       matchesToUnmatch: [],
       runsToInsert: [],
@@ -3111,6 +3118,7 @@ export class Automation {
       if (changed.changed) return full();
       end = changed.end;
     }
+    if (evaluated.moreBacklog) return { ...evaluated, setLastScan: 'now' };
     // A window that stopped short of the latest commit leaves the rule due, so the backlog drains on the next scans.
     const drained = end === latest;
     const commitMoved = end !== position;
@@ -3224,12 +3232,14 @@ export class Automation {
   /** Evaluates a rule's matches in read-only Phase 1, returning pure write intents for Phase 2 commit. */
   private async planEvaluateMatches(graph: Objects, ruleId: string, revision: number,
     input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, candidates?: readonly ObjectRef[]) {
-    const limit = input.onModified || input.dueAt ? fieldMatchLimit : objectMatchLimit;
-    return (await this.#evaluateMatches(graph, ruleId, revision, input, body, limit, candidates)).plan;
+    const liveWatch = input.onModified && input.enabled && !input.query.asOf;
+    const limit = input.dueAt || (input.onModified && !liveWatch) ? fieldMatchLimit : objectMatchLimit;
+    return (await this.#evaluateMatches(graph, ruleId, revision, input, body, limit, candidates,
+      { dispatchLimit: liveWatch ? fieldMatchLimit : Infinity })).plan;
   }
   async #evaluateMatches(graph: Objects, ruleId: string, revision: number,
     input: z.output<typeof objectRule>, body: z.output<typeof workflowSchema>, limit: number, candidates?: readonly ObjectRef[],
-    preview?: { evaluatedAt: number; waiting: ObjectRef[] }) {
+    { preview, dispatchLimit = Infinity }: { preview?: { evaluatedAt: number; waiting: ObjectRef[] }; dispatchLimit?: number } = {}) {
     const { access, client, model, owner } = graph;
     const matched = new Map<string, ObjectData>();
     if (candidates) {
@@ -3237,6 +3247,10 @@ export class Automation {
       for (let i = 0; i < candidates.length; i += 100)
         for (const item of await graph.queryAmong(input.query, candidates.slice(i, i + 100).map(ref => ref.id)))
           if (keys.has(digest(item.ref))) matched.set(digest(item.ref), item);
+    } else if (!input.query.asOf && limit === objectMatchLimit) {
+      // The read-only transaction already pins the snapshot. Paging a sorted/derived
+      // query would rebuild and sort the entire result for every 100 objects.
+      for (const item of await graph.queryAll(input.query, limit)) matched.set(digest(item.ref), item);
     } else {
       let cursor: string | undefined;
       do {
@@ -3267,7 +3281,15 @@ export class Automation {
     const matchesToUpsert: MatchUpsertIntent[] = [];
     const matchesToUnmatch: MatchUnmatchIntent[] = [];
     const runsToInsert: WorkflowRunIntent[] = [];
-    let newlyMatchedCount = 0;
+    // Reserve slots for departures so replacing members at the object-set ceiling
+    // cannot temporarily overflow it or lose a pending removal.
+    const departures = [...prior].filter(([key, row]) => row.matched && !matched.has(key));
+    const removalRuns = input.onRemoved ? departures.length : 0;
+    const names = [...new Set(input.onModified?.watch.flatMap(w => w.path.length ? [] : w.properties))];
+    const rootVisibility = names.length && matched.size > 1 && dispatchLimit !== Infinity
+      ? await graph.propertyVisibility([...matched.values()].map(({ ref }) => ({ ref, names })))
+      : undefined;
+    let newlyMatchedCount = 0, moreBacklog = false;
     const encodedScopes = encodePrincipalScopes(access.principal);
     const depthScopes = [...access.readableScopes];
     for (const [key, item] of matched) {
@@ -3280,6 +3302,7 @@ export class Automation {
         const snapshot = await fieldWatchSnapshot(graph, item, input.onModified.watch, {
           ruleId,
           defaultMaxFanOut: input.maxFanOut,
+          rootVisibility,
         });
         observed = snapshot.digest;
         watchedRefs = snapshot.touchedRefs;
@@ -3292,6 +3315,10 @@ export class Automation {
       const generation = Number(before?.generation ?? 0) + (triggered ? 1 : 0);
       if (!triggered && before?.matched && Number(before.revision) === item.revision && (before.observed_digest ?? null) === observed) continue;
       if (!before?.matched) newlyMatchedCount++;
+      if ((triggered && runsToInsert.length + removalRuns >= dispatchLimit) || (!before?.matched && removalRuns > dispatchLimit)) {
+        moreBacklog = true;
+        continue; // Leave the old digest and generation intact for the next scan.
+      }
       if (triggered) {
         const candidateRefs = await this.collectTriggerCandidateRefs(graph, input, item.ref, watchedRefs);
         const { depth, parentRunId } = await this.resolveTriggerDepth(client, depthScopes, candidateRefs);
@@ -3329,9 +3356,12 @@ export class Automation {
         observedDigest: observed,
       });
     }
-    for (const [key, item] of prior) {
-      if (matched.has(key)) continue;
-      if (item.matched && input.onRemoved) {
+    for (const [, item] of departures) {
+      if (input.onRemoved) {
+        if (runsToInsert.length >= dispatchLimit) {
+          moreBacklog = true;
+          continue;
+        }
         const ref: ObjectRef = { type: String(item.type), id: String(item.id) };
         const generation = Number(item.generation ?? 0) + 1;
         const candidateRefs = await this.collectTriggerCandidateRefs(graph, input, ref);
@@ -3362,7 +3392,7 @@ export class Automation {
           });
         }
         matchesToUnmatch.push({ type: String(item.type), id: String(item.id), generation });
-      } else if (item.matched) {
+      } else {
         matchesToUnmatch.push({ type: String(item.type), id: String(item.id), generation: null });
       }
     }
@@ -3372,7 +3402,7 @@ export class Automation {
         [ruleId],
         client,
       );
-      if (Number(count!.n) + newlyMatchedCount - matchesToUnmatch.length > limit) {
+      if (Number(count!.n) + newlyMatchedCount - departures.length > limit) {
         throw new LimitExceededError('Rule matches more than ' + limit + ' objects', { details: { limit } });
       }
     }
@@ -3381,6 +3411,7 @@ export class Automation {
       matchesToUnmatch,
       runsToInsert,
       notificationsToInsert: [] as QueuedNotification[],
+      moreBacklog,
       ...(candidates ? { checkMatchLimit: limit } : {}),
     };
     return { matchedCount: matched.size, plan };
