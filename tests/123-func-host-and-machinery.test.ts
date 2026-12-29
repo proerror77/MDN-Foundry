@@ -37,7 +37,7 @@ import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
-import { initializeScenarioLifecycle } from '../packages/runtime/scenarios.js';
+import { Scenarios, initializeScenarioLifecycle } from '../packages/runtime/scenarios.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { inspectWorkflowAdoption } from '../packages/runtime/workflow-adoption.js';
 import { workflowEvidence } from '../packages/runtime/workflow-evidence.js';
@@ -796,9 +796,12 @@ test('7. DecisionLoopEngine respects nav.forward === false (reverse links) and a
     { resource: doc.id, permission: 'manage_definition' },
     { resource: resource(doc.id, 'function', 'MatchRouteDecision'), permission: 'execute_function' },
   ]);
+  const bob = { ...principal, owner: 'bob-dec' };
+  await setGrants(adminDb, bob.owner, businessGrants(model));
   await new Organizations(adminDb).create(await Access.load(adminDb, alice), {
     id: 'dec-org',
     displayName: 'Decision Org',
+    members: [{ memberOwner: bob.owner, role: 'editor' }],
   });
 
   await installOwnerIsolation(adminDb);
@@ -901,6 +904,33 @@ test('7. DecisionLoopEngine respects nav.forward === false (reverse links) and a
   assert.equal(adoptedLinks[0]!.from_id, decisionRef.id, 'reverse adoptedFromLink must place prior lesson in from_id');
   assert.equal(adoptedLinks[0]!.to_type, 'RouteDecision');
   assert.notEqual(adoptedLinks[0]!.to_id, decisionRef.id);
+
+  // A shared Scenario has a personal author, but its approval must not grant private-domain confirmation.
+  const scenarios = new Scenarios(rlsDb, engine);
+  const id = await rlsDb.withOwner(alice.owner, async () => {
+    const scenario = await scenarios.create(aliceOrg, model, {
+      name: 'Review shared route', requestId: 'shared-route', organizationId: 'dec-org',
+    });
+    await scenarios.inviteReviewers(aliceOrg, model, scenario.id, scenario.revision, [bob.owner]);
+    return scenario.id;
+  });
+  await rlsDb.withOwner(bob.owner, async () => {
+    const reviewer = await Access.load(rlsDb, bob);
+    const { revision, snapshot } = await scenarios.inspectReview(reviewer, model, id);
+    await scenarios.approveReview(reviewer, model, id, revision, snapshot, {
+      reason: 'Hold route A', alternative: 'Route B', rejectedBecause: 'Longer detour',
+    });
+  });
+  const approval = await adminDb.query(
+    `SELECT a.owner, a.reviewer, a.decision, a.decision_id, d.owner AS decision_owner, d.properties->>'reviewer' AS captured_by
+       FROM ${adminDb.schema}.scenario_approvals a
+       JOIN ${adminDb.schema}.objects d ON d.type='RouteDecision' AND d.properties->>'scenarioId'=a.scenario_id::text
+      WHERE a.scenario_id=$1`, [id],
+  );
+  assert.deepEqual(approval.rows, [{
+    owner: 'org:dec-org', reviewer: bob.owner, decision: 'approved', decision_id: null,
+    decision_owner: 'org:dec-org', captured_by: bob.owner,
+  }]);
 });
 
 test('8. Workflow adoption epsilon (0.2 + 0.1), origin===null independent reviewer + visibility, policy rotation rollback, and org RLS', async (t: TestContext) => {

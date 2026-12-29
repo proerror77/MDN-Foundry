@@ -415,6 +415,25 @@ async function wave2Fixture(handlers = wave2Handlers()) {
   }
 }
 
+async function withWave2Isolation(f: Awaited<ReturnType<typeof wave2Fixture>>, run: (db: Database) => Promise<void>) {
+  await installOwnerIsolation(f.db);
+  const role = 'rls_wave2_' + f.schema.replace(/[^a-z0-9]/g, '').slice(-12);
+  await f.db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'secret' NOSUPERUSER NOBYPASSRLS;
+    GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
+    GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${role}";
+    GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${role}"`);
+  const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
+  url.username = role;
+  url.password = 'secret';
+  const isolatedDb = new Database(url.toString(), f.schema, f.db.runtimeId, undefined, true);
+  try {
+    await run(isolatedDb);
+  } finally {
+    await isolatedDb.close();
+    await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
+  }
+}
+
 function wave2Handlers() {
   return new Map<string, (input: Record<string, unknown>, context: { objects: Pick<Objects, 'read'> }) => unknown>([
     ['readSensor', async input => input],
@@ -792,17 +811,7 @@ test('P1.2: Normalizer dead-letters poison payloads without blocking stream, Str
     assert.equal(streamConflict.status, 409);
 
     // 4. Owner RLS verification on inbound_deliveries and inbound_stream_batches.
-    await installOwnerIsolation(f.db);
-    const role = 'rls_wave2_' + f.schema.replace(/[^a-z0-9]/g, '').slice(-12);
-    await f.db.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'secret' NOSUPERUSER NOBYPASSRLS;
-      GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
-      GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA ${f.db.schema} TO "${role}";
-      GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${f.db.schema} TO "${role}"`);
-    const url = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
-    url.username = role;
-    url.password = 'secret';
-    const isolatedDb = new Database(url.toString(), f.schema, f.db.runtimeId, undefined, true);
-    try {
+    await withWave2Isolation(f, async isolatedDb => {
       const otherCount = await isolatedDb.withOwner('other-owner', async () => {
         const d = await isolatedDb.query(`SELECT count(*)::int AS c FROM ${isolatedDb.schema}.inbound_deliveries`);
         const b = await isolatedDb.query(`SELECT count(*)::int AS c FROM ${isolatedDb.schema}.inbound_stream_batches`);
@@ -815,10 +824,7 @@ test('P1.2: Normalizer dead-letters poison payloads without blocking stream, Str
         return Number(d.rows[0]!.c) + Number(b.rows[0]!.c);
       });
       assert.equal(ownerCount, 3);
-    } finally {
-      await isolatedDb.close();
-      await f.db.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);
-    }
+    });
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
@@ -1176,6 +1182,145 @@ test('P3.1: Declarative DecisionPolicy closes the 4-step feedback loop with P1 w
       decisionMemory?: GenericDecisionMemory;
     };
     assert.deepEqual(review3.decisionMemory?.prior, []);
+  } finally {
+    await f.close();
+  }
+});
+
+test('P3.2: only the approving reviewer can confirm a source-bound decision and corrected sources invalidate reused lessons', async () => {
+  const source = { type: 'SensorReading', id: 'telemetry' };
+  const handlers = wave2Handlers();
+  handlers.set('evaluateRouteOutcome', async (_, { objects }) => {
+    const { ref, revision } = await objects.read(source);
+    return { evidenceRefs: [{ ref, revision }] };
+  });
+  const f = await wave2Fixture(handlers);
+  const reviewer = { ...principal, owner: 'route-reviewer' };
+  const other = { ...principal, owner: 'other-invitee' };
+  const { db, model, capabilities } = f;
+  const grants = businessGrants(model, true);
+  const graph = new Objects(db, model, f.access);
+  const scenarios = new Scenarios(db, capabilities.scenarioDecisions);
+  const judgment = { reason: 'Recent traffic', alternative: 'Long route', rejectedBecause: 'Higher cost' };
+  try {
+    await setGrants(db, reviewer.owner, grants);
+    await setGrants(db, other.owner, grants);
+    const inspect = async (id: string) => {
+      const { revision, snapshot, decisionMemory } = await scenarios.inspectReview(await Access.load(db, reviewer), model, id) as {
+        revision: number; snapshot: string; decisionMemory?: GenericDecisionMemory;
+      };
+      assert.ok(decisionMemory);
+      return { revision, snapshot, prior: decisionMemory.prior };
+    };
+    const propose = async (day: number) => {
+      const plan = { type: 'RoutePlan', id: 'plan-' + day };
+      await graph.create(plan, {
+        id: plan.id, name: plan.id, corridor: 'PVG-CBD', plannedMinutes: 30, date: '2026-12-0' + day,
+      });
+      const { id } = await scenarios.create(f.access, model, { requestId: plan.id, name: plan.id, ttlSeconds: 60 });
+      const view = await scenarios.view(f.access, model, id);
+      await capabilities.actions.apply(f.access, view, 'UpdateRoutePlan', {
+        plan, revision: 1, plannedMinutes: 38,
+      }, 'edit-' + day);
+      const info = await scenarios.inspect(f.access, model, id);
+      await scenarios.inviteReviewers(f.access, model, id, info.revision, [reviewer.owner, other.owner]);
+      const { revision, snapshot, prior } = await inspect(id);
+      return {
+        id, plan, prior, inspect: () => inspect(id),
+        approve: async (extra = {}) => scenarios.approveReview(
+          await Access.load(db, reviewer), model, id, revision, snapshot, { ...judgment, ...extra }),
+        merge: () => capabilities.actions.apply(f.access, model, 'MergeRoutePlan', {
+          scenario: id, revision, plan,
+        }, 'merge-' + day),
+      };
+    };
+    const first = await propose(1);
+    await first.approve();
+    await first.merge();
+    const [decision] = await graph.follow(first.plan, 'decisions');
+    assert.ok(decision);
+    // Advance beyond the proposal's one-minute TTL but remain inside its two-hour verification window.
+    await db.query(`UPDATE ${db.schema}.scenarios SET expires_at=expires_at-interval '2 minutes' WHERE id=$1`, [first.id]);
+    assert.equal((await scenarios.cleanup()).deleted, 0);
+    const observation = { type: 'RouteObservation', id: 'summary' };
+    const reading = { id: source.id, name: 'Traffic', status: 'live', value: 38 };
+    await graph.create(source, reading);
+    await graph.create(observation, {
+      id: observation.id, decisionId: decision.ref.id, observedAt: new Date().toISOString(),
+      actualMinutes: reading.value, evidence: 'synthetic',
+    });
+    const original = await graph.read(observation);
+    const unrelated = { ...observation, id: 'wrong-summary' };
+    await graph.create(unrelated, { ...original.properties, id: unrelated.id, decisionId: 'another-decision' });
+    const withoutSource = grants.filter(g => g.resource !== 'WaveTwo/object/SensorReading');
+    const withoutEvaluator = grants.filter(g => g.resource !== 'WaveTwo/function/evaluateRouteOutcome');
+    await withWave2Isolation(f, async isolated => {
+      const services = ontologyServices(isolated, new Metadata(isolated, model.document.id), capabilities,
+        capabilities.functions, capabilities.effects, capabilities.actions, model.document.id);
+      const ready = await services.get('mark_decision_ready')!.invoke(principal, {
+        decision: decision.ref, revision: decision.revision, observation,
+      }) as { revision: number };
+      const confirm = (who: typeof reviewer, extra = {}) => services.get('confirm_decision_outcome')!.invoke(who, {
+        decision: decision.ref, revision: ready.revision, observation, assessment: 'supported',
+        lesson: 'Allow more time', appliesWhen: 'Evening traffic', ...extra,
+      });
+      await assert.rejects(confirm(other), { code: 'NOT_FOUND' });
+      await assert.rejects(confirm(principal), { code: 'FORBIDDEN' });
+      await assert.rejects(confirm(reviewer, { observation: unrelated }), { code: 'CONFLICT' });
+      for (const limited of [withoutSource, withoutEvaluator]) {
+        await setGrants(db, reviewer.owner, limited);
+        await assert.rejects(confirm(reviewer), { code: 'FORBIDDEN' });
+      }
+      await setGrants(db, reviewer.owner, grants);
+      assert.equal((await graph.read(decision.ref)).revision, ready.revision);
+      assert.deepEqual(await graph.follow(decision.ref, 'observation'), []);
+      await confirm(reviewer);
+
+      // The approval permits this confirmation only. The reviewer never gains general reads of the author's rows.
+      const reviewerGraph = new Objects(isolated, model, await Access.load(isolated, reviewer));
+      await assert.rejects(isolated.withOwner(reviewer.owner, () => reviewerGraph.read(source)), { code: 'NOT_FOUND' });
+    });
+    const verified = await graph.read(decision.ref);
+    assert.equal(verified.properties.state, 'verified');
+    assert.equal((verified.properties.outcome as { reviewer: string }).reviewer, reviewer.owner);
+    const audit = await db.query(
+      `SELECT owner, executor_id FROM ${db.schema}.edit_history WHERE projection=$1 AND type=$2 AND id=$3 ORDER BY sequence DESC LIMIT 1`,
+      [model.projection, decision.ref.type, decision.ref.id],
+    );
+    assert.deepEqual(audit.rows, [{ owner: principal.owner, executor_id: reviewer.owner }]);
+
+    // The merged proposal can still be collected after the verification window.
+    await db.query(`UPDATE ${db.schema}.scenarios SET expires_at=expires_at-interval '2 hours' WHERE id=$1`, [first.id]);
+    assert.equal((await scenarios.cleanup()).deleted, 1);
+
+    // Independent new activity cannot invalidate the original evidence.
+    await graph.create({ ...source, id: 'unrelated' }, { ...reading, id: 'unrelated' });
+    const next = await propose(2);
+    const [prior] = next.prior;
+    assert.ok(prior);
+    assert.deepEqual(prior.outcome.actualMetrics?.evidenceRefs, [{ ref: source, revision: 1 }]);
+    const adoption = { adoptedLesson: { decision: prior.decision, version: prior.version } };
+    await setGrants(db, reviewer.owner, withoutSource);
+    assert.deepEqual((await next.inspect()).prior, []);
+    await assert.rejects(next.approve(adoption), /no longer applicable or verified/);
+    await setGrants(db, reviewer.owner, grants);
+    assert.deepEqual((await next.inspect()).prior, [prior]);
+    await next.approve(adoption);
+    const assertStale = async () => {
+      assert.deepEqual(await graph.read(observation), original);
+      assert.deepEqual((await next.inspect()).prior, []);
+      await assert.rejects(next.approve(adoption), /no longer applicable or verified/);
+      await assert.rejects(next.merge(), /requires approval/i);
+      assert.equal((await graph.read(next.plan)).properties.plannedMinutes, 30);
+    };
+    await graph.edit(source, 1, { value: 19 });
+    await assertStale();
+    await graph.remove(source, 2);
+    await assertStale();
+    // A replacement can reuse both the source ID and its original revision.
+    await graph.create(source, { ...reading, value: 20 });
+    assert.equal((await graph.read(source)).revision, 1);
+    await assertStale();
   } finally {
     await f.close();
   }
