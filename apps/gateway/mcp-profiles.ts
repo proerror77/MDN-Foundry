@@ -5,7 +5,7 @@ import { InvalidInput, PermissionDenied, type McpProfileName, type Principal } f
 export type McpProfileInput = McpProfileName | 'full';
 
 /**
- * Core daily Agent profile: ontology discovery, query, SQL, read,
+ * Core daily Agent profile: ontology discovery, query, published Function reads, SQL,
  * paginated link traversal, graph exploration, semantic search, object view,
  * governed actions and their task lifecycle, Code Mode, and Scenario what-if simulation.
  */

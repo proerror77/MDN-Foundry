@@ -294,8 +294,9 @@ test('1. Compiled dist/engine parity, uniqueKeys schema validation, and MCP agen
   assert.equal(typeof distQuarantine.QuarantineService, 'function');
   assert.equal(typeof distIndexing.computeIndexPartition, 'function');
 
-  // Verify bare /mcp agent-core profile stays untouched (21 tools: 17 base + 4 OSv2) and F4 tools stay in ingest/admin
-  assert.equal(MCP_AGENT_CORE_TOOLS.size, 21);
+  // 17 base tools, 4 OSv2 tools and a scoped Function read.
+  assert.equal(MCP_AGENT_CORE_TOOLS.size, 22);
+  assert.ok(MCP_AGENT_CORE_TOOLS.has('evaluate_ontology'));
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_upsert_object'), false);
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_upsert_objects'), false);
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_get_quarantined_row'), false);
