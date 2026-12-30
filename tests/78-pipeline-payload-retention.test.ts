@@ -8,7 +8,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
 import { PermissionDenied } from '../packages/core/identity.js';
 import { jcsCanonicalJson } from '../packages/core/canonical-json.js';
-import { DataHealthEngine } from '../packages/runtime/data-health.js';
+import { DataHealthEngine, DataHealthScheduler } from '../packages/runtime/data-health.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Database } from '../packages/runtime/database.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
@@ -540,6 +540,50 @@ test('signed complete acquisitions can prove unchanged CSV freshness without rew
   assert.equal(fresh.details.latestSucceededBuildId, first!.build!.id);
   assert.ok(Date.parse(String(fresh.details.lastSuccessAt)) < Date.parse(acquisition.collectedAt));
   assert.equal(fresh.measuredValue, 1);
+  // The previous signed skip is recent; a successor can briefly make only the old build time visible.
+  const scheduled = new DataHealthScheduler(f.db, { engine: health });
+  const race = await health.registerCheck(access, model, {
+    name: 'scheduled-freshness-race', kind: 'freshness', target: { kind: 'pipeline', pipelineId: pipe.id },
+    evalIntervalSeconds: 10, config: { maxStalenessSeconds: 300, warningStalenessSeconds: 45 },
+  });
+  const at = (seconds: number) => new Date(now.getTime() + seconds * 1000);
+  await f.db.query(`UPDATE ${s}.data_health_check_dispatch SET next_run_at=$2 WHERE check_id=$1`, [check.id, at(60)]);
+  const sibling = await health.registerCheck(access, model, {
+    name: 'other-due-check', kind: 'freshness', target: { kind: 'pipeline', pipelineId: pipe.id },
+    config: { maxStalenessSeconds: 300 },
+  });
+  await f.db.query(`UPDATE ${s}.data_health_check_dispatch SET next_run_at=$2 WHERE check_id=$1`, [sibling.id, at(10)]);
+  for (const [offset, finishes] of [[0, true], [16, false]] as const) {
+    const baseline = await health.evaluateCheck(access, model, { checkId: race.id }, { now: at(offset) });
+    assert.equal(baseline.status, 'healthy');
+    const running = randomUUID();
+    await f.db.query(
+      `INSERT INTO ${s}.pipeline_builds
+        (id,owner,ontology,release,pipeline_id,input_snapshot_ids,mode,state,expectation_report,index_tx_ids,
+         output_classification,started_by,started_at,execution_lease_until)
+       SELECT $1,owner,ontology,release,pipeline_id,input_snapshot_ids,mode,'running','[]','{}',
+              output_classification,started_by,$2,clock_timestamp()+interval '1 minute'
+       FROM ${s}.pipeline_builds WHERE id=$3`, [running, at(offset + 10), first!.build!.id],
+    );
+    assert.equal((await evaluate()).reasonCode, 'STALE_DATA', 'manual checks never trust the old receipt during a build');
+    const next = await scheduled.tickOne(metadata, { now: at(offset + 10) });
+    assert.equal(next?.checkId, finishes ? sibling.id : undefined, 'a deferred check must not make a busy worker sleep');
+    const pending = (await f.db.query(
+      `SELECT last_evaluated_at, eval_lease_token, claim_token, next_run_at
+       FROM ${s}.data_health_checks c JOIN ${s}.data_health_check_dispatch d ON d.check_id=c.id WHERE c.id=$1`,
+      [race.id])).rows[0]!;
+    assert.equal(pending.last_evaluated_at.toISOString(), at(offset).toISOString());
+    assert.equal(pending.eval_lease_token, null);
+    assert.equal(pending.claim_token, null);
+    assert.equal(pending.next_run_at.toISOString(), at(offset + 15).toISOString());
+    if (finishes) await f.db.query(
+      `UPDATE ${s}.pipeline_builds SET state='succeeded',finished_at=$2,execution_lease_until=NULL WHERE id=$1`,
+      [running, at(offset + 11)],
+    );
+    const retry = await scheduled.tickOne(metadata, { now: at(offset + 15) });
+    assert.equal(retry?.status, finishes ? 'healthy' : 'warning');
+    await f.db.query(`DELETE FROM ${s}.pipeline_builds WHERE id=$1`, [running]);
+  }
   const stale = async () => assert.equal((await evaluate()).reasonCode, 'STALE_DATA');
   for (const [column, value] of [['enabled', false], ['last_error', 'failed'], ['consecutive_failures', 1], ['skip_unchanged', false]] as const) {
     const previous = (await f.db.query(`SELECT ${column} AS v FROM ${s}.pipeline_sync_schedules`)).rows[0]!.v;

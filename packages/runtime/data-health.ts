@@ -2007,6 +2007,10 @@ interface MetricPointToEmit {
   valueStr?: string;
 }
 
+// A scheduler may retry a just-started build once, without holding a transaction open.
+const FRESHNESS_RECHECK_SECONDS = 5;
+class RetryScheduledFreshness extends Error {}
+
 interface ProbeOutcome {
   status: DataHealthStatus;
   reasonCode: DataHealthReasonCode;
@@ -4187,6 +4191,33 @@ export class DataHealthEngine {
       };
     }
 
+    // A new build invalidates the previous skip receipt immediately. If this alone would
+    // produce a warning, take a new scheduled sample shortly after commit. Never carry
+    // the old verification forward or defer a manual check, critical alert or failure.
+    if (options?.expectedLeaseToken && options.scheduledIntervalSeconds &&
+        options.scheduledIntervalSeconds > FRESHNESS_RECHECK_SECONDS && previousStatus === 'healthy' &&
+        outcome.status === 'warning' && outcome.reasonCode === 'STALE_DATA' &&
+        outcome.details.runningBuildId && outcome.details.consecutiveFailures === 0 &&
+        Number(outcome.details.runningSeconds) < FRESHNESS_RECHECK_SECONDS) {
+      // The due window is anchored to the last sample, even across workers or successive builds.
+      const { rows } = await this.db.query(
+        `SELECT 1 FROM ${this.db.schema}.data_health_evaluations e
+         JOIN ${this.db.schema}.pipeline_builds b ON b.owner=e.owner AND b.ontology=e.ontology
+           AND b.id=$5 AND b.state='running' AND b.execution_lease_until > clock_timestamp()
+         WHERE e.owner=$1 AND e.ontology=$2 AND e.check_id=$3 AND e.evaluated_at=$4
+           AND e.status='healthy' AND e.details->>'receiptDigest' IS NOT NULL
+           AND e.details->>'latestSucceededBuildId'=$6
+           AND COALESCE($7::timestamptz, clock_timestamp()) < e.evaluated_at + ($8 * interval '1 second')
+           AND e.measured_value + EXTRACT(EPOCH FROM (COALESCE($7::timestamptz, clock_timestamp()) - e.evaluated_at))
+               + $9::int < $10::float8 LIMIT 1`,
+        [scopeOwner, ontologyId, checkId, checkRow.last_evaluated_at,
+          outcome.details.runningBuildId, outcome.details.latestSucceededBuildId, options.now ?? null,
+          options.scheduledIntervalSeconds + FRESHNESS_RECHECK_SECONDS, FRESHNESS_RECHECK_SECONDS, outcome.threshold],
+        client,
+      );
+      if (rows.length) throw new RetryScheduledFreshness();
+    }
+
     const kindParsed = dataHealthKindSchema.safeParse(rawKind);
     const kind: DataHealthKind = kindParsed.success ? kindParsed.data : 'freshness';
     const statusCode = DATA_HEALTH_STATUS_CODE[outcome.status];
@@ -6364,7 +6395,7 @@ export class DataHealthScheduler {
   }
 
   /**
-   * Claims and evaluates at most one due enabled Data Health check using PostgreSQL lease fencing.
+   * Evaluates at most one due enabled check. A deferred probe yields to the next due check.
    * Returns `undefined` without issuing any `UPDATE` mutations when zero checks are due.
    */
   async tickOne(
@@ -6788,18 +6819,23 @@ export class DataHealthScheduler {
         alertAction: evaluation.alert.action,
       };
     } catch (error) {
+      // Use the claim timestamp from PostgreSQL for both leases, including on skewed workers.
+      const retryAt = error instanceof RetryScheduledFreshness
+        ? new Date(claimed.claimedAt.getTime() + FRESHNESS_RECHECK_SECONDS * 1000).toISOString()
+        : null;
       // Clear our fenced lease on data_health_checks ONLY if we still hold `claimToken`.
       await this.db
         .withOwner(claimed.actorOwner, () =>
           this.db.query(
             `UPDATE ${s}.data_health_checks
              SET eval_lease_token = NULL,
-                 eval_lease_expires_at = NULL
+                 eval_lease_expires_at = NULL,
+                 next_eval_at = GREATEST(next_eval_at, $5::timestamptz)
              WHERE owner = $1 AND ontology = $2 AND id = $3 AND eval_lease_token = $4`,
-            [claimed.owner, claimed.ontology, claimed.checkId, claimToken],
+            [claimed.owner, claimed.ontology, claimed.checkId, claimToken, retryAt],
           ),
         )
-        .catch(() => {});
+        .catch(cause => { if (retryAt) throw cause; });
 
       if (error instanceof Conflict && /lease expired|lease was lost|superseded/i.test(error.message)) {
         // Another replica legitimately reclaimed this check after lease expiry; return cleanly.
@@ -6814,7 +6850,7 @@ export class DataHealthScheduler {
           );
           return undefined;
         }
-        if (useExplicitNow) {
+        if (useExplicitNow || retryAt) {
           await this.db.query(
             `UPDATE ${s}.data_health_check_dispatch
              SET next_run_at = $3::timestamptz,
@@ -6822,8 +6858,8 @@ export class DataHealthScheduler {
                  lease_until = NULL,
                  updated_at = $4::timestamptz
              WHERE check_id = $1 AND claim_token = $2`,
-            [claimed.checkId, claimToken, nextRunAtIso, explicitNowIso],
-          ).catch(() => {});
+            [claimed.checkId, claimToken, retryAt ?? nextRunAtIso, claimed.claimedAt.toISOString()],
+          ).catch(cause => { if (retryAt) throw cause; });
         } else {
           await this.db.query(
             `UPDATE ${s}.data_health_check_dispatch
@@ -6836,6 +6872,8 @@ export class DataHealthScheduler {
           ).catch(() => {});
         }
       }
+      // Returning undefined here would put the worker to sleep even when other checks are due.
+      if (retryAt) return this.tickOne(metadata, options);
       throw error;
     }
   }
