@@ -105,7 +105,7 @@ test('A2: object-set rule survives retryable PG conflicts and disables only afte
     }) as typeof f.db.query;
 
     const readRule = async () =>
-      (await originalQuery(`SELECT enabled, consecutive_failures, error FROM ${f.db.schema}.object_rules WHERE id=$1`, [rule.id])).rows[0]!;
+      (await originalQuery(`SELECT enabled, status, consecutive_failures, error FROM ${f.db.schema}.object_rules WHERE id=$1`, [rule.id])).rows[0]!;
     const resetScan = async () => {
       await originalQuery(`UPDATE ${f.db.schema}.object_rules SET last_scan=NULL, match_commit=NULL WHERE id=$1`, [rule.id]);
     };
@@ -144,6 +144,7 @@ test('A2: object-set rule survives retryable PG conflicts and disables only afte
       state = await readRule();
       assert.equal(Number(state.consecutive_failures), i);
       assert.equal(state.enabled, i < 5);
+      assert.equal(state.status, i < 5 ? 'active' : 'disabled');
     }
   } finally {
     await f.close();
