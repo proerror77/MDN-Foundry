@@ -1727,6 +1727,8 @@ export class SolutionInstaller {
     options?: {
       additionalRequiredPolicies?: readonly (string | RequiredPolicySpec)[];
       expectedEffectivePolicyDigest?: string;
+      online?: boolean;
+      allowLiveApprovals?: boolean;
     }) {
     return this.db.withOwner(access.actorOwner, () => metadata.publicationTransaction(this.db, access.actorOwner, async (tx, asCatalog) => {
       await access.refresh(tx);
@@ -1897,6 +1899,8 @@ export class SolutionInstaller {
           reviewedDwell,
           expectedBundleDigest: bundle.bundleDigest,
           ...(extraPolicies.length ? { additionalRequiredPolicies: extraPolicies } : {}),
+          ...(options?.online !== undefined ? { online: options.online } : {}),
+          ...(options?.allowLiveApprovals !== undefined ? { allowLiveApprovals: options.allowLiveApprovals } : {}),
         });
         if (pending.details.rollback?.restorePolicies) {
           const restoreList = pending.details.rollback.previousRequiredPolicies ?? [];

@@ -650,15 +650,30 @@ test('154.2: Cross-release HITL Scenario review/approval/merge continuity & zero
 
     // 2) Default `{ online: true }` (without allowLiveApprovals) still blocks when waiting-approval run exists on live release
     const docV2 = buildRiskOntologyDoc('1.1.0', ' (v1.1 enriched metadata)');
+    docV2.functionTypes.push({
+      apiName: 'SummarizePortfolioOverview',
+      description: 'New v1.1 executive summary helper (changes bindings.functions without touching waiting-approval workflow)',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      returns: { type: 'object' },
+    });
+    const runtimeV2 = assembleRuntime(
+      db,
+      docV2.functionTypes,
+      new Map<string, () => Promise<unknown>>([
+        ['ValidateAccountProposal', async () => ({ valid: true })],
+        ['SummarizePortfolioOverview', async () => ({ ok: true })],
+      ]),
+      new Map(),
+    );
     await assert.rejects(
-      metadata.publish(docV2, runtime, await Access.load(db, publisher), undefined, {
+      metadata.publish(docV2, runtimeV2, await Access.load(db, publisher), undefined, {
         online: true,
       }),
       Conflict,
     );
 
-    // 3) Opt-in `{ online: true, allowLiveApprovals: true }` performs zero-downtime online activation!
-    const modelV2 = await metadata.publish(docV2, runtime, await Access.load(db, publisher), undefined, {
+    // 3) Opt-in `{ online: true, allowLiveApprovals: true }` performs zero-downtime online activation even when unrelated JS function bindings change!
+    const modelV2 = await metadata.publish(docV2, runtimeV2, await Access.load(db, publisher), undefined, {
       online: true,
       allowLiveApprovals: true,
     });
