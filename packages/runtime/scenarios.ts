@@ -16,9 +16,12 @@ import { appendTrace } from './execution-trace.js';
 import { latestCommit } from './change-feed.js';
 import { changeDigest } from './action-values.js';
 import { cognitiveContextSchema, cognitiveStepSchema, decisionVersion, requireDecisionVersion, workflowMerge } from './cognitive-workflow.js';
+import { checkWorkflowDependencies } from './workflow-compatibility.js';
+import type { FunctionDependencies } from '../ontology/schema.js';
 import {
   SHARED_PUBLIC_SCOPE,
   assertActiveOrganizationMembers,
+  getScenarioScopeContext,
   isSharedScopeOwner,
   orgScopeOwner,
   organizationIdSchema,
@@ -32,7 +35,7 @@ type ScenarioObjectEdit = {
   base_links: unknown; properties: Properties | null; edited_fields: string[] | null;
 };
 type LiveObject = { revision: string; properties: Properties };
-type ReviewableScenario = { id: string; owner: string; created_by?: string | null; principal?: Principal | null; name: string; revision: string; reviewers: string[]; journal_steps: number; workflow_run_id: string | null; review_status: 'approved' | 'rejected' | null; reviewed_revision: string | null };
+type ReviewableScenario = { id: string; owner: string; release?: string; created_by?: string | null; principal?: Principal | null; name: string; revision: string; reviewers: string[]; journal_steps: number; workflow_run_id: string | null; review_status: 'approved' | 'rejected' | null; reviewed_revision: string | null };
 type ContinuationRow = ReviewableScenario & {
   release: string; kind: string; expires_at: Date; action_count: number; complete_actions: number; has_changes: boolean;
 };
@@ -46,6 +49,8 @@ type DecisionCheckpoint = (prefix: Objects, step: number, offset: number) => Pro
 export interface ScenarioDecisionContext {
   model: PublishedOntology;
   owner: string;
+  /** Scenario data scope. For a shared Scenario, owner identifies the author instead. */
+  scenarioOwner?: string;
   reviewer: Access;
   client: Sql;
   review: {
@@ -134,6 +139,10 @@ export async function initializeScenarioLifecycle(db: Database) {
     ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision text NOT NULL DEFAULT 'approved'
       CHECK (decision IN ('approved','rejected'));
     ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS reviewer_member_access boolean NOT NULL DEFAULT false;
+    ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision_id text;
+    ALTER TABLE ${db.schema}.scenario_approvals ADD COLUMN IF NOT EXISTS decision_verify_by timestamptz;
+    CREATE UNIQUE INDEX IF NOT EXISTS scenario_approvals_decision_id
+      ON ${db.schema}.scenario_approvals(decision_id) WHERE decision_id IS NOT NULL;
     UPDATE ${db.schema}.scenarios s SET review_status='approved',reviewed_revision=s.revision
       WHERE s.review_status IS NULL AND EXISTS (SELECT 1 FROM ${db.schema}.scenario_approvals a
         WHERE a.owner=s.owner AND a.scenario_id=s.id AND a.revision=s.revision AND a.decision='approved');
@@ -215,11 +224,139 @@ export class Scenarios<Memory = unknown> {
     ).rows[0];
     if (!row) throw new NotFound('Scenario is unavailable');
     if (requireWrite) access.requireWriteScope(row.owner, model.document.id);
-    const releaseMatches = row.release === model.release || (allowSupersededRelease && row.release_ontology === model.document.id);
+    let releaseMatches =
+      row.release === model.release ||
+      (allowSupersededRelease && row.release_ontology === model.document.id);
+    if (
+      !releaseMatches &&
+      !allowSupersededRelease &&
+      row.kind === 'persisted' &&
+      (Boolean(row.workflow_run_id) || (Array.isArray(row.reviewers) && row.reviewers.length > 0))
+    ) {
+      releaseMatches = await this.verifyCompatibleAncestorScenario(
+        model,
+        String(row.id),
+        String(row.owner),
+        String(row.release),
+        row.workflow_run_id,
+        client,
+      );
+    }
     if (!releaseMatches || row.state !== 'open' || !row.current) {
       throw new Conflict('Scenario is closed, expired or belongs to another publication');
     }
     return row;
+  }
+  /**
+   * Verifies that an open persisted review/proposal Scenario authored on a retired ancestor release
+   * shares the exact in-place projection of `model` and that every staged Action, touched ObjectType/LinkType,
+   * and attached HITL Workflow proposal contract remains 100% compatible with the active `model`.
+   */
+  private async verifyCompatibleAncestorScenario(
+    model: PublishedOntology,
+    scenarioId: string,
+    scenarioOwner: string,
+    scenarioRelease: string,
+    workflowRunId: string | null,
+    client: Sql,
+  ): Promise<boolean> {
+    if (scenarioRelease === model.release) return true;
+    const s = this.db.schema;
+    const { rows: [inLineage] } = await this.db.query<{ ok: boolean }>(
+      `WITH RECURSIVE lineage AS (
+         SELECT digest, prepared_from, projection
+           FROM ${s}.releases
+          WHERE digest = $1
+         UNION ALL
+         SELECT prev.digest, prev.prepared_from, prev.projection
+           FROM lineage cur
+           JOIN ${s}.releases prev
+             ON prev.digest = cur.prepared_from
+            AND prev.state = 'retired'
+            AND prev.projection = cur.projection
+            AND prev.body->>'id' = $3
+       )
+       SELECT EXISTS (SELECT 1 FROM lineage WHERE digest = $2 AND projection = $4) AS ok`,
+      [model.release, scenarioRelease, model.document.id, model.projection],
+      client,
+    );
+    if (!inLineage?.ok) return false;
+
+    try {
+      const metadata = new Metadata(this.db, model.document.id);
+      const priorModel = await metadata.get(scenarioRelease, client);
+      if (priorModel.document.id !== model.document.id || priorModel.projection !== model.projection) {
+        return false;
+      }
+
+      const actions = new Set<string>();
+      const functions = new Set<string>();
+      const objectTypes = new Set<string>();
+      const linkTypes = new Set<string>();
+
+      const [stagedActions, stagedObjects, stagedLinks] = await Promise.all([
+        this.db.query<{ action: string }>(
+          `SELECT DISTINCT action FROM ${s}.scenario_actions WHERE owner = $1 AND scenario_id = $2`,
+          [scenarioOwner, scenarioId],
+          client,
+        ),
+        this.db.query<{ type: string }>(
+          `SELECT DISTINCT type FROM ${s}.scenario_objects WHERE owner = $1 AND scenario_id = $2`,
+          [scenarioOwner, scenarioId],
+          client,
+        ),
+        this.db.query<{ type: string }>(
+          `SELECT DISTINCT type FROM ${s}.scenario_links WHERE owner = $1 AND scenario_id = $2`,
+          [scenarioOwner, scenarioId],
+          client,
+        ),
+      ]);
+      for (const r of stagedActions.rows) actions.add(r.action);
+      for (const r of stagedObjects.rows) objectTypes.add(r.type);
+      for (const r of stagedLinks.rows) linkTypes.add(r.type);
+
+      if (workflowRunId) {
+        const wfRow = (
+          await this.db.query<{ body: Record<string, any>; object_ref: { type?: string } | null }>(
+            `SELECT body, object_ref FROM ${s}.workflow_runs WHERE id = $1 AND owner = $2`,
+            [workflowRunId, scenarioOwner],
+            client,
+          )
+        ).rows[0];
+        if (wfRow) {
+          const proposal = wfRow.body?.proposal as Record<string, any> | undefined;
+          if (Array.isArray(wfRow.body?.steps)) {
+            for (const st of wfRow.body.steps) if (st?.action) actions.add(String(st.action));
+          }
+          if (proposal?.mergeAction) actions.add(String(proposal.mergeAction));
+          if (Array.isArray(proposal?.allowedActions)) {
+            for (const a of proposal.allowedActions) actions.add(String(a));
+          }
+          if (Array.isArray(proposal?.allowedFunctions)) {
+            for (const fn of proposal.allowedFunctions) functions.add(String(fn));
+          }
+          if (proposal?.validation?.function) functions.add(String(proposal.validation.function));
+          if (wfRow.object_ref?.type) objectTypes.add(String(wfRow.object_ref.type));
+          if (Array.isArray(proposal?.objectTypes)) {
+            for (const ot of proposal.objectTypes) objectTypes.add(String(ot));
+          }
+          if (Array.isArray(proposal?.linkTypes)) {
+            for (const lt of proposal.linkTypes) linkTypes.add(String(lt));
+          }
+        }
+      }
+
+      const roots: FunctionDependencies = {
+        actions: [...actions],
+        functions: [...functions],
+        objectTypes: [...objectTypes],
+        linkTypes: [...linkTypes],
+      };
+      checkWorkflowDependencies(priorModel, model, roots, new Set());
+      return true;
+    } catch {
+      return false;
+    }
   }
   async openSession(access: Access, ttlSeconds=3600, client?: Sql) {
     z.number().int().min(1).max(86400).parse(ttlSeconds);
@@ -344,8 +481,22 @@ export class Scenarios<Memory = unknown> {
     const scopes = access.readableScopes;
     const limit = 20;
     const candidates = (await this.db.query<{ id: string }>(
-      `SELECT scenario.id FROM ${this.db.schema}.scenarios scenario
-        WHERE scenario.release=$1 AND scenario.reviewers ? $2
+      `WITH RECURSIVE compatible_releases AS (
+        SELECT digest, prepared_from, projection
+          FROM ${this.db.schema}.releases
+         WHERE digest = $1
+        UNION ALL
+        SELECT prev.digest, prev.prepared_from, prev.projection
+          FROM compatible_releases cur
+          JOIN ${this.db.schema}.releases prev
+            ON prev.digest = cur.prepared_from
+           AND prev.state = 'retired'
+           AND prev.projection = cur.projection
+           AND prev.body->>'id' = $6
+      )
+      SELECT scenario.id FROM ${this.db.schema}.scenarios scenario
+        JOIN compatible_releases cr ON cr.digest = scenario.release
+        WHERE scenario.reviewers ? $2
           AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($5::text[]))
           AND scenario.kind='persisted'
           AND scenario.state='open' AND scenario.expires_at>clock_timestamp()
@@ -353,7 +504,7 @@ export class Scenarios<Memory = unknown> {
             SELECT 1 FROM ${this.db.schema}.workflow_runs run
             WHERE run.id=scenario.workflow_run_id AND run.state='waiting-approval'))
         ORDER BY scenario.expires_at,scenario.id LIMIT $3 OFFSET $4`,
-      [model.release, reviewer, limit + 1, (page - 1) * limit, scopes],
+      [model.release, reviewer, limit + 1, (page - 1) * limit, scopes, model.document.id],
     )).rows;
     const items = [];
     for (const { id } of candidates.slice(0, limit)) {
@@ -366,7 +517,15 @@ export class Scenarios<Memory = unknown> {
               WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=$4 AND snapshot=$5 AND decision='approved'`,
             [row.owner, id, revision, reviewer, snapshot], client,
           ));
-          return { id, name, revision, conflicts, evidenceChanged, approved: !conflicts && Boolean(approval.rowCount) };
+          return {
+            id,
+            name,
+            revision,
+            conflicts,
+            evidenceChanged,
+            approved: !conflicts && Boolean(approval.rowCount),
+            ...(row.release && row.release !== model.release ? { authoredRelease: row.release } : {}),
+          };
         });
         items.push(review);
       } catch (error) {
@@ -382,7 +541,7 @@ export class Scenarios<Memory = unknown> {
       if (!this.decisions) return review;
       const authorActor = this.authorActorFor(row);
       const decisionMemory = await this.db.withTransactionOwner(client, row.owner, async () =>
-        this.decisions?.inspect({ model, owner: authorActor, reviewer: access, client, review }));
+        this.decisions?.inspect({ model, owner: authorActor, scenarioOwner: row.owner, reviewer: access, client, review }));
       await access.refresh(client);
       return { ...review, ...(decisionMemory ? { decisionMemory } : {}) };
     });
@@ -399,7 +558,7 @@ export class Scenarios<Memory = unknown> {
         throw new Conflict('A rejected Scenario revision must be submitted again before approval');
       const inserted = await this.db.withTransactionOwner(client, row.owner, () => this.db.query<{ approved_at: Date }>(
         `INSERT INTO ${this.db.schema}.scenario_approvals(scenario_id,owner,revision,reviewer,snapshot,reviewer_member_access) VALUES($1,$2,$3,$4,$5,$6)
-        ON CONFLICT(scenario_id,revision,reviewer) DO UPDATE SET snapshot=excluded.snapshot,reviewer_member_access=excluded.reviewer_member_access,approved_at=clock_timestamp()
+        ON CONFLICT(scenario_id,revision,reviewer) DO UPDATE SET snapshot=excluded.snapshot,reviewer_member_access=excluded.reviewer_member_access,decision_id=NULL,decision_verify_by=NULL,approved_at=clock_timestamp()
           WHERE scenario_approvals.snapshot IS DISTINCT FROM excluded.snapshot OR scenario_approvals.reviewer_member_access IS DISTINCT FROM excluded.reviewer_member_access RETURNING approved_at`,
         [id, row.owner, revision, reviewer, snapshot, Boolean(access.principal.memberAccess)], client,
       ));
@@ -410,7 +569,7 @@ export class Scenarios<Memory = unknown> {
         const parsed = support.parseDecision(decision);
         const authorActor = this.authorActorFor(row);
         await this.db.withTransactionOwner(client, row.owner, () => support.capture(
-          { model, owner: authorActor, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
+          { model, owner: authorActor, scenarioOwner: row.owner, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
       }
       await this.setReviewStatus(model, row, revision, 'approved', client);
       if (inserted.rowCount) await appendTrace(this.db, {
@@ -473,15 +632,39 @@ export class Scenarios<Memory = unknown> {
     z.uuid().parse(id);
     await access.refresh(client);
     access.require(model.document.id, 'view_definition', model.document.id);
-    const values = [id, model.release, access.actorOwner, access.readableScopes];
-    const lookup = `SELECT id,owner,created_by,principal,name,revision,reviewers,journal_steps,workflow_run_id,review_status,reviewed_revision FROM ${this.db.schema}.scenarios
-      WHERE id=$1 AND release=$2 AND reviewers ? $3 AND (owner NOT LIKE 'org:%' OR owner=ANY($4::text[]))
-        AND kind='persisted' AND state='open' AND expires_at>clock_timestamp()
-      AND (workflow_run_id IS NULL OR EXISTS (
-        SELECT 1 FROM ${this.db.schema}.workflow_runs run
-        WHERE run.id=workflow_run_id AND run.state='waiting-approval'))`;
-    const row = (await this.db.query<ReviewableScenario>(lookup + (lock ? ' FOR UPDATE' : ''), values, client)).rows[0];
+    const values = [id, model.release, access.actorOwner, access.readableScopes, model.document.id];
+    const lookup = `WITH RECURSIVE compatible_releases AS (
+        SELECT digest, prepared_from, projection
+          FROM ${this.db.schema}.releases
+         WHERE digest = $2
+        UNION ALL
+        SELECT prev.digest, prev.prepared_from, prev.projection
+          FROM compatible_releases cur
+          JOIN ${this.db.schema}.releases prev
+            ON prev.digest = cur.prepared_from
+           AND prev.state = 'retired'
+           AND prev.projection = cur.projection
+           AND prev.body->>'id' = $5
+      )
+      SELECT s.id,s.owner,s.release,s.created_by,s.principal,s.name,s.revision,s.reviewers,s.journal_steps,s.workflow_run_id,s.review_status,s.reviewed_revision
+        FROM ${this.db.schema}.scenarios s
+       WHERE s.id=$1
+         AND s.release IN (SELECT digest FROM compatible_releases)
+         AND s.reviewers ? $3
+         AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($4::text[]))
+         AND s.kind='persisted' AND s.state='open' AND s.expires_at>clock_timestamp()
+         AND (s.workflow_run_id IS NULL OR EXISTS (
+           SELECT 1 FROM ${this.db.schema}.workflow_runs run
+           WHERE run.id=s.workflow_run_id AND run.state='waiting-approval'))`;
+    const row = (await this.db.query<ReviewableScenario>(lookup + (lock ? ' FOR UPDATE OF s' : ''), values, client)).rows[0];
     if (!row) throw new NotFound('Scenario review is unavailable');
+    if (
+      row.release &&
+      row.release !== model.release &&
+      !(await this.verifyCompatibleAncestorScenario(model, row.id, row.owner, row.release, row.workflow_run_id, client))
+    ) {
+      throw new NotFound('Scenario review is unavailable');
+    }
     return row;
   }
   private async lockReview(access: Access, model: PublishedOntology, id: string, client: Sql) {
@@ -668,7 +851,8 @@ export class Scenarios<Memory = unknown> {
       if (typeof reviewerInput !== 'string') {
         reviewerInput.observeClassification(approver.exportedClassification());
       }
-      return { ...version, name: row.name, conflicts: evidenceChanged || [...objects, ...links].some(change => change.conflict),
+      return { ...version, name: row.name, ...(row.release && row.release !== model.release ? { authoredRelease: row.release } : {}),
+        conflicts: evidenceChanged || [...objects, ...links].some(change => change.conflict),
         snapshot: digest({ ...version, release: model.release, reviewer, journal }) };
     }, { memberAccess: Boolean(row.principal?.memberAccess), ontology: model.document.id });
   }
@@ -735,6 +919,7 @@ export class Scenarios<Memory = unknown> {
     setScenarioScopeContext(view, {
       scenarioOwner: found.owner,
       readableScopes: isInvitedPrivateReader ? [found.owner, ...baseScopes] : baseScopes,
+      ...(found.release !== model.release ? { verifiedAncestorRelease: String(found.release) } : {}),
     });
     if (model.evaluation) await lockEdits(this.db, view, found.owner, client);
     else if ((await this.db.query(`SELECT release FROM ${this.db.schema}.ontology WHERE id=$1`, [model.document.id], client)).rows[0]?.release !== model.release) throw new Conflict('Scenario publication changed; create a new scenario');
@@ -1050,6 +1235,10 @@ export class Scenarios<Memory = unknown> {
   private async withReplay(view: PublishedOntology, row: ReviewableScenario, access: Access, client: Sql,
     replay: (prefix: Objects) => Promise<void>) {
     const owner = row.owner;
+    const prevCtx = getScenarioScopeContext(view);
+    if (prevCtx?.verifiedAncestorRelease) {
+      setScenarioScopeContext(view, { ...prevCtx, replayVerification: true });
+    }
     await this.db.query('SAVEPOINT scenario_replay', [], client);
     try {
       // Park the original rows inside the savepoint so replay can use the authored Scenario identity.
@@ -1064,14 +1253,18 @@ export class Scenarios<Memory = unknown> {
     } finally {
       await this.db.query('ROLLBACK TO SAVEPOINT scenario_replay', [], client);
       await this.db.query('RELEASE SAVEPOINT scenario_replay', [], client);
+      if (prevCtx?.verifiedAncestorRelease) {
+        setScenarioScopeContext(view, prevCtx);
+      }
     }
   }
 
   private async replayJournal(prefix: Objects, steps: ScenarioStep[], checkpoint?: DecisionCheckpoint,
     beforeStep?: (step: ScenarioStep) => Promise<void>) {
+    const authoredRelease = getScenarioScopeContext(prefix.model)?.verifiedAncestorRelease ?? prefix.model.release;
     for (const [index, step] of steps.entries()) {
       if (step.step_revision === null || !step.input || !Array.isArray(step.edits) ||
-          step.digest !== digest({ release: prefix.model.release, action: step.action, input: step.input }))
+          step.digest !== digest({ release: authoredRelease, action: step.action, input: step.input }))
         throw new Conflict('Scenario has unavailable Action submission evidence');
       await beforeStep?.(step);
       await checkpoint?.(prefix, index, 0);
@@ -1581,9 +1774,13 @@ export class Scenarios<Memory = unknown> {
       proposalTask = run.proposal_task;
     }
     let approvalSnapshot: string | undefined;
+    let retainApprovalUntil: Date | null = null;
     if (row.reviewers.length) {
-      const approvals = (await this.db.query<{ reviewer: string; snapshot: string; reviewer_member_access: boolean }>(
-        `SELECT reviewer,snapshot,coalesce(reviewer_member_access,false) AS reviewer_member_access FROM ${this.db.schema}.scenario_approvals WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=ANY($4::text[]) AND decision='approved'`,
+      const approvals = (await this.db.query<{ reviewer: string; snapshot: string; reviewer_member_access: boolean; verify_by: Date | null }>(
+        `SELECT reviewer,snapshot,coalesce(reviewer_member_access,false) AS reviewer_member_access,
+                max(decision_verify_by) OVER () AS verify_by
+           FROM ${this.db.schema}.scenario_approvals
+          WHERE owner=$1 AND scenario_id=$2 AND revision=$3 AND reviewer=ANY($4::text[]) AND decision='approved'`,
         [owner, id, revision, row.reviewers], client,
       )).rows;
       for (const approval of approvals) {
@@ -1597,9 +1794,10 @@ export class Scenarios<Memory = unknown> {
                 ...(approval.reviewer_member_access ? { memberAccess: true } : {}),
               }, client);
               const authorActor = this.authorActorFor(row);
-              if (!await this.decisions.validateApproval({ model, owner: authorActor, reviewer, client, review })) continue;
+              if (!await this.decisions.validateApproval({ model, owner: authorActor, scenarioOwner: row.owner, reviewer, client, review })) continue;
             }
             approvalSnapshot = approval.snapshot;
+            retainApprovalUntil = approval.verify_by;
             if (proposalTask && graph.change) {
               graph.change.reviewedChangeDigest = changeDigest(review.objects,
                 review.links.map(({ type, from, to, removed }) => ({ edge: { type, from, to }, removed })));
@@ -1717,7 +1915,9 @@ export class Scenarios<Memory = unknown> {
       if (!step.input) throw new Conflict('A reserved Scenario Action needs its original input');
       await new ResourceReservations(this.db).forAction(mergeGraph,step.action,step.input,step.request_id,'merge');
     }
-    await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='merged',revision=revision+1 WHERE owner=$1 AND id=$2`, [owner, id], client);
+    // Cleanup cascades to approvals. Extend only merged proposals through their bound verification windows.
+    await this.db.query(`UPDATE ${this.db.schema}.scenarios SET state='merged',revision=revision+1,
+      expires_at=GREATEST(expires_at,$3::timestamptz) WHERE owner=$1 AND id=$2`, [owner, id, retainApprovalUntil], client);
     if (row.workflow_run_id && !(await this.db.query(
       `UPDATE ${this.db.schema}.workflow_runs SET state='completed',step=step+1,updated_at=now() WHERE id=$1 AND proposal_deadline>clock_timestamp()`,
       [row.workflow_run_id], client,

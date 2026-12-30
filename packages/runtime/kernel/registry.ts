@@ -21,6 +21,7 @@ type Instance = {
   projection: string;
   client?: KernelClient;
   ready: Promise<void>;
+  routeReady?: Promise<void>;
   state: 'loading' | 'ready' | 'failed';
   used: number;
   failedAt?: number;
@@ -42,10 +43,10 @@ export class KernelRegistry {
     private readonly retryAfterMs = 60_000) {}
 
   /**
-   * A kernel holding the model's projection of `db`, or undefined while it loads (unless `wait`), after it failed to
-   * load, or when no kernel is configured.
+   * During a cold load, false returns immediately, true waits for completion, and routed
+   * queries share one short wait before falling back to the reference implementation.
    */
-  async kernelFor(db: Database, model: PublishedOntology, wait: boolean): Promise<KernelClient | undefined> {
+  async kernelFor(db: Database, model: PublishedOntology, wait: boolean | 'route'): Promise<KernelClient | undefined> {
     const database = this.databaseOf(db);
     if (!database || !this.url && !this.binary) return undefined;
     const key = this.key(db, model);
@@ -53,8 +54,17 @@ export class KernelRegistry {
     if (instance?.state === 'failed' && Date.now() - instance.failedAt! >= this.retryAfterMs) { this.close(key); instance = undefined; }
     instance ??= this.open(key, db, model, database);
     instance.used = Date.now();
-    if (wait) await instance.ready;
-    return instance.state === 'ready' ? instance.client : undefined;
+    if (wait === true) await instance.ready;
+    if (wait === 'route' && instance.state === 'loading') {
+      // Share one cold-start window. After it expires, later requests fall back immediately.
+      const { ready } = instance;
+      instance.routeReady ??= new Promise<void>(resolve => {
+        const timeout = setTimeout(resolve, 500);
+        void ready.then(() => { clearTimeout(timeout); resolve(); });
+      });
+      await instance.routeReady;
+    }
+    return !instance.closed && instance.state === 'ready' ? instance.client : undefined;
   }
 
   /**

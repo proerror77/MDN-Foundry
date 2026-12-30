@@ -52,9 +52,24 @@ test('acquisition and visibility use independent timestamps across queuing, part
   assert.equal(await index.runOne(),true);
   assert.equal((await graph.query({type:'TestRecord',limit:1})).items.length,1);
   assert.deepEqual(await summary(), {state:'applied',capturedAt:time(1),visibleAsOf:time(1)});
-  const large = Array.from({length:1001}, (_,i) => 'k'+i+',row-'+i).join('\n');
+  // A 1,000-row pipeline chunk may exceed the stream payload limit without being coalescible.
+  const rows = Array.from({length:1000}, (_,i) => ({id:'k'+i,name:'x'.repeat(2050)}));
+  const raw = {source,stream:'ordinary',mode:'batch',observedAt:time(2),rows};
+  assert.ok(JSON.stringify(raw).length > 2_000_000);
+  await assert.rejects(index.submit(f.access,f.model,{...raw,offset:1}),/payload limit/);
+  await assert.rejects(index.submitNext(f.access,f.model,{...raw,pipelineChunk:true}),{name:'ZodError'});
+  await f.db.transaction(async client => {
+    await assert.rejects(index.submitNext(f.access,f.model,raw,{client,provenance:'pipeline_build:'+first.id}),/payload limit/);
+    await assert.rejects(index.submitNext(f.access,f.model,{...raw,mode:'stream'},{client,pipelineChunk:true}),/payload limit/);
+    const oversized = {...raw,rows:[{id:'oversized',name:'x'.repeat(16_000_000)}]};
+    await assert.rejects(index.submitNext(f.access,f.model,oversized,{client,pipelineChunk:true}),/payload limit/);
+  });
+  const large = [...rows.map(row => row.id+','+row.name),'k1000,last'].join('\n');
   const second = await append(large,2);
   assert.equal(second.indexTxIds.length,2);
+  const chunks = await f.db.query(`SELECT jsonb_array_length(input->'rows') AS size, input ? 'bulkBatch' AS bulk
+    FROM ${f.db.schema}.index_transactions WHERE id=ANY($1::uuid[]) ORDER BY offset_value`,[second.indexTxIds]);
+  assert.deepEqual(chunks.rows,[{size:1000,bulk:false},{size:1,bulk:false}]);
   await index.runOne();
   assert.deepEqual(await summary(), {state:'partial',capturedAt:time(2),visibleAsOf:time(1)});
   // Revoke ingest before the second chunk. Indexing must keep the previous fully visible observation.
@@ -101,6 +116,34 @@ test('acquisition and visibility use independent timestamps across queuing, part
   const status = await pipelines.getBuild(f.access, f.model, empty.id);
   assert.deepEqual(status.visibility,{state:'no_change',capturedAt:time(4),appliedAt:null,failedTransactionIds:[],retryableTransactionIds:[]});
 });
+
+for (const option of ['pipelineChunk', 'bulkBatch'] as const) {
+  test(`${option} counts UTF-8 payload bytes and rolls back an oversized batch`, async t => {
+    const f = await fixture();
+    t.after(f.close);
+    const source = 'TestInventory', index = new Indexing(f.db);
+    await setGrants(f.db, f.access.principal.owner, [...businessGrants(f.model),
+      {resource:resource(f.model.document.id,'datasource',source),permission:'ingest_source'}]);
+    const input = (name: string) => ({source, stream:option, mode:'batch', observedAt:'2026-01-01T00:00:00Z',
+      rows:[{id:'one',name}], deleted:[]});
+    const remaining = 16_000_000 - Buffer.byteLength(JSON.stringify(input('')));
+    const name = '汉'.repeat(Math.floor(remaining / 3)) + 'x'.repeat(remaining % 3);
+    assert.equal(Buffer.byteLength(JSON.stringify(input(name))),16_000_000);
+    const empty = `SELECT NOT EXISTS (SELECT FROM ${f.db.schema}.index_transactions)
+      AND NOT EXISTS (SELECT FROM ${f.db.schema}.index_streams) AS empty`;
+    let accepted = false;
+    await assert.rejects(f.db.transaction(async client => {
+      const submit = (value: string) => index.submitNext(f.access,f.model,input(value),{client,[option]:true});
+      await assert.rejects(submit(name+'x'),/payload limit/);
+      assert.deepEqual((await f.db.query(empty,[],client)).rows,[{empty:true}]);
+      assert.equal((await submit(name)).offset,1);
+      accepted = true;
+      await submit(name+'x');
+    }),/payload limit/);
+    assert.equal(accepted,true);
+    assert.deepEqual((await f.db.query(empty)).rows,[{empty:true}]);
+  });
+}
 
 test('business summary reports only the oldest confirmed observation across its contributing pipelines', () => {
   const a = {state:'applied' as const, capturedAt:'2026-01-03', visibleAsOf:'2026-01-03'};

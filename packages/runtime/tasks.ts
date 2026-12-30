@@ -507,12 +507,26 @@ export class Tasks {
       FROM ${table} t WHERE t.conversation_id IS NOT NULL AND t.state='submitted' AND ${headOfConversation(table)}`);
     return result.rows[0]!.delay_ms;
   }
+  private leaseRow() {
+    return `SELECT id, lease_until FROM ${this.db.schema}.tasks
+      WHERE id=$1 AND owner=$2 AND token=$3 AND state='working'`;
+  }
   async current(task: Task, client: Sql = this.db.pool, lock = false) {
-    const result = await this.db.query(`SELECT 1 FROM ${this.db.schema}.tasks WHERE id=$1 AND owner=$2 AND state='working' AND token=$3 AND lease_until>now()${lock ? ' FOR UPDATE' : ''}`, [task.id, task.owner, task.token], client);
+    // A lock wait can outlast the lease. Check database time only after acquiring the row.
+    const sql = lock
+      ? `WITH locked AS MATERIALIZED (${this.leaseRow()} FOR UPDATE)
+         SELECT 1 FROM locked WHERE lease_until>clock_timestamp()`
+      : `SELECT 1 FROM (${this.leaseRow()}) AS candidate WHERE lease_until>clock_timestamp()`;
+    const result = await this.db.query(sql, [task.id, task.owner, task.token], client);
     if (!result.rowCount) throw new Conflict('Task was canceled or its execution lease ended');
   }
   async renew(task: Task) {
-    const result = await this.db.query(`UPDATE ${this.db.schema}.tasks SET lease_until=now()+interval '30 seconds' WHERE id=$1 AND token=$2 AND state='working' AND lease_until>now()`, [task.id, task.token]);
+    const result = await this.db.taskRenewalTransaction(client => this.db.query(
+      `WITH locked AS MATERIALIZED (${this.leaseRow()} FOR NO KEY UPDATE)
+       UPDATE ${this.db.schema}.tasks AS t SET lease_until=clock_timestamp()+interval '30 seconds'
+       FROM locked WHERE t.id=locked.id AND locked.lease_until>clock_timestamp()`,
+      [task.id, task.owner, task.token], client,
+    ));
     if (!result.rowCount) throw new Conflict('Execution lease ended');
   }
   async defer(task:Task,until:string){
@@ -526,20 +540,29 @@ export class Tasks {
   /**
    * Puts a task back in the queue until `until`, as when its owner's budget for a provider is used up. It then runs again
    * from the start, as a task whose lease expired does; its Actions are idempotent by request.
-   * When `refundAttempt` is true (e.g. cooperative `worker.stop()`), the attempt increment from `claim()` is refunded
+   * When `refundAttempt` is true, the attempt increment from `claim()` is refunded
    * up to `maxCooperativeRefunds` (default 5) so rolling restarts do not exhaust the task's retry budget while still
    * preventing infinite abort loops.
    */
   async postpone(task: Task, until: string, options?: { refundAttempt?: boolean; maxCooperativeRefunds?: number }) {
     if (!Number.isFinite(Date.parse(until))) throw new Conflict('Invalid task retry time');
-    const refundCap = Math.max(0, Math.floor(options?.maxCooperativeRefunds ?? DEFAULT_MAX_COOPERATIVE_REFUNDS));
+    const refundCap = options?.refundAttempt
+      ? Math.max(0, Math.floor(options.maxCooperativeRefunds ?? DEFAULT_MAX_COOPERATIVE_REFUNDS))
+      : undefined;
+    return this.requeue(task, until, refundCap);
+  }
+  requeueAfterStop(task: Task) {
+    // Immediate handoff uses the same database clock as claim(), even if the worker runs ahead.
+    return this.requeue(task, null, DEFAULT_MAX_COOPERATIVE_REFUNDS);
+  }
+  private async requeue(task: Task, until: string | null, refundCap?: number) {
     await this.db.transaction(async client => {
       await this.current(task, client, true);
-      if (options?.refundAttempt) {
+      if (refundCap !== undefined) {
         await this.db.query(
           `UPDATE ${this.db.schema}.tasks
            SET state='submitted',
-               available_at=$2,
+               available_at=COALESCE($2::timestamptz,clock_timestamp()),
                attempts=CASE WHEN cooperative_refunds < $3 THEN GREATEST(0, attempts-1) ELSE attempts END,
                cooperative_refunds=CASE WHEN cooperative_refunds < $3 THEN cooperative_refunds+1 ELSE cooperative_refunds END,
                token=NULL,

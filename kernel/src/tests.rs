@@ -200,10 +200,33 @@ fn build_snapshot_with_edge_scopes(
     applied: HashMap::from([("alice".into(), 10), ("bob".into(), 5)]),
     storage_identity: Some("storage-test-1".into()),
     rls_restricted: false,
+    lazy_tiering: false,
     loaded_scopes: HashSet::new(),
+    evicted_scopes: HashSet::new(),
     objects,
     edge_count,
     bytes,
+  }
+}
+
+#[tokio::test]
+async fn catch_up_skips_cold_owners_even_with_a_target_commit() {
+  let state = crate::server::AppState::with_auth(None, None);
+  for lazy in [true, false] {
+    let mut snapshot = build_snapshot(HashMap::new(), HashMap::new());
+    snapshot.lazy_tiering = lazy;
+    if !lazy {
+      snapshot.evicted_scopes.insert("alice".into());
+    }
+    let original = Arc::new(snapshot);
+    *state.snapshot.write().await = Some(original.clone());
+    // The fixture has no usable database. No delta read should be attempted.
+    crate::funnel::catch_up(&state, "alice", "alice", Some(11))
+      .await
+      .unwrap();
+    let current = state.snapshot.read().await.clone().unwrap();
+    assert!(Arc::ptr_eq(&original, &current));
+    assert!(current.scope_needs_load("alice"));
   }
 }
 
@@ -1300,7 +1323,9 @@ async fn spatial_rtree_direct_take_parity_across_base_delta_overlay_and_crs_edge
     applied: HashMap::from([("alice".into(), 1), ("bob".into(), 1)]),
     storage_identity: None,
     rls_restricted: false,
+    lazy_tiering: false,
     loaded_scopes: HashSet::from(["alice".into(), "bob".into()]),
+    evicted_scopes: HashSet::new(),
     objects: 41,
     edge_count: 0,
     bytes: 4096,
@@ -1924,6 +1949,7 @@ async fn edge_endpoint_scopes_prevent_cross_scope_id_collision_in_traverse_and_d
             steps: vec![LinkStep { link: "Rel".into(), forward: true, target: "Item".into(), visible: true }],
             aggregate: "sum".into(),
             value: Some(Box::new(Derived::Field { column: "score".into(), hidden: false, policy: None })),
+            filter: None,
           },
           hidden: false,
           policy: None,
@@ -2415,7 +2441,9 @@ async fn fulltext_query_parity_across_base_delta_compaction_checkpoint_multiscop
     applied: HashMap::from([("alice".into(), 1), ("org:acme".into(), 1)]),
     storage_identity: Some("ft-test".into()),
     rls_restricted: false,
+    lazy_tiering: false,
     loaded_scopes: HashSet::from(["alice".into(), "org:acme".into()]),
+    evicted_scopes: HashSet::new(),
     objects: 7,
     edge_count: 0,
     bytes: 4096,
@@ -2646,7 +2674,9 @@ async fn sql_fulltext_udfs_bm25_ranking_and_cell_masking_zero_leak() {
     applied: HashMap::from([("alice".into(), 1)]),
     storage_identity: None,
     rls_restricted: false,
+    lazy_tiering: false,
     loaded_scopes: HashSet::from(["alice".into()]),
+    evicted_scopes: HashSet::new(),
     objects: 4,
     edge_count: 0,
     bytes: 2048,

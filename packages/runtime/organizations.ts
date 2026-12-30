@@ -196,6 +196,10 @@ export interface ScenarioScopeContext {
   readonly scenarioOwner: string;
   readonly readableScopes?: readonly string[];
   readonly writableScopes?: readonly string[];
+  /** Verified compatible ancestor release digest when viewing/merging an open review/workflow Scenario across compatible publications. */
+  readonly verifiedAncestorRelease?: string;
+  /** True only inside `Scenarios.withReplay` transactional savepoint revalidation during `mergeInto`. */
+  readonly replayVerification?: boolean;
 }
 
 const scenarioScopes = new WeakMap<Ontology, ScenarioScopeContext>();

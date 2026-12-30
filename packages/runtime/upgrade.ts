@@ -8,6 +8,7 @@ import { residentAlignmentDdl, residentAlignmentValidateDdl, solutionAlignmentDd
 import {
   DATA_HEALTH_DISPATCH_TABLES,
   DATA_HEALTH_INDEXES,
+  DATA_HEALTH_PAGE_INDEX,
   DATA_HEALTH_SCHEDULER_INDEXES,
   DATA_HEALTH_TABLES,
   PIPELINE_FRESHNESS_INDEXES,
@@ -1651,6 +1652,23 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }
     },
   },
+  {
+    id: 'osv2-datasets-parquet-v1',
+    phase: 'expand',
+    description: 'Add columnar Zstd Parquet blob pointer columns (parquet_blob_key, parquet_sha256, parquet_byte_size) to dataset_transactions',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const s = db.schema;
+      await runLockSafeDdl(
+        db,
+        `ALTER TABLE ${s}.dataset_transactions
+           ADD COLUMN IF NOT EXISTS parquet_blob_key text,
+           ADD COLUMN IF NOT EXISTS parquet_sha256 text,
+           ADD COLUMN IF NOT EXISTS parquet_byte_size bigint`,
+        opts,
+      );
+    },
+  },
   residentAlignmentStep,
   {
     id: '0.20.2-pipeline-sync-wallclock-failclosed',
@@ -2098,6 +2116,15 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     },
   },
   {
+    id: 'data-health-check-pages-v1',
+    phase: 'expand',
+    description: 'Index owner-scoped health checks for timestamp and ID pagination',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await createIndexConcurrently(db, DATA_HEALTH_PAGE_INDEX, opts);
+    },
+  },
+  {
     id: 'pipeline-builds-health-indexes-v1',
     phase: 'expand',
     description: 'Index completed and running pipeline builds for freshness checks',
@@ -2106,6 +2133,21 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       const present = await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.pipeline_builds`]);
       if (!present.rows[0]?.reg) return;
       for (const idx of PIPELINE_FRESHNESS_INDEXES) await createIndexConcurrently(db, idx, opts);
+    },
+  },
+  {
+    id: 'scenario-approval-decision-id-v1',
+    phase: 'expand',
+    description: 'Bind newly captured decisions to their original Scenario approvals',
+    onlineSafe: true,
+    async apply(db, opts) {
+      const table = 'scenario_approvals';
+      if (!(await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`])).rows[0]?.reg) return;
+      await ensureColumnOnline(db, { table, column: 'decision_id', definition: 'text' }, opts);
+      await ensureColumnOnline(db, { table, column: 'decision_verify_by', definition: 'timestamptz' }, opts);
+      await createIndexConcurrently(db, {
+        name: 'scenario_approvals_decision_id', table, unique: true, definition: '(decision_id) WHERE decision_id IS NOT NULL',
+      }, opts);
     },
   },
 ];

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
+import type { DerivedExpression } from '../../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { Database } from '../../packages/runtime/database.js';
 import { loadInstallation } from '../../packages/runtime/installation.js';
@@ -44,6 +45,36 @@ test('bounded traversals, intersections and directional differences match the re
     });
     document.linkTypes.push({apiName:'ProbeValues',description:'Values used to compute a probe score',
       from:{type:'ReadReceiptProbe',name:'values',cardinality:'many'},to:{type:'GuardedValue',name:'probes',cardinality:'many'}});
+    // A nullable sum and a filtered count need separate probes: a fallback for one
+    // expression would otherwise hide a spurious read made by the other.
+    const sum: DerivedExpression = {op:'linked',path:[{link:'values'}],property:'sortKey',aggregate:'sum'};
+    const count: DerivedExpression = {op:'linked',path:[{link:'values'}],aggregate:'count',where:{sortKey:8}};
+    const targets = [['unlinked',null],['missingValue','one'],['explicitNull','null-target'],['populated','two']] as const;
+    const probes: {type:string; expression:DerivedExpression; results:number[]|boolean[]}[] = [
+      {type:'EqualProbe',expression:{op:'compare',comparator:'eq',left:sum,right:{op:'literal',value:8}}, results:[false,false,false,true]},
+      {type:'UnequalProbe',expression:{op:'compare',comparator:'ne',left:{op:'literal',value:8},right:sum}, results:[true,true,true,false]},
+      {type:'CountProbe',expression:{op:'add',left:count,right:{op:'literal',value:1}}, results:[1,1,1,2]},
+      {type:'DirectCountProbe',expression:count,results:[0,0,0,1]},
+      {type:'NullFilterProbe',expression:{...count,where:{sortKey:null}},results:[0,1,1,0]},
+      {type:'EitherProbe',expression:{...count,where:{op:'any',predicates:[
+        {op:'eq',field:'id',value:'one'},{op:'eq',field:'sortKey',value:8},
+      ]}},results:[0,1,0,1]},
+      {type:'AliasProbe',expression:{op:'add',left:{op:'property',property:'matches'},right:{op:'property',property:'matches'}},results:[0,0,0,2]},
+      {type:'CoalescedProbe',expression:{op:'coalesce',value:{op:'property',property:'score'},fallback:{op:'literal',value:3}},results:[3,3,3,8]},
+    ];
+    for (const {type,expression,results} of probes) {
+      document.objectTypes.push({
+        apiName:type,displayName:type,description:'Nested linked read probe',
+        primaryKey:'id',titleProperty:'id',interfaces:{},properties:{
+          id:{description:'ID',required:true,schema:{type:'string'}},
+          ...(type==='AliasProbe'?{matches:{description:'Source count',required:false,schema:{type:'integer'},derived:count}}:{}),
+          ...(type==='CoalescedProbe'?{score:{description:'Source sum',required:false,schema:{type:'integer'},derived:sum}}:{}),
+          result:{description:'Result',required:false,schema:{type:typeof results[0]==='boolean'?'boolean':'integer'},derived:expression},
+        },
+      });
+      document.linkTypes.push({apiName:type+'Values',description:'Probe values',
+        from:{type,name:'values',cardinality:'many'},to:{type:'GuardedValue',name:'for'+type,cardinality:'many'}});
+    }
     const bindings = installation.assemble(db);
     const metadata = new Metadata(db,document.id);
     await setGrants(db,'publisher',[{resource:document.id,permission:'manage_definition'}]);
@@ -141,6 +172,36 @@ test('bounded traversals, intersections and directional differences match the re
         assert.equal(readSortKey(observed),readSortKey(reference),id+' linked field dependency');
       }
     });
+    for (const {type} of probes) for (const [id,target] of targets) {
+      await graph.create({type,id},{id});
+      if (target) await graph.link({type:type+'Values',from:{type,id},to:{type:'GuardedValue',id:target}});
+    }
+    await kernel.load(db,model,url);
+    for (const {type,results} of probes) await t.test(type+' matches reference values and target-field receipts', async t => {
+      const sortKey = protectedFields[0]!;
+      await setGrants(db,principal.owner,[...baseGrants,{resource:sortKey,permission:'view_property'}]);
+      const receipts = [];
+      for (const [index,[id]] of targets.entries()) {
+        const input = {set:{op:'refs' as const,objects:[{type,id}]},limit:1};
+        const observed = await Access.load(db,principal), reference = await Access.load(db,principal);
+        const expected = await sets.evaluate(reference,model,input);
+        const reader = new Objects(db,model,observed);
+        const readback = t.mock.method(reader,'readBatch');
+        const actual = await evaluateWithKernel(kernel!,model,observed,reader,input);
+        assert(actual);
+        assert.deepEqual(actual.items,expected.items);
+        assert.equal(actual.items[0]!.properties.result,results[index]);
+        receipts.push({observed:observed.dataRequirements(),reference:reference.dataRequirements()});
+        const readSortKey = (a:Access) => a.dataRequirements().some(req => req.permission==='view_property' && req.resource===sortKey);
+        assert.equal(readSortKey(reference),id==='explicitNull'||id==='populated');
+        assert.equal(readSortKey(observed),readSortKey(reference),id+' linked field dependency');
+        if (type==='DirectCountProbe' && id==='populated') assert.equal(readback.mock.callCount(),0,'a positive direct count can still hydrate inline');
+      }
+      await setGrants(db,principal.owner,baseGrants);
+      const revoked = await Access.load(db,principal);
+      for (const receipt of receipts) assert.equal(await revoked.canReturn(receipt.observed),await revoked.canReturn(receipt.reference));
+    });
+    await setGrants(db,principal.owner,[...baseGrants,{resource:protectedFields[0]!,permission:'view_property'}]);
     const overflow = {set:{op:'traverse' as const,set:narrow,path,frontierLimit:2},limit:1};
     await assert.rejects(sets.evaluate(access,model,overflow),/frontier limit/);
     assert.equal(await evaluateWithKernel(kernel,model,access,graph,overflow),undefined);

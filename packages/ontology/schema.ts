@@ -8,19 +8,104 @@ export type ObjectScope = z.infer<typeof objectScopeSchema>;
 export const objectRefSchema = z.strictObject({ type: ontologyName, id: z.string().min(1).max(200) });
 export type ObjectRef = z.infer<typeof objectRefSchema>;
 const jsonSchema = z.record(z.string(), z.unknown());
+export const derivedScalarSchema = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
+export type DerivedScalar = z.infer<typeof derivedScalarSchema>;
+export type DerivedComparator = 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte';
+export type DerivedFilterPredicate =
+  | { op: 'eq'; field: string; value: DerivedScalar }
+  | { op: 'ne'; field: string; value: DerivedScalar }
+  | { op: 'gt'; field: string; value: string | number }
+  | { op: 'gte'; field: string; value: string | number }
+  | { op: 'lt'; field: string; value: string | number }
+  | { op: 'lte'; field: string; value: string | number }
+  | { op: 'in'; field: string; values: DerivedScalar[] }
+  | { op: 'all'; predicates: DerivedFilterPredicate[] }
+  | { op: 'any'; predicates: DerivedFilterPredicate[] }
+  | { op: 'not'; predicate: DerivedFilterPredicate };
+export const derivedFilterPredicateSchema: z.ZodType<DerivedFilterPredicate> = z.lazy(() => z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('eq'), field: z.string().min(1), value: derivedScalarSchema }),
+  z.strictObject({ op: z.literal('ne'), field: z.string().min(1), value: derivedScalarSchema }),
+  z.strictObject({ op: z.literal('gt'), field: z.string().min(1), value: z.union([z.string(), z.number().finite()]) }),
+  z.strictObject({ op: z.literal('gte'), field: z.string().min(1), value: z.union([z.string(), z.number().finite()]) }),
+  z.strictObject({ op: z.literal('lt'), field: z.string().min(1), value: z.union([z.string(), z.number().finite()]) }),
+  z.strictObject({ op: z.literal('lte'), field: z.string().min(1), value: z.union([z.string(), z.number().finite()]) }),
+  z.strictObject({ op: z.literal('in'), field: z.string().min(1), values: z.array(derivedScalarSchema).min(1).max(64) }),
+  z.strictObject({ op: z.literal('all'), predicates: z.array(derivedFilterPredicateSchema).min(1).max(16) }),
+  z.strictObject({ op: z.literal('any'), predicates: z.array(derivedFilterPredicateSchema).min(1).max(16) }),
+  z.strictObject({ op: z.literal('not'), predicate: derivedFilterPredicateSchema }),
+]));
+export type DerivedLinkedWhere = Record<string, DerivedScalar> | DerivedFilterPredicate;
+const DERIVED_FILTER_OPS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'all', 'any', 'not']);
+export function isDerivedFilterPredicate(where: DerivedLinkedWhere): where is DerivedFilterPredicate {
+  if (!where || typeof where !== 'object' || Array.isArray(where)) return false;
+  const rec = where as Record<string, unknown>;
+  if (typeof rec.op !== 'string' || !DERIVED_FILTER_OPS.has(rec.op)) return false;
+  if (rec.op === 'all' || rec.op === 'any') return Array.isArray(rec.predicates);
+  if (rec.op === 'not') return Boolean(rec.predicate && typeof rec.predicate === 'object');
+  if (rec.op === 'in') return typeof rec.field === 'string' && Array.isArray(rec.values);
+  return typeof rec.field === 'string' && Object.hasOwn(rec, 'value') && Object.keys(rec).length === 3;
+}
+export function collectDerivedWhereFields(where: DerivedLinkedWhere): string[] {
+  const fields = new Set<string>();
+  const visit = (node: DerivedFilterPredicate) => {
+    if (node.op === 'all' || node.op === 'any') {
+      for (const child of node.predicates) visit(child);
+    } else if (node.op === 'not') {
+      visit(node.predicate);
+    } else {
+      fields.add(node.field);
+    }
+  };
+  if (isDerivedFilterPredicate(where)) visit(where);
+  else {
+    for (const k of Object.keys(where)) fields.add(k);
+  }
+  return [...fields];
+}
 export type DerivedExpression =
-  | { op: 'linked'; path: {link:string;as?:string}[]; aggregate: 'count'|'sum'|'min'|'max'|'avg'|'select'; property?:string }
-  | { op: 'property'; property:string }
-  | { op: 'literal'; value:number }
+  | {
+      op: 'linked';
+      path: { link: string; as?: string }[];
+      aggregate: 'count' | 'sum' | 'min' | 'max' | 'avg' | 'select';
+      property?: string;
+      where?: DerivedLinkedWhere;
+    }
+  | { op: 'property'; property: string }
+  | { op: 'literal'; value: DerivedScalar }
   | { op: 'timeseries'; property: string; aggregate: 'sum' | 'avg' | 'min' | 'max'; window: { size: number; step: number } }
-  | { op: 'add'|'subtract'|'multiply'|'divide'; left:DerivedExpression; right:DerivedExpression };
+  | { op: 'add' | 'subtract' | 'multiply' | 'divide'; left: DerivedExpression; right: DerivedExpression }
+  | { op: 'coalesce'; value: DerivedExpression; fallback: DerivedExpression }
+  | { op: 'compare'; comparator: DerivedComparator; left: DerivedExpression; right: DerivedExpression }
+  | { op: 'case'; branches: { when: DerivedExpression; then: DerivedExpression }[]; else: DerivedExpression };
 export const derivedExpressionSchema: z.ZodType<DerivedExpression> = z.lazy(() => z.union([
-  z.strictObject({op:z.literal('linked'),path:z.array(z.strictObject({link:name,as:name.optional()})).min(1).max(16),aggregate:z.enum(['count','sum','min','max','avg','select']),property:z.string().min(1).optional()}),
-  z.strictObject({op:z.literal('property'),property:z.string().min(1)}),
-  z.strictObject({op:z.literal('literal'),value:z.number()}),
-  z.strictObject({op:z.literal('timeseries'),property:z.string().min(1),aggregate:z.enum(['sum','avg','min','max']),
-    window:z.strictObject({size:z.number().int().min(1).max(10000),step:z.number().int().min(1).max(10000)})}),
-  z.strictObject({op:z.enum(['add','subtract','multiply','divide']),left:derivedExpressionSchema,right:derivedExpressionSchema}),
+  z.strictObject({
+    op: z.literal('linked'),
+    path: z.array(z.strictObject({ link: name, as: name.optional() })).min(1).max(16),
+    aggregate: z.enum(['count', 'sum', 'min', 'max', 'avg', 'select']),
+    property: z.string().min(1).optional(),
+    where: z.union([derivedFilterPredicateSchema, z.record(z.string().min(1), derivedScalarSchema)]).optional(),
+  }),
+  z.strictObject({ op: z.literal('property'), property: z.string().min(1) }),
+  z.strictObject({ op: z.literal('literal'), value: derivedScalarSchema }),
+  z.strictObject({
+    op: z.literal('timeseries'),
+    property: z.string().min(1),
+    aggregate: z.enum(['sum', 'avg', 'min', 'max']),
+    window: z.strictObject({ size: z.number().int().min(1).max(10000), step: z.number().int().min(1).max(10000) }),
+  }),
+  z.strictObject({ op: z.enum(['add', 'subtract', 'multiply', 'divide']), left: derivedExpressionSchema, right: derivedExpressionSchema }),
+  z.strictObject({ op: z.literal('coalesce'), value: derivedExpressionSchema, fallback: derivedExpressionSchema }),
+  z.strictObject({
+    op: z.literal('compare'),
+    comparator: z.enum(['eq', 'ne', 'gt', 'gte', 'lt', 'lte']),
+    left: derivedExpressionSchema,
+    right: derivedExpressionSchema,
+  }),
+  z.strictObject({
+    op: z.literal('case'),
+    branches: z.array(z.strictObject({ when: derivedExpressionSchema, then: derivedExpressionSchema })).min(1).max(16),
+    else: derivedExpressionSchema,
+  }),
 ]));
 export const valueTypeRefSchema = z.strictObject({name,version:z.string().min(1).max(100)});
 /** A currency format shows the ISO 4217 code held by currencyProperty, a string property of the same type, and falls

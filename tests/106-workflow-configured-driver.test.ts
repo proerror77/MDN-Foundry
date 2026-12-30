@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { readConfig } from '../packages/core/config.js';
+import { Ontology } from '../packages/ontology/model.js';
 import { ontologySchema } from '../packages/ontology/schema.js';
 import { canonical, digest } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -711,6 +712,35 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
     accessBlockedTask: accessBlocked.id, retryDeniedTask: retryDenied.id, retryCaseSends: 1 }));
 });
 
+test('exact Agent Action discovery includes all authorized webhook dependencies without returning them', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const formatters = ['FormatBody', 'FormatCopy'];
+  const model = new Ontology({
+    ...f.model.document, dataSources: [],
+    functionTypes: formatters.map(apiName => ({
+      apiName, description: 'Format payload', version: '1.0.0', parameters: { type: 'object' }, returns: { type: 'object' },
+      implementation: { kind: 'component', sha256: 'a'.repeat(64), limits: { fuel: 1000, memoryMb: 16, deadlineMs: 500 } },
+    })),
+    actionTypes: [{
+      apiName: 'Notify', description: 'Create record and notify', parameters: { type: 'object' },
+      objectParameters: {}, submissionCriteria: [],
+      result: { type: targetType, id: { literal: 'one' } },
+      rules: [{ op: 'createObject', object: { type: targetType, id: { literal: 'one' } },
+        properties: { id: { literal: 'one' }, name: { literal: 'One' } } }],
+      effects: formatters.map(name => ({ name, payload: {},
+        webhook: { source: 'TenantApi', method: 'POST', path: '/notify', function: name } })),
+    }],
+  });
+  const grants = [...businessGrants(model),
+    { resource: model.document.id + '/source/TenantApi', permission: 'dispatch_source' as const }];
+  const discover = async () => describeAgentResources(model, await Access.load(f.db, principal), false, ['Notify']);
+  await setGrants(f.db, principal.owner, grants);
+  assert.deepEqual((await discover()).map(item => item.apiName), ['Notify']);
+  await setGrants(f.db, principal.owner, grants.filter(grant => !grant.resource.endsWith('/function/FormatCopy')));
+  assert.deepEqual(await discover(), []);
+});
+
 test('exact Agent source discovery only maps readable object properties', async t => {
   const f = await fixture();
   t.after(f.close);
@@ -719,10 +749,24 @@ test('exact Agent source discovery only maps readable object properties', async 
   document.objectTypes[0]!.properties.secretField = {
     description: 'Restricted attribute', required: false, schema: { type: 'string' },
   };
+  const properties = document.objectTypes[0]!.properties;
+  properties.displayLabel = { description: 'Label', required: false, schema: { type: 'string' },
+    derived: { op: 'property', property: 'secretField' } };
+  properties.price = { description: 'Price', required: false, schema: { type: 'number' },
+    format: { kind: 'currency', currencyProperty: 'secretField' } };
+  properties.cost = { description: 'Cost', required: false, schema: { type: 'number' },
+    format: { kind: 'currency', currencyProperty: 'name' } };
   document.dataSources[0]!.properties.secretField = 'private.source.path';
   const model = await f.metadata.publish(document, f.capabilities, f.publisher);
   await f.db.query(`INSERT INTO ${f.db.schema}.property_security VALUES ($1, $2, 'secretField')`, [document.id, targetType]);
-  const exact = describeAgentResources(model, await Access.load(f.db, principal), false, ['TestInventory']);
+  const access = await Access.load(f.db, principal);
+  const exactRecord = JSON.stringify(describeAgentResources(model, access, false, [targetType]));
+  assert.doesNotMatch(exactRecord, /secretField/);
+  const [details] = JSON.parse(exactRecord);
+  assert.deepEqual(details.properties.displayLabel, { description: 'Label', required: false, schema: { type: 'string' } });
+  assert.equal(details.properties.price.format, undefined);
+  assert.deepEqual(details.properties.cost.format, properties.cost.format);
+  const exact = describeAgentResources(model, access, false, ['TestInventory']);
   assert.deepEqual(exact, [{ apiName: 'TestInventory', objectType: targetType, function: 'ReadInventory',
     properties: { id: 'id', name: 'name' } }]);
 });
