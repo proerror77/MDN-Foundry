@@ -12,6 +12,7 @@ export type McpProfileInput = McpProfileName | 'full';
 export const MCP_AGENT_CORE_TOOLS: ReadonlySet<string> = new Set([
   'describe_ontology',
   'query_ontology',
+  'evaluate_ontology',
   'query_ontology_sql',
   'apply_ontology_action',
   'execute_ontology',

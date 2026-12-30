@@ -1,6 +1,7 @@
 import { mountOntologyWorkbench, type WorkbenchOptions } from './ontology-workbench.js';
 import { mountWorkbenchAiFdeProxy, type WorkbenchAiFdeProxyOptions } from './workbench-aifde-proxy.js';
 import { once } from 'node:events';
+import { runWithoutComputeBridge } from '../../packages/runtime/functions.js';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import { ComputeRegistry, type ComputeRegistryOptions } from '../../packages/runtime/compute-registry.js';
@@ -180,6 +181,7 @@ const discardScenarioToolConfig = {
   inputSchema: discardScenarioInput,
 };
 const queryOntologyToolConfig = {
+  annotations: { readOnlyHint: true, openWorldHint: false },
   description: 'Query object sets using an Object Type or Interface and its property and link names.',
   inputSchema: scopedQueryInput,
 };
@@ -896,8 +898,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (req && memberRequests.has(req)) await db.transaction(authorizeMemberSubmission(req));
     return result;
   };
-  const evaluate = async (p: Principal, raw: unknown, stream?: {send:(text:string)=>Promise<void>;signal:AbortSignal}) => {
+  const evaluate = async (p: Principal, raw: unknown, stream?: {send:(text:string)=>Promise<void>;signal:AbortSignal}, profile?: McpProfileInput) => {
     const input = scopedFunctionInput.parse(raw);
+    if (profile === 'agent-core') {
+      requireScope(p, 'ontology:read');
+      if (!input.organization || !input.ontology || input.taskId || input.scenarioId) {
+        throw new PermissionDenied('Agent Function reads require an explicit organization and live Ontology');
+      }
+    }
     const liveTravelReminder = business?.taskRead(input.function) &&
       !input.taskId && !input.scenarioId && (input.ontology === undefined || input.ontology === ontologyId);
     // Existing PA clients carry task scopes. These two reads still use the published Function,
@@ -910,6 +918,18 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (input.organization !== undefined) access = access.forOrganization(input.organization);
     if (task) access.observeClassification(task.input.classification);
     const model = input.scenarioId ? await scenarios.view(access, baseModel, input.scenarioId) : baseModel;
+    if (profile === 'agent-core') {
+      // Agent publication narrows the candidate set. The normal Function and data grants still apply.
+      const fn = model.functions.get(input.function);
+      const deps = fn?.dependencies;
+      const agent = model.document.agentProfiles?.find(candidate =>
+        candidate.functions?.includes(input.function) && access.canDefine(model, 'agentProfile', candidate.apiName));
+      if (!agent || !fn || fn.edits || fn.source || fn.kind || fn.implementation?.kind === 'component'
+        || deps?.dataSources?.length || deps?.actions?.length || deps?.functions?.length) {
+        throw new PermissionDenied('Function is not available for agent reads');
+      }
+      access.definition(model, 'agentProfile', agent.apiName);
+    }
     const hasDeclaredFunction = model.functions.has(input.function);
     const hasAppliedComponent = !hasDeclaredFunction
       && await capabilities.functions.hasAppliedComponent(model.document.id, input.function);
@@ -1549,7 +1569,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         return evaluate(p,input,{signal:AbortSignal.any([ctx.mcpReq.signal,AbortSignal.timeout(30000)]),
           send:message=>ctx.mcpReq.notify({method:'notifications/progress',params:{progressToken:token,progress:++progress,message}})});
       }));
-    server.registerTool('evaluate_ontology', evaluateOntologyToolConfig, input => response(() => evaluate(p, input)));
+    const evaluationConfig = activeProfile === 'agent-core' ? {
+      ...evaluateOntologyToolConfig,
+      description: 'Read a published Agent Function in the specified organization and live Ontology.',
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    } : evaluateOntologyToolConfig;
+    server.registerTool('evaluate_ontology', evaluationConfig, input => response(() =>
+      activeProfile === 'agent-core'
+        ? runWithoutComputeBridge(() => evaluate(p, input, undefined, activeProfile))
+        : evaluate(p, input)));
     server.registerTool('apply_ontology_action', applyOntologyActionToolConfig, input => response(() => apply(p, input)));
     if (!quoteOnly) server.registerTool('complete_with_action', completeWithActionToolConfig, input => response(() => completeWithAction(req, input)));
     server.registerTool('describe_ontology', describeOntologyToolConfig, input => response(() => describe(input)));
