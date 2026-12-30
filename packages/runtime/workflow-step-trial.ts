@@ -16,7 +16,7 @@ import { objectRefSchema } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Actions } from './actions.js';
 import type { AgentDriver, AgentTool } from './agent.js';
-import { catalogue, checkAgentCapability } from './agent-catalogue.js';
+import { buildCognitivePromptCatalogue, checkAgentCapability, ontologyPathInstruction } from './agent-catalogue.js';
 import {
   authorizeCognitive,
   cognitiveStepSchema,
@@ -211,22 +211,11 @@ export class WorkflowStepTrials {
     const postReadDecision = await egress.decide(currentRequiredClassification(), Boolean(configured));
     if (!postReadDecision.allowed || !await access.canDisclose(access.dataRequirements())) throw new ModelEgressDenied();
 
-    const targets = new Set([...effectiveProposal.actions, ...effectiveProposal.functions, input.object.type]);
-    for (const action of effectiveProposal.actions) {
-      const def = model.actions.get(action);
-      if (def?.function) targets.add(def.function);
-      Object.values(def?.objectParameters ?? {}).forEach(name => targets.add(name));
-    }
-    const scoped = catalogue(model, access, this.sandbox, (_kind, name) => targets.has(name));
-    const visibleCatalogue = {
-      ...scoped,
-      interfaces: [],
-      links: [],
-      objects: [],
-      dataSources: [],
-      actions: scoped.actions.filter(action => effectiveProposal.actions.includes(action.apiName)),
-      functions: scoped.functions.filter(fn => effectiveProposal.functions.includes(fn.apiName)),
-    };
+    const measured = await access.measureEgress(async () => buildCognitivePromptCatalogue(model, access,
+      this.sandbox, { ...effectiveProposal, object: input.object }), postReadDecision.clearance);
+    const visibleCatalogue = measured.result;
+    if (!(await egress.decide(combineClassification(currentRequiredClassification(), measured.classification),
+      Boolean(configured))).allowed || !await access.canDisclose(measured.requirements)) throw new ModelEgressDenied();
 
     const trialId = randomUUID();
     const attempt = randomUUID();
@@ -255,6 +244,7 @@ export class WorkflowStepTrials {
     const completed = new Promise<unknown>((yes, no) => { complete = yes; reject = no; });
 
     const prompt = [
+      ontologyPathInstruction,
       'Use only the assigned Scenario and listed Ontology tools. Stage edits in order, read the resulting view, then call submit_workflow_proposal.',
       'Use the provided object reference. Include scenarioId in every Action and Function tool call. The proposal is submitted for independent review.',
       JSON.stringify({
@@ -328,7 +318,7 @@ export class WorkflowStepTrials {
       functionCallSchema,
       async ({ function: fnName, input: fnInput, scenarioId }) => {
         checkAgentCapability(model, this.sandbox, 'function', fnName);
-        if (!effectiveProposal.functions.includes(fnName)) {
+        if (!visibleCatalogue.functions.some(fn => fn.apiName === fnName)) {
           throw new Conflict('Function is outside the workflow capability list');
         }
         const activeView = await view(scenarioId);
@@ -349,7 +339,7 @@ export class WorkflowStepTrials {
       async call => {
         const selected = this.actions.resolve(access, model, call);
         checkAgentCapability(model, this.sandbox, 'action', selected.action);
-        if (!effectiveProposal.actions.includes(selected.action)) {
+        if (!visibleCatalogue.actions.some(action => action.apiName === selected.action)) {
           throw new Conflict('Action is outside the workflow capability list');
         }
         const activeView = await view(call.scenarioId);

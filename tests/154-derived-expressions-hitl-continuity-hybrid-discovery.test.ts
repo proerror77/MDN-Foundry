@@ -836,6 +836,14 @@ test('154.3: Hybrid Lexical + Bilingual Concept + Vector RRF Ontology Discovery 
     { requestId: 'req-1', message: '帮我跟进沉默太久的客户商机' },
   );
   assert.equal(scope.include('objectType', 'Deal'), true);
+  assert.equal(scope.readOnly, false);
+  // With no profile or relevant matches, require exact discovery instead of listing unrelated Actions.
+  const unmatched = taskCatalogueScope(
+    model,
+    { canDefine: () => true },
+    { requestId: 'req-no-match', message: 'zzzzxqwv999nonexistent' },
+  );
+  assert.equal(unmatched.include('action', 'EscalateDealOutreach'), false);
 
   // 7) Verify MCP_AGENT_CORE_TOOLS includes all 4 new OSv2 tools on bare /mcp
   for (const expectedTool of [

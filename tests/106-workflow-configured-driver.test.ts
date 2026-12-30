@@ -7,10 +7,14 @@ import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { createWorker } from '../apps/worker/start.js';
 import { readConfig } from '../packages/core/config.js';
+import { Ontology } from '../packages/ontology/model.js';
 import { ontologySchema } from '../packages/ontology/schema.js';
 import { canonical, digest } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { OntologyAgent } from '../packages/runtime/agent.js';
+import { describeAgentResources } from '../packages/runtime/agent-catalogue.js';
+import { Tasks } from '../packages/runtime/tasks.js';
 import { Automation } from '../packages/runtime/automation.js';
 import { pinWorkflowLlm } from '../packages/runtime/configured-workflow.js';
 import { ModelEgress, setModelClearance } from '../packages/runtime/model-egress.js';
@@ -77,6 +81,16 @@ async function modelFixture(t: TestContext) {
       const { prompt, configuration, effective } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const context = JSON.parse(prompt.split('\n').at(-1)!);
       assert.equal(context.goal, goal);
+      const { objects, interfaces, links, actions, functions } = context.ontology;
+      assert.equal(objects[0].apiName, targetType);
+      assert.deepEqual(objects[0].properties.sort(), ['id', 'name']);
+      assert.deepEqual(objects[0].interfaces.NamedRecord.properties, { label: 'name' });
+      assert.deepEqual(interfaces[0].properties, ['label']);
+      assert.equal(links[0].from.name, 'parent');
+      assert.equal(links[0].to.name, 'children');
+      assert.deepEqual(actions.map((a: { apiName: string }) => a.apiName), ['StageEdit']);
+      assert.deepEqual(functions.map((fn: { apiName: string }) => fn.apiName), ['ValidateEdit']);
+      assert.doesNotMatch(prompt, /secretField|MergeEdit/);
       sends.push({ prompt, configuration, effective, context });
       const { object, scenarioId, revision } = context;
       response.setHeader('content-type', 'application/json');
@@ -157,6 +171,15 @@ async function installation(t: TestContext) {
   t.after(f.close);
   const document = structuredClone(f.model.document);
   document.version = '2';
+  document.objectTypes[0]!.properties.secretField = { description: 'Hidden attribute', required: false,
+    schema: { type: 'string' }, classification: { sensitivity: 'RESTRICTED', compartments: ['unrelated'] } };
+  document.interfaceTypes.push({ apiName: 'NamedRecord', description: 'Record label',
+    properties: { label: { ...document.objectTypes[0]!.properties.name! } },
+    optionalProperties: [], links: {}, actions: {} });
+  document.objectTypes[0]!.interfaces.NamedRecord = { properties: { label: 'name' }, links: {}, actions: {} };
+  document.linkTypes.push({ apiName: 'RecordParent', description: 'Parent record',
+    from: { type: targetType, name: 'parent', cardinality: 'one' },
+    to: { type: targetType, name: 'children', cardinality: 'many' } });
   document.objectTypes[0]!.classification = { ...ownerClassification, compartments: [...ownerClassification.compartments] };
   document.functionTypes = [{
     apiName: 'ValidateEdit', description: 'Read back the isolated Scenario edit',
@@ -687,4 +710,170 @@ test('configured admission and dispatch fail closed while unconfigured Rules kee
     blockedTask: blocked.id, releaseDriftTask: rejected.id, legacyTask: legacyTask.id,
     legacyModel: legacyModel.name, failedCaseSends: 0, revokedAfterInitialSend: 1,
     accessBlockedTask: accessBlocked.id, retryDeniedTask: retryDenied.id, retryCaseSends: 1 }));
+});
+
+test('exact Agent Action discovery includes all authorized webhook dependencies without returning them', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const formatters = ['FormatBody', 'FormatCopy'];
+  const model = new Ontology({
+    ...f.model.document, dataSources: [],
+    functionTypes: formatters.map(apiName => ({
+      apiName, description: 'Format payload', version: '1.0.0', parameters: { type: 'object' }, returns: { type: 'object' },
+      implementation: { kind: 'component', sha256: 'a'.repeat(64), limits: { fuel: 1000, memoryMb: 16, deadlineMs: 500 } },
+    })),
+    actionTypes: [{
+      apiName: 'Notify', description: 'Create record and notify', parameters: { type: 'object' },
+      objectParameters: {}, submissionCriteria: [],
+      result: { type: targetType, id: { literal: 'one' } },
+      rules: [{ op: 'createObject', object: { type: targetType, id: { literal: 'one' } },
+        properties: { id: { literal: 'one' }, name: { literal: 'One' } } }],
+      effects: formatters.map(name => ({ name, payload: {},
+        webhook: { source: 'TenantApi', method: 'POST', path: '/notify', function: name } })),
+    }],
+  });
+  const grants = [...businessGrants(model),
+    { resource: model.document.id + '/source/TenantApi', permission: 'dispatch_source' as const }];
+  const discover = async () => describeAgentResources(model, await Access.load(f.db, principal), false, ['Notify']);
+  await setGrants(f.db, principal.owner, grants);
+  assert.deepEqual((await discover()).map(item => item.apiName), ['Notify']);
+  await setGrants(f.db, principal.owner, grants.filter(grant => !grant.resource.endsWith('/function/FormatCopy')));
+  assert.deepEqual(await discover(), []);
+});
+
+test('exact Agent source discovery only maps readable object properties', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const document = structuredClone(f.model.document);
+  document.version = '2';
+  document.objectTypes[0]!.properties.secretField = {
+    description: 'Restricted attribute', required: false, schema: { type: 'string' },
+  };
+  const properties = document.objectTypes[0]!.properties;
+  properties.displayLabel = { description: 'Label', required: false, schema: { type: 'string' },
+    derived: { op: 'property', property: 'secretField' } };
+  properties.price = { description: 'Price', required: false, schema: { type: 'number' },
+    format: { kind: 'currency', currencyProperty: 'secretField' } };
+  properties.cost = { description: 'Cost', required: false, schema: { type: 'number' },
+    format: { kind: 'currency', currencyProperty: 'name' } };
+  document.dataSources[0]!.properties.secretField = 'private.source.path';
+  const model = await f.metadata.publish(document, f.capabilities, f.publisher);
+  await f.db.query(`INSERT INTO ${f.db.schema}.property_security VALUES ($1, $2, 'secretField')`, [document.id, targetType]);
+  const access = await Access.load(f.db, principal);
+  const exactRecord = JSON.stringify(describeAgentResources(model, access, false, [targetType]));
+  assert.doesNotMatch(exactRecord, /secretField/);
+  const [details] = JSON.parse(exactRecord);
+  assert.deepEqual(details.properties.displayLabel, { description: 'Label', required: false, schema: { type: 'string' } });
+  assert.equal(details.properties.price.format, undefined);
+  assert.deepEqual(details.properties.cost.format, properties.cost.format);
+  const exact = describeAgentResources(model, access, false, ['TestInventory']);
+  assert.deepEqual(exact, [{ apiName: 'TestInventory', objectType: targetType, function: 'ReadInventory',
+    properties: { id: 'id', name: 'name' } }]);
+});
+
+test('an ordinary Agent needs a delivered Action contract before its first mutation', async t => {
+  const f = await fixture();
+  t.after(f.close);
+  const document = structuredClone(f.model.document);
+  document.version = '2';
+  document.agentProfiles = [
+    { apiName: 'Lookup', terms: ['lookup'], objects: [targetType], functions: ['ReadName'] },
+    { apiName: 'RecordEditor', terms: ['record'], objects: [targetType], actions: ['Rename'] },
+    { apiName: 'Overview', terms: ['record overview'], objects: [targetType], interfaces: ['NamedRecord'], actions: [], functions: ['ReadName'] },
+  ];
+  document.dataSources = [];
+  document.functionTypes = [{ apiName: 'ReadName', description: 'Read the resulting name',
+    parameters: { type: 'object' }, returns: { type: 'string' } }];
+  document.actionTypes = [{ apiName: 'Rename', description: 'Rename one record',
+    parameters: { type: 'object', properties: { object: objectParameter, revision: { type: 'integer' } },
+      required: ['object', 'revision'], additionalProperties: false },
+    objectParameters: { object: targetType }, submissionCriteria: [], effects: [],
+    result: { type: targetType, id: { parameter: 'object', path: ['id'] } },
+    rules: [{ op: 'editObject', object: { parameter: 'object' }, expectedRevision: { parameter: 'revision' },
+      properties: { name: { literal: 'renamed' } } }] }];
+  const field = { description: 'Optional attribute', required: false, schema: { type: 'string' } };
+  document.objectTypes[0]!.properties.secretField = field;
+  for (let i = 0; i < 65; i++) document.objectTypes[0]!.properties[`extra${i}`] = field;
+  document.interfaceTypes.push({ apiName: 'NamedRecord', description: 'A record with a label',
+    properties: { label: { ...document.objectTypes[0]!.properties.name! }, privateLabel: field },
+    optionalProperties: ['privateLabel'], links: {},
+    actions: { rename: { parameters: document.actionTypes[0]!.parameters,
+      objectParameters: { object: 'NamedRecord' }, required: true } } });
+  document.objectTypes[0]!.interfaces.NamedRecord = { properties: { label: 'name', privateLabel: 'secretField' }, links: {},
+    actions: { rename: { action: 'Rename', parameters: { object: 'object', revision: 'revision' } } } };
+  const record = ref('one');
+  const capabilities = assembleRuntime(f.db, document.functionTypes, new Map([
+    ['ReadName', async (_, context) => (await context.objects.read(record)).properties.name],
+  ]));
+  const model = await f.metadata.publish(document, capabilities, f.publisher);
+  await setGrants(f.db, principal.owner, businessGrants(model));
+  await f.db.query(`INSERT INTO ${f.db.schema}.property_security VALUES ($1, $2, 'secretField')`, [document.id, targetType]);
+  const objects = new Objects(f.db, model, await Access.load(f.db, principal));
+  await objects.create(record, { id: record.id, name: 'original' });
+  const tasks = new Tasks(f.db, f.metadata);
+  await tasks.submit(principal, { requestId: 'lookup-test', message: 'lookup' });
+  const task = await tasks.claim();
+  assert.ok(task);
+  const agent = new OntologyAgent(f.db, f.metadata, tasks, capabilities, {
+    model: 'fixture-local',
+    async run(prompt, tools) {
+      const { ontology } = JSON.parse(prompt.split('\n').at(-1)!);
+      assert.equal(ontology.objects[0].properties.length, 64);
+      assert.equal(ontology.objects[0].moreProperties, true);
+      assert.doesNotMatch(prompt, /secretField|privateLabel/);
+      const exact = await tools.get('describe_ontology')!.invoke({ names: [targetType, 'NamedRecord'] });
+      assert.doesNotMatch(JSON.stringify(exact), /secretField|privateLabel/);
+      assert.ok(Array.isArray(exact));
+      const type = exact.find(item => item.apiName === targetType);
+      assert.equal(Object.keys(type.properties).length, 67);
+      assert.deepEqual(type.interfaces.NamedRecord.properties, { label: 'name' });
+      const iface = exact.find(item => item.apiName === 'NamedRecord');
+      assert.deepEqual(Object.keys(iface.properties), ['label']);
+      assert.deepEqual(iface.optionalProperties, []);
+      assert.deepEqual(ontology.actions, []);
+      const rename = () => tools.get('apply_action')!.invoke({
+        action: 'Rename', input: { object: record, revision: 1 },
+      });
+      await assert.rejects(rename(), /describe_ontology/);
+      await assert.rejects(tools.get('complete_with_action')!.invoke({
+        action: { interface: { type: 'NamedRecord', action: 'rename', object: record },
+          input: { object: record, revision: 1 } },
+        read: { function: 'ReadName', resultParameter: 'record' },
+      }), /describe_ontology/);
+      await tools.get('describe_ontology')!.invoke({});
+      await tools.get('describe_ontology')!.invoke({ names: ['ReadName'] });
+      await assert.rejects(rename(), /describe_ontology/);
+      assert.equal((await objects.read(record)).revision, 1);
+      const actions = await tools.get('describe_ontology')!.invoke({ names: ['Rename'] });
+      assert.ok(Array.isArray(actions));
+      const { parameters, objectParameters, submissionCriteria, result } = document.actionTypes[0]!;
+      assert.deepEqual(JSON.parse(JSON.stringify(actions)), [{ apiName: 'Rename', description: 'Rename one record',
+        parameters, objectParameters, submissionCriteria, result }]);
+      await rename();
+      await tools.get('complete_with_function')!.invoke({ function: 'ReadName', input: {} });
+    },
+  });
+  await agent.run(task, new AbortController().signal);
+  assert.equal((await objects.read(record)).properties.name, 'renamed');
+
+  await tasks.submit(principal, { requestId: 'overview-test', message: 'record overview' });
+  const overview = await tasks.claim();
+  assert.ok(overview);
+  const reader = new OntologyAgent(f.db, f.metadata, tasks, capabilities, {
+    model: 'fixture-local',
+    async run(prompt, tools) {
+      const { ontology } = JSON.parse(prompt.split('\n').at(-1)!);
+      assert.deepEqual(ontology.actions, []);
+      assert.deepEqual(ontology.interfaces[0].actions, {});
+      assert.deepEqual(ontology.objects[0].interfaces.NamedRecord.actions, {});
+      for (const name of ['apply_action', 'complete_with_action', 'refresh_sources', 'save_object_set',
+        'create_scenario', 'discard_scenario']) assert.equal(tools.has(name), false);
+      const describe = tools.get('describe_ontology')!;
+      assert.deepEqual(await describe.invoke({ names: ['Rename'] }), []);
+      assert.deepEqual((await describe.invoke({}) as { actions: unknown[] }).actions, []);
+      await tools.get('complete_with_function')!.invoke({ function: 'ReadName', input: {} });
+    },
+  });
+  await reader.run(overview, new AbortController().signal);
+  assert.equal((await objects.read(record)).revision, 2);
 });

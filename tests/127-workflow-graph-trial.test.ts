@@ -69,7 +69,9 @@ async function setup(t: TestContext, mixed = false) {
     async run() { throw new Error('Unexpected legacy driver'); },
     async runConfigured(prompt, tools, _signal, _config, authorize) {
       await authorize();
-      const { scenarioId, revision, object } = JSON.parse(prompt.split('\n').at(-1)!);
+      const { scenarioId, revision, object, ontology } = JSON.parse(prompt.split('\n').at(-1)!);
+      assert.equal(ontology.objects[0].apiName, object.type);
+      assert.deepEqual(ontology.actions.map((action: { apiName: string }) => action.apiName), ['Rename']);
       seen.push({ id: object.id, revision });
       await tools.get('apply_action')!.invoke({ action: 'Rename', scenarioId, input: { object, revision, name: 'done' } });
       await tools.get('submit_workflow_proposal')!.invoke({});
