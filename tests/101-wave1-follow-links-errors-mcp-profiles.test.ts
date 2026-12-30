@@ -349,7 +349,16 @@ function buildWave1Ontology(): OntologyDocument {
         },
         returns: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
       },
+      {
+        apiName: 'ReadHubTitle',
+        description: 'Read the visible title of the requested hub',
+        version: '1',
+        parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+        returns: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+        dependencies: { objectTypes: ['Hub'] },
+      },
     ],
+    agentProfiles: [{ apiName: 'HubReader', terms: ['hubs'], functions: ['ReadHubTitle', 'MarkHubWatchedFn'] }],
     dataSources: [],
   };
   addProcessLogs(doc, [{ type: 'Hub', property: 'status' }]);
@@ -393,6 +402,15 @@ function makeWave1Runtime(db: Database): InstalledRuntime {
             throw new ProviderBudgetExceeded('DeepSeekProbe', until, 'budget');
           }
           throw new ProviderBudgetExceeded('DeepSeekProbe', until, 'rate');
+        },
+      },
+      {
+        definition: { ...wave1Ontology.functionTypes[3]!, version: '1' },
+        implementationId: 'wave1-read-hub-title-v1',
+        async handler(input, context) {
+          assert.equal(context.compute, undefined);
+          const hub = await context.objects.read({ type: 'Hub', id: String(input.id) });
+          return { title: hub.properties.title };
         },
       },
     ],
@@ -662,7 +680,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
     }
     // Carol has NO grants on SecretVault or HubVaults (verifying P1-2 zero schema metadata oracle!).
     const carolGrants = grants.filter(
-      g => !g.resource.endsWith('/SecretVault') && !g.resource.endsWith('/HubVaults'),
+      g => !g.resource.endsWith('/SecretVault') && !g.resource.endsWith('/HubVaults') && !g.resource.endsWith('/ReadHubTitle'),
     );
     await setGrants(f.db, carol, carolGrants);
 
@@ -1616,6 +1634,29 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
       assert.equal(mcpBudgetResult.structuredContent.retryable, false);
     });
 
+    await t.test('agent-core limits direct Function reads to a visible profile and the caller grants', async () => {
+      const args = { ontology: 'WaveOne', organization: 'org-alpha', function: 'ReadHubTitle', input: { id: hubRef.id } };
+      const call = async (token: string, changes: Record<string, unknown> = {}) => {
+        const res = await callMcpJsonRpc(`${baseUrl}/mcp/agent-core`, token, {
+          jsonrpc: '2.0', id: 106, method: 'tools/call',
+          params: { name: 'evaluate_ontology', arguments: { ...args, ...changes } },
+        });
+        assert.equal(res.status, 200, res.text);
+        return res.json?.result as { isError?: boolean; content: { text: string }[]; structuredContent?: { status: number } };
+      };
+      const read = await call('tok-agent-core-no-tasks');
+      assert.notEqual(read.isError, true);
+      assert.deepEqual(JSON.parse(read.content[0]!.text), { title: 'Main Hub' });
+      for (const changes of [
+        { organization: 'org-beta' }, { organization: undefined }, { ontology: undefined },
+        { function: 'MarkHubWatchedFn' }, { function: 'RateLimitedProbe', input: { mode: 'rate' } },
+        { taskId: randomUUID() }, { scenarioId: randomUUID() },
+      ]) {
+        assert.equal((await call('tok-agent-core', changes)).structuredContent?.status, 403, JSON.stringify(changes));
+      }
+      assert.equal((await call('tok-carol')).structuredContent?.status, 403);
+    });
+
     await t.test('agent-core can submit, follow and answer its original Action task, with task scopes and ownership enforced', async () => {
       const client = await connectMcp('tok-agent-core', '/agent-core');
       const otherOwner = await connectMcp('tok-bob', '/agent-core');
@@ -1799,6 +1840,11 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         assert.equal(client.getServerVersion()?.version, PACKAGE_VERSION);
         const listed = await client.listTools();
         const names = new Set(listed.tools.map(tool => tool.name));
+        for (const name of ['query_ontology', 'evaluate_ontology']) {
+          const annotations = listed.tools.find(tool => tool.name === name)?.annotations;
+          assert.equal(annotations?.readOnlyHint, true, name);
+          assert.equal(annotations?.openWorldHint, false, name);
+        }
         assert.equal(names.size, MCP_AGENT_CORE_TOOLS.size, `agent-core must expose exactly ${MCP_AGENT_CORE_TOOLS.size} tools, got ${names.size}`);
         for (const expected of MCP_AGENT_CORE_TOOLS) {
           assert.ok(names.has(expected), `agent-core missing expected tool ${expected}`);
