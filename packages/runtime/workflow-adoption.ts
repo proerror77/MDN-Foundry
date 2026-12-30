@@ -47,63 +47,95 @@ async function measure(
   scope: Selection,
   model: PublishedOntology,
   access: Access,
-  publication: Publication,
+  current: Publication,
+  baseline: Publication | null,
   exclude: string[] | null,
 ) {
   const values: unknown[] = [
-    scope.owner, scope.ontology, scope.workflowId, scope.release,
-    publication.generation, publication.revision, publication.body, publication.target,
-    exclude, publication.actor, model.projection, access.readableScopes,
+    scope.owner, scope.ontology, scope.workflowId, scope.release, current.target,
+    model.projection, access.readableScopes, exclude,
+    current.generation, current.revision, current.body, current.actor,
+    baseline?.generation, baseline?.revision, baseline?.body, baseline?.actor,
   ];
-  const rowPolicy = access.rowSql(model, publication.target, values, 'obj.properties');
-  const { rows } = await db.query<Counts>(`
-    SELECT count(*)::int AS queued,
-           count(*) FILTER (WHERE r.attempts > 0)::int AS started,
-           count(*) FILTER (WHERE r.state='completed' AND r.attempts > 0)::int AS completed,
-           count(*) FILTER (WHERE r.state='failed' AND r.attempts > 0)::int AS failed,
-           count(*) FILTER (WHERE r.state='canceled')::int AS canceled,
-           avg(extract(epoch from r.updated_at-r.created_at)*1000)
-             FILTER (WHERE r.state='completed' AND r.attempts > 0)::float8 AS "meanLatencyMs",
-           count(o.run_id) FILTER (WHERE r.state='completed' AND r.attempts > 0)::int AS adjudicated,
-           count(o.run_id) FILTER (WHERE r.state='completed' AND r.attempts > 0 AND o.accepted)::int AS accepted,
-           count(cost.usd)::int AS priced, avg(cost.usd)::float8 AS "meanCostUsd"
-    FROM ${db.schema}.workflow_runs r
-    LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=r.owner AND o.ontology=r.ontology
-      AND o.reviewer<>coalesce(r.actor_owner,r.owner)
-      AND o.reviewer<>$10
-      AND o.adjudicated_at>=r.updated_at
-      AND ($9::text[] IS NULL OR NOT (o.reviewer=ANY($9)))
-    LEFT JOIN LATERAL (
-      SELECT sum((e.event->>'actualCostMicrousd')::numeric)/1000000 AS usd
-      FROM ${db.schema}.execution_trace e
-      WHERE e.owner=r.owner AND e.task_id=r.proposal_task AND e.release=r.release
-        AND e.event->>'kind'='model-egress' AND e.event->>'route'='workflow_step'
+  // Both publications have the same release and target. Apply one fresh row
+  // policy and measure both cohorts in one statement snapshot.
+  const rowPolicy = access.rowSql(model, current.target, values, 'obj.properties');
+  const { rows } = await db.query<Counts & { generation: string }>(`
+    WITH pins(generation,revision,body,actor) AS (
+      VALUES ($9::bigint,$10::int,$11::jsonb,$12::text), ($13::bigint,$14::int,$15::jsonb,$16::text)
+    ), pinned AS MATERIALIZED (
+      -- Resolve the JSON object ID before probing the RLS-protected objects index.
+      SELECT r.id,p.generation,p.actor AS publisher,coalesce(r.actor_owner,r.owner) AS executor,
+             r.object_ref->>'id' AS object_id,r.state,r.attempts,r.updated_at,r.updated_at-r.created_at AS latency,
+             CASE WHEN r.state='completed' AND r.attempts>0 THEN r.proposal_task END AS task
+      FROM ${db.schema}.workflow_runs r
+      JOIN pins p ON r.publication_generation=p.generation AND r.workflow_revision=p.revision AND r.body=p.body
+      WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.release=$4
+        AND r.publication_generation IN ($9,$13) AND r.object_ref->>'type'=$5
+    ), runs AS MATERIALIZED (
+      SELECT r.id,r.generation,r.state,r.attempts,r.latency,r.task,o.accepted
+      FROM pinned r
+      LEFT JOIN ${db.schema}.workflow_outcomes o ON o.run_id=r.id AND o.owner=$1 AND o.ontology=$2
+        AND r.state='completed' AND r.attempts>0
+        AND o.reviewer<>r.executor AND o.reviewer<>r.publisher
+        AND o.adjudicated_at>=r.updated_at
+        AND ($8::text[] IS NULL OR NOT (o.reviewer=ANY($8)))
+      -- Check each referenced ID once. A matching ID in two readable scopes still counts once.
+      WHERE (r.object_id IN (
+        SELECT obj.id FROM (SELECT DISTINCT object_id FROM pinned) refs
+        JOIN ${db.schema}.objects obj ON obj.projection=$6 AND obj.owner=ANY($7::text[])
+          AND obj.type=$5 AND obj.id=refs.object_id
+        WHERE (${rowPolicy})
+      )) IS TRUE
+    ), costs AS (
+      -- Aggregate each ledger once per publication and task. Weight by runs only after settlement checks.
+      SELECT tasks.generation, tasks.run_count, sum((e.event->>'actualCostMicrousd')::numeric)/1000000 AS usd
+      FROM (
+        SELECT generation, task, count(*) AS run_count
+        FROM runs WHERE task IS NOT NULL GROUP BY generation, task
+      ) tasks
+      JOIN ${db.schema}.execution_trace e ON e.owner=$1 AND e.task_id=tasks.task AND e.release=$4
+      WHERE e.event->>'kind'='model-egress' AND e.event->>'route'='workflow_step'
+      GROUP BY tasks.generation, tasks.task, tasks.run_count
       HAVING count(*)=count(DISTINCT e.event->>'ledgerEntryId')
         AND count(*)=count(e.event->>'actualCostMicrousd')
         AND count(*) FILTER (WHERE e.event->>'ledgerStatus'='settled'
             AND e.requirements='[]'::jsonb AND NOT coalesce((e.event->>'reconcilePending')::boolean,false))=count(*)
-    ) cost ON r.state='completed' AND r.attempts > 0
-    WHERE r.owner=$1 AND r.ontology=$2 AND r.workflow_id=$3 AND r.release=$4
-      AND r.publication_generation=$5 AND r.workflow_revision=$6 AND r.body=$7::jsonb
-      AND r.object_ref->>'type'=$8
-      AND EXISTS (
-        SELECT 1 FROM ${db.schema}.objects obj
-        WHERE obj.projection=$11 AND obj.owner=ANY($12::text[])
-          AND obj.type=r.object_ref->>'type' AND obj.id=r.object_ref->>'id'
-          AND (${rowPolicy})
-      )`,
+    ), totals AS (
+      SELECT p.generation::text, count(r.id)::int AS queued,
+           count(*) FILTER (WHERE r.attempts > 0)::int AS started,
+           count(*) FILTER (WHERE r.state='completed' AND r.attempts > 0)::int AS completed,
+           count(*) FILTER (WHERE r.state='failed' AND r.attempts > 0)::int AS failed,
+           count(*) FILTER (WHERE r.state='canceled')::int AS canceled,
+           avg(extract(epoch from r.latency)*1000)
+             FILTER (WHERE r.state='completed' AND r.attempts > 0)::float8 AS "meanLatencyMs",
+           count(r.accepted)::int AS adjudicated, count(*) FILTER (WHERE r.accepted)::int AS accepted
+      FROM pins p
+      LEFT JOIN runs r ON r.generation=p.generation
+      WHERE p.generation IS NOT NULL
+      GROUP BY p.generation
+    )
+    SELECT totals.*, coalesce(priced,0)::int AS priced, "meanCostUsd"
+    FROM totals
+    LEFT JOIN (
+      SELECT generation::text, sum(run_count) AS priced, (sum(usd*run_count)/sum(run_count))::float8 AS "meanCostUsd"
+      FROM costs GROUP BY generation
+    ) prices USING (generation)`,
   values, client);
-  const counts = rows[0]!;
-  const outcomes = counts.completed + counts.failed;
-  return {
-    generation: publication.generation, revision: publication.revision, bodyDigest: publication.bodyDigest,
-    ...counts, acceptanceRate: counts.adjudicated ? counts.accepted / counts.adjudicated : null,
-    outcomes, failureRate: outcomes ? counts.failed / outcomes : null,
-    meanCostUsd: counts.priced === counts.completed ? counts.meanCostUsd : null,
+  const metrics = (publication: Publication) => {
+    const counts = rows.find(row => row.generation === publication.generation)!;
+    const outcomes = counts.completed + counts.failed;
+    return {
+      revision: publication.revision, bodyDigest: publication.bodyDigest,
+      ...counts, acceptanceRate: counts.adjudicated ? counts.accepted / counts.adjudicated : null,
+      outcomes, failureRate: outcomes ? counts.failed / outcomes : null,
+      meanCostUsd: counts.priced === counts.completed ? counts.meanCostUsd : null,
+    };
   };
+  return { candidate: metrics(current), baseline: baseline && metrics(baseline) };
 }
 
-type Metrics = Awaited<ReturnType<typeof measure>>;
+type Metrics = Awaited<ReturnType<typeof measure>>['candidate'];
 const minOutcomes = 3;
 
 // A completed run contributes to business acceptance only after explicit human adjudication.
@@ -194,9 +226,9 @@ async function recheckAccess(access: Access, client: Sql, owner: string) {
     throw new PermissionDenied('Workflow adoption permissions changed');
 }
 
-// Adjudication reads and authorizes the selected object and steps separately.
-// The decision only requires verified publication pins, never cohort statistics.
-export async function adjudicationPair(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown, client: Sql) {
+// Monitor configuration and individual adjudication only need authorized pins.
+// Adjudication also reads and authorizes the selected object and steps separately.
+export async function verifiedPublicationPair(db: Database, metadata: Metadata, ontology: string, access: Access, raw: unknown, client: Sql) {
   const pair = await selectPublications(db, metadata, ontology, access, raw)(client);
   if (pair.status) return null;
   // Building the row predicate records policy and classification dependencies,
@@ -214,8 +246,7 @@ export async function inspectWorkflowAdoption(db: Database, metadata: Metadata, 
     if (pair.status) return { ...pair.report, status: pair.status };
     const { report, scope, model, current, source } = pair;
     const excluded = source ? [source.proposer,source.publisher,source.approvedBy] : null;
-    const candidate = await measure(db, client, scope, model, access, current, excluded);
-    const baseline = pair.baseline ? await measure(db, client, scope, model, access, pair.baseline, excluded) : null;
+    const { candidate, baseline } = await measure(db, client, scope, model, access, current, pair.baseline, excluded);
     await recheckAccess(access, client, scope.owner);
     if (!candidate.started) return { ...report, candidate, baseline, status: 'published' };
     if (!baseline || Math.min(baseline.outcomes, candidate.outcomes) < minOutcomes)

@@ -10,7 +10,7 @@ import type { Database, Sql } from './database.js';
 import type { Metadata } from './metadata.js';
 import { Objects } from './objects.js';
 import { isSharedScopeOwner } from './organizations.js';
-import { adjudicationPair, inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
+import { verifiedPublicationPair, inspectWorkflowAdoption, inspectWorkflowAdoptionSchema } from './workflow-adoption.js';
 
 const id = z.uuid().transform(s => s.toLowerCase());
 export const workflowMonitorSchema = inspectWorkflowAdoptionSchema.safeExtend({
@@ -83,7 +83,7 @@ export class WorkflowMonitors {
     return db.transaction(async client => {
       const owner = await this.scope(access, client, true);
       // Hold the publication lock through insertion, including on re-publication of the same revision.
-      const pair = await adjudicationPair(db, this.metadata, this.ontology, access, target, client);
+      const pair = await verifiedPublicationPair(db, this.metadata, this.ontology, access, target, client);
       if (!pair) throw new Conflict('Requires adjacent verified publications');
       const { rows: [run] } = await db.query<{
         executor: string;
@@ -140,8 +140,8 @@ export class WorkflowMonitors {
       const params = [owner, this.ontology, target.workflowId, target.expectedGeneration,
         target.baseRevision, target.candidateRevision];
       if (enabled) {
-        const report = await inspectWorkflowAdoption(db, this.metadata, this.ontology, access, target, client);
-        if (!report.baseline || !report.candidate) throw new Conflict('Requires adjacent verified publications');
+        const pair = await verifiedPublicationPair(db, this.metadata, this.ontology, access, target, client);
+        if (!pair) throw new Conflict('Requires adjacent verified publications');
         await db.query(`INSERT INTO ${db.schema}.workflow_monitor_schedule
           (owner,ontology,workflow_id,generation,base_revision,candidate_revision,principal,enabled)
           VALUES ($1,$2,$3,$4,$5,$6,$7,true)

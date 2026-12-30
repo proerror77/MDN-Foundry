@@ -6,6 +6,7 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { Automation } from '../packages/runtime/automation.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { Organizations } from '../packages/runtime/organizations.js';
+import { objectPolicySchema } from '../packages/runtime/security.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { WorkflowMonitors } from '../packages/runtime/workflow-monitors.js';
 import { Worker } from '../apps/worker/worker.js';
@@ -148,8 +149,8 @@ test('Worker monitors business outcomes across restarts and reports one internal
   assert.equal(await tick(), false);
 });
 
-test('Reviewing one run skips cohort metrics while adoption still measures both publications', async t => {
-  const { db, label, run, candidate, adoption } = await setup(t);
+test('Only inspection and monitor ticks measure cohorts, once per observation', async t => {
+  const { db, label, run, candidate, adoption, configure, worker, inspect } = await setup(t);
   const base = await run(1);
   await candidate();
   const current = await run(2);
@@ -158,13 +159,68 @@ test('Reviewing one run skips cohort metrics while adoption still measures both 
     statement.includes('workflow_runs') && statement.includes('execution_trace')).length;
   await label(base, true);
   await label(current, false);
-  const judgments = metrics();
-  sql.resetCalls();
+  assert.equal(metrics(), 0);
+  await configure(true);
+  assert.equal(metrics(), 0);
   const report = await adoption();
-  t.diagnostic(`Metric queries for two judgments: ${judgments}, adoption: ${metrics()}`);
-  assert.equal(judgments, 0);
-  assert.equal(metrics(), 2);
+  assert.equal(metrics(), 1);
   assert.partialDeepStrictEqual(report, { baseline: { accepted: 1 }, candidate: { adjudicated: 1, accepted: 0 } });
+  sql.resetCalls();
+  assert.equal(await worker().runOne('workflow-monitor'), true);
+  assert.equal(metrics(), 1);
+  assert.deepEqual((await inspect()).report, report);
+});
+
+test('One observation applies current object visibility to both pinned cohorts without multiplying runs', async t => {
+  const { db, model, run, candidate, submit, adoption } = await setup(t);
+  await run(1);
+  await candidate();
+  const current = await run(2);
+  const wrongBody = await submit(2), wrongRevision = await submit(2);
+  await db.query(`UPDATE ${db.schema}.workflow_runs SET body='{}' WHERE id=$1`, [wrongBody.id]);
+  await db.query(`UPDATE ${db.schema}.workflow_runs SET workflow_revision=1 WHERE id=$1`, [wrongRevision.id]);
+  const { rows: [copy] } = await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT projection,'shared:public',type,id,properties FROM ${db.schema}.objects
+    WHERE projection=$1 AND type=$2 AND id=(SELECT object_ref->>'id' FROM ${db.schema}.workflow_runs WHERE id=$3)
+    RETURNING id`, [model.projection, targetType, current]);
+  assert.partialDeepStrictEqual(await adoption(), { baseline: { queued:1 }, candidate: { queued:1 } });
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES($1,$2,$3)`,
+    [model.document.id, targetType, objectPolicySchema.parse({ read: { all: [{ op:'equals', property:'id', value:copy!.id }] } })]);
+  assert.partialDeepStrictEqual(await adoption(), {
+    baseline: { queued:0, completed:0, meanLatencyMs:null }, candidate: { queued:1, completed:1 },
+  });
+});
+
+test('Cost stays weighted by completed runs and rejects duplicate or pending settlements per task', async t => {
+  const { db, run, candidate, submit, adoption } = await setup(t);
+  const base = await run(1);
+  await candidate();
+  const first = await run(2), second = await run(2), third = await run(2);
+  const pending = await submit(2);
+  const shared = randomUUID(), other = randomUUID();
+  await db.query(`UPDATE ${db.schema}.workflow_runs
+      SET proposal_task=CASE WHEN id=$1 THEN $2::uuid ELSE $3::uuid END WHERE id=ANY($4::uuid[])`,
+    [third, other, shared, [base, first, second, third, pending.id]]);
+  const trace = (task: string, ledger: string, cost: number, reconcilePending=false) =>
+    db.query(`INSERT INTO ${db.schema}.execution_trace(owner,release,projection,task_id,event,requirements)
+      SELECT owner,release,'fixture',$1,$2,'[]'::jsonb FROM ${db.schema}.workflow_runs WHERE id=$3`,
+    [task, { kind:'model-egress', route:'workflow_step', ledgerStatus:'settled', ledgerEntryId:ledger,
+      actualCostMicrousd:cost, reconcilePending }, base]);
+  await trace(shared, 'a', 1000);
+  await trace(shared, 'b', 2000);
+  await trace(other, 'a', 9000);
+  assert.partialDeepStrictEqual(await adoption(), {
+    baseline: { generation:'1', completed:1, priced:1, meanCostUsd:0.003 },
+    candidate: { generation:'2', queued:4, completed:3, priced:3, meanCostUsd:0.005 },
+  });
+  await trace(other, 'a', 9000);
+  assert.partialDeepStrictEqual(await adoption(), {
+    baseline: { priced:1, meanCostUsd:0.003 }, candidate: { priced:2, meanCostUsd:null },
+  });
+  await trace(shared, 'c', 1000, true);
+  assert.partialDeepStrictEqual(await adoption(), {
+    baseline: { priced:0, meanCostUsd:null }, candidate: { priced:0, meanCostUsd:null },
+  });
 });
 
 test('Human judgments require the displayed pair and exclude older runs of the same revision', async t => {
