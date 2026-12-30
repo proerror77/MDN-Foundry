@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Access, PermissionDenied, type Requirement } from '../packages/runtime/access.js';
 import { PublishedOntology } from '../packages/runtime/metadata.js';
+import { ModelEgressDenied } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -104,4 +106,67 @@ test('direct reads and forked shared property chains stay local to the current e
   assert.throws(() => access.adoptReads(outsider), PermissionDenied);
   access.adoptCapturedProvenance(outsider);
   assert.ok(!access.dataRequirements().some(r => r.row?.id === 'different-owner'));
+});
+
+test('short-lived Access instances share one async storage registration for egress', async t => {
+  const { access, close } = await fixture();
+  t.after(close);
+  // Node 22 propagates each enabled storage instance to every new async resource.
+  const run = t.mock.method(AsyncLocalStorage.prototype, 'run');
+  const measure = async () => {};
+  for (let i = 0; i < 32; i++) await access.forSharedCatalog().measureEgress(measure);
+  const calls = run.mock.calls.filter(call => call.arguments[1] === measure);
+  assert.equal(calls.length, 32);
+  assert.equal(new Set(calls.map(call => call.this)).size, 1);
+});
+
+const internal = { sensitivity: 'INTERNAL' as const, compartments: [] };
+const restricted = { sensitivity: 'RESTRICTED' as const, compartments: [] };
+
+test('nested egress tracks each Access independently and restores clearance after errors', async t => {
+  const { access, model, close } = await fixture();
+  t.after(close);
+  const other = await access.fork();
+  const outer = await access.measureEgress(async () => {
+    const middle = await other.measureEgress(async () => {
+      await Promise.resolve();
+      assert.throws(() => access.useModelData(restricted), ModelEgressDenied);
+      other.useModelData(restricted);
+      access.trackRows(model, 'TestRecord', ['outer'], true, 'name');
+      const child = await access.fork();
+      assert.equal(child.canSeeModelData(restricted), false);
+      await assert.rejects(access.measureEgress(async () => {
+        await Promise.resolve();
+        access.useModelData(restricted);
+        access.trackRows(model, 'TestRecord', ['discarded'], true, 'id');
+        other.trackRows(model, 'TestRecord', ['middle'], true, 'id');
+        throw new Error('inner failed');
+      }, restricted), /inner failed/);
+      assert.equal(access.canSeeModelData(restricted), false);
+      assert.equal(other.canSeeModelData(restricted), true);
+      return child;
+    }, restricted);
+    assert.deepEqual(middle.classification, restricted);
+    assert.deepEqual(middle.requirements.map(r => r.row?.id), ['middle']);
+    return middle.result;
+  }, internal);
+  assert.deepEqual(outer.classification, internal);
+  assert.deepEqual(outer.requirements.map(r => r.row?.id), ['outer']);
+  assert.equal(outer.result.canSeeModelData(restricted), false);
+  assert.equal(access.canSeeModelData(restricted), true);
+});
+
+test('concurrent measurements on one Access keep independent rows and classifications', async t => {
+  const { access, model, close } = await fixture();
+  t.after(close);
+  const results = await Promise.all([internal, restricted].map(clearance => access.measureEgress(async () => {
+    await Promise.resolve();
+    assert.equal(access.canSeeModelData(restricted), clearance === restricted);
+    access.useModelData(clearance);
+    access.trackRows(model, 'TestRecord', [clearance.sensitivity], true, 'id');
+  }, clearance)));
+  for (const [i, expected] of [internal, restricted].entries()) {
+    assert.deepEqual(results[i]!.classification, expected);
+    assert.deepEqual(results[i]!.requirements.map(r => r.row?.id), [expected.sensitivity]);
+  }
 });

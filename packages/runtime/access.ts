@@ -215,6 +215,16 @@ export type RowRule =
   | { kind: 'rows'; policy?: ObjectPolicy['read']; markingsProperty?: string; classificationProperty?: string; tracked: boolean; markings: string[]; subject: string; groups: string[];
       clearance?: { rank: number; compartments: string[]; availableMarks: string[]; classificationProperty?: string } };
 
+interface EgressScope {
+  classification: Classification;
+  requirements: Map<string, Requirement>;
+  clearance?: Classification;
+}
+
+// Node 22 propagates each enabled storage instance to every async resource.
+// Keep one registration. Keys identify Access instances without retaining them.
+const egressScopes = new AsyncLocalStorage<ReadonlyMap<symbol, EgressScope>>();
+
 /** Resource grants and object/property visibility, independent of OAuth transport scopes. */
 export class Access {
   private policies = new Map<string, ObjectPolicy>();
@@ -236,7 +246,7 @@ export class Access {
   private capturedProvenanceOverflow?: { message: string; limit: number };
   private observedClassification: Classification | undefined;
   private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
-  private readonly egress = new AsyncLocalStorage<{ classification: Classification; requirements: Map<string, Requirement>; clearance?: Classification }>();
+  private readonly egressKey = Symbol();
   readonly actorOwner: string;
   readonly principal: ScopedPrincipal;
   private constructor(private readonly db: Database, principal: ScopedPrincipal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
@@ -455,21 +465,25 @@ export class Access {
     }
     return cached;
   }
+  private egressScope() { return egressScopes.getStore()?.get(this.egressKey); }
   observeClassification(label?: Classification) {
     if (!label) return;
     this.observedClassification = combineClassification(this.observedClassification, label);
-    const scope = this.egress.getStore();
+    const scope = this.egressScope();
     if (scope) scope.classification = combineClassification(scope.classification, label);
   }
   async measureEgress<T>(operation: () => Promise<T>, clearance = this.modelClearance()) {
     const scope = { classification: internalClassification, requirements: new Map<string, Requirement>(), clearance };
-    const result = await this.egress.run(scope, operation);
+    // Shadow only this Access. Other active instances still record their own reads.
+    const scopes = new Map(egressScopes.getStore());
+    scopes.set(this.egressKey, scope);
+    const result = await egressScopes.run(scopes, operation);
     const requirements = [...scope.requirements.values()];
     // Late work can still hold the async context. Detach its row accumulators.
     scope.requirements.clear();
     return { result, classification: scope.classification, requirements };
   }
-  private modelClearance() { return this.egress.getStore()?.clearance ?? this.inheritedClearance; }
+  private modelClearance() { return this.egressScope()?.clearance ?? this.inheritedClearance; }
   async fork(client?: Sql) {
     const child = new Access(this.db, this.principal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     if (this.capturedObjectReads) {
@@ -640,7 +654,7 @@ export class Access {
   }
   private recordData(key: string, requirement: Requirement) {
     this.recordDependency(this.data, key, requirement);
-    const scope = this.egress.getStore();
+    const scope = this.egressScope();
     if (scope) this.recordDependency(scope.requirements, key, requirement);
   }
   // Live row keys bind ontology, projection, scenario, type and id. Merge
