@@ -3037,26 +3037,11 @@ export class DataHealthEngine {
       values.push(input.status);
       clauses.push(`e.status=$${values.length}`);
     }
-    values.push(input.limit);
 
     return this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `SELECT e.*,
-                coalesce(nullif(e.check_name, ''), c.name, '') AS resolved_check_name,
-                coalesce(e.check_kind, c.kind, 'freshness') AS resolved_check_kind,
-                c.target AS live_check_target,
-                a.id AS alert_id, a.delivery_id AS alert_delivery_id,
-                a.delivery_state AS alert_delivery_state, a.egress_target AS joined_alert_egress_target
-         FROM ${this.db.schema}.data_health_evaluations e
-         LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = e.check_id
-         LEFT JOIN ${this.db.schema}.data_health_alerts a ON a.evaluation_id = e.id
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY e.evaluated_at DESC, e.id DESC`,
-        values.slice(0, -1),
-      );
       const cache = new Map<string, boolean>();
       const out: DataHealthEvaluationRecord[] = [];
-      for (const row of res.rows) {
+      for await (const row of this.evaluationRows(clauses, values, input.limit)) {
         const checkId = String(row.check_id);
         const ontology = String(row.ontology);
         const kind = row.resolved_check_kind as DataHealthKind;
@@ -3123,6 +3108,44 @@ export class DataHealthEngine {
       }
       return out;
     });
+  }
+
+  // Page before the joins. Advance on the last candidate even if the whole batch was hidden.
+  // Keep the PostgreSQL timestamp as text so a JS Date cannot truncate the microseconds.
+  private async *evaluationRows(clauses: string[], values: unknown[], limit: number) {
+    let position: [string, string, string | null] | undefined;
+    for (;;) {
+      const batch = position ? Math.max(100, limit) : limit;
+      // There is no unique constraint on alerts.evaluation_id. Revisit the boundary evaluation
+      // for any remaining alerts and read one extra candidate in case none remain.
+      const after = position
+        ? `AND (e.evaluated_at, e.id) <= ($${values.length + 1}::timestamptz, $${values.length + 2}::uuid)`
+        : '';
+      const remaining = position ? `WHERE e.id <> $${values.length + 2} OR a.id < $${values.length + 3}::uuid` : '';
+      const { rows } = await this.db.query<Record<string, unknown> & { page_time: string; id: string; alert_id: string | null }>(
+        `SELECT e.*, e.evaluated_at::text AS page_time,
+                coalesce(nullif(e.check_name, ''), c.name, '') AS resolved_check_name,
+                coalesce(e.check_kind, c.kind, 'freshness') AS resolved_check_kind,
+                c.target AS live_check_target,
+                a.id AS alert_id, a.delivery_id AS alert_delivery_id,
+                a.delivery_state AS alert_delivery_state, a.egress_target AS joined_alert_egress_target
+         FROM (
+           SELECT * FROM ${this.db.schema}.data_health_evaluations e
+           WHERE ${clauses.join(' AND ')} ${after}
+           ORDER BY e.evaluated_at DESC, e.id DESC LIMIT ${position ? batch + 1 : batch}
+         ) e
+         LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = e.check_id
+         LEFT JOIN ${this.db.schema}.data_health_alerts a ON a.evaluation_id = e.id
+           AND a.owner = e.owner AND a.ontology = e.ontology
+         ${remaining}
+         ORDER BY e.evaluated_at DESC, e.id DESC, a.id DESC LIMIT ${batch}`,
+        position ? [...values, ...position] : values,
+      );
+      yield* rows;
+      if (rows.length < batch) return;
+      const last = rows.at(-1)!;
+      position = [last.page_time, last.id, last.alert_id];
+    }
   }
 
   /** Reads emitted Data Health metrics back from Foundry's native `time_series_points` store. */
@@ -3276,33 +3299,7 @@ export class DataHealthEngine {
     if (input.activeOnly) {
       clauses.push('a.recovered_at IS NULL');
     }
-    values.push(input.limit);
-
-    return this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name,
-                coalesce(c.kind, e.check_kind) AS resolved_check_kind,
-                coalesce(c.target, e.check_target) AS resolved_check_target
-         FROM ${this.db.schema}.data_health_alerts a
-         LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
-         LEFT JOIN ${this.db.schema}.data_health_evaluations e ON e.id = a.evaluation_id
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY a.emitted_at DESC, a.alert_sequence DESC`,
-        values.slice(0, -1),
-      );
-      const cache = new Map<string, boolean>();
-      const out: DataHealthAlertRecord[] = [];
-      for (const row of res.rows) {
-        if (row.resolved_check_kind != null) {
-          if (!(await this.canAccessCheckTarget(access, model, scopeOwner, String(row.resolved_check_kind), row.resolved_check_target, cache))) {
-            continue;
-          }
-        }
-        out.push(mapAlertRow(row));
-        if (out.length >= input.limit) break;
-      }
-      return out;
-    });
+    return this.visibleAlerts(access, model, clauses, values, input.limit, 'DESC');
   }
 
   /**
@@ -3348,32 +3345,55 @@ export class DataHealthEngine {
     if (input.activeOnly) {
       clauses.push('a.recovered_at IS NULL');
     }
-    values.push(input.limit);
+    return this.visibleAlerts(access, model, clauses, values, input.limit, 'ASC');
+  }
 
+  private async visibleAlerts(
+    access: Access,
+    model: PublishedOntology,
+    clauses: string[],
+    values: unknown[],
+    limit: number,
+    direction: 'ASC' | 'DESC',
+  ): Promise<DataHealthAlertRecord[]> {
     return this.db.withOwner(access.actorOwner, async () => {
-      const res = await this.db.query<Record<string, unknown>>(
-        `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name,
-                coalesce(c.kind, e.check_kind) AS resolved_check_kind,
-                coalesce(c.target, e.check_target) AS resolved_check_target
-         FROM ${this.db.schema}.data_health_alerts a
-         LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
-         LEFT JOIN ${this.db.schema}.data_health_evaluations e ON e.id = a.evaluation_id
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY a.emitted_at ASC, a.alert_sequence ASC, a.id ASC`,
-        values.slice(0, -1),
-      );
       const cache = new Map<string, boolean>();
       const out: DataHealthAlertRecord[] = [];
-      for (const row of res.rows) {
-        if (row.resolved_check_kind != null) {
-          if (!(await this.canAccessCheckTarget(access, model, scopeOwner, String(row.resolved_check_kind), row.resolved_check_target, cache))) {
-            continue;
-          }
+      // Alert sequences are per check. ID breaks ties across checks in history and FIFO order.
+      const order = `a.emitted_at ${direction}, a.alert_sequence ${direction}, a.id ${direction}`;
+      const operator = direction === 'ASC' ? '>' : '<';
+      let position: [string, string, string] | undefined;
+      for (;;) {
+        const batch = position ? Math.max(100, limit) : limit;
+        const after = position
+          ? `AND (a.emitted_at, a.alert_sequence, a.id) ${operator}
+               ($${values.length + 1}::timestamptz, $${values.length + 2}::bigint, $${values.length + 3}::uuid)`
+          : '';
+        const { rows } = await this.db.query<Record<string, unknown> & { page_time: string; alert_sequence: string; id: string }>(
+          `SELECT a.*, a.emitted_at::text AS page_time, coalesce(c.name, a.check_name, '') AS check_name,
+                  coalesce(c.kind, e.check_kind) AS resolved_check_kind,
+                  coalesce(c.target, e.check_target) AS resolved_check_target
+           FROM (
+             SELECT * FROM ${this.db.schema}.data_health_alerts a
+             WHERE ${clauses.join(' AND ')} ${after}
+             ORDER BY ${order} LIMIT ${batch}
+           ) a
+           LEFT JOIN ${this.db.schema}.data_health_checks c ON c.id = a.check_id
+           LEFT JOIN ${this.db.schema}.data_health_evaluations e ON e.id = a.evaluation_id
+           ORDER BY ${order}`,
+          position ? [...values, ...position] : values,
+        );
+        for (const row of rows) {
+          if (row.resolved_check_kind != null && !(await this.canAccessCheckTarget(
+            access, model, access.principal.owner, String(row.resolved_check_kind), row.resolved_check_target, cache,
+          ))) continue;
+          out.push(mapAlertRow(row));
+          if (out.length === limit) return out;
         }
-        out.push(mapAlertRow(row));
-        if (out.length >= input.limit) break;
+        if (rows.length < batch) return out;
+        const last = rows.at(-1)!;
+        position = [last.page_time, last.alert_sequence, last.id];
       }
-      return out;
     });
   }
 
