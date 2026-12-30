@@ -1375,6 +1375,7 @@ export class Metadata {
     live: PublishedOntology,
     next: PublishedOntology,
     allowLiveApprovals = false,
+    alreadyAdvancedIds: readonly string[] = [],
   ) {
     const ontology = live.document.id;
     const { rows: [visibility] } = await db.query<{ restricted: boolean }>(
@@ -1410,12 +1411,14 @@ export class Metadata {
     const blocked = () => new Conflict('Complete or cancel unfinished workflows before changing their publication; drain incompatible or started runs before online activation');
     // Review APIs support compatible same-projection ancestor releases when allowLiveApprovals is enabled.
     // migrateCompatibleTasksAndWorkflows checks their dependencies in this transaction.
-    const rows = locked.filter(row => !row.awaitingReview);
-    if (rows.length !== locked.length) {
+    const advancedSet = new Set(alreadyAdvancedIds);
+    const awaitingRows = locked.filter(row => row.awaitingReview);
+    const rows = locked.filter(row => !row.awaitingReview && !advancedSet.has(row.id));
+    if (awaitingRows.length > 0) {
       if (allowLiveApprovals) {
         if (
           live.projection !== next.projection ||
-          locked.some(row => row.awaitingReview && row.release === next.release)
+          awaitingRows.some(row => row.release === next.release)
         ) {
           throw blocked();
         }
@@ -1423,11 +1426,12 @@ export class Metadata {
         live.runtimeId === next.runtimeId ||
         live.digest !== next.digest ||
         live.projection !== next.projection ||
-        locked.some(row => row.awaitingReview && (row.release === live.release || row.release === next.release))
+        awaitingRows.some(row => row.release === live.release || row.release === next.release)
       ) {
         throw blocked();
       }
     }
+    if (!rows.length) return;
     // Even an unversioned Function or webhook can change behavior. This path
     // never repins a queued request to a different implementation manifest, except
     // for strictly additive declarative bindings (e.g. new `ontology_sql` functions)
@@ -1450,7 +1454,6 @@ export class Metadata {
         });
       });
     if ((!sameBindings && !strictlyAdditiveDeclarativeBindings) || rows.some(row => !row.untouched)) throw blocked();
-    if (!rows.length) return;
     const ids = rows.map(row => row.id);
     // A retry can have a reset cursor but still own frozen input or an Action receipt.
     if ((await db.query(`SELECT 1 FROM ${db.schema}.workflow_steps WHERE run_id=ANY($1::uuid[]) LIMIT 1`,
@@ -1852,12 +1855,18 @@ export class Metadata {
       const review = options?.reviewedDwell;
       let advanced: string[] = [];
       if (review) {
-        if (online || !transaction || !inPlace || !live || !prepared.solution_installation_id
-          || review.installationId !== prepared.solution_installation_id)
+        if (
+          (online && !allowLiveApprovals) ||
+          !transaction ||
+          !inPlace ||
+          !live ||
+          ((!online || Boolean(prepared.solution_installation_id)) &&
+            (!prepared.solution_installation_id || review.installationId !== prepared.solution_installation_id))
+        )
           throw new Conflict('Reviewed dwell continuity requires a prepared in-place Solution upgrade');
         advanced = await advanceReviewedDwellQueue(targetDb, client, live, model, review);
       }
-      if (online && live) await this.advanceOnlineQueue(targetDb, client, live, model, allowLiveApprovals);
+      if (online && live) await this.advanceOnlineQueue(targetDb, client, live, model, allowLiveApprovals, advanced);
       const blockingWorkflowStates = online
         ? ['failed']
         : inPlace

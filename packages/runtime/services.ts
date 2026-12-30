@@ -2676,6 +2676,8 @@ export function ontologyServices(
       evaluationEvidenceIds: evaluationEvidenceIds.optional(),
       requiredPolicies: z.array(policyRequirementInputSchema).max(32).optional(),
       expectedEffectivePolicyDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      online: z.boolean().optional(),
+      allowLiveApprovals: z.boolean().optional(),
     }),
     true,
     async (a, input) => {
@@ -2692,6 +2694,8 @@ export function ontologyServices(
         {
           additionalRequiredPolicies: input.requiredPolicies,
           expectedEffectivePolicyDigest: input.expectedEffectivePolicyDigest,
+          ...(input.online !== undefined ? { online: input.online } : {}),
+          ...(input.allowLiveApprovals !== undefined ? { allowLiveApprovals: input.allowLiveApprovals } : {}),
         },
       );
       return {
