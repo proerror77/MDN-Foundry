@@ -1426,6 +1426,7 @@ export class Metadata {
         live.runtimeId === next.runtimeId ||
         live.digest !== next.digest ||
         live.projection !== next.projection ||
+        digest(live.bindings) !== digest(next.bindings) ||
         awaitingRows.some(row => row.release === live.release || row.release === next.release)
       ) {
         throw blocked();

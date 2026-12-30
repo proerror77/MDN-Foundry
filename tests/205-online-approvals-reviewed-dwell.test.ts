@@ -127,6 +127,25 @@ test('205.1: advanceOnlineQueue allows waiting-approval runs across JS binding &
     meta.advanceOnlineQueue(fakeDb, {}, live, next, false, []),
     Conflict,
   );
+  // Even on a same-definition engine-switch where waiting-approval sits on a retired ancestor release,
+  // allowLiveApprovals=false MUST still reject when bindings change (incremental-projection.test.ts parity).
+  const nextSameDefChangedBindings = new PublishedOntology(docV1, rel2, proj, 'b'.repeat(64), next.bindings);
+  lockedRows = [
+    {
+      ...lockedRows[0],
+      release: '0'.repeat(64), // retired ancestor release
+    },
+  ];
+  await assert.rejects(
+    meta.advanceOnlineQueue(fakeDb, {}, live, nextSameDefChangedBindings, false, []),
+    Conflict,
+  );
+  lockedRows = [
+    {
+      ...lockedRows[0],
+      release: rel1,
+    },
+  ];
   await meta.advanceOnlineQueue(fakeDb, {}, live, next, true, []);
 
   // Case B: Both waiting-approval AND an unreviewed pending run exist when bindings changed -> fails closed if not in alreadyAdvancedIds
