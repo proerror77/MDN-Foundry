@@ -2976,3 +2976,84 @@ test('Data health pages preserve microsecond order, skip hidden targets and bind
   const health = new DataHealthEngine(db);
   assert.deepEqual(await health.listChecks(await Access.load(db, testPrincipal), model, next), second.items);
 });
+
+test('Health history bounds reads, skips hidden batches and preserves timestamp, sequence and ID ties', async t => {
+  const env = await setupEnv();
+  t.after(env.close);
+  const { db, model, access, accessB } = env;
+  const health = new DataHealthEngine(db);
+  const s = db.schema;
+  // Each end has two hidden batches. Page boundaries fall inside a microsecond and bigint tie.
+  await db.query(
+    `WITH checks AS (
+       INSERT INTO ${s}.data_health_checks (id, owner, ontology, name, kind, target, config, created_by)
+       SELECT ('00000000-0000-4000-8000-' || lpad(n::text,12,'0'))::uuid,
+              CASE WHEN n IN (1,1004) THEN $2 ELSE $1 END,
+              CASE WHEN n IN (2,1003) THEN 'OtherOntology' ELSE $3 END, 'check-'||n,
+              CASE WHEN hidden THEN 'freshness' ELSE 'consumer_lag' END,
+              CASE WHEN hidden THEN '{"kind":"object_type","objectType":"SensorAsset"}' ELSE '{"kind":"all_consumers"}' END::jsonb,
+              '{}', $1
+       FROM (SELECT n, n BETWEEN 3 AND 204 OR n BETWEEN 797 AND 1002 OR n IN (206,795) AS hidden
+             FROM generate_series(1,1004) n) input
+       RETURNING *
+     ), evaluations AS (
+       INSERT INTO ${s}.data_health_evaluations
+         (id, owner, ontology, check_id, check_kind, check_target, status, status_code, reason_code,
+          message, alert_action, evaluated_by, evaluated_at)
+       SELECT id, owner, ontology, id, kind, target, 'critical', 2, 'STUCK_BUILD', name, 'emitted', owner,
+              '2026-12-01 01:02:03.123456+00'::timestamptz + (right(id::text, 4)::int / 300) * interval '1 microsecond'
+       FROM checks RETURNING *
+     )
+     INSERT INTO ${s}.data_health_alerts
+       (id, owner, ontology, check_id, evaluation_id, notification_id, delivery_id, egress_target, delivery_state,
+        dedup_key, alert_sequence, status, reason_code, message, cooldown_until, emitted_at, last_seen_at)
+     SELECT id, owner, ontology, check_id, id, gen_random_uuid(), message, 'feishu:history', 'pending',
+            message, 9007199254740992 + (right(id::text, 4)::int / 143), status, reason_code, message,
+            evaluated_at, evaluated_at, evaluated_at
+     FROM evaluations`,
+    [testPrincipal.owner, secondPrincipal.owner, model.document.id],
+  );
+  const query = db.query.bind(db);
+  const reads: number[] = [];
+  t.mock.method(db, 'query', async (sql: string, values?: unknown[], client?: Parameters<typeof query>[2]) => {
+    const result = await query(sql, values, client);
+    if (/\.data_health_(evaluations|alerts)\b/.test(sql)) reads.push(result.rows.length);
+    return result;
+  });
+
+  const full = await health.listEvaluations(access, model, { limit: 50 });
+  assert.equal(full[0]!.checkName, 'check-1002');
+  assert.equal(full.length, 50);
+  assert.deepEqual(reads, [50]);
+  await setGrants(db, testPrincipal.owner, businessGrants(model).filter(g => g.permission !== 'view_objects'));
+  const restricted = await Access.load(db, testPrincipal);
+  const newest = ['check-796', 'check-794', 'check-793'];
+  const options = { limit: 3, status: 'critical' };
+  const evaluations = await health.listEvaluations(restricted, model, options);
+  assert.deepEqual(evaluations.map(e => e.checkName), newest);
+  assert.deepEqual(evaluations.map(e => e.alert.deliveryId), newest);
+  assert.deepEqual((await health.listAlerts(restricted, model, {
+    ...options, deliveryState: 'pending', activeOnly: true,
+  })).map(a => a.checkName), newest);
+  assert.deepEqual((await health.sweepPendingAlerts(restricted, model, {
+    limit: 3, egressTarget: 'feishu:history',
+  })).map(a => a.checkName), ['check-205', 'check-207', 'check-208']);
+  assert.deepEqual((await health.listEvaluations(accessB, model)).map(e => e.checkName), ['check-1004', 'check-1']);
+  assert.deepEqual((await health.listAlerts(accessB, model)).map(a => a.checkName), ['check-1004', 'check-1']);
+  assert.deepEqual(await health.listEvaluations(restricted, model, { checkId: full[0]!.checkId }), []);
+  assert.deepEqual(await health.listEvaluations(restricted, model, { checkId: evaluations[0]!.checkId }), [evaluations[0]]);
+
+  // A historical snapshot can differ from the live target. Split its joined alerts across pages.
+  await query(
+    `UPDATE ${s}.data_health_evaluations SET check_kind='consumer_lag', check_target='{"kind":"all_consumers"}'
+     WHERE id=$1`, [full[2]!.id],
+  );
+  await query(
+    `UPDATE ${s}.data_health_alerts SET evaluation_id=$1 WHERE right(id::text, 4)::int BETWEEN 800 AND 999`,
+    [full[2]!.id],
+  );
+  const split = await health.listEvaluations(restricted, model, options);
+  assert.deepEqual(split.map(e => e.checkName), Array(3).fill('check-1000'));
+  assert.deepEqual(split.map(e => e.alert.deliveryId), ['check-1000', 'check-999', 'check-998']);
+  assert.ok(reads.every(n => n <= 200), JSON.stringify(reads));
+});
