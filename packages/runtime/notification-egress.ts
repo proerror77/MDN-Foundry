@@ -8,6 +8,9 @@ import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
+import {
+  agentBinding, agentBindingSchema, agentDestination, agentRunAttemptLimit, agentRunPayload, agentRunReceipt,
+} from './agent-run-egress.js';
 import { DataHealthEngine } from './data-health.js';
 import { decodeWorkerPrincipal } from './stored-principal.js';
 import { configuredComponentSourceSecrets } from './component-source-secrets.js';
@@ -20,7 +23,7 @@ import {
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
-import { processTriggerSchema } from './process-automation.js';
+import { matchingTransition, processTriggerSchema } from './process-automation.js';
 import { readProcessTransitions } from './process-logs.js';
 import {
   NOTIFICATION_DELIVERY_SEMANTICS,
@@ -149,16 +152,20 @@ function authorizeNotificationEgressSecretRef(
 export const registerNotificationEgressTargetSchema = z.strictObject({
   name: notificationEgressTargetNameSchema,
   egressType: notificationEgressTypeSchema,
+  workflow: z.uuid().optional(),
   url: z.string().trim().min(1).max(2048),
   headers: z.record(z.string().min(1).max(120), z.string().max(1024)).optional(),
   bearerTokenSecretRef: z.string().trim().min(1).max(160).optional(),
   signingSecretRef: z.string().trim().min(1).max(160).optional(),
-  dailyDeliveryLimit: z.number().int().min(1).max(MAX_TARGET_DAILY_DELIVERY_LIMIT).default(DEFAULT_TARGET_DAILY_DELIVERY_LIMIT),
+  dailyDeliveryLimit: z.number().int().min(1).max(MAX_TARGET_DAILY_DELIVERY_LIMIT).optional(),
   timeoutMs: z.number().int().min(MIN_EGRESS_TIMEOUT_MS).max(MAX_EGRESS_TIMEOUT_MS).default(DEFAULT_EGRESS_TIMEOUT_MS),
   requireBusinessCodeZero: z.boolean().default(false),
   idempotentReceiver: z.boolean().default(false),
   enabled: z.boolean().default(true),
-});
+}).refine(input => input.egressType === 'agent_run'
+  ? Boolean(input.workflow && input.dailyDeliveryLimit && input.bearerTokenSecretRef && !input.headers && !input.signingSecretRef)
+  : input.workflow === undefined,
+'Only agent_run targets accept workflow. They require workflow, dailyDeliveryLimit and bearerTokenSecretRef without custom headers or signingSecretRef');
 
 export const deleteNotificationEgressTargetSchema = z.strictObject({
   name: notificationEgressTargetNameSchema,
@@ -187,7 +194,8 @@ export const reconcileNotificationSchema = z.strictObject({
 
 export interface NotificationEgressTargetConfig {
   name: string;
-  egressType: 'webhook' | 'feishu_webhook';
+  egressType: 'webhook' | 'feishu_webhook' | 'agent_run';
+  workflow?: string;
   url: string;
   headers?: Record<string, string>;
   bearerToken?: string;
@@ -206,7 +214,8 @@ export interface NotificationEgressTargetRecord {
   owner: string;
   ontology: string;
   name: string;
-  egressType: 'webhook' | 'feishu_webhook';
+  egressType: 'webhook' | 'feishu_webhook' | 'agent_run';
+  workflow?: string;
   url: string;
   headers: Record<string, string>;
   bearerTokenSecretRef: string | null;
@@ -229,7 +238,7 @@ export interface NotificationDeliveryResult {
   ontology: string;
   deliveryId: string;
   egressTarget: string;
-  egressType: 'webhook' | 'feishu_webhook';
+  egressType: 'webhook' | 'feishu_webhook' | 'agent_run';
   outcome: NotificationDeliveryAttemptOutcome;
   deliveryState: Exclude<NotificationDeliveryState, 'local_only'>;
   attemptCount: number;
@@ -274,6 +283,8 @@ export interface NotificationEgressDispatcherOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+export const notificationEgressTypeCheck = "egress_type IN ('webhook', 'feishu_webhook', 'agent_run')";
+
 export function notificationEgressTableStatements(schema: string): string[] {
   return [
     `CREATE TABLE IF NOT EXISTS ${schema}.notification_egress_targets (
@@ -281,7 +292,8 @@ export function notificationEgressTableStatements(schema: string): string[] {
       owner text NOT NULL,
       ontology text NOT NULL,
       name text NOT NULL,
-      egress_type text NOT NULL CHECK (egress_type IN ('webhook', 'feishu_webhook')),
+      egress_type text NOT NULL CHECK (${notificationEgressTypeCheck}),
+      workflow uuid,
       url text NOT NULL,
       headers jsonb NOT NULL DEFAULT '{}'::jsonb,
       bearer_token_secret_ref text,
@@ -373,7 +385,8 @@ function mapTargetRow(row: Record<string, unknown>): NotificationEgressTargetRec
     owner: String(row.owner),
     ontology: String(row.ontology),
     name: String(row.name),
-    egressType: row.egress_type === 'feishu_webhook' ? 'feishu_webhook' : 'webhook',
+    egressType: normalizeNotificationEgressType(String(row.egress_type)) ?? 'webhook',
+    ...(row.egress_type === 'agent_run' && row.workflow ? { workflow: String(row.workflow) } : {}),
     url: String(row.url),
     headers: rawHeaders,
     bearerTokenSecretRef: row.bearer_token_secret_ref == null ? null : String(row.bearer_token_secret_ref),
@@ -429,6 +442,7 @@ function parseStaticTargetsFromEnv(
       validateHttpJsonUrlBase(url, allowLocalHttp);
       const egressType = normalizeNotificationEgressType(typeof obj.egressType === 'string' ? obj.egressType : undefined)
         ?? (name.toLowerCase().startsWith('feishu') ? 'feishu_webhook' : 'webhook');
+      if (egressType === 'agent_run') throw new InvalidInput('Agent run targets require registration in the owner registry');
       map.set(name, {
         name,
         egressType,
@@ -455,6 +469,7 @@ function parseStaticTargetsFromEnv(
 
 interface HttpPostResult {
   statusCode: number;
+  oversized?: boolean;
   body: Buffer;
   headers: http.IncomingHttpHeaders;
 }
@@ -554,6 +569,7 @@ async function pinnedEgressPost(
           finish(undefined, {
             statusCode: res.statusCode ?? 0,
             body: Buffer.concat(chunks),
+            oversized: total > maxResponseBytes,
             headers: res.headers,
           });
         });
@@ -613,8 +629,9 @@ async function pinnedEgressPost(
 }
 
 interface ParsedReceiptOutcome {
-  outcome: 'delivered' | 'business_rejected' | 'transport_rejected';
-  resultingState: 'delivered' | 'rejected';
+  outcome: NotificationDeliveryAttemptOutcome;
+  resultingState: Exclude<NotificationDeliveryState, 'local_only'>;
+  retry?: boolean;
   httpStatus: number;
   businessCode: string | null;
   receiptId: string | null;
@@ -630,10 +647,11 @@ interface ParsedReceiptOutcome {
  *   or missing explicit business success when `requireBusinessCodeZero: true`).
  */
 export function evaluateEgressReceipt(
-  egressType: 'webhook' | 'feishu_webhook',
+  egressType: 'webhook' | 'feishu_webhook' | 'agent_run',
   res: HttpPostResult,
   options: { requireBusinessCodeZero?: boolean; attemptId: string },
 ): ParsedReceiptOutcome {
+  if (egressType === 'agent_run') return agentRunReceipt(res.statusCode, res.oversized ? Buffer.alloc(0) : res.body);
   const status = res.statusCode;
   if (status < 200 || status >= 300) {
     return {
@@ -882,6 +900,7 @@ export class NotificationEgressDispatcher {
       validateHttpJsonUrlBase(raw.url, this.allowLocalHttp);
       const egressType = normalizeNotificationEgressType(raw.egressType)
         ?? (name.toLowerCase().startsWith('feishu') ? 'feishu_webhook' : 'webhook');
+      if (egressType === 'agent_run') throw new InvalidInput('Agent run targets require registration in the owner registry');
       this.staticTargets.set(name, {
         name,
         egressType,
@@ -917,6 +936,12 @@ export class NotificationEgressDispatcher {
     const input = registerNotificationEgressTargetSchema.parse(raw);
     const egressType = normalizeNotificationEgressType(input.egressType) ?? 'webhook';
     validateHttpJsonUrlBase(input.url, this.allowLocalHttp);
+    if (egressType === 'agent_run') {
+      const url = new URL(input.url);
+      if (url.pathname !== '/api/workflow-runs' || url.search || url.hash) {
+        throw new InvalidInput('An agent run target must point to /api/workflow-runs');
+      }
+    }
     const cleanHeaders = assertCleanHeaders(input.headers);
     authorizeNotificationEgressSecretRef(
       access,
@@ -939,11 +964,12 @@ export class NotificationEgressDispatcher {
            id, owner, ontology, name, egress_type, url, headers,
            bearer_token_secret_ref, signing_secret_ref,
            daily_delivery_limit, timeout_ms, require_business_code_zero,
-           idempotent_receiver, enabled, created_at, updated_at
+           idempotent_receiver, enabled, workflow, created_at, updated_at
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,now(),now())
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,now(),now())
          ON CONFLICT (owner, ontology, name) DO UPDATE SET
            egress_type = excluded.egress_type,
+           workflow = excluded.workflow,
            url = excluded.url,
            headers = excluded.headers,
            bearer_token_secret_ref = excluded.bearer_token_secret_ref,
@@ -965,11 +991,12 @@ export class NotificationEgressDispatcher {
           JSON.stringify(cleanHeaders),
           input.bearerTokenSecretRef ?? null,
           input.signingSecretRef ?? null,
-          input.dailyDeliveryLimit,
+          input.dailyDeliveryLimit ?? DEFAULT_TARGET_DAILY_DELIVERY_LIMIT,
           input.timeoutMs,
           egressType === 'feishu_webhook' ? true : input.requireBusinessCodeZero,
-          input.idempotentReceiver,
+          egressType === 'agent_run' || input.idempotentReceiver,
           input.enabled,
+          input.workflow ?? null,
         ],
       );
       return mapTargetRow(row!);
@@ -1048,6 +1075,7 @@ export class NotificationEgressDispatcher {
           config: {
             name: mapped.name,
             egressType: mapped.egressType,
+            workflow: mapped.workflow,
             url: mapped.url,
             headers: mapped.headers,
             bearerTokenSecretRef: mapped.bearerTokenSecretRef ?? undefined,
@@ -1240,8 +1268,14 @@ export class NotificationEgressDispatcher {
     actorOwner: string,
     row: Record<string, unknown>,
     notification: ProcessNotificationRecord,
+    registration: NotificationEgressTargetConfig,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const trigger = processTriggerSchema.parse(row.trigger);
+    const agent = notification.egressType === 'agent_run';
+    if (agent && (!String(row.request_id).startsWith('process-rule:') || notification.dedupKey
+        || trigger.ruleId !== notification.rule || !notification.egressTarget)) {
+      return { ok: false, reason: 'Agent runs require an uncollapsed process rule notification' };
+    }
     const isProcessRule =
       String(row.request_id ?? '').startsWith('process-rule:')
       || Boolean(processLogTarget(model, trigger.process.type));
@@ -1263,8 +1297,35 @@ export class NotificationEgressDispatcher {
       }
       const target = processLogTarget(model, trigger.process.type);
       if (!target) throw new NotFound('The process of this rule is unavailable');
-      const current = await new Objects(this.db, model, liveAccess, tx).read(notification.object);
-      if (trigger.process.dwellSeconds) {
+      const graph = new Objects(this.db, model, liveAccess, tx);
+      if (agent) {
+        requireScope(principal, 'ontology:write');
+        liveAccess.requireWriteScope(owner);
+        liveAccess.require(model.document.id, 'view_definition', model.document.id);
+        const rule = await this.db.query(
+          `SELECT 1 FROM ${this.db.schema}.object_rules
+            WHERE owner=$1 AND ontology=$2 AND id=$3 AND revision=$4 AND enabled AND status='active'
+              AND body->'notify'->>'egressType'='agent_run' AND body->'notify'->>'egressTarget'=$5`,
+          [owner, model.document.id, trigger.ruleId, trigger.revision, notification.egressTarget], tx,
+        );
+        if (!rule.rowCount) throw new Conflict('Agent run rule is disabled, paused or has changed revision');
+        const live = await agentBinding(this.db, owner, model.document.id, registration.name, tx);
+        const bound = agentBindingSchema.safeParse(row.agent_binding);
+        if (!bound.success || live.workflow !== bound.data.workflow || live.destination !== bound.data.destination
+          || registration.workflow !== live.workflow || !registration.bearerTokenSecretRef
+          || agentDestination(registration.url, registration.bearerTokenSecretRef) !== live.destination) {
+          throw new Conflict('Agent run target changed after the notification was queued');
+        }
+        authorizeNotificationEgressSecretRef(liveAccess, model.document.id, registration.name,
+          registration.bearerTokenSecretRef, this.allowedSecretRefs);
+        const log = await matchingTransition(graph, trigger.process, trigger.sequence);
+        if (target.objectType !== notification.object.type || log?.properties.processId !== notification.object.id) {
+          throw new PermissionDenied('The agent run transition is unavailable');
+        }
+      }
+      const current = await graph.read(notification.object);
+      // Once a POST might have arrived, a later state transition cannot settle the receipt.
+      if (trigger.process.dwellSeconds && !(agent && notification.deliveryState === 'delivery_unknown')) {
         const [latest] = await readProcessTransitions(this.db, model, owner, target, tx, { latestFor: notification.object.id });
         if (latest?.sequence !== trigger.sequence || current.properties[target.property] !== trigger.process.to) {
           throw new Conflict('The instance left the state before external delivery');
@@ -1277,7 +1338,7 @@ export class NotificationEgressDispatcher {
         throw error;
       }
       await this.db.query('ROLLBACK TO SAVEPOINT egress_process_validate', [], tx);
-      return { ok: false, reason: error.message };
+      return { ok: false, reason: agent && error instanceof PermissionDenied ? 'Agent run access denied' : error.message };
     }
   }
 
@@ -1326,6 +1387,10 @@ export class NotificationEgressDispatcher {
         if (notification.deliveryState === 'rejected' && !options.allowRetryRejected) {
           throw new Conflict('Notification delivery is in rejected state; pass allowRetryRejected=true to retry');
         }
+        const agent = notification.egressType === 'agent_run';
+        if (agent && notification.lastBusinessCode === 'run_failed' && notification.deliveryReceiptId) {
+          throw new Conflict('The agent run failed. Retrying this delivery would return the same failed run');
+        }
         const existingClaim = row.delivery_claim_token == null ? null : String(row.delivery_claim_token);
         const existingClaimExpiresMs = row.delivery_claim_expires_at == null
           ? 0
@@ -1337,15 +1402,33 @@ export class NotificationEgressDispatcher {
         const deliveryId = notification.deliveryId
           ?? notificationDeliveryId(notification.owner, notification.tenantId, notification.id, notification.dedupKey);
         const resolved = await this.resolveTargetConfig(owner, ontology, notification.egressTarget, tx);
-        const egressType = (resolved.status === 'found' ? resolved.config.egressType : null)
+        // Never reinterpret an ordinary notification as a run, or fall back to a webhook
+        // if the registered target is changed or removed. Validate before resolving a secret.
+        let denied: string | undefined;
+        const exhausted = agent && notification.attemptCount >= agentRunAttemptLimit;
+        if (exhausted) {
+          if (!existingClaim) throw new Conflict('Agent run delivery attempt limit reached');
+          // A worker exited during its last allowed attempt. Settle the expired claim without another POST.
+          denied = 'Agent run delivery attempt limit reached';
+        } else if (resolved.status === 'found') {
+          if (agent !== (resolved.config.egressType === 'agent_run')) {
+            denied = 'Agent run target type does not match the notification';
+          } else if (agent) {
+            const validation = await this.validateProcessNotificationForEgressTx(
+              tx, model, owner, actorOwner, row, notification, resolved.config,
+            );
+            if (!validation.ok) denied = validation.reason;
+          }
+        }
+        const egressType = (resolved.status === 'found' && !denied ? resolved.config.egressType : null)
           ?? notification.egressType
           ?? (notification.egressTarget.toLowerCase().startsWith('feishu') ? 'feishu_webhook' : 'webhook');
 
-        if (resolved.status !== 'found') {
-          const nextAttempt = notification.attemptCount + 1;
-          const reason = resolved.status === 'disabled'
+        if (resolved.status !== 'found' || denied) {
+          const nextAttempt = notification.attemptCount + (exhausted ? 0 : 1);
+          const reason = denied ?? (resolved.status === 'disabled'
             ? `Egress target "${resolved.name}" is disabled`
-            : `Egress target "${notification.egressTarget}" is not registered`;
+            : `Egress target "${notification.egressTarget}" is not registered`);
           const attemptRow = await this.recordAttemptTx(tx, {
             notification,
             actorOwner,
@@ -1444,7 +1527,7 @@ export class NotificationEgressDispatcher {
           (!target.bearerToken && target.bearerTokenSecretRef)
           || (!target.signingSecret && target.signingSecretRef),
         );
-        if (usesSecretRef) {
+        if (usesSecretRef && !agent) {
           const principal = decodeWorkerPrincipal(owner, row, actorOwner);
           const secretAccess = options.callerAccess
             ? (await options.callerAccess.refresh(tx), options.callerAccess)
@@ -1493,6 +1576,7 @@ export class NotificationEgressDispatcher {
           target,
           egressType,
           parsedUrl,
+          agentBody: agent ? agentRunPayload(notification, target.workflow!, processTriggerSchema.parse(row.trigger).revision) : undefined,
           claimLeaseMs,
           wasUnknown: notification.deliveryState === 'delivery_unknown',
         };
@@ -1563,6 +1647,7 @@ export class NotificationEgressDispatcher {
           actorOwner,
           row,
           current,
+          target,
         );
         if (!validation.ok) {
           const nextAttempt = current.attemptCount + 1;
@@ -1601,7 +1686,7 @@ export class NotificationEgressDispatcher {
               egressTarget: target.name,
               egressType,
               outcome: 'transport_rejected' as const,
-              deliveryState: 'rejected' as const,
+              deliveryState: current.deliveryState === 'delivery_unknown' ? 'delivery_unknown' as const : 'rejected' as const,
               attemptCount: nextAttempt,
               httpStatus: null,
               businessCode: null,
@@ -1745,6 +1830,7 @@ export class NotificationEgressDispatcher {
           actorOwner,
           row,
           current,
+          target,
         );
         if (!finalValidation.ok) {
           const dropNow = freshNow();
@@ -1784,7 +1870,7 @@ export class NotificationEgressDispatcher {
               egressTarget: target.name,
               egressType,
               outcome: 'transport_rejected' as const,
-              deliveryState: 'rejected' as const,
+              deliveryState: current.deliveryState === 'delivery_unknown' ? 'delivery_unknown' as const : 'rejected' as const,
               attemptCount: attemptNumber,
               httpStatus: null,
               businessCode: null,
@@ -1806,9 +1892,12 @@ export class NotificationEgressDispatcher {
           return { claimLost: true as const };
         }
         const finalLeaseExpiresIso = new Date(renewNow.getTime() + claimLeaseMs).toISOString();
+        // Commit uncertainty before POST. A worker can die after the receiver has
+        // accepted the key but before our receipt transaction. The dispatch stays pending.
         const finalRenew = await this.db.query(
           `UPDATE ${s}.process_notifications
-              SET delivery_claim_expires_at = $3::timestamptz
+              SET delivery_claim_expires_at = $3::timestamptz,
+                  delivery_state = CASE WHEN egress_type = 'agent_run' THEN 'delivery_unknown' ELSE delivery_state END
             WHERE id = $1
               AND delivery_claim_token = $2
               AND delivery_claim_expires_at > $4::timestamptz
@@ -1836,7 +1925,7 @@ export class NotificationEgressDispatcher {
 
     const attemptId = `pn_att_${randomUUID().replaceAll('-', '')}`;
 
-    const bodyBytes = buildEgressPayload(notification, target, attemptNumber, signingSecret);
+    const bodyBytes = claimed.agentBody ?? buildEgressPayload(notification, target, attemptNumber, signingSecret);
     // Strip any reserved delivery headers case-insensitively BEFORE applying authoritative wire headers.
     const headers: Record<string, string> = {
       ...sanitizeOutboundCustomHeaders(target.headers),
@@ -1857,6 +1946,7 @@ export class NotificationEgressDispatcher {
     let businessCode: string | null = null;
     let receiptId: string | null = null;
     let errorMsg: string | null = null;
+    let retry = false;
 
     const heartbeatIntervalMs = Math.max(150, Math.floor(claimLeaseMs / 3));
     let renewingLease: Promise<void> | undefined;
@@ -1902,11 +1992,13 @@ export class NotificationEgressDispatcher {
       businessCode = evaluated.businessCode;
       receiptId = evaluated.receiptId;
       errorMsg = evaluated.error;
+      retry = Boolean(evaluated.retry);
     } catch (err) {
       const afterSend = Boolean((err as { afterSend?: boolean })?.afterSend);
       outcome = afterSend ? 'delivery_unknown' : 'transport_rejected';
-      resultingState = afterSend ? 'delivery_unknown' : 'rejected';
-      errorMsg = truncateError(err instanceof Error ? err.message : 'EGRESS_DELIVERY_ERROR');
+      retry = egressType === 'agent_run';
+      resultingState = afterSend ? 'delivery_unknown' : retry ? 'pending' : 'rejected';
+      errorMsg = retry ? 'run_transport_error' : truncateError(err instanceof Error ? err.message : 'EGRESS_DELIVERY_ERROR');
     } finally {
       clearInterval(leaseHeartbeat);
       await renewingLease;
@@ -1920,9 +2012,14 @@ export class NotificationEgressDispatcher {
     // succeeds (`delivered`); a rejected retry does NOT prove whether the earlier lost-receipt
     // attempt succeeded and MUST retain monotonic `delivery_unknown` until confirmed delivered
     // or explicitly reconciled out-of-band via `reconcileDelivery`.
-    const resolvedByRetry = wasUnknown && resultingState === 'delivered';
-    const effectiveState: Exclude<NotificationDeliveryState, 'local_only'> =
-      wasUnknown && resultingState === 'rejected' ? 'delivery_unknown' : resultingState;
+    // A keyed 200 with a failed run is authoritative even after a lost response.
+    const confirmedFailure = egressType === 'agent_run' && httpStatus === 200 && businessCode === 'run_failed' && !!receiptId;
+    const resolvedByRetry = wasUnknown && (resultingState === 'delivered' || confirmedFailure);
+    const retryAt = retry && attemptNumber < agentRunAttemptLimit
+      ? new Date(finishedAt.getTime() + 60_000 * (businessCode === 'initializing' ? 1 : 2 ** (attemptNumber - 1)))
+      : undefined;
+    if (resultingState === 'pending' && !retryAt) resultingState = 'rejected';
+    const effectiveState = wasUnknown && !resolvedByRetry ? 'delivery_unknown' : resultingState;
     const attempt = await this.db.withOwner(actorOwner, () =>
       this.db.transaction(tx =>
         this.recordAttemptTx(tx, {
@@ -1940,7 +2037,8 @@ export class NotificationEgressDispatcher {
           receiptId,
           error: errorMsg,
           reconciled: resolvedByRetry,
-          explicitReconcile: false,
+          explicitReconcile: confirmedFailure,
+          retryAt,
           claimToken,
           now: finishedAt,
         }),
@@ -1979,7 +2077,7 @@ export class NotificationEgressDispatcher {
       attemptId?: string;
       attemptNumber: number;
       egressTarget: string;
-      egressType: 'webhook' | 'feishu_webhook';
+      egressType: 'webhook' | 'feishu_webhook' | 'agent_run';
       outcome: NotificationDeliveryAttemptOutcome;
       resultingState: Exclude<NotificationDeliveryState, 'local_only'>;
       httpStatus: number | null;
@@ -1988,6 +2086,7 @@ export class NotificationEgressDispatcher {
       error: string | null;
       reconciled?: boolean;
       explicitReconcile?: boolean;
+      retryAt?: Date;
       claimToken?: string;
       now: Date;
     },
@@ -1999,7 +2098,7 @@ export class NotificationEgressDispatcher {
     // explicit out-of-band operator reconciliation (`explicitReconcile: true`) resolves it.
     const preserveUnknown =
       params.notification.deliveryState === 'delivery_unknown'
-      && params.resultingState === 'rejected'
+      && (params.resultingState === 'rejected' || params.resultingState === 'pending')
       && !params.explicitReconcile;
     const effectiveState: Exclude<NotificationDeliveryState, 'local_only'> =
       preserveUnknown ? 'delivery_unknown' : params.resultingState;
@@ -2095,7 +2194,7 @@ export class NotificationEgressDispatcher {
         params.egressTarget,
         params.egressType,
         params.outcome,
-        params.resultingState,
+        params.egressType === 'agent_run' ? effectiveState : params.resultingState,
         params.httpStatus,
         params.businessCode,
         params.receiptId,
@@ -2112,9 +2211,11 @@ export class NotificationEgressDispatcher {
       actorOwner: params.actorOwner,
       tenantId: params.notification.tenantId,
       ontology: params.notification.ontology,
-      availableAt: params.notification.dueAt,
+      // Only the worker queue is pending during backoff. The inbox must preserve
+      // any uncertainty until the receiver returns an authoritative run.
+      availableAt: params.retryAt ?? params.notification.dueAt,
       inboxState: params.notification.state,
-      deliveryState: effectiveState,
+      deliveryState: params.retryAt ? 'pending' : effectiveState,
     });
 
     await this.syncLinkedDataHealthAlertTx(tx, {

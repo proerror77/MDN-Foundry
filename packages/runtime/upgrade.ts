@@ -31,6 +31,7 @@ import {
   NOTIFICATION_EGRESS_INDEXES,
   NOTIFICATION_EGRESS_RLS_TABLES,
   notificationEgressTableStatements,
+  notificationEgressTypeCheck,
 } from './notification-egress.js';
 import {
   FULL_TEXT_SEARCH_INDEXES,
@@ -2179,7 +2180,25 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await propagateDelegationGrants(db, opts);
     },
   },
+  {
+    id: '0.20.3-agent-run-egress',
+    phase: 'expand',
+    description: 'Bind process rule notifications to registered agent workflow definitions',
+    onlineSafe: true,
+    apply: expandAgentRunEgress,
+  },
 ];
+
+async function expandAgentRunEgress(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  await ensureColumnOnline(db, { table: 'process_notifications', column: 'agent_binding', definition: 'jsonb' }, opts);
+  await ensureColumnOnline(db, { table: 'notification_egress_targets', column: 'workflow', definition: 'uuid' }, opts);
+  await ensureCheckConstraintOnline(db, {
+    table: 'notification_egress_targets',
+    constraint: 'notification_egress_targets_egress_type_check',
+    checkExpression: notificationEgressTypeCheck,
+    matchSubstring: 'agent_run',
+  }, opts);
+}
 
 async function propagateDelegationGrants(db: Database, opts: ResolvedOnlineMigrationOptions) {
   await propagateTableGrantsOnline(db, 'on_behalf_of_clients', ['resource_grants'], ['SELECT'], opts);
@@ -2430,6 +2449,7 @@ export async function upgradePublicationStorage(
   await db.initialize();
   // IF NOT EXISTS cannot verify columns or resume a pending check before the ledger is sealed.
   await expandWorkflowRevisionProvenance(db, maintenanceOpts);
+  await expandAgentRunEgress(db, maintenanceOpts);
   await propagateTableGrantsOnline(db, 'client_clearances', ['resource_grants'], ['SELECT'], maintenanceOpts);
   await propagateDelegationGrants(db, maintenanceOpts);
   await configureScheduleDeletionAccess(db, maintenanceOpts);
