@@ -620,6 +620,9 @@ export class Access {
       entry.fields.sort();
     }
   }
+  hasClearanceLimit(): boolean {
+    return Boolean(this.modelClearance());
+  }
   hasClassificationCompartments(label?: Classification): boolean {
     return !label || label.compartments.every(tag => this.security.markings.includes(tag));
   }

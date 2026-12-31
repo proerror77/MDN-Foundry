@@ -5,6 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
+import { NotFound } from '../packages/core/identity.js';
+import { foundryObjectTypeRid, foundryPropertyRid } from '../packages/core/rid.js';
 import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -14,6 +16,7 @@ import type { Database, Sql } from '../packages/runtime/database.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
+import { ResourceCatalog } from '../packages/runtime/resource-catalog.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -154,6 +157,34 @@ async function catalog(t: TestContext) {
   await cap(db);
   return { db, model, runtime, metadata };
 }
+
+test('resource discovery and lineage use the same capped definitions as describe_ontology', async t => {
+  const { db, model } = await catalog(t);
+  const resources = new ResourceCatalog(db);
+  const id = model.document.id;
+  const hidden = [foundryObjectTypeRid(id, 'PrivateRecord'), foundryPropertyRid(id, 'TestRecord', 'note')];
+  const root = foundryObjectTypeRid(id, 'TestRecord');
+  for (const p of [other, limited]) {
+    const access = await Access.load(db, p);
+    const description = access.describe(model);
+    const { items } = await resources.listResources(access, model);
+    const record = items.find(entry => entry.rid === root)!;
+    const visible = description.objectTypes.find(type => type.apiName === 'TestRecord')!;
+    assert.equal(record.metadata.propertyCount, Object.keys(visible.properties).length);
+    assert.equal(items.find(item => item.kind === 'ontology')!.metadata.objectTypeCount, description.objectTypes.length);
+    const lineage = await resources.getResourceLineage(access, model, { rid: root });
+    for (const rid of hidden) {
+      if (p === other) {
+        assert.ok(items.some(entry => entry.rid === rid));
+        assert.equal((await resources.getResourceLineage(access, model, { rid })).root.rid, rid);
+      } else {
+        assert.ok(!JSON.stringify([items, lineage]).includes(rid));
+        await assert.rejects(resources.getResourceLineage(access, model, { rid }), NotFound);
+      }
+    }
+  }
+  assert.ok(model.objects.get('TestRecord')!.properties.note);
+});
 
 test('a saved automation rule and queued run use the original client clearance', async t => {
   const { db, model, runtime, metadata } = await catalog(t);

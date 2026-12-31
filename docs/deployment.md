@@ -31,6 +31,8 @@ manage-installation client-clearance remove reporting
 
 A client without a row keeps its existing access. A cap can only narrow it.
 Model and client limits use the lower sensitivity and the compartments they share.
+For limited clients, `list_resources` and `resource_lineage` use the definitions visible through `describe_ontology`.
+This filters definition names, property counts and lineage references. It does not classify user-supplied names of saved sets or rules.
 Changes apply on the next permission refresh, including when a worker resumes saved work.
 Older records without a client identity cannot be attributed retroactively. Re-save those rules and schedules under the intended client.
 
