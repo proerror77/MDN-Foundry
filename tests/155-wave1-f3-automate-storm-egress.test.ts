@@ -2643,8 +2643,9 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
   const f = await createRlsFixture(doc);
   t.after(f.close);
   const replies: AgentReply[] = [], requests: { key: string; body: string; url: string; auth: boolean }[] = [];
-  const runId = randomUUID(), workflow = randomUUID(), token = randomUUID();
+  const runId = randomUUID(), workflow = randomUUID(), token = randomUUID(), bridgeToken = randomUUID();
   const server = await startMockServer((req, body, res) => {
+    assert.equal(JSON.stringify([req.headers, body]).includes(bridgeToken), false);
     requests.push({ key: String(req.headers['idempotency-key']), body, url: req.method + ' ' + req.url,
       auth: req.headers.authorization === 'Bearer ' + token });
     const reply = replies.shift() ?? { status: 200, body: { id: runId, status: 'running' } };
@@ -2700,7 +2701,13 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
         { now: new Date(Date.now() + minutes * 60_000) });
     } finally { await db.close(); }
   };
-  return { ...f, dispatcher, target, automation, inbox, register, save, change, trigger, requests, replies, runId, sweep, notify, clientId };
+  const network = (env: NodeJS.ProcessEnv, dnsLookup = async () => [privateAddress]) =>
+    new NotificationEgressDispatcher(f.rlsDb, {
+      env, allowLocalHttp: false, dnsLookup, allowedSecretRefs: ['run-starter'],
+      secrets: { get: async name => { assert.equal(name, 'run-starter'); return token; } },
+    });
+  return { ...f, dispatcher, network, bridgeToken, target, automation, inbox, register, save, change, trigger,
+    requests, replies, runId, sweep, notify, clientId };
 }
 
 test('agent_run validates a scoped registered target and refuses collapsed or manual notifications', async t => {
@@ -3164,4 +3171,104 @@ test('agent_run operator gets fixed transport codes and a terminal explanation f
     assert.equal(result.error, 'run_transport_error: ' + expected);
     assert.doesNotMatch(JSON.stringify(result), /Private diagnostic|unsafe-detail/);
   }
+});
+
+const privateRunAddress = '10.23.4.5';
+const privateAddress = { address: privateRunAddress, family: 4 };
+const runPath = '/api/workflow-runs';
+
+test('agent_run network grants private IP access only to the configured origin and route', async t => {
+  const f = await agentRuleFixture(t);
+  const origin = 'https://' + privateRunAddress;
+  const config = { FOUNDRY_AGENTS_API_URL: origin + ':443/bridge', FOUNDRY_AGENTS_ALLOWED_CIDRS: '10.23.0.0/16' };
+  const register = (env: NodeJS.ProcessEnv, url = origin + runPath) =>
+    f.network(env).registerTarget(f.accessA, f.model, { ...f.target, url });
+
+  assert.equal((await register(config)).egressType, 'agent_run');
+  await assert.rejects(register({}), /FOUNDRY_AGENTS_API_URL/);
+  await assert.rejects(register({ FOUNDRY_AGENTS_API_URL: origin }), /FOUNDRY_AGENTS_ALLOWED_CIDRS/);
+  await assert.rejects(register(config, origin + ':8443' + runPath), /FOUNDRY_AGENTS_API_URL/);
+  await assert.rejects(register({ ...config, FOUNDRY_AGENTS_ALLOW_PRIVATE_HTTP: 'true' },
+    'http://' + privateRunAddress + ':443' + runPath), /FOUNDRY_AGENTS_API_URL/);
+  for (const path of ['/api/sessions', runPath + '?x=1', runPath + '#section']) {
+    await assert.rejects(register(config, origin + path), /workflow-runs/);
+  }
+  const httpOrigin = 'http://' + privateRunAddress + ':7000';
+  const httpConfig = { ...config, FOUNDRY_AGENTS_API_URL: httpOrigin };
+  await assert.rejects(register(httpConfig, httpOrigin + runPath), /FOUNDRY_AGENTS_ALLOW_PRIVATE_HTTP/);
+  assert.equal((await register({ ...httpConfig, FOUNDRY_AGENTS_ALLOW_PRIVATE_HTTP: 'true' }, httpOrigin + runPath)).url,
+    httpOrigin + runPath);
+  for (const egressType of ['webhook', 'feishu_webhook']) {
+    await assert.rejects(f.network(config).registerTarget(f.accessA, f.model,
+      { name: 'ordinary', egressType, url: origin + runPath }), /private|loopback/i);
+  }
+});
+
+test('agent_run network checks every address at registration and never extends the grant to aliases', async t => {
+  const f = await agentRuleFixture(t);
+  const host = randomUUID() + '.invalid';
+  const origin = 'https://' + host;
+  const env = { FOUNDRY_AGENTS_API_URL: 'https://' + host.toUpperCase() + ':443', FOUNDRY_AGENTS_ALLOWED_HOSTS: host };
+  const register = (addresses: typeof privateAddress[], url = origin + runPath, config: NodeJS.ProcessEnv = env) =>
+    f.network(config, async () => addresses).registerTarget(f.accessA, f.model, { ...f.target, url });
+
+  assert.equal((await register([privateAddress])).url, origin + runPath);
+  await assert.rejects(register([privateAddress], origin + ':8443' + runPath), /FOUNDRY_AGENTS_API_URL/);
+  await assert.rejects(register([privateAddress], 'https://' + randomUUID() + '.invalid' + runPath), /FOUNDRY_AGENTS_API_URL/);
+  await assert.rejects(register([privateAddress], origin + runPath, {}), /FOUNDRY_AGENTS_API_URL/);
+  await assert.rejects(register([privateAddress], origin + runPath, { FOUNDRY_AGENTS_API_URL: origin }), /FOUNDRY_AGENTS_ALLOWED_HOSTS/);
+  const cidr = { ...env, FOUNDRY_AGENTS_ALLOWED_CIDRS: '10.23.0.0/16' };
+  await assert.rejects(register([privateAddress, { family: 4, address: '10.24.4.5' }], origin + runPath, cidr), /address/i);
+  for (const address of ['169.254.169.254', '100.100.100.200', '127.0.0.1', 'fe80::1', 'fd00:ec2::254']) {
+    await assert.rejects(register([privateAddress, { address, family: address.includes(':') ? 6 : 4 }], origin + runPath,
+      { ...env, FOUNDRY_AGENTS_ALLOWED_CIDRS: '0.0.0.0/0,::/0' }), /address/i);
+  }
+  const publicUrl = 'https://' + randomUUID() + '.invalid' + runPath;
+  assert.equal((await register([{ family: 4, address: '93.184.216.34' }], publicUrl)).url, publicUrl);
+});
+
+test('agent_run network rechecks the worker policy and DNS after registration', async t => {
+  const f = await agentRuleFixture(t);
+  const host = randomUUID() + '.invalid';
+  const origin = 'https://' + host;
+  const env = { FOUNDRY_AGENTS_API_URL: origin, FOUNDRY_AGENTS_ALLOWED_HOSTS: host };
+  await f.network(env).registerTarget(f.accessA, f.model, { ...f.target, url: origin + runPath });
+  await f.save();
+  const first = await f.trigger();
+  const stopped = await f.network({ FOUNDRY_AGENTS_API_URL: origin }).deliverNotification(f.accessA, f.model,
+    { notificationId: first.notificationId });
+  assert.equal(stopped.deliveryState, 'rejected');
+  assert.match(stopped.error ?? '', /address denied.*FOUNDRY_AGENTS_ALLOWED_HOSTS/i);
+  const second = await f.trigger();
+  const changed = f.network(env, async () => [privateAddress, { address: '169.254.169.254', family: 4 }]);
+  assert.equal((await changed.sweepPendingDeliveriesForWorker(f.metadata)).rejected, 1);
+  assert.match((await second.state()).last_error, /address denied/i);
+  assert.equal((await f.sweep(60)).swept, 0);
+  assert.equal(f.requests.length, 0);
+});
+
+test('agent_run network pins the checked loopback address, isolates credentials and stops a revoked retry', async t => {
+  const f = await agentRuleFixture(t);
+  const url = new URL(f.target.url);
+  url.hostname = 'localhost';
+  const env = { FOUNDRY_AGENTS_API_URL: url.origin + '/', FOUNDRY_AGENTS_API_TOKEN: f.bridgeToken };
+  let lookups = 0;
+  const dns = async () => [{ address: ++lookups <= 2 ? '127.0.0.1' : '169.254.169.254', family: 4 }];
+  await f.network(env, dns).registerTarget(f.accessA, f.model, { ...f.target, url: url.href });
+  assert.equal(lookups, 1);
+  await f.save();
+  const item = await f.trigger();
+  f.replies.push('disconnect');
+  assert.equal((await f.network(env, dns).sweepPendingDeliveriesForWorker(f.metadata)).deliveryUnknown, 1);
+  assert.equal(lookups, 2);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0]!.auth, true);
+  assert.equal(f.requests[0]!.key, item.deliveryId);
+  const later = new Date(Date.now() + 120_000);
+  assert.equal((await f.network({}).sweepPendingDeliveriesForWorker(f.metadata, { now: later })).swept, 1);
+  const row = await item.state();
+  assert.equal(row.delivery_state, 'delivery_unknown');
+  assert.match(row.last_error, /address denied.*FOUNDRY_AGENTS_API_URL/i);
+  assert.equal((await f.sweep(60)).swept, 0);
+  assert.equal(f.requests.length, 1);
 });
