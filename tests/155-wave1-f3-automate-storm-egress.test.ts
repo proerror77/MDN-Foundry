@@ -2776,7 +2776,7 @@ test('agent_run reuses the persisted key and bytes after a timeout, dwell exit a
   assert.equal(f.requests[0]!.key, item.deliveryId);
   const history = await f.inbox.listDeliveryAttempts(f.accessA, { notificationId: item.notificationId });
   assert.equal(history.length, 3);
-  assert.equal(history[0]!.receiptId, f.runId);
+  assert.deepEqual(history.map(attempt => attempt.receiptId), [null, f.runId, f.runId]);
 });
 
 test('agent_run treats a lost attempt as uncertain across restart even before a receipt was persisted', async t => {
