@@ -2772,6 +2772,20 @@ test('agent_run review counts transport backoff separately and keeps an exhauste
   assert.equal((await f.sweep(60)).swept, 0);
 });
 
+test('agent_run review treats a failed TLS handshake as a failure before the POST', async t => {
+  const f = await agentRuleFixture(t);
+  // A plain HTTP receiver cannot complete the TLS handshake.
+  await f.register({ url: f.target.url.replace('http:', 'https:') });
+  await f.save();
+  const item = await f.trigger();
+  const result = await item.send();
+  assert.equal(result.deliveryState, 'pending');
+  assert.equal(f.requests.length, 0);
+  await f.change(item.ref.id);
+  assert.equal((await f.sweep(1)).rejected, 1);
+  assert.equal((await item.state()).delivery_state, 'rejected');
+});
+
 test('agent_run review discards free-form refusal text from results, inbox and history', async t => {
   const f = await agentRuleFixture(t);
   await f.register();
@@ -3045,7 +3059,7 @@ test('agent_run receipt parsing requires a run ID and status and never copies re
     assert.equal(parse(200, data).resultingState, 'delivery_unknown');
   }
   const refused = parse(403, { error: { code: 'run_refused' }, detail: 'Private request context' });
-  assert.equal(refused.businessCode, 'run_refused');
+  assert.equal(refused.businessCode, 'HTTP_403');
   assert.doesNotMatch(JSON.stringify(refused), /Private request context/);
 });
 
