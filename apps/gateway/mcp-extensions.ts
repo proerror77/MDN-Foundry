@@ -704,24 +704,25 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
         const pageSize = params.limit ?? 50;
         const cursor = params.cursor ? decodeTaskCursor(params.cursor) : undefined;
         const table = `${db.schema}.tasks`;
+        const taskClient = principal.onBehalfOf ? principal.clientId : null;
         type CursorTaskRow = Task & { cursor_created_at: string };
         const queryResult = cursor
           ? await db.query<CursorTaskRow>(
               `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
                  FROM ${table}
-                WHERE owner = $1 AND ontology = $2
+                WHERE owner = $1 AND ontology = $2 AND ($6::text IS NULL OR input->>'paClient'=$6)
                   AND (created_at, id) < ($3::timestamptz, $4::uuid)
                 ORDER BY created_at DESC, id DESC
                 LIMIT $5`,
-              [principal.owner, ontologyId, cursor.createdAt, cursor.id, pageSize + 1],
+              [principal.owner, ontologyId, cursor.createdAt, cursor.id, pageSize + 1, taskClient],
             )
           : await db.query<CursorTaskRow>(
               `SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
                  FROM ${table}
-                WHERE owner = $1 AND ontology = $2
+                WHERE owner = $1 AND ontology = $2 AND ($4::text IS NULL OR input->>'paClient'=$4)
                 ORDER BY created_at DESC, id DESC
                 LIMIT $3`,
-              [principal.owner, ontologyId, pageSize + 1],
+              [principal.owner, ontologyId, pageSize + 1, taskClient],
             );
 
         const hasMore = queryResult.rows.length > pageSize;

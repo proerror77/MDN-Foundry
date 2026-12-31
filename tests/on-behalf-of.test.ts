@@ -99,7 +99,9 @@ test('only the verified service can use a signed MCP request, with person-specif
   assert.deepEqual((await db.query(`SELECT person_owner,client_id,service_owner FROM ${db.schema}.on_behalf_of_audit ORDER BY person_owner`)).rows,
     [person.owner, owner('second')].sort().map(person_owner => ({ person_owner, client_id: clientId, service_owner: serviceOwner })));
   for (const name of ['approve_scenario_review', 'reject_scenario_review', 'publish_workflow']) {
-    const result = await post(assertion(token), token, '/mcp/admin', 'ontology_' + name, {});
+    const result = await post(assertion(token), token, '/mcp/admin', 'ontology_' + name, {
+      id: randomUUID(), revision: 1, ...(name === 'publish_workflow' ? { targetType: 'TestRecord' } : { snapshot: 'a'.repeat(64) }),
+    });
     assert.match(result.text, /[Dd]elegated|on behalf of/);
   }
   await command('remove', clientId, v.keyId);

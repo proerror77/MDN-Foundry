@@ -288,7 +288,7 @@ export async function checkModelClearance(
   access.require(ontologyModel.document.id, 'view_definition', ontologyModel.document.id);
   const input = checkModelClearanceSchema.parse(raw);
   if (input.targetType) access.readMetadata(ontologyModel, input.targetType);
-  const owner = access.principal.owner;
+  const owner = access.serviceOwner ?? access.principal.owner;
   const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
   const activeGrants = await listOwnerModelClearances(db, owner);
   const matchingGrant = activeGrants.find(item => item.provider === input.provider && item.model === input.model);
@@ -364,7 +364,7 @@ export async function listClearedModels(
   access.require(ontologyModel.document.id, 'view_definition', ontologyModel.document.id);
   const input = listClearedModelsSchema.parse(raw);
   if (input.targetType) access.readMetadata(ontologyModel, input.targetType);
-  const owner = access.principal.owner;
+  const owner = access.serviceOwner ?? access.principal.owner;
   const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
   const activeGrants = await listOwnerModelClearances(db, owner);
   const driverModels = listedDriverModels(driver);

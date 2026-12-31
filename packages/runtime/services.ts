@@ -747,6 +747,12 @@ export function ontologyServices(
   const requireSolutionInstaller = () => solutionInstaller;
   const ontology = z.strictObject({ ontology: z.string().default(ontologyId) });
   const services: OntologyServiceMap = new Map();
+  const personalDecisions = new Set([
+    'approve_scenario_review', 'reject_scenario_review', 'review_branch', 'merge_branch', 'confirm_decision_outcome',
+    'publish_workflow', 'publish_workflow_candidate', 'rollback_workflow', 'withdraw_workflow',
+    'adjudicate_published_workflow_run', 'adjudicate_workflow_outcome', 'promote_workflow_graph',
+    'install_solution_package', 'activate_solution_upgrade', 'rollback_endpoint_model',
+  ]);
   const register = <S extends z.ZodType>(
     name: string,
     description: string,
@@ -763,6 +769,7 @@ export function ontologyServices(
         }
       }
       let access = await Access.load(db, principal);
+      if (personalDecisions.has(name)) access.requirePersonalDecision();
       if (organizationId !== undefined) {
         access = access.forOrganization(organizationId);
         if (write) access.requireWriteScope(access.principal.owner);

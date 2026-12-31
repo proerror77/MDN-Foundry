@@ -171,7 +171,7 @@ export class Tasks {
       const prior = (existing ?? (await this.db.query(`SELECT * FROM ${table} WHERE owner=$1 AND request_id=$2 AND ontology=$3`,
         [owner, parsedRequestId, ontologyId], client)).rows[0]) as Task | undefined;
       if (!prior) return undefined;
-      if (prior.input.paClient && prior.input.paClient !== principal.clientId) {
+      if ((principal.onBehalfOf || prior.input.paClient) && prior.input.paClient !== principal.clientId) {
         throw new Conflict('Request ID belongs to another PA');
       }
       if (codeDigest !== undefined && prior.input.codeDigest !== codeDigest) {
@@ -250,7 +250,7 @@ export class Tasks {
       const prior = existing ?? (await this.db.query(`SELECT * FROM ${table} WHERE owner=$1 AND request_id=$2 AND ontology=$3`, [owner, input.requestId, ontologyId], client)).rows[0];
       if (prior) {
         if ((prior.task_kind ?? 'user') !== taskKind) throw new Conflict('Request ID already used with different input');
-        if (prior.input.paClient && prior.input.paClient !== principal.clientId) throw new Conflict('Request ID belongs to another PA');
+        if ((principal.onBehalfOf || prior.input.paClient) && prior.input.paClient !== principal.clientId) throw new Conflict('Request ID belongs to another PA');
         if (codeExecution) {
           if (prior.input.codeDigest !== codeExecution.digest) throw new Conflict('Request ID already used with different input');
           if (prior.input.codeResult) {
@@ -321,7 +321,9 @@ export class Tasks {
     await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('task-inbox', ...key)], client);
   }
   async visible(principal: Principal, task: Task): Promise<Task> {
-    if (task.owner !== principal.owner) throw new NotFound('Task is unavailable');
+    if (task.owner !== principal.owner || (principal.onBehalfOf && (!task.input.paClient || task.input.paClient !== principal.clientId))) {
+      throw new NotFound('Task is unavailable');
+    }
     if (task.result !== null && (!task.result_permissions || !await (await Access.load(this.db, principal)).canReturn(task.result_permissions))) return { ...task, result: null, error: 'Result access is unavailable' };
     return task;
   }
@@ -344,7 +346,7 @@ export class Tasks {
         client,
       )).rows[0];
       if (!existing) throw new Conflict('Task is unavailable or already terminal');
-      if (existing.input.paClient && existing.input.paClient !== principal.clientId) {
+      if ((principal.onBehalfOf || existing.input.paClient) && existing.input.paClient !== principal.clientId) {
         throw new NotFound('Task belongs to the original client');
       }
       if (!['submitted', 'working', 'input-required'].includes(existing.state)) {
@@ -377,7 +379,7 @@ export class Tasks {
     return this.continueTaskInput(principal, id, taskInputAnswerSchema.parse(input));
   }
   async resumeInput(principal: Principal, task: Task, response: unknown, client: Sql) {
-    if (task.input.paClient && task.input.paClient !== principal.clientId)
+    if ((principal.onBehalfOf || task.input.paClient) && task.input.paClient !== principal.clientId)
       throw new NotFound('The Action input belongs to the original client');
     const access = await Access.load(this.db, principal, client);
     if (!task.result_permissions || !await access.canReturn(task.result_permissions, client))
