@@ -11,6 +11,7 @@ import { allowsClassification, classificationSchema, type Classification } from 
 import { ComponentSourceSecrets } from './component-source-secrets.js';
 import { ComponentOAuthGrants, SourceOAuthReauthorization, SourceOAuthRejection } from './component-source-oauth.js';
 import type { Database } from './database.js';
+import { activeProviderResilienceScope } from './external-operations.js';
 import { ProviderBudgetExceeded, ProviderResilience } from './provider-budgets.js';
 
 const method = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -418,9 +419,15 @@ export class ComponentSourceEgress {
         allowReadReconcile: context.mode === 'read' && context.allowReadReconcile === true,
         operation: context.mode,
       };
-      const permit = this.resilience.isDistributed
+      // Only one matching read at a time can use the slot held by Sources.read.
+      const scope = activeProviderResilienceScope.getStore();
+      const held = context.mode === 'read' && scope?.permitHeld && scope.provider === source
+        && scope.resilience === this.resilience ? scope.sourcePermit : undefined;
+      const borrowed = held && held.owner === context.owner && !held.busy ? held : undefined;
+      if (borrowed) borrowed.busy = true;
+      const permit = borrowed?.permit ?? (this.resilience.isDistributed
         ? await this.resilience.acquireAsync(source, permitOptions)
-        : this.resilience.acquire(source, permitOptions);
+        : this.resilience.acquire(source, permitOptions));
       let response: ReadResponse;
       try {
         const oauth = connection.oauth;
@@ -444,7 +451,8 @@ export class ComponentSourceEgress {
           permit.recordNeutral();
           throw new SourceReadFailure('Source response cannot be returned');
         }
-        permit.recordHttpStatus(response.status, response.retryAfter);
+        // Leave success to the outer call. A later callback can still fail.
+        if (!borrowed || response.status >= 300) permit.recordHttpStatus(response.status, response.retryAfter);
       } catch (transportError) {
         if (context.signal.aborted) {
           permit.recordNeutral();
@@ -457,7 +465,9 @@ export class ComponentSourceEgress {
         }
         throw transportError;
       } finally {
-        if (permit.releaseAsync) {
+        if (borrowed) {
+          borrowed.busy = false;
+        } else if (permit.releaseAsync) {
           await permit.releaseAsync();
         } else {
           permit.release();

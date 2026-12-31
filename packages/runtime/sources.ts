@@ -66,11 +66,12 @@ export class Sources {
     const invoke = () => this.resilience.execute(
       provider,
       { owner: principal.owner, allowReadReconcile: options?.allowReadReconcile, operation: mapping.function },
-      () => activeProviderResilienceScope.run(
+      permit => activeProviderResilienceScope.run(
         {
           provider,
           resilience: this.resilience,
           permitHeld: this.resilience.hasPolicy(provider),
+          sourcePermit: { owner: principal.owner, permit, busy: false },
           signal,
         },
         () => this.functions.invoke(model, mapping.function, input, {

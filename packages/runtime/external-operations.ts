@@ -3,7 +3,7 @@ import { Conflict, digest } from '../core/identity.js';
 import { Database, type Sql } from './database.js';
 import { PermissionDenied, type Requirement } from './access.js';
 import type { Objects } from './objects.js';
-import { ActionWriteBudgets, ProviderBudgets, ProviderResilience } from './provider-budgets.js';
+import { ActionWriteBudgets, ProviderBudgets, ProviderResilience, type ProviderResiliencePermit } from './provider-budgets.js';
 
 type Reader = Pick<Objects, 'access' | 'read'>;
 
@@ -11,6 +11,7 @@ export interface ActiveProviderResilienceScope {
   provider: string;
   resilience: ProviderResilience;
   permitHeld: boolean;
+  sourcePermit?: { owner: string; permit: ProviderResiliencePermit; busy: boolean };
   signal?: AbortSignal;
 }
 
