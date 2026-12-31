@@ -43,7 +43,7 @@ function discoveryDocument(): OntologyDocument {
     objectTypes: [
       ...['ResultRecord', 'CreatedRecord', 'FromRecord', 'ToRecord', 'NestedFrom', 'NestedTo', 'ScenarioRecord',
         'DependencyRecord', 'SqlRecord', 'ParameterRecord', 'ListRecord', 'GroupRecord', 'ProfileRecord', 'ProcessRecord',
-        'DescriptionOnly', 'PropertyOnly'].map(name => ({ ...record(name), ...marked(name) })),
+        'DescriptionOnly', 'PropertyOnly', 'ParameterSchemaRecord', 'ReturnSchemaRecord'].map(name => ({ ...record(name), ...marked(name) })),
       { ...record('Visible'), properties: {
         id: text, PropertyOnly: { ...text, required: false },
         shared: { ...text, required: false, sharedProperty: 'SharedName', classification: internalClassification },
@@ -100,7 +100,12 @@ function discoveryDocument(): OntologyDocument {
     ],
     functionTypes: [
       ...['DependencyFunction', 'CriterionFunction', 'PolicyFunction'].map(name => ({ ...fn(name), ...marked(name) })),
-      { ...fn('VisibleFunction'), source: 'FunctionSource', dependencies: {
+      { ...fn('VisibleFunction'), source: 'FunctionSource',
+        parameters: { type: 'object', properties: { input: { type: 'object', properties: {
+          type: { const: 'ParameterSchemaRecord' }, id: { type: 'string' } } } } },
+        returns: { type: 'array', items: { type: 'object', properties: {
+          type: { enum: ['ReturnSchemaRecord'] }, id: { type: 'string' } } } },
+        dependencies: {
         objectTypes: ['DependencyRecord'], interfaceTypes: ['DependencyContract'], linkTypes: ['DependencyLink'],
         functions: ['DependencyFunction'], dataSources: ['DependencySource'], actions: ['DependencyAction'],
       } },
@@ -206,6 +211,13 @@ test('only definition references retained by discovery add request compartments'
     assert.deepEqual(measured.classification, internalClassification, mode + ' model admission');
     verify(mode, measured.result, label);
   }
+  // Source identifiers can also refer to an external provider with no local definition.
+  const unresolved = structuredClone(document);
+  unresolved.functionTypes.find(fn => fn.apiName === 'VisibleFunction')!.source = 'ExternalProvider';
+  let unmeasured: Classification | undefined = internalClassification;
+  await Access.measureRequest(db, principal, async () => discoverOntology(model, unresolved, modes.fn),
+    label => { unmeasured = label; });
+  assert.equal(unmeasured, undefined, 'unresolved references withhold the label');
   const filtered = ['DescriptionOnly', 'PropertyOnly', 'OtherVersion', 'ParameterRecord', 'ListRecord', 'GroupRecord', 'ProfileRecord', 'ProcessRecord', 'PolicyFunction'];
   assert.deepEqual([...hidden].filter(name => !all.has(name)).sort(), filtered.sort(), 'each field exercised');
   assert.deepEqual(failures, []);
