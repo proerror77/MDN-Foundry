@@ -105,7 +105,12 @@ function summarizePolicyExpression(expression: ObjectPolicy['read'], usesMarking
   };
 }
 type ScenarioRequirement = { id: string; release: string; merged?: true };
-export type Requirement = Grant & { ontology: string; concreteProperty?: string; classification?: Classification; security?: string; clientClearance?: Classification; row?: RowRequirement; scenario?: ScenarioRequirement };
+export type SavedGrant = Grant & { ontology: string; concreteProperty?: string };
+export type Requirement = SavedGrant & { classification?: Classification; security?: string; clientClearance?: Classification; row?: RowRequirement; scenario?: ScenarioRequirement };
+// Restore only the grant. Row, policy and clearance evidence is checked separately at the point of use.
+export function savedGrant({ ontology, permission, resource, concreteProperty }: Requirement): SavedGrant {
+  return { ontology, permission, resource, ...(concreteProperty !== undefined && { concreteProperty }) };
+}
 export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
 export class TaskResult {
   constructor(readonly value: unknown, readonly permissions: Requirement[]) {}
@@ -1180,9 +1185,19 @@ export class Access {
     return permissions.some(p => this.grants.has(`${p}:${target}`) || permission.endsWith('_definition') && this.grants.has(`${p}:${ontology}`));
   }
   require(ontology: string, permission: Permission, target: string, data = false) {
-    const requirement = { ontology, permission, resource: target };
-    if (!this.allows(requirement)) throw new PermissionDenied(`Permission required: ${permission}`);
-    const key = `${permission}:${target}`; this.required.set(key, requirement); if (data) this.recordData(key, requirement);
+    this.checkGrant({ ontology, permission, resource: target }, data);
+  }
+  requireSaved(requirement: Requirement, data = false) {
+    this.checkGrant(savedGrant(requirement), data);
+  }
+  private checkGrant(grant: SavedGrant, data: boolean) {
+    if (!this.allows(grant)) throw new PermissionDenied(`Permission required: ${grant.permission}`);
+    this.recordGrant(grant, data);
+  }
+  private recordGrant(grant: SavedGrant, data: boolean) {
+    const key = grantKey(grant) + (grant.concreteProperty === undefined ? '' : ':' + grant.concreteProperty);
+    this.required.set(key, grant);
+    if (data) this.recordData(key, grant);
   }
   private isIntrinsicProcessLink(model: Ontology, linkName: string): boolean {
     const link = model.links.get(linkName);
@@ -1419,9 +1434,7 @@ export class Access {
       const shared = { ontology, permission: 'view_property' as const, resource: requirement.resource };
       this.require(ontology, 'view_property', this.allows(shared) ? shared.resource : concreteTarget, true);
     } else if (record) {
-      const key = `view_property:${requirement.resource}:${concreteTarget}`;
-      this.required.set(key, requirement);
-      this.recordData(key, requirement);
+      this.recordGrant(requirement, true);
     }
     return true;
   }
