@@ -1215,11 +1215,14 @@ export class Objects {
     if (!allowed && cursor) throw new InvalidInput('Query cursor expired; query again from the first page');
     if (allowed && kernels.mode === 'route' && (!args.cursor || cursor)) {
       const routed = await this.routedQuery(kernels, args, cursor);
-      if (routed) return routed;
+      if (routed) {
+        if (args.cursor === undefined) void this.compareQuery(kernels, args);
+        return routed;
+      }
       if (cursor) throw new InvalidInput('Query cursor expired; query again from the first page');
     }
     const page = await this.queryObjects(args);
-    if (allowed && kernels.mode === 'shadow') await this.shadowQuery(kernels, args);
+    if (allowed && kernels.mode === 'shadow') await this.compareQuery(kernels, args);
     return page;
   }
   /** Whether the reference evaluates the query completely rather than reading it page by page from storage. */
@@ -1265,9 +1268,9 @@ export class Objects {
       if (!adopted && this.access.capturingObjectReads) this.access.adoptCapturedProvenance(fork);
     }
   }
-  private shadowQuery(kernels: KernelUse, args: z.output<typeof querySchema>) {
+  private compareQuery(kernels: KernelUse, args: z.output<typeof querySchema>) {
     const offset = args.cursor ? referenceOffset(args.cursor) : 0;
-    return compareWithKernel(this.db, kernels.registry, this.access, this.model, 'query', args, async fork => {
+    return compareWithKernel(this.db, kernels, this.access, this.model, 'query', args, async fork => {
       const page = await new Objects(this.db, this.model, fork).queryObjects(args);
       return { items: page.items, more: Boolean(page.cursor) };
     }, async (client, fork) => {
@@ -2035,15 +2038,15 @@ export class Objects {
   private async followTargets(ref: ObjectRef, link: string, view: string, maximum: number): Promise<ObjectData[]> {
     const kernels = Objects.kernels();
     const allowed = kernels.mode !== 'off' && this.client === this.db.pool && !capturingDecisionReads() && this.kernelContextAllowed();
-    if (allowed && kernels.mode === 'route') {
-      const kernel = await kernels.registry.kernelFor(this.db, this.model, false);
-      const routed = kernel && await kernelAnswer(this.db, kernels.registry, this.model, () => this.kernelFollow(kernel, ref, link, view, maximum));
-      if (routed) return routed;
+    const kernel = allowed && kernels.mode === 'route' ? await kernels.registry.kernelFor(this.db, this.model, false) : undefined;
+    const routed = kernel && await kernelAnswer(this.db, kernels.registry, this.model, () => this.kernelFollow(kernel, ref, link, view, maximum));
+    const targets = routed ?? await this.followObjects(ref, link, view, maximum);
+    if (routed || (allowed && kernels.mode === 'shadow')) {
+      const comparison = compareWithKernel(this.db, kernels, this.access, this.model, 'follow', { follow: { ref, link, view, maximum } },
+        fork => new Objects(this.db, this.model, fork).followObjects(ref, link, view, maximum),
+        (client, fork) => new Objects(this.db, this.model, fork).kernelFollow(client, ref, link, view, maximum));
+      if (kernels.mode === 'shadow') await comparison;
     }
-    const targets = await this.followObjects(ref, link, view, maximum);
-    if (allowed && kernels.mode === 'shadow') await compareWithKernel(this.db, kernels.registry, this.access, this.model, 'follow', { follow: { ref, link, view, maximum } },
-      fork => new Objects(this.db, this.model, fork).followObjects(ref, link, view, maximum),
-      (client, fork) => new Objects(this.db, this.model, fork).kernelFollow(client, ref, link, view, maximum));
     return targets;
   }
   /** The targets from the kernel, read with a fork of the access as `kernelQuery` reads a page. */

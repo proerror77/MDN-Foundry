@@ -861,6 +861,12 @@ export class Access {
     });
   }
 
+  /** Exclude comparison reads from the response label. Forks still inherit active model limits. */
+  static withoutRequestMeasurement<T>(operation: () => T): T {
+    const scopes = egressScopes.getStore();
+    return scopes?.request ? egressScopes.run({ instances: scopes.instances }, operation) : operation();
+  }
+
   /** References in the returned projection change only the gateway label. */
   static observeDiscovery(model: Ontology, definitions: DiscoveryDefinitions, names?: ReadonlySet<string>) {
     const request = egressScopes.getStore()?.request;

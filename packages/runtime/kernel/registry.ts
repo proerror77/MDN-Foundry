@@ -8,7 +8,17 @@ import { KernelClient } from './client.js';
  * reference the rest; or `shadow`, so the reference answers and the kernel's answer is compared with it.
  */
 export type KernelMode = 'off' | 'route' | 'shadow';
+export function kernelRouteSample(): number {
+  const raw = foundryEnv('KERNEL_ROUTE_SAMPLE');
+  if (raw === undefined) return 0;
+  const rate = Number(raw);
+  if (!raw.trim() || !Number.isFinite(rate) || rate < 0 || rate > 1) {
+    throw new Error('FOUNDRY_KERNEL_ROUTE_SAMPLE (or EIGOS_KERNEL_ROUTE_SAMPLE) must be a number from 0 to 1');
+  }
+  return rate;
+}
 export function kernelMode(): KernelMode {
+  kernelRouteSample();
   const mode = foundryEnv('KERNEL') ?? 'off';
   if (mode !== 'off' && mode !== 'route' && mode !== 'shadow') throw new Error('FOUNDRY_KERNEL (or EIGOS_KERNEL) must be off, route or shadow');
   return mode;
