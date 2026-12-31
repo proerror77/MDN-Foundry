@@ -66,6 +66,7 @@ import { executeOntologySql, ontologySqlRequestSchema } from '../../packages/run
 import { Scenarios, createScenarioSchema } from '../../packages/runtime/scenarios.js';
 import { PARequests, paDispatchClaimSchema, paResponseSchema, paInboxSchema } from '../../packages/runtime/pa.js';
 import { Tasks, submitSchema, routeInputSchema, publicTask as projectTask, taskPlaceAmendmentSchema, placeSelectionSchema, taskInputAnswerSchema, type Task } from '../../packages/runtime/tasks.js';
+import { delegateMcpRequest } from './on-behalf-of.js';
 import { verifier, type VerifyToken } from './auth.js';
 import { Accounts, accountTaskScopes, agentTokenPattern, type Denial } from '../../packages/runtime/accounts.js';
 import {
@@ -316,6 +317,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   const agentTokenHashes = new WeakMap<Request, string>();
   const mcpTiming = new WeakMap<Request, ReturnType<typeof startMcpTiming>>();
   const memberClient = business && config.OAUTH_MEMBER_MCP_CLIENT_ID;
+  const delegationHeader = 'x-foundry-on-behalf-of';
+  app.use((req, res, next) => {
+    if (req.headers[delegationHeader] !== undefined && !isMcpPath(req.path)) {
+      res.status(400).json({ code: 'invalid_on_behalf_of' });
+      return;
+    }
+    next();
+  });
   const members = memberClient ? new Accounts(db, config.EIGOS_SIGNUP) : undefined;
   const existingClients = config.OAUTH_EXISTING_CLIENT_IDS?.split(',') ?? [];
   const publicUrl = new URL(config.PUBLIC_URL);
@@ -665,6 +674,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         }
       }
     }
+    const assertion = req.headers[delegationHeader];
+    if (assertion !== undefined) {
+      if (!token || !verified || typeof assertion !== 'string') {
+        res.status(401).json({ code: 'invalid_on_behalf_of' });
+        return;
+      }
+      if (verified.memberAccess || verified.memberAudience || (memberClient && verified.clientId === memberClient)) {
+        res.status(403).json({ code: 'on_behalf_of_not_allowed' });
+        return;
+      }
+    }
     if (!verified) {
       const auth = isMcpPath(req.path) && config.OAUTH_ISSUER ? challenge : 'Bearer';
       res.setHeader('WWW-Authenticate', token ? auth + (auth === 'Bearer' ? ' ' : ', ') + 'error="invalid_token"' : auth);
@@ -680,6 +700,14 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         if (reason === 'insufficient_scope') res.setHeader('WWW-Authenticate', insufficientScope);
         res.status(403).json({ error: refusal[reason], reason, account: '/account' }); return;
       }
+    }
+    if (typeof assertion === 'string') {
+      const result = await delegateMcpRequest(db, verified, token!, assertion);
+      if ('status' in result) {
+        res.status(result.status).json({ code: result.code });
+        return;
+      }
+      verified = result.principal;
     }
     principals.set(req, verified);
     db.withOwner(verified.owner, next);

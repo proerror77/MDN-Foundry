@@ -90,6 +90,16 @@ export async function initializeClientClearances(db: Database) {
   await attachSecurityEpochTrigger(db, 'client_clearances');
 }
 
+export async function initializeOnBehalfOf(db: Database) {
+  await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.on_behalf_of_clients (
+    client_id text PRIMARY KEY, service_owner text NOT NULL, keys jsonb NOT NULL DEFAULT '{}'::jsonb
+      CHECK (jsonb_typeof(keys) = 'object'));
+    CREATE TABLE IF NOT EXISTS ${db.schema}.on_behalf_of_audit (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+      client_id text NOT NULL, service_owner text NOT NULL, person_owner text NOT NULL, key_id text NOT NULL)`);
+  await attachSecurityEpochTrigger(db, 'on_behalf_of_clients');
+}
+
 export async function initializeSecurity(db: Database) {
   const s = db.schema;
   const seqLiteral = pg.escapeLiteral(`${s}.security_epoch_seq`);
@@ -125,6 +135,7 @@ export async function initializeSecurity(db: Database) {
     END $sec$;`);
   for (const table of securityEpochTables) await attachSecurityEpochTrigger(db, table);
   await initializeClientClearances(db);
+  await initializeOnBehalfOf(db);
   await initializeModelEgress(db);
 }
 export function permits(expression: Expression | undefined, properties: Record<string, unknown>, context: SecurityContext): boolean {

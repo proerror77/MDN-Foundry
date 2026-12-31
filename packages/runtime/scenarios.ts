@@ -1059,7 +1059,7 @@ export class Scenarios<Memory = unknown> {
         access.action(model,step.action);
         for(const requirement of step.requirements){
           if(!access.allows(requirement)) throw new PermissionDenied('Scenario evidence permissions changed');
-          access.require(requirement.ontology,requirement.permission,requirement.resource);
+          access.requireSaved(requirement);
         }
         const edits:ScenarioMutation[]=[];
         const graph=new Objects(this.db,view,access,client,{action:step.action,requestId:step.request_id,scenarioEdits:edits});
@@ -1878,7 +1878,7 @@ export class Scenarios<Memory = unknown> {
         });
         if (!await mergeAccess.canReturn(liveRequirements, client)) throw new PermissionDenied('Permission changed for current Scenario inputs');
       }
-      for (const requirement of effectiveRequirements) mergeAccess.require(requirement.ontology, requirement.permission, requirement.resource);
+      for (const requirement of effectiveRequirements) mergeAccess.requireSaved(requirement);
     }
     const touched = new Map<string, { ref: ObjectRef; deleted: boolean }>();
     for (const item of changes.objects) { const ref={type:String(item.type),id:String(item.id)}; touched.set(digest(ref),{ref,deleted:item.properties===null}); }

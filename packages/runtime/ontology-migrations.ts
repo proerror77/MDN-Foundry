@@ -343,7 +343,7 @@ export class OntologyDataMigrations {
         if (!(await objectAccess.canReturn(objectAccess.dataRequirements(), client)))
           throw new PermissionDenied('Copied object permissions changed');
         for (const requirement of objectAccess.requirements())
-          access.require(requirement.ontology, requirement.permission, requirement.resource);
+          access.requireSaved(requirement);
       }
       await destination.linkBatch(edges.map((edge) => edge.target));
       const id = randomUUID();

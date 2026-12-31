@@ -1,0 +1,50 @@
+[
+  [
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/object/TestRecord", "permission": "view_definition"},
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/object/TestRecord", "permission": "view_objects"},
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/object/TestRecord", "security": "3cc70a54317e182722ddf1104c61b0961c78d50c55a9bc74c5c19680ae6b3edd", "permission": "view_objects"},
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/property/TestRecord/id", "permission": "view_property"},
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/sharedProperty/DisplayName", "permission": "view_property"},
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/property/TestRecord/name", "permission": "view_property"},
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/action/Rename", "permission": "view_definition"},
+    {"ontology": "PlatformFixture", "resource": "PlatformFixture/action/Rename", "permission": "apply_action"},
+    {"row": {"id": "original", "type": "TestRecord", "fields": ["name"], "projection": "$projection", "sharedProperties": {"name": ["DisplayName"]}}, "ontology": "PlatformFixture", "resource": "PlatformFixture/object/TestRecord", "permission": "view_objects"}
+  ],
+  {
+    "markings": [],
+    "linkTypes": [],
+    "extraGrants": [
+      {"ontology": "PlatformFixture", "resource": "PlatformFixture/sharedProperty/DisplayName", "permission": "view_property"}
+    ],
+    "liveObjects": [
+      {"id": "second", "type": "OtherRecord"},
+      {"id": "original", "type": "TestRecord"}
+    ],
+    "objectTypes": ["OtherRecord", "TestRecord"],
+    "sourceNames": [],
+    "functionNames": ["Validate"],
+    "classification": {
+      "sensitivity": "INTERNAL",
+      "compartments": []
+    },
+    "propertyGrants": [
+      {"type": "OtherRecord", "property": "id"},
+      {"type": "OtherRecord", "property": "name"},
+      {"type": "TestRecord", "property": "id"},
+      {"type": "TestRecord", "property": "name"}
+    ],
+    "creatorSecurity": {
+      "groups": [],
+      "markings": [],
+      "actorOwner": "platform-owner"
+    },
+    "objectSnapshots": [
+      {"id": "original", "type": "TestRecord", "fields": ["id", "name"], "properties": {"id": "original", "name": "TestRecord"}},
+      {"id": "second", "type": "OtherRecord", "fields": ["id", "name"], "properties": {"id": "second", "name": "OtherRecord"}}
+    ],
+    "queriedObjectTypes": [],
+    "scenarioCreatedObjects": [],
+    "queriedPolicyProperties": [],
+    "queriedObjectTypePolicies": []
+  }
+]

@@ -82,7 +82,7 @@ export class ExternalOperations {
       if (!reader || reader.access.principal.owner !== owner || !(await reader.access.canReturn(requirements)))
         throw new PermissionDenied('Original operation data permissions changed');
       for (const requirement of requirements)
-        reader.access.require(requirement.ontology, requirement.permission, requirement.resource, true);
+        reader.access.requireSaved(requirement, true);
       const rows = new Map(
         requirements.flatMap((requirement) =>
           requirement.row

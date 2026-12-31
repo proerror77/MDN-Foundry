@@ -1,4 +1,5 @@
-import { writeFile } from 'node:fs/promises';
+import { createPublicKey } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classificationSchema, combineClassification } from '../packages/ontology/classification.js';
@@ -14,6 +15,45 @@ import { upgradePublicationStorage, type StorageUpgradeMode } from '../packages/
 import { Metadata, type ProjectionTransform } from '../packages/runtime/metadata.js';
 import { pruneDeliveryArtifacts, type DeliveryRetentionRun } from '../packages/runtime/snapshot-retention.js';
 
+async function manageDelegation(db: Database, action: string | undefined, args: string[]) {
+  const [clientId, ownerOrKeyId, addKeyId, file] = args;
+  const keyId = action === 'add' ? addKeyId : ownerOrKeyId;
+  if (!clientId?.trim() || clientId.length > 200 ||
+      args.length !== (action === 'add' ? 4 : action === 'remove' ? 2 : action === 'show' ? 1 : -1) ||
+      (action !== 'show' && (!keyId?.trim() || keyId.length > 200))) {
+    throw new Error('Use on-behalf-of add <clientId> <serviceOwner> <keyId> <publicKeyFile>, remove <clientId> <keyId> or show <clientId>');
+  }
+  let pem: string | undefined;
+  if (action === 'add') {
+    if (!ownerOrKeyId || !/^[a-f0-9]{64}$/.test(ownerOrKeyId)) throw new Error('Expected the service owner digest');
+    const source = (await readFile(file!, 'utf8')).trim();
+    if (!/^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(source)) {
+      throw new Error('Expected a single PEM public key');
+    }
+    const key = createPublicKey(source);
+    if (key.asymmetricKeyType !== 'ed25519') throw new Error('Expected an Ed25519 public key');
+    pem = key.export({ format: 'pem', type: 'spki' }).toString();
+  }
+  const table = db.schema + '.on_behalf_of_clients';
+  return db.transaction(async client => {
+    if (action === 'add') {
+      await db.query(`INSERT INTO ${table}(client_id,service_owner) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [clientId, ownerOrKeyId], client);
+    }
+    const row = (await db.query<{service_owner: string; keys: Record<string,string>}>(
+      `SELECT service_owner, keys FROM ${table} WHERE client_id=$1 FOR UPDATE`, [clientId], client)).rows[0];
+    const keys = new Map(Object.entries(row?.keys ?? {}));
+    if (action === 'add') {
+      if (row?.service_owner !== ownerOrKeyId) throw new Error('Cannot change the registered service owner');
+      if (keys.has(keyId!) && keys.get(keyId!) !== pem) throw new Error('Use a new key ID to rotate a key');
+      keys.set(keyId!, pem!);
+      if (keys.size > 2) throw new Error('At most two keys can be registered per client');
+    } else if (action === 'remove') keys.delete(keyId!);
+    // Even when empty, the binding continues to constrain saved and deferred work.
+    if (row && action !== 'show') await db.query(`UPDATE ${table} SET keys=$2 WHERE client_id=$1`, [clientId, Object.fromEntries(keys)], client);
+    return { clientId, serviceOwner: row?.service_owner ?? null, keyIds: [...keys.keys()].sort() };
+  });
+}
+
 export async function manageInstallation(installation: Installation, [command, argument, ...remaining]: string[]) {
   if (command === 'check' || command === 'export') {
     const { model } = installation;
@@ -23,7 +63,7 @@ export async function manageInstallation(installation: Installation, [command, a
         version: model.document.version, digest: model.digest, document: model.document }) + '\n');
     } else console.log(JSON.stringify({ id: model.document.id, version: model.document.version, digest: model.digest,
       objects: model.objects.size, interfaces: model.interfaces.size, links: model.links.size, actions: model.actions.size, functions: model.functions.size }));
-  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'client-clearance', 'prepare', 'publish', 'activate', 'prune-projections', 'retire-semantic-index', 'reconcile-solution-install'].includes(command ?? '')) {
+  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'client-clearance', 'on-behalf-of', 'prepare', 'publish', 'activate', 'prune-projections', 'retire-semantic-index', 'reconcile-solution-install'].includes(command ?? '')) {
     const opened = openInstallation(installation);
     const { db } = opened;
     const adminUrl = process.env.ADMIN_DATABASE_URL ?? foundryEnv('ADMIN_DATABASE_URL');
@@ -47,6 +87,8 @@ export async function manageInstallation(installation: Installation, [command, a
         await setGrants(adminOrPrimary, publisher.owner, [{ resource: model.document.id, permission: 'manage_definition' }]);
       } else if (command === 'enable-owner-isolation') {
         console.log(JSON.stringify(await installOwnerIsolation(adminOrPrimary)));
+      } else if (command === 'on-behalf-of') {
+        console.log(JSON.stringify(await manageDelegation(adminOrPrimary, argument, remaining)));
       } else if (command === 'client-clearance') {
         const [clientId, json] = remaining;
         if (!clientId?.trim() || clientId.length > 200 || remaining.length !== (argument === 'set' ? 2 : 1)) {

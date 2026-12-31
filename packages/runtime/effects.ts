@@ -130,7 +130,7 @@ export class Effects {
       if (!row || row.state !== 'failed') throw new Conflict('Only a failed owned effect can be retried');
       access.require(row.ontology, 'apply_action', `${row.ontology}/action/${row.action}`);
       if (!await access.canReturn(row.requirements,client)) throw new Error('Effect data permissions changed');
-      for (const requirement of row.requirements as Requirement[]) access.require(requirement.ontology, requirement.permission, requirement.resource);
+      for (const requirement of row.requirements as Requirement[]) access.requireSaved(requirement);
       await access.refresh(client);
       await this.db.query(`UPDATE ${this.db.schema}.action_effects SET state='pending',attempts=0,available_at=now(),error=NULL WHERE id=$1`, [id], client);
       await this.db.query("SELECT pg_notify('eigos_automation','effect')", [], client);
@@ -205,7 +205,7 @@ export class Effects {
         const principal = decodePrincipal(claim.owner, row.scopes, actorOwner);
         const access = await Access.load(this.db, principal);
         if (!await access.canReturn(row.requirements)) throw new Error('Effect data permissions changed');
-        for (const requirement of row.requirements as Requirement[]) access.require(requirement.ontology, requirement.permission, requirement.resource);
+        for (const requirement of row.requirements as Requirement[]) access.requireSaved(requirement);
         this.check([row.handler]);
         executionSignal.throwIfAborted();
         try {

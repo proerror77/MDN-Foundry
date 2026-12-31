@@ -232,12 +232,12 @@ async function installation(t: TestContext) {
 }
 
 type Fixture = Awaited<ReturnType<typeof installation>>;
-async function gateway(t: TestContext, f: Fixture, driver?: WorkflowLlmDriver) {
+async function gateway(t: TestContext, f: Fixture, driver?: WorkflowLlmDriver, clientId?: string) {
   const config = readConfig({
     DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token,
   });
   const host = createHostApp(config, f.db, f.capabilities, f.model.document.id,
-    async credential => credential === token ? principal : { ...principal, owner: 'fixture-manager' },
+    async credential => credential === token ? { ...principal, clientId } : { ...principal, owner: 'fixture-manager' },
     undefined, { licenseGate: false, warmKernel: false, workflowLlmDriver: driver });
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -877,3 +877,62 @@ test('an ordinary Agent needs a delivered Action contract before its first mutat
   await reader.run(overview, new AbortController().signal);
   assert.equal((await objects.read(record)).revision, 2);
 });
+
+for (const missing of ['person', 'service', undefined] as const) {
+  test('delegated model admission for tools, direct trials and queued tasks, missing=' + (missing ?? 'none'), async t => {
+    staged(t);
+    t.mock.method(console, 'info', () => {});
+    const f = await installation(t);
+    const local = await modelFixture(t);
+    const service = 'fixture-manager', client = 'delegated-workflows';
+    await f.db.query(`INSERT INTO ${f.db.schema}.on_behalf_of_clients(client_id,service_owner) VALUES($1,$2)`, [client, service]);
+    const personal = await gateway(t, f, local.driver);
+    const delegated = await gateway(t, f, local.driver, client);
+    const automation = new Automation(f.db, f.metadata, f.capabilities.actions, local.driver);
+    const worker = createWorker(f.db, f.metadata, f.capabilities, local.driver, {}, { configuredWorkflows: true });
+    await f.grant(baseline.model);
+    await f.grant(baseline.model, true, service);
+    const workflow = await personal('save_workflow', body(baseline));
+    await personal('publish_workflow', publish(workflow.id, 1));
+    await delegated('save_rule', rule(workflow.id));
+    const run = await enqueue(f, automation, 'delegated');
+    const queued = await dispatch(f, automation, run.id);
+    const model = { provider: baseline.model.provider, model: baseline.model.name };
+    const before = await delegated('check_model_clearance', { ...model, targetType });
+    assert.equal(before.allowed, true);
+    if (missing) await f.grant(baseline.model, false, missing === 'person' ? principal.owner : service);
+    const allowed = !missing;
+    await t.test('service discovery and joint workflow choices', async () => {
+      const decision = await delegated('check_model_clearance', { ...model, targetType });
+      assert.equal(decision.cleared, missing !== 'service');
+      assert.deepEqual(decision.clearedModels, missing === 'service' ? [] : before.clearedModels);
+      assert.equal(decision.allowed, allowed);
+      assert.deepEqual(decision.allowedModels, allowed ? [model] : []);
+      if (missing) {
+        assert.notEqual(decision.policyDigest, before.policyDigest);
+        assert.equal(decision.deniedBy, missing);
+      }
+      const list = await delegated('list_cleared_models', { targetType });
+      assert.deepEqual(list.allowedModels, allowed ? [model] : []);
+      assert.equal(list.clearedModels.length, allowed ? 1 : 0);
+    });
+    await t.test('direct workflow step', async () => {
+      const receipt = await delegated('trial_workflow_step', {
+        workflowId: workflow.id, revision: 1, object: ref('delegated'), persistReceipt: false,
+      }, allowed ? 200 : 409);
+      if (missing) assert.match(receipt.error, new RegExp(missing, 'i'));
+      else assert.equal(receipt.status, 'completed');
+      assert.equal(local.sends.length, allowed ? 1 : 0);
+    });
+    await t.test('queued workflow step rechecks both grants after dispatch', async () => {
+      const sent = local.sends.length;
+      assert.equal(await worker.runOne(), true);
+      const [task] = await rows(f, 'tasks', 'id', queued.proposal_task);
+      assert.ok(task);
+      assert.equal(task.owner, principal.owner);
+      assert.equal(task.state, allowed ? 'completed' : 'failed', task.error);
+      if (missing) assert.match(task.error, new RegExp(missing, 'i'));
+      assert.equal(local.sends.length - sent, allowed ? 1 : 0);
+    });
+  });
+}

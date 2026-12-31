@@ -30,12 +30,13 @@ import { objectRefSchema, ontologyName, type LinkData, type ObjectRef } from '..
 import {
   mergePolicyRuleSummary,
   permissionSchema,
+  savedGrant,
   type Access,
   type CapturedObjectRead,
   type CapturedSetQuery,
-  type Permission,
   type PolicyRuleSummary,
   type Requirement,
+  type SavedGrant,
 } from './access.js';
 import type { Actions } from './actions.js';
 import { runCognitiveStepTrial, type CognitiveTrialToolTraceEntry } from './agent.js';
@@ -55,7 +56,7 @@ import type { Metadata, PublishedOntology } from './metadata.js';
 import {
   OutcomeUnknownError,
   configuredModelEgress,
-  readModelClearance,
+  executionModelPolicy, modelClearanceDenial,
   type ModelEgressGateway,
 } from './model-egress.js';
 import { Objects } from './objects.js';
@@ -433,7 +434,7 @@ interface WorkflowTrialAccessContext {
   linkTypes: string[];
   functionNames: string[];
   sourceNames: string[];
-  extraGrants: Array<{ ontology: string; permission: Permission; resource: string }>;
+  extraGrants: SavedGrant[];
   propertyGrants: Array<{ type: string; property: string }>;
   queriedObjectTypes: string[];
   queriedObjectTypePolicies: WorkflowTrialQueriedObjectType[];
@@ -482,6 +483,7 @@ const workflowTrialAccessContextSchema = z.object({
     ontology: z.string(),
     permission: permissionSchema,
     resource: z.string(),
+    concreteProperty: z.string().optional(),
   })).default([]),
   propertyGrants: z.array(z.object({ type: z.string(), property: z.string() })).default([]),
   queriedObjectTypes: z.array(z.string()).default([]),
@@ -1544,14 +1546,15 @@ export class WorkflowTrials {
           model,
           caseTargetType && model.objects.has(caseTargetType) ? caseTargetType : undefined,
         );
-        const clearance = await readModelClearance(
+        const { owner, grant: clearance, deniedBy } = await executionModelPolicy(
           this.db,
-          access.principal.owner,
+          access,
           variant.llm.model.provider,
           variant.llm.model.name,
+          requiredClassification,
         );
         const admission = validateWorkflowLlmModel(variant.llm.model, {
-          owner: access.principal.owner,
+          owner,
           requiredClassification,
           clearance,
           driver: installedDriver,
@@ -1563,7 +1566,7 @@ export class WorkflowTrials {
             reason: admission.reason,
             message: admission.reason === 'model_unsupported'
               ? 'Installed Workflow driver does not support the configured model'
-              : 'Owner clearance does not cover the configured Workflow model and classification',
+              : modelClearanceDenial(deniedBy),
             validationFn,
             effectiveModel,
           });
@@ -2332,7 +2335,7 @@ export class WorkflowTrials {
     const linkTypes = new Set<string>();
     const functionNames = new Set<string>();
     const sourceNames = new Set<string>();
-    const extraGrantMap = new Map<string, { ontology: string; permission: Permission; resource: string }>();
+    const extraGrantMap = new Map<string, SavedGrant>();
     const propertyGrantMap = new Map<string, { type: string; property: string }>();
     const queriedObjectTypeMap = new Map<string, WorkflowTrialQueriedObjectType>();
     const queriedPropertyMap = new Map<string, WorkflowTrialQueriedProperty>();
@@ -2403,12 +2406,8 @@ export class WorkflowTrials {
     };
 
     const addExtraGrant = (req: Requirement) => {
-      const key = `${req.ontology}\0${req.permission}\0${req.resource}`;
-      extraGrantMap.set(key, {
-        ontology: req.ontology,
-        permission: req.permission,
-        resource: req.resource,
-      });
+      const grant = savedGrant(req);
+      extraGrantMap.set(JSON.stringify(grant), grant);
     };
 
     const consumeSetQuery = (sq: CapturedSetQuery) => {
@@ -2721,7 +2720,8 @@ export class WorkflowTrials {
         (a, b) =>
           a.ontology.localeCompare(b.ontology, 'en')
           || a.permission.localeCompare(b.permission, 'en')
-          || a.resource.localeCompare(b.resource, 'en'),
+          || a.resource.localeCompare(b.resource, 'en')
+          || (a.concreteProperty ?? '').localeCompare(b.concreteProperty ?? '', 'en'),
       ),
       propertyGrants: [...propertyGrantMap.values()].sort(
         (a, b) => a.type.localeCompare(b.type, 'en') || a.property.localeCompare(b.property, 'en'),
@@ -2962,7 +2962,7 @@ export class WorkflowTrials {
 
     // 3c. Fail-closed catch-all for any additional recorded grants (e.g. dispatch_source or cross-ontology).
     for (const grant of ctx.extraGrants) {
-      access.require(grant.ontology, grant.permission, grant.resource, true);
+      access.requireSaved(grant, true);
     }
 
     // 4. Property-level view_property grants & static property classifications.
