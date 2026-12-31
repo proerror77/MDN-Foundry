@@ -41,6 +41,12 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
   interfaceTypes: [
     scenarioInterface,
     {
+      apiName: 'DeniedInterface', description: 'Classified interface',
+      classification: { sensitivity: 'CONFIDENTIAL', compartments: ['CONTRACT'] },
+      properties: { id: { description: 'Identifier', schema: { type: 'string' }, required: true } },
+      optionalProperties: [], links: {}, actions: {},
+    },
+    {
       apiName: 'Auditable',
       description: 'Common auditable interface across Order and Item',
       properties: {
@@ -99,6 +105,7 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
       primaryKey: 'id',
       titleProperty: 'title',
       interfaces: {
+        DeniedInterface: { properties: { id: 'id' }, links: {}, actions: {} },
         Auditable: {
           properties: { id: 'id', label: 'title' },
           links: {},
@@ -125,6 +132,12 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
     scenarioObjectType,
   ],
   linkTypes: [
+    {
+      apiName: 'DeniedLink', description: 'Classified relation',
+      classification: { sensitivity: 'CONFIDENTIAL', compartments: ['RELATION'] },
+      from: { type: 'Order', name: 'relatedItems', cardinality: 'many' },
+      to: { type: 'Item', name: 'relatedOrders', cardinality: 'many' },
+    },
     {
       apiName: 'HasItem',
       description: 'Order contains Item',
@@ -544,13 +557,14 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.equal(mcpSqlPayload.rows[0]?.total, 3);
   const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
   const sensitive: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['COST'] };
+  const counts = [
+    ['objectTypes', 'Item', internal],
+    ['objectTypes', 'DeniedSummary', { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] }],
+    ['interfaces', 'DeniedInterface', { sensitivity: 'CONFIDENTIAL', compartments: ['CONTRACT'] }],
+    ['linkTypes', 'DeniedLink', { sensitivity: 'CONFIDENTIAL', compartments: ['RELATION'] }],
+  ] as const;
   for (const transport of ['HTTP', 'MCP']) {
-    for (const [kind, args] of Object.entries({
-      star: { query: 'SELECT * FROM "Item"' },
-      visible: { query: 'SELECT "id" FROM "Item"' },
-      plan: { query: 'SELECT "restrictedCost" AS "amount" FROM "Item"', explain: true },
-      error: { query: 'SELECT "unknownField" FROM "Item"' },
-    })) {
+    const sql = async (args: { query: string; explain?: boolean }, error = false) => {
       let content: string, label: Classification | undefined;
       if (transport === 'HTTP') {
         const response = await fetch(baseUrl + '/api/v2/ontologies/' + sqlSuiteDoc.id + '/sql/query', {
@@ -558,15 +572,32 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
           body: JSON.stringify(args),
         });
         content = await response.text();
-        assert.equal(response.status, kind === 'error' ? 400 : 200, content.slice(0, 200));
+        assert.equal(response.status, error ? 400 : 200, content.slice(0, 200));
         label = JSON.parse(response.headers.get('mdn-classification') ?? 'null') ?? undefined;
       } else {
         const { result } = await mcpCall('tools/call', { name: 'query_ontology_sql', arguments: args });
         assert.ok(result);
-        assert.equal(Boolean(result.isError), kind === 'error', result.content?.[0]?.text);
+        assert.equal(Boolean(result.isError), error, result.content?.[0]?.text);
         content = result.content![0]!.text;
         label = result._meta?.['mdn.foundry/classification'];
       }
+      return { content, label };
+    };
+    for (const [field, name, expected] of counts) {
+      const relation = (field === 'linkTypes' ? '"links".' : '') + '"' + name + '"';
+      const { content, label } = await sql({ query: 'SELECT COUNT(*) AS total FROM ' + relation });
+      const { readEvidence, rows } = JSON.parse(content);
+      assert.deepEqual(readEvidence[field], [name]);
+      assert.equal(rows[0].total, name === 'Item' ? 2 : 0);
+      if (!isDeepStrictEqual(label, expected)) failures.push(transport + ' count ' + name + ' ' + JSON.stringify(label));
+    }
+    for (const [kind, args] of Object.entries({
+      star: { query: 'SELECT * FROM "Item"' },
+      visible: { query: 'SELECT "id" FROM "Item"' },
+      plan: { query: 'SELECT "restrictedCost" AS "amount" FROM "Item"', explain: true },
+      error: { query: 'SELECT "unknownField" FROM "Item"' },
+    })) {
+      const { content, label } = await sql(args, kind === 'error');
       if (kind === 'visible') assert.doesNotMatch(content, /restrictedCost/);
       else assert.match(content, /restrictedCost/);
       if (kind === 'plan') assert.match(JSON.parse(content).explainPlan, /restrictedCost/);

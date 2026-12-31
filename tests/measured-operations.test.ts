@@ -232,7 +232,7 @@ test('measured responses on HTTP and MCP', async t => {
     list_compute_outcomes: confidential('catalogue', 'outcome'),
     summarize_compute_outcomes: confidential('catalogue', 'artifact', 'endpoint', 'invocation', 'outcome'),
     compare_canary_outcomes: binding,
-    query_ontology: fields, query_ontology_sql: kernel ? fields : internal, evaluate_ontology: calculation,
+    query_ontology: fields, query_ontology_sql: kernel ? fields : confidential('catalogue', 'entity'), evaluate_ontology: calculation,
     stream_ontology_function: calculation, execute_ontology: fields,
     describe_ontology: confidential('catalogue', 'entity', 'field', 'relation', 'command', 'calculation'),
   };
@@ -247,6 +247,12 @@ test('measured responses on HTTP and MCP', async t => {
     assert.ok(Object.hasOwn(expected, name), 'No expected label for ' + operation);
     responses.push({ operation, body, classification });
   };
+  if (kernel) await t.test('SQL read evidence names the ontology even without a relation', async () => {
+    const response = await post('/api/v2/ontologies/' + document.id + '/sql/query', { query: 'SELECT 1 AS value' });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).readEvidence.ontology, document.id);
+    checkLabel(JSON.parse(response.headers.get('mdn-classification') ?? 'null'), catalogue, 'SQL ontology');
+  });
   for (const [name, input] of Object.entries(services)) {
     const response = await post('/ontology/services/' + name, input);
     const body = await response.text();
