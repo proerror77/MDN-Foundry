@@ -794,7 +794,7 @@ test('ComponentSourceEgress integrates circuit breaker, Retry-After, read-reconc
 });
 
 for (const kind of ['in-process', 'component', 'component with PostgreSQL permits']) {
-  test(`one provider slot is enough for a ${kind} data source read`, async t => {
+  test(`one provider slot is enough for data source reads (${kind})`, async t => {
     const f = await fixture();
     t.after(f.close);
     const provider = 'TestInventory';
@@ -802,12 +802,17 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
       [provider]: { maxConcurrent: 1, maxConcurrentPerOwner: 1, circuitBreaker: { failureThreshold: 1, cooldownMs: 60_000 } },
     }, { emitEvents: false, ...(kind === 'component with PostgreSQL permits' && { db: f.db }) });
     const snapshot = () => resilience.snapshotAsync(provider, principal.owner);
+    const entered = deferred(), release = deferred();
     let calls = 0;
     const fetchInventory = async () => {
       const held = await snapshot();
       assert.equal(held.inflight, 1);
       assert.equal(held.ownerInflight, 1);
-      return { status: ++calls === 1 ? 200 : 503, contentType: 'application/json', body: '{}' };
+      if (++calls === 2) {
+        entered.resolve();
+        await release.promise;
+      }
+      return { status: calls < 3 ? 200 : 503, contentType: 'application/json', body: '{}' };
     };
     const egress = new ComponentSourceEgress({ [provider]: { baseUrl: 'https://inventory.example.test/', methods: ['GET'] } },
       fetchInventory, () => {}, undefined, resilience);
@@ -816,9 +821,22 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
     t.mock.method(host, 'health', async () => ({ protocol: 3, maxima: limits }));
     t.mock.method(host, 'upload', async () => ({ cached: false }));
     t.mock.method(host, 'invoke', async (_sha: string, _input: string, _limits: unknown, _signal: unknown, callback: FunctionCallback) => {
-      const response = await fetch(callback.url, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ token: callback.token, operation: 'outgoing', arguments: { request: { method: 'GET', path: '/items' } } }) });
-      const answer = await response.json();
+      const outgoing = async () => {
+        const response = await fetch(callback.url, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
+          body: JSON.stringify({ token: callback.token, operation: 'outgoing', arguments: { request: { method: 'GET', path: '/items' } } }) });
+        return response.json();
+      };
+      if (calls === 1) {
+        // A simultaneous callback needs its own slot. A subsequent one can reuse the first.
+        const active = outgoing();
+        try {
+          await Promise.race([entered.promise, active]);
+          assert.equal((await outgoing()).error?.code, 'unavailable');
+        } finally { release.resolve(); }
+        assert.equal((await active).result.status, 200);
+      }
+      const answer = await outgoing();
+      assert.equal((await snapshot()).inflight, 1);
       return { output: JSON.stringify(answer.result ?? answer.error), fuelUsed: 1, ms: 1 };
     });
     const components = new ComponentFunctions(f.db, async () => host, { egress });
@@ -845,7 +863,7 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
     assert.deepEqual(await read(), { status: 503, contentType: 'application/json', body: '{}' });
     assert.equal((await snapshot()).providerCircuit?.state, 'open');
     await assert.rejects(read(), err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open');
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
   });
 }
 
