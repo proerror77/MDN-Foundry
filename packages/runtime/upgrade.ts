@@ -2191,6 +2191,9 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
 
 async function expandAgentRunEgress(db: Database, opts: ResolvedOnlineMigrationOptions) {
   await ensureColumnOnline(db, { table: 'process_notifications', column: 'agent_binding', definition: 'jsonb' }, opts);
+  await ensureColumnOnline(db, {
+    table: 'process_notification_delivery_attempts', column: 'operator_reconciliation', definition: 'boolean',
+  }, opts);
   await ensureColumnOnline(db, { table: 'notification_egress_targets', column: 'workflow', definition: 'uuid' }, opts);
   await ensureCheckConstraintOnline(db, {
     table: 'notification_egress_targets',

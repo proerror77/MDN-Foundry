@@ -1919,7 +1919,8 @@ export class NotificationEgressDispatcher {
         const finalRenew = await this.db.query(
           `UPDATE ${s}.process_notifications
               SET delivery_claim_expires_at = $3::timestamptz,
-                  delivery_state = CASE WHEN egress_type = 'agent_run' THEN 'delivery_unknown' ELSE delivery_state END
+                  delivery_state = CASE WHEN agent_binding IS NOT NULL OR egress_type = 'agent_run'
+                                        THEN 'delivery_unknown' ELSE delivery_state END
             WHERE id = $1
               AND delivery_claim_token = $2
               AND delivery_claim_expires_at > $4::timestamptz
@@ -2111,6 +2112,7 @@ export class NotificationEgressDispatcher {
       error: string | null;
       reconciled?: boolean;
       explicitReconcile?: boolean;
+      operatorReconciliation?: boolean;
       retryAt?: Date;
       claimToken?: string;
       now: Date;
@@ -2204,9 +2206,9 @@ export class NotificationEgressDispatcher {
          id, notification_id, owner, tenant_id, ontology, delivery_id,
          attempt_number, egress_target, egress_type,
          outcome, resulting_delivery_state, http_status, business_code,
-         receipt_id, error, delivery_semantics, recorded_at
+         receipt_id, error, delivery_semantics, recorded_at, operator_reconciliation
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::timestamptz)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::timestamptz,$18)
        RETURNING *`,
       [
         randomUUID(),
@@ -2226,6 +2228,7 @@ export class NotificationEgressDispatcher {
         params.error,
         NOTIFICATION_DELIVERY_SEMANTICS,
         nowIso,
+        params.operatorReconciliation ?? null,
       ],
       tx,
     );
@@ -2524,6 +2527,7 @@ export class NotificationEgressDispatcher {
           error: input.outcome === 'rejected' ? (input.error ?? 'Reconciled as rejected') : null,
           reconciled: true,
           explicitReconcile: true,
+          operatorReconciliation: true,
           now,
         });
         const updated = (
@@ -2569,7 +2573,7 @@ export class NotificationEgressDispatcher {
         'available_at <= $4::timestamptz',
         `state = 'delivered'`,
         `(delivery_claim_token IS NULL OR delivery_claim_expires_at <= $4::timestamptz)`,
-        `(egress_type IS DISTINCT FROM 'agent_run' OR EXISTS (
+        `((agent_binding IS NULL AND egress_type IS DISTINCT FROM 'agent_run') OR EXISTS (
             SELECT 1 FROM ${this.db.schema}.process_notification_dispatch d
              WHERE d.notification_id = process_notifications.id AND d.delivery_state = 'pending'
                AND d.available_at <= $4::timestamptz
