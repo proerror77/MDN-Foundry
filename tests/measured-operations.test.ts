@@ -120,7 +120,7 @@ test('measured responses on HTTP and MCP', async t => {
   const type = 'SampleEntity', link = 'connectedSamples';
   const text = { description: 'Text', schema: { type: 'string' }, required: true };
   const document: OntologyDocument = {
-    id: 'PlatformFixture', version: '2', classification: label('PlatformFixture'), interfaceTypes: [], dataSources: [],
+    id: 'PlatformFixture', version: 'DistinctCatalogueVersion', classification: label('PlatformFixture'), interfaceTypes: [], dataSources: [],
     objectTypes: [{ apiName: type, displayName: 'Entity', description: 'Sample', primaryKey: 'id', titleProperty: 'id', interfaces: {},
       classification: label(type), properties: { id: text, specialField: { ...text, classification: label('specialField') },
         coordinates: { description: 'Location', required: false, schema: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' } } } },
@@ -282,10 +282,11 @@ test('measured responses on HTTP and MCP', async t => {
       checkLabel(classification, expected[operation.replace(/^ontology_/, '')]!, operation);
     }
   });
+  const classifiedNames = { ...names, [document.version]: 'catalogue', [model.digest]: 'catalogue' };
   await t.test('every classified name in a response contributes its compartment', () => {
     const seen = new Set<string>();
     for (const { operation, body, classification } of responses) {
-      for (const [name, compartment] of Object.entries(names)) {
+      for (const [name, compartment] of Object.entries(classifiedNames)) {
         if (!body.includes(name)) continue;
         seen.add(compartment);
         assert.ok(classification?.compartments.includes(compartment), operation + ' missed ' + name);
@@ -299,7 +300,14 @@ test('measured responses on HTTP and MCP', async t => {
   assert.deepEqual(new Set(Object.keys(services)), gateway.measuredServices);
   assert.deepEqual(new Set(Object.keys(tools)), gateway.measuredTools);
 
-  await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking'`, [principal.owner]);
+  const markings = [...new Set(Object.values(names))];
+  const hide = async (missing: string[]) => {
+    await db.query(`INSERT INTO ${db.schema}.security_memberships SELECT $1,'marking',name FROM unnest($2::text[]) AS name
+      ON CONFLICT DO NOTHING`, [principal.owner, markings]);
+    await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking' AND name=ANY($2::text[])`,
+      [principal.owner, missing]);
+  };
+  await hide(['catalogue']);
   for (const [mode, input] of Object.entries({ index: {}, search: { query: type }, exact: { names: [type] } })) {
     await t.test('filtered discovery still names its ontology in ' + mode, async () => {
       const result = await callTool('describe_ontology', input);
@@ -313,22 +321,25 @@ test('measured responses on HTTP and MCP', async t => {
       checkLabel(result._meta?.['mdn.foundry/classification'], catalogue, mode);
     });
   }
-  await t.test('classified names in filtered results and errors still carry their compartments', async () => {
-    const missed: string[] = [];
-    const verify = (operation: string, body: string, classification?: Classification) => {
-      if (!classification) return; // Unknown labels already prevent model forwarding.
-      for (const [name, compartment] of Object.entries(names)) {
-        if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
+  for (const missing of [['catalogue'], markings.filter(name => name !== 'catalogue'), ['field']]) {
+    await t.test('classified names in results and errors without ' + missing.join(', '), async () => {
+      await hide(missing);
+      const missed: string[] = [];
+      const verify = (operation: string, body: string, classification?: Classification) => {
+        if (!classification) return; // Unknown labels already prevent model forwarding.
+        for (const [name, compartment] of Object.entries(classifiedNames)) {
+          if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
+        }
+      };
+      for (const [name, input] of Object.entries(services)) {
+        const response = await post('/ontology/services/' + name, input);
+        verify(name, await response.text(), JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
       }
-    };
-    for (const [name, input] of Object.entries(services)) {
-      const response = await post('/ontology/services/' + name, input);
-      verify(name, await response.text(), JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
-    }
-    for (const [name, input] of Object.entries(tools)) {
-      const result = await callTool(name, input);
-      verify(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
-    }
-    assert.deepEqual(missed, []);
-  });
+      for (const [name, input] of Object.entries(tools)) {
+        const result = await callTool(name, input);
+        verify(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
+      }
+      assert.deepEqual(missed, []);
+    });
+  }
 });
