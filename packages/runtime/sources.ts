@@ -8,7 +8,7 @@ import { Tasks, type Task } from './tasks.js';
 import { Access } from './access.js';
 import type { PublishedOntology } from './metadata.js';
 import { appendTrace } from './execution-trace.js';
-import { activeProviderResilienceScope } from './external-operations.js';
+import { activeProviderResilienceScope, type ActiveProviderResilienceScope } from './external-operations.js';
 import { ProviderResilience } from './provider-budgets.js';
 
 export interface SourceReadOptions {
@@ -66,22 +66,26 @@ export class Sources {
     const invoke = () => this.resilience.execute(
       provider,
       { owner: principal.owner, allowReadReconcile: options?.allowReadReconcile, operation: mapping.function },
-      permit => activeProviderResilienceScope.run(
-        {
+      permit => {
+        const scope: ActiveProviderResilienceScope = {
           provider,
           resilience: this.resilience,
           permitHeld: this.resilience.hasPolicy(provider),
           sourcePermit: { owner: principal.owner, permit, busy: false },
           signal,
-        },
-        () => this.functions.invoke(model, mapping.function, input, {
+        };
+        return activeProviderResilienceScope.run(scope, () => this.functions.invoke(model, mapping.function, input, {
           principal,
           objects: new Objects(this.db, model, access),
           signal,
           taskId: task?.id,
           ...(task && tasks ? { execution: { task, tasks } } : {}),
-        }),
-      ),
+        })).finally(() => {
+          // A scheduled continuation may retain the async scope after the read ends.
+          scope.permitHeld = false;
+          delete scope.sourcePermit;
+        });
+      },
       signal,
     );
     // A new execution step can request a fresh read when a saved observation no longer qualifies.
