@@ -1,7 +1,7 @@
 # Classification of gateway reads
 
 MCP `tools/call` places the label in `result._meta["mdn.foundry/classification"]`.
-HTTP reads under `/ontology/services/*` send the same JSON in `mdn-classification`.
+HTTP reads under `/ontology/services/*` and `/api/v2/ontologies/:ontology/sql/query` send the same JSON in `mdn-classification`.
 Both include errors returned by the operation. An error can contain data from an earlier read.
 
 ```json
@@ -20,6 +20,7 @@ or cannot be measured. It logs one `classification_unavailable` warning with onl
 ## Coverage
 
 The gateway records queries, SQL, Functions, code mode and filtered discovery.
+SQL can mask a cell with NULL while still showing its column name. A name in the returned columns, an explanation plan or a kernel error contributes the column classification. This also applies to SQL Functions and the model egress check. A hidden column that is absent from the answer contributes no label just because it exists.
 The [gateway's measuredServices and measuredTools sets](../apps/gateway/host.ts) list the exact operations.
 The same service list covers HTTP and the corresponding `ontology_*` MCP tools.
 

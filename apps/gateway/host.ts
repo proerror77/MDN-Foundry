@@ -856,15 +856,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     if (service.httpOnly) res.set('Cache-Control', 'private, no-store');
     return service.invoke(principal(req), input, org);
   };
+  const measuredHttpRead = <T>(req: Request, res: express.Response, operation: string, run: () => Promise<T>) =>
+    Access.measureRequest(db, principal(req), run, label => {
+      if (label) res.set(classificationHeader, JSON.stringify(label));
+      else warnUnknownClassification(operation);
+    });
   app.post('/ontology/services/:operation', async (req, res) => {
     const operation = req.params.operation;
     const service = services.get(operation);
     const run = () => invokeService(req, res);
     if (service && !service.write && measuredServices.has(operation)) {
-      const value = await Access.measureRequest(db, principal(req), run, label => {
-        if (label) res.set(classificationHeader, JSON.stringify(label));
-        else warnUnknownClassification(operation);
-      });
+      const value = await measuredHttpRead(req, res, operation, run);
       res.json(value);
       return;
     }
@@ -1295,7 +1297,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body, req)));
   app.post('/api/v2/ontologies/:ontology/sql/query', async (req, res) => {
     const ontology = ontologyName.parse(String(req.params.ontology));
-    res.json(await sqlQuery(principal(req), req.body, ontology, req));
+    res.json(await measuredHttpRead(req, res, 'query_ontology_sql', () => sqlQuery(principal(req), req.body, ontology, req)));
   });
   mountDatasetRoutes(app, {
     db,

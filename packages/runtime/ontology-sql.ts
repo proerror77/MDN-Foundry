@@ -812,10 +812,45 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     ...(options.explain ? { explain: true } : {}),
   };
 
+  // NULL masks the value, but column names also occur in plans and in the
+  // kernel's valid-field suggestions. Only measure names exposed by this result.
+  const observeColumnNames = (text: string) => {
+    const names = new Set(text.match(/[A-Za-z0-9_]+/g));
+    for (const spec of objectSpecs) {
+      const type = model.object(spec.name);
+      for (const column of spec.columns) {
+        if (column.hidden && names.has(column.name)) {
+          access.observeClassification(combineClassification(model.document.classification, type.classification,
+            type.properties[column.name]?.classification));
+        }
+      }
+    }
+    for (const spec of interfaceSpecs) {
+      const contract = model.interfaces.get(spec.name)!;
+      for (const column of spec.columns) {
+        if (names.has(column.name)) {
+          access.observeClassification(combineClassification(model.document.classification, contract.classification,
+            contract.properties[column.name]?.classification));
+        }
+      }
+      for (const impl of spec.implementations) {
+        const type = model.object(impl.objectType);
+        for (const column of impl.columns) {
+          if (column.hidden && column.source && names.has(column.source)) {
+            access.observeClassification(combineClassification(model.document.classification, type.classification,
+              type.properties[column.source]?.classification));
+          }
+        }
+      }
+    }
+  };
+
   let response;
   try {
     response = await kernel.sqlQuery(payload);
+    observeColumnNames([...response.columns.map(column => column.name), response.explainPlan].join(' '));
   } catch (error) {
+    if (error instanceof Error) observeColumnNames(error.message);
     if (error instanceof KernelFailed) {
       if (error.lost) registry?.lost?.(db, model);
       throw new ServiceUnavailable(error.message);
