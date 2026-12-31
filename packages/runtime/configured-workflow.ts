@@ -3,7 +3,8 @@ import { combineClassification, internalClassification } from '../ontology/class
 import { cognitiveContextSchema, cognitiveManifest, cognitiveStepSchema, type CognitiveStep } from './cognitive-workflow.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
-import { readModelClearance } from './model-egress.js';
+import type { Access } from './access.js';
+import { executionModelPolicy, modelClearanceDenial } from './model-egress.js';
 import type { Task } from './tasks.js';
 import { configuredDriver, validateWorkflowLlmModel, type WorkflowLlmDriver } from './workflow-llm.js';
 import { readWorkflowRevision } from './workflow-records.js';
@@ -33,17 +34,18 @@ export function workflowLlmClassification(model: PublishedOntology, targetType?:
     targetType ? model.object(targetType).classification : undefined);
 }
 
-export async function admitWorkflowLlm(db: Database, model: PublishedOntology, owner: string,
-  llm: NonNullable<CognitiveStep['llm']>, driver?: WorkflowLlmDriver, client?: Sql, targetType?: string) {
+export async function admitWorkflowLlm(db: Database, model: PublishedOntology, access: Access,
+  llm: NonNullable<CognitiveStep['llm']>, driver?: WorkflowLlmDriver, client?: Sql, targetType?: string, scopeOwner?: string) {
   const installed = configuredDriver(driver);
   if (!installed) throw new ConfiguredWorkflowRejected('Configured Workflow driver capability is unavailable');
-  const clearance = await readModelClearance(db, owner, llm.model.provider, llm.model.name, client);
+  const requiredClassification = workflowLlmClassification(model, targetType);
+  const { owner, grant: clearance, deniedBy } = await executionModelPolicy(db, access, llm.model.provider, llm.model.name, requiredClassification, client, scopeOwner);
   const admission = validateWorkflowLlmModel(llm.model, {
-    owner, requiredClassification: workflowLlmClassification(model, targetType), clearance, driver: installed,
+    owner, requiredClassification, clearance, driver: installed,
   });
   if (!admission.allowed) throw new ConfiguredWorkflowRejected(admission.reason === 'model_unsupported'
     ? 'Installed Workflow driver does not support the configured model'
-    : 'Owner clearance does not cover the configured Workflow model and classification');
+    : modelClearanceDenial(deniedBy));
   return installed;
 }
 
@@ -75,7 +77,7 @@ export async function resolveQueuedWorkflowLlm(db: Database, row: QueuedWorkflow
 }
 
 export async function resolveConfiguredTask(db: Database, metadata: Metadata, model: PublishedOntology,
-  task: Task, driver?: WorkflowLlmDriver) {
+  task: Task, access: Access, driver?: WorkflowLlmDriver) {
   if (!task.cognitive_context && !task.request_id.startsWith('workflow-proposal:')) return;
   const { rows: [run] } = await db.query<QueuedWorkflow>(`SELECT run.id,run.owner,run.ontology,run.release,
       run.workflow_id,run.workflow_revision,run.workflow_llm_digest,run.body,run.object_ref,run.proposal_scenario,
@@ -100,6 +102,6 @@ export async function resolveConfiguredTask(db: Database, metadata: Metadata, mo
       throw new ConfiguredWorkflowRejected('Configured Workflow requires its original active Ontology release');
   };
   await assertActive();
-  const installed = await admitWorkflowLlm(db, model, task.owner, effective.configuration, driver, undefined, object.type);
+  const installed = await admitWorkflowLlm(db, model, access, effective.configuration, driver, undefined, object.type);
   return { ...effective, driver: installed, assertActive };
 }

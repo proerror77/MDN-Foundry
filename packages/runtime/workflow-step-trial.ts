@@ -175,7 +175,7 @@ export class WorkflowStepTrials {
       const installed = await admitWorkflowLlm(
         this.db,
         model,
-        owner,
+        access,
         effectiveLlm,
         this.driver as WorkflowLlmDriver | undefined,
         undefined,
@@ -202,20 +202,20 @@ export class WorkflowStepTrials {
     );
     const currentRequiredClassification = () =>
       combineClassification(staticRequiredClassification, access.exportedClassification());
-    const egress = new ModelEgress(this.db, owner, effectiveModelName, effectiveProvider, this.modelEgress);
+    const egress = new ModelEgress(this.db, access, effectiveModelName, effectiveProvider, this.modelEgress);
     const initialDecision = await egress.decide(currentRequiredClassification(), Boolean(configured));
-    if (!initialDecision.allowed) throw new ModelEgressDenied();
+    if (!initialDecision.allowed) throw new ModelEgressDenied(initialDecision.deniedBy);
 
     const objects = new Objects(this.db, model, access);
     const targetObject = await objects.read(input.object);
     const postReadDecision = await egress.decide(currentRequiredClassification(), Boolean(configured));
-    if (!postReadDecision.allowed || !await access.canDisclose(access.dataRequirements())) throw new ModelEgressDenied();
+    if (!postReadDecision.allowed || !await access.canDisclose(access.dataRequirements())) throw new ModelEgressDenied(postReadDecision.deniedBy);
 
     const measured = await access.measureEgress(async () => buildCognitivePromptCatalogue(model, access,
       this.sandbox, { ...effectiveProposal, object: input.object }), postReadDecision.clearance);
     const visibleCatalogue = measured.result;
-    if (!(await egress.decide(combineClassification(currentRequiredClassification(), measured.classification),
-      Boolean(configured))).allowed || !await access.canDisclose(measured.requirements)) throw new ModelEgressDenied();
+    const catalogueDecision = await egress.decide(combineClassification(currentRequiredClassification(), measured.classification), Boolean(configured));
+    if (!catalogueDecision.allowed || !await access.canDisclose(measured.requirements)) throw new ModelEgressDenied(catalogueDecision.deniedBy);
 
     const trialId = randomUUID();
     const attempt = randomUUID();
@@ -293,12 +293,12 @@ export class WorkflowStepTrials {
           }
           const parsed = schema.parse(rawInput);
           const check = await egress.decide(currentRequiredClassification(), Boolean(configured));
-          if (!check.allowed) throw new ModelEgressDenied();
+          if (!check.allowed) throw new ModelEgressDenied(check.deniedBy);
           try {
             const toolResult = await runWithoutComputeBridge(() => run(parsed));
             const postToolCheck = await egress.decide(currentRequiredClassification(), Boolean(configured));
             if (!postToolCheck.allowed || !await access.canDisclose(access.dataRequirements())) {
-              throw new ModelEgressDenied();
+              throw new ModelEgressDenied(postToolCheck.deniedBy);
             }
             return toolResult;
           } catch (error) {
@@ -388,7 +388,7 @@ export class WorkflowStepTrials {
           policyDigest: decision.policyDigest,
           code: decision.allowed ? 'access_revoked' : 'egress_policy_denied',
         }).catch(() => {});
-        throw new ModelEgressDenied();
+        throw new ModelEgressDenied(decision.deniedBy);
       }
       signal.throwIfAborted();
       if (configured && closing) throw new ModelEgressDenied();

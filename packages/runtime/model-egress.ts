@@ -4,7 +4,7 @@ import { jcsDigest } from '../core/canonical-json.js';
 import { foundryEnv } from '../core/env-compat.js';
 import { OutcomeUnknownError } from '../core/errors.js';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, ServiceUnavailable, StructuredError, digest, requireScope } from '../core/identity.js';
-import { allowsClassification, classificationSchema, combineClassification, internalClassification, type Classification } from '../ontology/classification.js';
+import { allowsClassification, classificationSchema, combineClassification, internalClassification, intersectClearances, type Classification } from '../ontology/classification.js';
 import { ontologyName } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import {
@@ -213,7 +213,9 @@ export async function setModelClearance(db: Database, raw: unknown, client: Sql 
 }
 
 export class ModelEgressDenied extends Error {
-  constructor() { super('Data is unavailable to the selected model'); }
+  constructor(deniedBy?: DeniedBy) {
+    super(deniedBy ? modelClearanceDenial(deniedBy) : 'Data is unavailable to the selected model');
+  }
 }
 
 async function modelClearanceRow(db: Database, owner: string, provider: string, model: string, client?: Sql) {
@@ -237,6 +239,51 @@ export async function listOwnerModelClearances(db: Database, owner: string, clie
     client,
   );
   return rows.map(row => modelClearanceSchema.parse({ owner, ...row }));
+}
+
+type DeniedBy = 'person' | 'service' | 'both';
+
+export function modelClearanceDenial(deniedBy?: DeniedBy) {
+  const who = deniedBy === 'both' ? 'Person and service' : deniedBy === 'person' ? 'Person' : deniedBy === 'service' ? 'Service' : 'Owner';
+  return deniedBy ? who + ' clearance does not cover this model and classification'
+    : 'Owner clearance does not cover the configured Workflow model and classification';
+}
+
+/** Read both grants in one snapshot. Discovery is about the service's model.
+ * A model run by Foundry additionally requires the initiating person's grant. */
+async function modelPolicies(db: Database, subject: Access | string, client?: Sql,
+  key?: { provider: string; model: string }, scopeOwner?: string) {
+  const service = typeof subject === 'string' ? undefined : subject.serviceOwner;
+  const person = typeof subject === 'string' ? subject : service ? subject.actorOwner : scopeOwner ?? subject.principal.owner;
+  const { rows } = await db.query(
+    `SELECT owner, provider, model, active, clearance FROM ${db.schema}.model_clearances
+     WHERE owner=ANY($1::text[]) ${key ? 'AND provider=$2 AND model=$3' : 'AND active'}
+     ORDER BY provider, model`,
+    [[person, ...(service ? [service] : [])], ...(key ? [key.provider, key.model] : [])], client);
+  const grants = rows.map(row => modelClearanceSchema.parse(row));
+  const candidates = grants.filter(grant => grant.owner === (service ?? person) && grant.active);
+  const byOwner = new Map(grants.map(grant => [JSON.stringify([grant.owner, grant.provider, grant.model]), grant]));
+  function evaluate(provider: string, model: string, required: Classification) {
+    const lookup = (owner: string) => byOwner.get(JSON.stringify([owner, provider, model]));
+    const own = lookup(person), other = service ? lookup(service) : undefined;
+    const personal = own?.active ? own.clearance : undefined;
+    const external = other?.active ? other.clearance : undefined;
+    const effective = !service ? personal : personal && external && intersectClearances(personal, external);
+    const grant = effective && { owner: person, provider, model, active: true, clearance: effective };
+    const personAllowed = Boolean(personal && allowsClassification(personal, required));
+    const serviceAllowed = Boolean(external && allowsClassification(external, required));
+    const deniedBy: DeniedBy | undefined = !service || personAllowed && serviceAllowed ? undefined
+      : !personAllowed && !serviceAllowed ? 'both' : personAllowed ? 'service' : 'person';
+    const evidence = service ? { person, service, personal: personal ?? null, external: external ?? null } : undefined;
+    return { owner: person, grant, deniedBy, evidence, configured: Boolean(own), allowed: personAllowed && (!service || serviceAllowed) };
+  }
+  return { owner: service ?? person, candidates, evaluate };
+}
+
+export async function executionModelPolicy(db: Database, subject: Access | string, provider: string, model: string,
+  required: Classification, client?: Sql, scopeOwner?: string) {
+  const policy = await modelPolicies(db, subject, client, { provider, model }, scopeOwner);
+  return policy.evaluate(provider, model, required);
 }
 
 function requiredClassificationForOntology(
@@ -274,8 +321,8 @@ function listedDriverModels(driver: WorkflowLlmDriver | undefined): Array<{ prov
 
 /**
  * Read-only, fail-closed model clearance decision for MDN-Agents specialists, judges, and Workbench.
- * Requires BOTH an active `model_clearances` grant covering the effective classification AND an
- * installed configured driver declaring support for `(provider, model)`.
+ * The service runs its own cleared models. The installed driver can run only models
+ * also cleared for the initiating person.
  */
 export async function checkModelClearance(
   db: Database,
@@ -288,18 +335,20 @@ export async function checkModelClearance(
   access.require(ontologyModel.document.id, 'view_definition', ontologyModel.document.id);
   const input = checkModelClearanceSchema.parse(raw);
   if (input.targetType) access.readMetadata(ontologyModel, input.targetType);
-  const owner = access.principal.owner;
+  const policy = await modelPolicies(db, access);
+  const owner = policy.owner;
   const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
   access.observeRequestClassification(requiredClassification);
-  const activeGrants = await listOwnerModelClearances(db, owner);
+  const activeGrants = policy.candidates;
   const matchingGrant = activeGrants.find(item => item.provider === input.provider && item.model === input.model);
   const cleared = Boolean(matchingGrant && allowsClassification(matchingGrant.clearance, requiredClassification));
   const installed = configuredDriver(driver);
   const driverSupported = driverSupportsModel(driver, input.provider, input.model);
-  const allowed = cleared && driverSupported;
+  const decision = policy.evaluate(input.provider, input.model, requiredClassification);
+  const allowed = decision.allowed && driverSupported;
   const reason: 'model_clearance_denied' | 'driver_unavailable' | 'model_unsupported' | null = allowed
     ? null
-    : !cleared
+    : !decision.allowed
       ? 'model_clearance_denied'
       : !installed
         ? 'driver_unavailable'
@@ -318,7 +367,7 @@ export async function checkModelClearance(
       };
     });
   const allowedModels = clearedModels
-    .filter(item => item.allowed)
+    .filter(item => item.allowed && policy.evaluate(item.provider, item.model, requiredClassification).allowed)
     .map(item => ({ provider: item.provider, model: item.model }));
 
   const policyDigest = jcsDigest({
@@ -332,6 +381,7 @@ export async function checkModelClearance(
     driverSupported,
     allowed,
     reason,
+    ...(decision.evidence && { grants: decision.evidence }),
   });
 
   return {
@@ -345,6 +395,7 @@ export async function checkModelClearance(
     driverSupported,
     allowed,
     reason,
+    ...(decision.deniedBy && { deniedBy: decision.deniedBy }),
     policyDigest,
     clearedModels,
     allowedModels,
@@ -365,14 +416,17 @@ export async function listClearedModels(
   access.require(ontologyModel.document.id, 'view_definition', ontologyModel.document.id);
   const input = listClearedModelsSchema.parse(raw);
   if (input.targetType) access.readMetadata(ontologyModel, input.targetType);
-  const owner = access.principal.owner;
+  const policy = await modelPolicies(db, access);
+  const owner = policy.owner;
   const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
   access.observeRequestClassification(requiredClassification);
-  const activeGrants = await listOwnerModelClearances(db, owner);
+  const activeGrants = policy.candidates;
   const driverModels = listedDriverModels(driver);
   const driverConfigured = Boolean(configuredDriver(driver));
   const clearedModels = activeGrants
-    .map(item => {
+    .flatMap(candidate => {
+      const item = policy.evaluate(candidate.provider, candidate.model, requiredClassification).grant;
+      if (!item) return [];
       const coversRequiredClassification = allowsClassification(item.clearance, requiredClassification);
       const driverSupported = driverSupportsModel(driver, item.provider, item.model);
       const allowed = coversRequiredClassification && driverSupported;
@@ -4574,20 +4628,29 @@ export function configuredModelEgress(
 export class ModelEgress {
   constructor(
     private readonly db: Database,
-    private readonly owner: string,
+    private readonly subject: string | Access,
     private readonly model: string,
     private readonly provider?: string,
     private readonly gateway?: ModelEgressGateway,
   ) {}
 
+  // Budgets and audit remain with the initiating scope.
+  private get owner() { return typeof this.subject === 'string' ? this.subject : this.subject.principal.owner; }
+
   async decide(required: Classification, requireExplicit = false) {
     const provider = this.provider;
-    const row = provider ? await modelClearanceRow(this.db, this.owner, provider, this.model) : undefined;
-    // The built-in transport has a pinned provider. Other external destinations require an exact grant.
-    const clearance = row ? (row.active === true ? classificationSchema.parse(row.clearance) : undefined)
-      : !requireExplicit && (!provider || provider === harnessProvider) ? internalClassification : undefined;
+    const delegated = typeof this.subject !== 'string' && this.subject.serviceOwner;
+    const policy = provider || delegated
+      ? await executionModelPolicy(this.db, this.subject, provider ?? 'local-runtime', this.model, required)
+      : undefined;
+    // Only ordinary calls retain the implicit clearance for a pinned local transport.
+    const clearance = policy?.grant?.clearance ?? (!delegated && !policy?.configured && !requireExplicit && (!provider || provider === harnessProvider)
+      ? internalClassification : undefined);
     const allowed = Boolean(clearance && allowsClassification(clearance, required));
-    return { allowed, clearance, policyDigest: digest({ provider: provider ?? 'local-runtime', model: this.model, clearance: clearance ?? null }) };
+    return { allowed, clearance, deniedBy: policy?.deniedBy, policyDigest: digest({
+      provider: provider ?? 'local-runtime', model: this.model, clearance: clearance ?? null,
+      ...(policy?.evidence && { grants: policy.evidence }),
+    }) };
   }
 
   private resolveGateway(): ModelEgressGateway {

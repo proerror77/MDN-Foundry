@@ -5,6 +5,11 @@ import { digest, type McpProfileName, type Principal } from '../../packages/core
 import type { Config } from '../../packages/core/config.js';
 import { parseMcpProfile } from './mcp-profiles.js';
 
+// The verified issuer and tenant are needed only while authenticating this request.
+// Keep them out of serialized principals and ignore unverified claims from other authenticators.
+const jwtContexts = new WeakMap<Principal, { issuer: string; tenant: string }>();
+export const verifiedJwtContext = (principal: Principal) => jwtContexts.get(principal);
+
 export type VerifyToken = (token: string) => Promise<Principal>;
 export const developmentPrincipal: Principal = { owner: 'local-developer', scopes: ['tasks:read', 'tasks:write', 'ontology:read', 'ontology:write', 'sources:Didi:read'] };
 export function jwtVerifier(issuer: string, audience: string, keys: JWTVerifyGetKey, tenantClaim = 'tenant_id', memberAudience?: string): VerifyToken {
@@ -20,7 +25,7 @@ export function jwtVerifier(issuer: string, audience: string, keys: JWTVerifyGet
       if (typeof rawMcpProfile !== 'string') throw new Error('Invalid MCP profile claim');
       mcpProfile = parseMcpProfile(rawMcpProfile, 'JWT mcp_profile claim');
     }
-    return {
+    const principal: Principal = {
       owner: digest([issuer, tenant, claims.sub]),
       subject: claims.sub,
       issuedAt: claims.iat,
@@ -30,6 +35,8 @@ export function jwtVerifier(issuer: string, audience: string, keys: JWTVerifyGet
       ...(clientId.success ? { clientId: clientId.data } : {}),
       ...(mcpProfile ? { mcpProfile } : {}),
     };
+    jwtContexts.set(principal, { issuer, tenant });
+    return principal;
   };
 }
 export function verifier(config: Config): VerifyToken {

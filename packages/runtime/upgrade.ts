@@ -1,4 +1,4 @@
-import { initializeClientClearances } from './security.js';
+import { initializeClientClearances, initializeOnBehalfOf } from './security.js';
 import { workflowRevisionSourceCheck } from './workflow-records.js';
 import { workflowGraphTrialDdl } from './workflow-graph-trial-storage.js';
 import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors.js';
@@ -2169,7 +2169,22 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       await propagateTableGrantsOnline(db, 'client_clearances', ['resource_grants'], ['SELECT'], opts);
     },
   },
+  {
+    id: '0.20.3-on-behalf-of',
+    phase: 'expand',
+    description: 'Register delegated MCP clients and audit the verified person and service',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await initializeOnBehalfOf(db);
+      await propagateDelegationGrants(db, opts);
+    },
+  },
 ];
+
+async function propagateDelegationGrants(db: Database, opts: ResolvedOnlineMigrationOptions) {
+  await propagateTableGrantsOnline(db, 'on_behalf_of_clients', ['resource_grants'], ['SELECT'], opts);
+  await propagateTableGrantsOnline(db, 'on_behalf_of_audit', ['tasks'], ['INSERT'], opts);
+}
 
 async function revisionProvenancePlan(db: Database) {
   const table = `${db.schema}.workflow_revisions`;
@@ -2416,6 +2431,7 @@ export async function upgradePublicationStorage(
   // IF NOT EXISTS cannot verify columns or resume a pending check before the ledger is sealed.
   await expandWorkflowRevisionProvenance(db, maintenanceOpts);
   await propagateTableGrantsOnline(db, 'client_clearances', ['resource_grants'], ['SELECT'], maintenanceOpts);
+  await propagateDelegationGrants(db, maintenanceOpts);
   await configureScheduleDeletionAccess(db, maintenanceOpts);
   await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);

@@ -54,6 +54,8 @@ export interface Principal {
   expiresAt?: number;
   memberAudience?: true;
   memberAccess?: true;
+  /** A signed MCP request for a person. Deferred access derives the restriction from client registration. */
+  onBehalfOf?: true;
   /** Optional MCP tool profile restriction carried by the authenticated principal. */
   mcpProfile?: McpProfileName;
 }
