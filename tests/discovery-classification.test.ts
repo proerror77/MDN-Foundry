@@ -55,7 +55,7 @@ function discoveryDocument(): OntologyDocument {
         NarrowTarget: { properties: {}, links: {}, actions: {} },
         VisibleContract: { properties: {}, links: {}, actions: { run: { action: 'NarrowAction', parameters: { target: 'target', batch: 'batch' } } } },
       } },
-      ...decisionInterfaces.map(iface => ({ ...record(iface.apiName + 'Type'), properties: iface.properties,
+      ...decisionInterfaces.map((iface): OntologyDocument['objectTypes'][number] => ({ ...record(iface.apiName + 'Type'), properties: iface.properties,
         interfaces: { [iface.apiName]: { properties: Object.fromEntries(Object.keys(iface.properties).map(name => [name, name])),
           links: iface.apiName === 'DecisionRecord' ? { observation: 'observation' } : {}, actions: {} } } })),
     ],
@@ -165,7 +165,10 @@ test('only definition references retained by discovery add request compartments'
   }
   const names = ['VisibleAction', 'VisibleFunction', 'VisibleSql', 'Visible', 'VisibleContract', 'VisibleDescription',
     'VisibleProfile', 'VisibleGroup', 'ParameterFiltered', 'ListFiltered', 'EndpointFiltered', 'PolicyFiltered', 'ProcessRecordStateLog'];
-  const modes = { index: {}, search: { query: 'Visible' }, exact: { names }, unknown: { names: ['DescriptionOnly'] } };
+  const modes = { index: {}, search: { query: 'Visible' }, exact: { names }, unknown: { names: ['DescriptionOnly'] },
+    action: { names: ['VisibleAction'] }, fn: { names: ['VisibleFunction'] }, sql: { names: ['VisibleSql'] },
+    property: { names: ['Visible'] }, interface: { names: ['VisibleContract'] },
+  };
   for (const temperature of ['cold', 'warm']) {
     const response = await fetch(url + '/ontology', { headers });
     assert.equal(response.status, 200);
