@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { gatewayMetricsOptions } from '../apps/gateway/start.js';
 import { readConfig } from '../packages/core/config.js';
@@ -914,36 +914,76 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
   });
 }
 
-test('a borrowed provider slot stays occupied after the host exits until the HTTP read finishes', async () => {
-  const provider = 'Inventory', owner = principal.owner, signal = AbortSignal.timeout(5000);
-  const resilience = new ProviderResilience({ [provider]: { maxConcurrent: 1 } }, { emitEvents: false });
-  const entered = deferred(), finish = deferred();
-  const egress = new ComponentSourceEgress({ [provider]: { baseUrl: 'https://inventory.example.test/', methods: ['GET'] } },
-    async () => {
+for (const store of ['memory', 'PostgreSQL']) {
+  const provider = 'Inventory', owner = principal.owner;
+  const connection = { baseUrl: 'https://inventory.example.test/', methods: ['GET'] };
+  async function setup(t: TestContext, failureThreshold = 1) {
+    const f = store === 'PostgreSQL' ? await fixture() : undefined;
+    if (f) t.after(f.close);
+    const signal = AbortSignal.timeout(5000);
+    const resilience = new ProviderResilience({
+      [provider]: { maxConcurrent: 1, circuitBreaker: { failureThreshold, cooldownMs: 60_000 } },
+    }, { emitEvents: false, db: f?.db });
+    const run = (work: () => Promise<unknown>) => resilience.execute(provider, { owner }, permit =>
+      withProviderPermit(resilience, permit, owner, signal, work));
+    const read = (egress: ComponentSourceEgress) => egress.send(provider, egress.binding(provider), { method: 'GET', path: '/items' }, {
+      mode: 'read', owner, signal, authorize: async () => {}, secret: async () => 'fixture',
+    });
+    return { resilience, run, read };
+  }
+
+  for (const [first, last] of [[404, 503], ['OAuth refusal', 503], [404, 200]] as const) {
+    test(`borrowed provider slot counts ${first} then ${last} once (${store})`, async t => {
+      const { resilience, run, read } = await setup(t);
+      const oauth = { grant: 'client_credentials', tokenUrl: 'https://inventory.example.test/token', clientId: 'test', clientSecret: 'test' };
+      let initial = true;
+      const egress = new ComponentSourceEgress({ [provider]: { ...connection, ...(first === 'OAuth refusal' && { oauth }) } },
+        async url => {
+          const start = initial;
+          initial = false;
+          if (url.pathname === '/token') {
+            return { status: start ? 400 : 200, contentType: 'application/json',
+              body: JSON.stringify(start ? { error: 'invalid_client' } : { access_token: 'test', token_type: 'bearer' }) };
+          }
+          return { status: start ? 404 : last, contentType: 'application/json', body: '{}' };
+        }, () => {}, undefined, resilience);
+      await run(async () => {
+        if (first === 'OAuth refusal') await assert.rejects(read(egress), SourceReadFailure);
+        else assert.equal((await read(egress)).status, first);
+        assert.equal((await read(egress)).status, last);
+      });
+      const circuit = (await resilience.snapshotAsync(provider)).providerCircuit!;
+      assert.equal(circuit.state, last === 503 ? 'open' : 'closed');
+      if (last === 200) assert.deepEqual([circuit.windowSamples, circuit.windowFailures], [1, 0]);
+    });
+  }
+
+  test(`a borrowed provider slot outlives the host deadline until HTTP finishes (${store})`, { timeout: 10_000 }, async t => {
+    const { resilience, run, read } = await setup(t, 2);
+    const entered = deferred(), finish = deferred();
+    const egress = new ComponentSourceEgress({ [provider]: connection }, async () => {
       entered.resolve();
       await finish.promise;
       return { status: 200, contentType: 'application/json', body: '{}' };
     }, () => {}, undefined, resilience);
-  let callback: Promise<unknown> | undefined;
-  const host = resilience.execute(provider, { owner }, permit => withProviderPermit(resilience, permit, owner, signal, async () => {
-    callback = egress.send(provider, egress.binding(provider), { method: 'GET', path: '/items' }, {
-      mode: 'read', owner, signal, authorize: async () => {}, secret: async () => '',
+    let callback: Promise<unknown> | undefined;
+    const host = run(async () => {
+      callback = read(egress);
+      await entered.promise;
+      throw new Error('Host deadline');
     });
-    await entered.promise;
-    throw new Error('Host deadline');
-  }));
-  const ended = assert.rejects(host, /Host deadline/);
-  try {
-    await entered.promise;
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(resilience.snapshot(provider).inflight, 1);
-    assert.throws(() => resilience.acquire(provider, { owner }), ProviderBudgetExceeded);
-  } finally {
-    finish.resolve();
-    await Promise.all([callback, ended]);
-  }
-  assert.equal(resilience.snapshot(provider).inflight, 0);
-});
+    try {
+      await assert.rejects(host, /Host deadline/);
+      assert.equal((await resilience.snapshotAsync(provider)).inflight, 1);
+      await assert.rejects(run(async () => true), err => err instanceof ProviderBudgetExceeded && err.reason === 'concurrency');
+    } finally {
+      finish.resolve();
+      await callback;
+    }
+    assert.equal((await resilience.snapshotAsync(provider)).inflight, 0);
+    assert.equal(await run(async () => true), true);
+  });
+}
 
 test('Sources integrates ProviderResilience with read-reconcile exemption and failure rate threshold', async () => {
   const f = await fixture();
