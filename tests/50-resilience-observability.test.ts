@@ -795,7 +795,8 @@ test('ComponentSourceEgress integrates circuit breaker, Retry-After, read-reconc
 });
 
 for (const kind of ['in-process', 'component', 'component with PostgreSQL permits']) {
-  test(`one provider slot is enough for data source reads (${kind})`, async t => {
+  const routes = kind === 'in-process' ? ['source', 'direct'] : ['source', 'direct', 'nested', 'batch'];
+  for (const route of routes) test(`one provider slot is enough for ${route} reads (${kind})`, async t => {
     const f = await fixture();
     t.after(f.close);
     const provider = 'TestInventory';
@@ -811,7 +812,8 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
       assert.equal(held.inflight, 1);
       assert.equal(held.ownerInflight, 1);
       later.resolve(AsyncLocalStorage.snapshot());
-      if (++calls === 2 && kind !== 'in-process') {
+      if (++calls === 2) {
+        if (kind === 'in-process') throw Object.assign(new SourceReadFailure('Inventory unavailable'), { status: 503 });
         entered.resolve();
         await release.promise;
       }
@@ -823,7 +825,7 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
     const limits = { fuel: 10_000, memoryMb: 16, deadlineMs: 5000 };
     t.mock.method(host, 'health', async () => ({ protocol: 3, maxima: limits }));
     t.mock.method(host, 'upload', async () => ({ cached: false }));
-    t.mock.method(host, 'invoke', async (_sha: string, _input: string, _limits: unknown, _signal: unknown, callback: FunctionCallback) => {
+    const invoke = async (callback: FunctionCallback) => {
       const outgoing = async () => {
         const response = await fetch(callback.url, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
           body: JSON.stringify({ token: callback.token, operation: 'outgoing', arguments: { request: { method: 'GET', path: '/items' } } }) });
@@ -839,9 +841,13 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
         assert.equal((await active).result.status, 200);
       }
       const answer = await outgoing();
-      assert.equal((await snapshot()).inflight, 1);
+      assert.equal((await snapshot()).inflight, route === 'source' || route === 'nested' ? 1 : 0);
       return { output: JSON.stringify(answer.result ?? answer.error), fuelUsed: 1, ms: 1 };
-    });
+    };
+    t.mock.method(host, 'invoke', (_sha: string, _input: string, _limits: unknown, _signal: unknown, callback: FunctionCallback) =>
+      invoke(callback));
+    t.mock.method(host, 'invokeBatch', (_sha: string, _inputs: string[], _limits: unknown, _signal: unknown, callbacks: FunctionCallback[]) =>
+      Promise.all(callbacks.map(invoke)));
     const components = new ComponentFunctions(f.db, async () => host, { egress });
     const document = structuredClone(f.model.document);
     if (kind !== 'in-process') {
@@ -856,7 +862,28 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
       describe: m => ({ functions: functions.bindings(m), sources: sources.bindings(m) }),
       checkRelease: m => functions.checkRelease(m),
     }, f.publisher);
-    const read = () => sources.read(model, provider, {}, f.access, undefined, undefined, AbortSignal.timeout(5000));
+    const context = (release = model) => ({
+      principal, objects: new Objects(f.db, release, f.access), signal: AbortSignal.timeout(5000),
+    });
+    const direct = () => functions.invoke(model, 'ReadInventory', {}, context());
+    const read = async () => {
+      if (route === 'direct') return direct();
+      if (route === 'nested') {
+        const outer = new Functions(new Map([['ReadInventory', direct]]), f.model.document.functionTypes, [],
+          undefined, undefined, undefined, resilience);
+        return outer.invoke(f.model, 'ReadInventory', {}, context(f.model));
+      }
+      if (route === 'batch') {
+        const impl = document.functionTypes[0]!.implementation;
+        assert.ok(impl?.kind === 'component');
+        const ctx = context();
+        const [result] = await components.invokeBatch('ReadInventory', impl, [{}], ctx.signal, ctx,
+          { source: { name: provider, binding: egress.binding(provider) } });
+        assert.ok(result?.ok);
+        return result.value;
+      }
+      return sources.read(model, provider, {}, f.access, undefined, undefined, AbortSignal.timeout(5000));
+    };
     assert.deepEqual(await read(), { status: 200, contentType: 'application/json', body: '{}' });
     assert.equal(calls, 1);
     assert.equal((await snapshot()).inflight, 0);
@@ -870,14 +897,18 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
         })), ProviderBudgetExceeded);
       } finally { occupied.release(); }
       assert.equal(calls, 1);
-      return;
+      await assert.rejects(read(), SourceReadFailure);
+    } else {
+      // The component can return a normal result for an HTTP failure. Keep the provider outcome.
+      assert.deepEqual(await read(), { status: 503, contentType: 'application/json', body: '{}' });
     }
-
-    // The component can return a normal result for an HTTP failure. Keep the provider outcome.
-    assert.deepEqual(await read(), { status: 503, contentType: 'application/json', body: '{}' });
     assert.equal((await snapshot()).providerCircuit?.state, 'open');
-    await assert.rejects(read(), err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open');
-    assert.equal(calls, 3);
+    if (route === 'batch' || route === 'direct' && kind !== 'in-process') {
+      assert.equal((await read() as { code: string }).code, 'unavailable');
+    } else {
+      await assert.rejects(read(), err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open');
+    }
+    assert.equal(calls, kind === 'in-process' ? 2 : 3);
   });
 }
 
