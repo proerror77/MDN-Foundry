@@ -135,6 +135,7 @@ for (const populated of [true, false]) test('measured responses on HTTP and MCP,
       rules: [{ op: 'createObject', object: { type, id: { parameter: 'id' } }, properties: { id: { parameter: 'id' }, specialField: { literal: 'record' } } }],
       result: { type, id: { parameter: 'id' } } }],
     functionTypes: [{ apiName: 'SampleCalculation', description: 'Calculation', classification: label('SampleCalculation'),
+      dependencies: { objectTypes: [type], linkTypes: ['SampleRelation'], actions: ['SampleCommand'] },
       parameters: { type: 'object' }, returns: { type: 'object' } }],
   };
   const runtime = assembleRuntime(db, document.functionTypes, new Map([['SampleCalculation', async () => ({ name: 'SampleCalculation' })]]));
@@ -357,6 +358,30 @@ for (const populated of [true, false]) test('measured responses on HTTP and MCP,
     await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking' AND name=ANY($2::text[])`,
       [principal.owner, missing]);
   };
+  for (const [name, references] of [
+    ['SampleCommand', ['SampleEntity']],
+    ['SampleCalculation', ['SampleEntity', 'SampleRelation', 'SampleCommand']],
+  ] as const) {
+    await t.test('exact discovery includes the definitions named inside ' + name, async () => {
+      await hide(references.map(ref => names[ref]));
+      const discovery = async (input: Record<string, unknown>) => {
+        const result = await callTool('describe_ontology', input);
+        assert.ok(!result.isError);
+        const text = (result.content as { text: string }[])[0]!.text;
+        return { text, label: result._meta?.['mdn.foundry/classification'] };
+      };
+      const index = await discovery({});
+      const exact = await discovery({ names: [name] });
+      assert.equal(JSON.parse(exact.text).resources[0].apiName, name);
+      for (const ref of references) {
+        assert.ok(!index.text.includes(ref) && !index.label?.compartments.includes(names[ref]), ref);
+        assert.ok(exact.text.includes(ref), ref);
+        assert.ok(exact.label?.compartments.includes(names[ref]), name + ' missed ' + ref);
+      }
+      const missing = await discovery({ names: ['NonexistentDefinition'] });
+      assert.deepEqual(await discovery({ names: [type] }), missing);
+    });
+  }
   await hide(['catalogue']);
   for (const transport of ['HTTP', 'MCP']) {
     await t.test(transport + ' labels the release of an empty materialization without the catalogue marking', async () => {
