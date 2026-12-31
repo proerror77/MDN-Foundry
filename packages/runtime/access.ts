@@ -102,7 +102,7 @@ function summarizePolicyExpression(expression: ObjectPolicy['read'], usesMarking
   };
 }
 type ScenarioRequirement = { id: string; release: string; merged?: true };
-export type Requirement = Grant & { ontology: string; classification?: Classification; security?: string; row?: RowRequirement; scenario?: ScenarioRequirement };
+export type Requirement = Grant & { ontology: string; classification?: Classification; security?: string; clientClearance?: Classification; row?: RowRequirement; scenario?: ScenarioRequirement };
 export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
 export class TaskResult {
   constructor(readonly value: unknown, readonly permissions: Requirement[]) {}
@@ -464,8 +464,8 @@ export class Access {
     let cached = this.securityDigests.get(ontology);
     if (!cached) {
       const prefix = ontology + '/';
-      cached = digest({ policies: [...this.policies].filter(([key]) => key.startsWith(prefix)).sort(), security: this.security,
-        ...(this.clientClearance && { clearance: this.clientClearance }) });
+      // This policy digest is persisted and must also be understood by the previous engine.
+      cached = digest({ policies: [...this.policies].filter(([key]) => key.startsWith(prefix)).sort(), security: this.security });
       this.securityDigests.set(ontology, cached);
     }
     return cached;
@@ -1024,7 +1024,7 @@ export class Access {
     const canWriteSharedCatalog = sharedCatalogWriteOntologies.size > 0;
     const snapshot: AccessSnapshot = {
       epoch: String(row.security_epoch ?? ''),
-      clientClearance: row.client_clearance === null ? undefined : classificationSchema.parse(JSON.parse(row.client_clearance)),
+      clientClearance: row.client_clearance === null ? undefined : combineClassification(classificationSchema.parse(JSON.parse(row.client_clearance))),
       grants: grantSet,
       properties: propertySet,
       policies: policyMap,
@@ -1047,8 +1047,11 @@ export class Access {
       ? { txId: txSnapshot.id, cacheKey, generation, securityVersion: txSnapshot.securityVersion }
       : undefined;
   }
-  allows({ permission, resource: target, ontology, security }: Requirement): boolean {
+  allows({ permission, resource: target, ontology, security, clientClearance }: Requirement): boolean {
     if (security && security !== this.securityDigestFor(ontology)) return false;
+    // A saved object read without a cap may contain data at any level. A new or
+    // narrower cap cannot safely reuse those observations, even on the same owner.
+    if (security && this.clientClearance && (!clientClearance || !allowsClassification(this.clientClearance, clientClearance))) return false;
     if (permission === 'view_property') {
       const sharedPrefix = `${ontology}/sharedProperty/`;
       const isSharedProp = target.startsWith(sharedPrefix);
@@ -1089,7 +1092,8 @@ export class Access {
   }
   /**
    * Everything this principal's object and property visibility depends on besides the objects themselves: resource
-   * grants, property security, object policies, security memberships and readable scopes.
+   * grants, property security, object policies, security memberships, readable scopes and client cap.
+   * Unlike the saved policy digest, cache keys and query snapshots must distinguish different caps.
    */
   get visibilityDigest() {
     return digest({
@@ -1491,7 +1495,11 @@ export class Access {
     if (markings.length) this.observeClassification(marksClassification(markings));
   }
   private trackSecurity(model: Ontology, type: string) {
-    const r: Requirement = { ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id,'object',type), security: this.securityDigestFor(model.document.id) };
+    const r: Requirement = {
+      ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id, 'object', type),
+      security: this.securityDigestFor(model.document.id),
+      ...(this.clientClearance && { clientClearance: this.clientClearance }),
+    };
     this.required.set('security:'+r.resource,r); this.recordData('security:'+r.resource,r);
   }
   private trackRow(model: Ontology, type: string, properties: Record<string, unknown>, field?: string, force = false) {

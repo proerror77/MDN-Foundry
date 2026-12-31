@@ -24,6 +24,7 @@ import { Automation } from '../packages/runtime/automation.js';
 import type { Database, Sql } from '../packages/runtime/database.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import type { FunctionHandler } from '../packages/runtime/functions.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { ResourceCatalog } from '../packages/runtime/resource-catalog.js';
@@ -129,7 +130,10 @@ test('model and client limits intersect through nested measurements and derived 
 
 async function catalog(t: TestContext) {
   const { db, close, metadata, publisher } = await fixture();
-  t.after(close);
+  t.after(async () => {
+    await flushFunctionInvocations(db);
+    await close();
+  });
   const text = { description: 'Text', schema: { type: 'string' }, required: true };
   const base = { displayName: 'Record', description: 'Test record', primaryKey: 'id', titleProperty: 'name', interfaces: {} };
   const document: OntologyDocument = {
@@ -285,6 +289,8 @@ test('installation admin sets, shows and removes only the requested client clear
   assert.equal((await Access.load(db, limited)).canSeeModelData(confidential), false);
   assert.deepEqual(await command('show', limited.clientId), { clientId: limited.clientId, clearance: internal });
   assert.equal((await command('show', other.clientId)).clearance, null);
+  await command('set', limited.clientId, JSON.stringify({ ...internal, compartments: ['IT', 'HR', 'IT'] }));
+  assert.deepEqual((await command('show', limited.clientId)).clearance.compartments, ['HR', 'IT']);
   await command('remove', limited.clientId);
   assert.equal((await command('show', limited.clientId)).clearance, null);
   assert.ok((await Access.load(db, limited)).canSeeModelData(confidential));

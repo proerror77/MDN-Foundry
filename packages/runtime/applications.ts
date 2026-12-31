@@ -109,10 +109,10 @@ export class Applications {
         [access.principal.owner, model.document.id, type],
       )
     ).rows[0];
-    const definitions = access.describe(model);
-    const fields = definitions.objectTypes.find(item => item.apiName === type)?.properties ?? {};
-    const links = new Set(definitions.linkTypes.map(item => item.apiName));
-    const actions = new Set(definitions.actionTypes.map(item => item.apiName));
+    const definitions = access.hasClearanceLimit() ? access.describe(model) : undefined;
+    const fields = definitions ? definitions.objectTypes.find(item => item.apiName === type)?.properties ?? {} : model.object(type).properties;
+    const links = definitions && new Set(definitions.linkTypes.map(item => item.apiName));
+    const actions = definitions && new Set(definitions.actionTypes.map(item => item.apiName));
     const visible = (view: {
       type: string;
       title: string;
@@ -122,17 +122,17 @@ export class Applications {
       revision: number;
     }) => ({
       ...view,
-      properties: view.properties.filter((field) => Object.hasOwn(fields, field) && access.cellVisibility(model, type, field).visible),
+      properties: view.properties.filter((field) => Object.hasOwn(fields, field) && (!definitions || access.cellVisibility(model, type, field).visible)),
       links: view.links.filter((name) => {
         try {
           const navigation = model.navigation(type, name);
-          return links.has(navigation.link) && access.canRead(model, navigation.target);
+          return (links ? links.has(navigation.link) : access.canDefine(model, 'link', navigation.link)) && access.canRead(model, navigation.target);
         } catch {
           return false;
         }
       }),
       actions: view.actions.filter(
-        (name) => actions.has(name),
+        (name) => actions ? actions.has(name) : model.actions.has(name) && access.canDefine(model, 'action', name),
       ),
     });
     if (row) return visible({ ...row.body, revision: row.revision });
