@@ -3,7 +3,11 @@ import { isIP } from 'node:net';
 import { z } from 'zod';
 import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, digest } from '../core/identity.js';
-import { agentsAddressDenial, agentsEndpoint, agentsNetworkOptions, type AgentsEndpoint } from './agents-network.js';
+import {
+  agentsAddressDenial, agentsEndpoint, agentsNetworkOptions, isHardBlockedEgressIp, isHardBlockedMetadataHostname,
+  type AgentsEndpoint,
+} from './agents-network.js';
+import { resolveValidatedAddresses, validateHttpJsonUrlBase } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { ProcessNotificationRecord } from './process-notifications.js';
 
@@ -17,11 +21,7 @@ class AgentRunAddressDenied extends InvalidInput {
   }
 }
 
-export interface AgentRunRoute {
-  url: URL;
-  endpoint: AgentsEndpoint;
-  bridgeOrigin: boolean;
-}
+export type AgentRunRoute = { url: URL; endpoint: AgentsEndpoint } | { url: URL; allowLocalHttp: boolean };
 
 // The configured origin grants only its network policy. The registered URL,
 // run_starter secret, workflow and limits still belong to the saved target.
@@ -31,29 +31,53 @@ export function agentRunRoute(rawUrl: string, env: NodeJS.ProcessEnv, allowLocal
     throw new InvalidInput('An agent run target must point to /api/workflow-runs without credentials, query or fragment');
   }
   const base = foundryEnv('AGENTS_API_URL', env)?.trim();
-  const bridgeOrigin = !!base && URL.parse(base)?.origin === url.origin;
-  let endpoint: AgentsEndpoint;
-  try {
-    endpoint = bridgeOrigin ? agentsEndpoint(base, agentsNetworkOptions(env)) : agentsEndpoint(url.origin, {});
-  } catch {
-    throw new AgentRunAddressDenied(bridgeOrigin, url.protocol);
+  if (base && URL.parse(base)?.origin === url.origin) {
+    try {
+      return { url, endpoint: agentsEndpoint(base, agentsNetworkOptions(env)) };
+    } catch {
+      throw new AgentRunAddressDenied(true, url.protocol);
+    }
   }
-  if (!bridgeOrigin && endpoint.isLoopback && !allowLocalHttp) {
+
+  // Other origins retain the webhook URL and DNS policy, including public DNS64.
+  // Node skips lookup for literal IPs, so enforce the metadata block here too.
+  try {
+    validateHttpJsonUrlBase(rawUrl, allowLocalHttp);
+  } catch {
     throw new AgentRunAddressDenied(false, url.protocol);
   }
-  return { url, endpoint, bridgeOrigin };
+  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const family = isIP(host);
+  if (isHardBlockedMetadataHostname(host) || (family && isHardBlockedEgressIp(host, family))) {
+    throw new AgentRunAddressDenied(false, url.protocol);
+  }
+  return { url, allowLocalHttp };
 }
 
 export async function resolveAgentRunAddresses(
   route: AgentRunRoute, lookup: (hostname: string) => Promise<LookupAddress[]>,
 ): Promise<LookupAddress[]> {
-  const { endpoint, bridgeOrigin } = route;
-  // Literal addresses are already checked by agentsEndpoint. Node skips lookup for them.
-  const family = isIP(endpoint.hostname);
-  if (family) return [{ address: endpoint.hostname, family }];
-  const addresses = await lookup(endpoint.hostname);
-  if (!addresses.length) throw new InvalidInput('Agent run address did not resolve');
-  if (agentsAddressDenial(endpoint, addresses)) throw new AgentRunAddressDenied(bridgeOrigin, endpoint.protocol);
+  // Keep an absolute DNS name absolute, even if the policy normalizes it for comparison.
+  const { hostname, protocol } = route.url;
+  if ('endpoint' in route) {
+    const { endpoint } = route;
+    const family = isIP(endpoint.hostname);
+    if (family) return [{ address: endpoint.hostname, family }];
+    const addresses = await lookup(hostname);
+    if (!addresses.length) throw new InvalidInput('Agent run address did not resolve');
+    if (agentsAddressDenial(endpoint, addresses)) throw new AgentRunAddressDenied(true, protocol);
+    return addresses;
+  }
+
+  const addresses = await resolveValidatedAddresses(hostname, route.allowLocalHttp, lookup).catch(error => {
+    if (error instanceof InvalidInput && !error.message.includes('did not resolve')) {
+      throw new AgentRunAddressDenied(false, protocol);
+    }
+    throw error;
+  });
+  if (addresses.some(({ address, family }) => isHardBlockedEgressIp(address, family))) {
+    throw new AgentRunAddressDenied(false, protocol);
+  }
   return addresses;
 }
 

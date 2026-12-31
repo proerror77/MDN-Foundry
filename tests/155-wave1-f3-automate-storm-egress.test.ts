@@ -2705,7 +2705,9 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
         { now: new Date(Date.now() + minutes * 60_000) });
     } finally { await db.close(); }
   };
-  const network = (env: NodeJS.ProcessEnv, dnsLookup: (hostname: string) => Promise<typeof privateAddress[]> = async () => [privateAddress]) =>
+  const network = (
+    env: NodeJS.ProcessEnv, dnsLookup: (hostname: string) => Promise<typeof privateAddress[]> = async () => [privateAddress],
+  ) =>
     new NotificationEgressDispatcher(f.rlsDb, {
       env, allowLocalHttp: false, dnsLookup, allowedSecretRefs: ['run-starter'],
       secrets: { get: async name => { assert.equal(name, 'run-starter'); return token; } },
@@ -3453,6 +3455,8 @@ test('agent_run network can disable an unchanged registration while DNS is unava
   assert.match((await item.state()).last_error, /disabled/);
   assert.equal(f.requests.length, 0);
   assert.equal((await register()).enabled, true);
+  const disabled = await f.network({}).registerTarget(f.accessA, f.model, { ...target, enabled: false });
+  assert.equal(disabled.enabled, false);
 });
 
 test('agent_run network keeps public DNS64 answers outside the bridge origin', async t => {
@@ -3569,7 +3573,12 @@ test('agent_run network pins the checked loopback address, isolates credentials 
   url.hostname = 'localhost';
   const env = { FOUNDRY_AGENTS_API_URL: url.origin + '/', FOUNDRY_AGENTS_API_TOKEN: f.bridgeToken };
   let lookups = 0;
-  const dns = async () => [{ address: ++lookups <= 2 ? '127.0.0.1' : '169.254.169.254', family: 4 }];
+  // Registration and delivery may see different permitted addresses. Only the send's
+  // checked answer can reach this IPv4 receiver. A second socket lookup would fail.
+  const dns = async () => {
+    if (++lookups === 1) return [{ address: '::1', family: 6 }];
+    return [{ address: lookups === 2 ? '127.0.0.1' : '169.254.169.254', family: 4 }];
+  };
   await f.network(env, dns).registerTarget(f.accessA, f.model, { ...f.target, url: url.href });
   assert.equal(lookups, 1);
   await f.save();

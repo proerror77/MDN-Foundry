@@ -941,8 +941,7 @@ export class NotificationEgressDispatcher {
     access.requireWriteScope(access.principal.owner);
     const input = registerNotificationEgressTargetSchema.parse(raw);
     const egressType = normalizeNotificationEgressType(input.egressType) ?? 'webhook';
-    const agentRoute = egressType === 'agent_run' ? this.agentRoute(input.url) : undefined;
-    if (!agentRoute) validateHttpJsonUrlBase(input.url, this.allowLocalHttp);
+    if (egressType !== 'agent_run') validateHttpJsonUrlBase(input.url, this.allowLocalHttp);
     const cleanHeaders = assertCleanHeaders(input.headers);
     authorizeNotificationEgressSecretRef(
       access,
@@ -958,7 +957,23 @@ export class NotificationEgressDispatcher {
       input.signingSecretRef,
       this.allowedSecretRefs,
     );
-    if (agentRoute) {
+    if (egressType === 'agent_run') {
+      if (!input.enabled) {
+        // Disabling an existing target must work during DNS outages and after policy revocation.
+        // Match the whole registration in the update so this can only turn delivery off.
+        const disabled = await this.db.withOwner(access.actorOwner, () => this.db.query(
+          `UPDATE ${this.db.schema}.notification_egress_targets SET enabled = false, updated_at = now()
+            WHERE owner = $1 AND ontology = $2 AND name = $3 AND egress_type = 'agent_run'
+              AND url = $4 AND workflow = $5 AND bearer_token_secret_ref = $6
+              AND daily_delivery_limit = $7 AND timeout_ms = $8 AND require_business_code_zero = $9
+              AND headers = '{}'::jsonb AND signing_secret_ref IS NULL AND idempotent_receiver
+            RETURNING *`,
+          [access.principal.owner, model.document.id, input.name, input.url, input.workflow,
+            input.bearerTokenSecretRef, input.dailyDeliveryLimit, input.timeoutMs, input.requireBusinessCodeZero],
+        ));
+        if (disabled.rows[0]) return mapTargetRow(disabled.rows[0]);
+      }
+      const agentRoute = this.agentRoute(input.url);
       try {
         await resolveAgentRunAddresses(agentRoute, this.dnsLookup);
       } catch (error) {

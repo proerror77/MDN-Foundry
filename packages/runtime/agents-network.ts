@@ -119,7 +119,7 @@ function compilePrivateNetworkPolicy(options: AgentsNetworkOptions): CompiledPri
   };
 }
 
-function isHardBlockedMetadataHostname(hostname: string): boolean {
+export function isHardBlockedMetadataHostname(hostname: string): boolean {
   return (
     hostname === 'metadata.google.internal'
     || hostname.endsWith('.metadata.google.internal')
@@ -144,7 +144,7 @@ function matchesAllowedPrivateHost(hostname: string, policy: CompiledPrivateNetw
   return false;
 }
 
-function isHardBlockedEgressIp(address: string, family: number): boolean {
+export function isHardBlockedEgressIp(address: string, family: number): boolean {
   const actualFamily = isIP(address);
   if (actualFamily === 0 || actualFamily !== family || address.includes('%')) return true;
   const type = actualFamily === 4 ? 'ipv4' : 'ipv6';
