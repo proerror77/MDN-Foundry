@@ -2933,3 +2933,105 @@ for (const mode of ['online', 'maintenance'] as const) {
     assert.equal((await f.dispatcher().listTargets(f.accessA, f.model))[0]!.workflow, f.target.workflow);
   });
 }
+
+test('agent_run contract maps the workflow-runs answer table without exposing a response body', () => {
+  const id = randomUUID();
+  for (const [statusCode, value, state, code, receipt, retry] of [
+    [200, { id, status: 'running' }, 'delivered', null, id, false],
+    [200, { id, status: 'initializing' }, 'delivery_unknown', 'initializing', id, true],
+    [200, { id, status: 'failed' }, 'rejected', 'run_failed', id, false],
+    [400, { code: 'invalid_input' }, 'rejected', 'invalid_input', null, false],
+    [401, { code: 'unauthorized' }, 'rejected', 'unauthorized', null, false],
+    [403, { code: 'forbidden' }, 'rejected', 'forbidden', null, false],
+    [404, { code: 'not_found' }, 'rejected', 'not_found', null, false],
+    [409, { code: 'idempotency_key_reused' }, 'rejected', 'idempotency_key_reused', null, false],
+    [429, {}, 'pending', 'HTTP_429', null, true],
+    [503, {}, 'delivery_unknown', 'HTTP_503', null, true],
+  ] as const) {
+    const parsed = evaluateEgressReceipt('agent_run', { statusCode, headers: {},
+      body: Buffer.from(JSON.stringify({ ...value, detail: 'Untrusted diagnostic' })) }, { attemptId: randomUUID() });
+    assert.deepEqual([parsed.resultingState, parsed.businessCode, parsed.receiptId, parsed.retry], [state, code, receipt, retry]);
+    assert.doesNotMatch(JSON.stringify(parsed), /Untrusted diagnostic/);
+  }
+});
+
+test('agent_run polls long enough for the receiver to settle a five-minute initialization', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  for (let i = 0; i < 6; i++) f.replies.push({ status: 200, body: { id: f.runId, status: 'initializing' } });
+  f.replies.push({ status: 200, body: { id: f.runId, status: 'failed' } });
+  await item.send();
+  for (let minute = 1; minute <= 6; minute++) assert.equal((await f.sweep(minute)).swept, 1);
+  assert.equal((await item.state()).last_business_code, 'run_failed');
+  assert.equal((await f.sweep(30)).swept, 0);
+  for (const req of f.requests) assert.deepEqual(req, f.requests[0]);
+});
+
+test('agent_run observes a lower target limit even if it changes during credential lookup', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  await (await f.trigger()).send();
+  const item = await f.trigger();
+  const updating = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true, allowedSecretRefs: ['run-starter'],
+    secrets: { get: async () => { await f.register({ dailyDeliveryLimit: 1 }); return randomUUID(); } },
+  });
+  const result = await updating.deliverNotification(f.accessA, f.model, { notificationId: item.notificationId });
+  assert.equal(result.deliveryState, 'rejected');
+  assert.match(result.error ?? '', /limit/i);
+  assert.equal(f.requests.length, 1);
+});
+
+test('agent_run stops when the registered target is removed and refuses an ordinary manual emission', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  const rule = await f.save();
+  await f.inbox.emit(f.accessA, f.model, { message: 'Local only', egressTarget: f.target.name });
+  assert.equal((await f.sweep()).rejected, 1);
+  await f.dispatcher().deleteTarget(f.accessA, f.model, { name: f.target.name });
+  await f.automation.scanProcessRules(true);
+  const result = (await f.adminDb.query(`SELECT enabled,error FROM ${f.schema}.object_rules WHERE id=$1`, [rule.id])).rows[0]!;
+  assert.equal(result.enabled, false);
+  assert.match(result.error, /target/i);
+  assert.equal(f.requests.length, 0);
+});
+
+test('agent_run retries a refused connection without changing the key', async t => {
+  const f = await agentRuleFixture(t);
+  const server = createServer((req, res) => {
+    assert.equal(req.headers['idempotency-key'], item.deliveryId);
+    res.end(JSON.stringify({ id: f.runId, status: 'running' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  server.close();
+  await once(server, 'close');
+  await f.register({ url: 'http://127.0.0.1:' + port + '/api/workflow-runs' });
+  await f.save();
+  const item = await f.trigger();
+  assert.equal((await item.send()).deliveryState, 'pending');
+  assert.equal((await f.sweep()).swept, 0);
+  server.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); });
+  assert.equal((await f.sweep(2)).delivered, 1);
+  assert.equal((await item.state()).delivery_receipt_id, f.runId);
+});
+
+test('agent_run preserves uncertainty and stops retries after the author client loses access', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  f.replies.push('disconnect');
+  await item.send();
+  await f.adminDb.query(`INSERT INTO ${f.schema}.client_clearances VALUES ($1,$2)`, [f.clientId, { sensitivity: 'INTERNAL', compartments: [] }]);
+  await f.sweep(2);
+  assert.equal((await item.state()).delivery_state, 'delivery_unknown');
+  assert.equal((await f.sweep(60)).swept, 0);
+  assert.equal(f.requests.length, 1);
+});
