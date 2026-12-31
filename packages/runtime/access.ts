@@ -478,7 +478,9 @@ export class Access {
     if (scope) scope.classification = combineClassification(scope.classification, label);
   }
   async measureEgress<T>(operation: () => Promise<T>, requested?: Classification) {
-    const clearance = intersectClearances(this.modelClearance(), requested);
+    // Uncapped clients retain independent nested model measurements.
+    const current = this.modelClearance();
+    const clearance = this.clientClearance ? intersectClearances(current, requested) : requested ?? current;
     const scope = { classification: internalClassification, requirements: new Map<string, Requirement>(), clearance };
     // Shadow only this Access. Other active instances still record their own reads.
     const scopes = new Map(egressScopes.getStore());
