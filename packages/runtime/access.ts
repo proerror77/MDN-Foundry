@@ -1750,9 +1750,11 @@ export class Access {
     if ([...this.readMarkings].some(marking=>!markings.includes(marking))) throw new PermissionDenied('Output must retain input security markings');
   }
   action(model: Ontology, name: string) {
-    if (/^(?:Approve|Reject|Publish|approve|reject|publish)(?:[A-Z_]|$)/.test(name)) this.requirePersonalDecision();
     this.requireAvailable(model, 'action', name);
     const action = model.actions.get(name);
+    // Applications may expose the same review rule under a different Action name.
+    if (action?.rules?.some(rule => rule.op === 'reviewScenario' && (rule.review.kind !== 'submit' || rule.review.authorizeMerge)) ||
+        /^(?:[Aa]pprove|[Rr]eject|[Pp]ublish)(?:[A-Z_]|$)/.test(name)) this.requirePersonalDecision();
     this.useModelData(combineClassification(model.document.classification, action?.classification));
     if (!this.principal.memberAccess && action && isScenarioReviewAction(action)) {
       this.require(model.document.id, 'view_definition', model.document.id);

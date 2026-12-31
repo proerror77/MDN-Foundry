@@ -751,7 +751,7 @@ export function ontologyServices(
     'approve_scenario_review', 'reject_scenario_review', 'review_branch', 'merge_branch', 'confirm_decision_outcome',
     'publish_workflow', 'publish_workflow_candidate', 'rollback_workflow', 'withdraw_workflow',
     'adjudicate_published_workflow_run', 'adjudicate_workflow_outcome', 'promote_workflow_graph',
-    'install_solution_package', 'activate_solution_upgrade', 'rollback_endpoint_model',
+    'install_solution_package', 'activate_solution_upgrade', 'apply_component', 'bind_endpoint_model', 'rollback_endpoint_model',
   ]);
   const register = <S extends z.ZodType>(
     name: string,

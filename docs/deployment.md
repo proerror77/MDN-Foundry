@@ -20,6 +20,10 @@ Successful `main` pushes retain the exact three verified packs and their manifes
 
 To distribute a new platform version, bump the Engine and SDK package versions together and use a fresh version tag on that tested `main` commit. Release operators can then dispatch **Publish verified Foundry release** on `main` with its push run ID and tag. Configure required reviewers on the `foundry-release` GitHub Environment and enable repository release immutability before relying on server-enforced approval or retention. The workflow checks the tag, source, workflow provenance, artifact set and each digest before creating the GitHub Release. Application environments continue to adopt releases explicitly.
 
+## Delegated MCP requests
+
+See [Run MCP calls for a person](on-behalf-of.md) for optional MDN-Agents setup, key rotation, access limits and rollback.
+
 ## Service client read limits
 
 Run the installation storage upgrade before starting the new runtime. Both online and maintenance upgrades support client clearances.
