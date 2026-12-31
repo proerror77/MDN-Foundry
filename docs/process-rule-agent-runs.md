@@ -7,22 +7,41 @@ When a process transition matches, the owner gets an inbox notification. Its ext
 1. Upgrade storage online or in maintenance mode. Upgrade every gateway and worker before registering a target. Mixed versions cannot deliver this type safely.
 2. In MDN-Agents, release a workflow with `trigger_type: api`. Give a dedicated ingress subject only the `run_starter` role within its tenant. Keep this subject and tenant stable across retries. The receiver scopes each key to both. Keep this credential separate from the session bridge token.
 3. Put that token in the worker's existing Source secret store. Authorize the secret reference for the owner, ontology and target through the notification egress grant or scoped `FOUNDRY_NOTIFICATION_EGRESS_SECRET_ALLOWLIST`. The saved rule principal needs access at delivery time too.
-4. Call `register_notification_egress_target` in the rule owner's ontology. Replace the URL placeholder with the HTTPS origin of the intended MDN-Agents installation and use the released definition's UUID.
+4. Call `register_notification_egress_target` in the rule owner's ontology. Replace the URL placeholder with the origin of the intended MDN-Agents installation and use the released definition's UUID.
 
 ```json
 {
   "name": "ticket-review",
   "egressType": "agent_run",
-  "url": "<Agents HTTPS origin>/api/workflow-runs",
+  "url": "<Agents origin>/api/workflow-runs",
   "workflow": "624e1c30-4c20-4010-9578-0aba358e5c76",
   "bearerTokenSecretRef": "ticket-review-starter",
   "dailyDeliveryLimit": 40
 }
 ```
 
-Registered targets require HTTPS at a public address. For a loopback test endpoint, enable `FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP` in both the gateway and the worker. The session bridge has its own network policy. Its private-host settings, including `FOUNDRY_AGENTS_ALLOWED_HOSTS`, do not authorize private addresses for these targets.
-
 Only enabled registrations in this registry can start runs. A static webhook, wildcard or default target cannot authorize one. The daily limit is mandatory. Each POST, including a retry, consumes one slot against each limit on the UTC day the worker reserves it, even if the request leaves just after midnight.
+
+## Allow a private Agents endpoint
+
+Public destinations require HTTPS. An `agent_run` target can also use the session bridge’s network policy when its scheme, hostname and effective port match `FOUNDRY_AGENTS_API_URL`. A different hostname pointing at the same IP does not match. Always register the exact path `/api/workflow-runs` without a query or fragment.
+
+Set the following in **both the gateway and the worker**. Replace the placeholders with the values for the intended installation.
+
+```sh
+FOUNDRY_AGENTS_API_URL=https://<Agents host>:<port>
+FOUNDRY_AGENTS_ALLOWED_HOSTS=<Agents host>
+FOUNDRY_AGENTS_ALLOWED_CIDRS=<private network in CIDR notation>
+FOUNDRY_AGENTS_ALLOW_PRIVATE_HTTP=false
+```
+
+- List the DNS name in `FOUNDRY_AGENTS_ALLOWED_HOSTS`. Names ending in `.local` or `.internal` require a host entry. Without a CIDR list, an allowed name can resolve to any standard private address.
+- Use `FOUNDRY_AGENTS_ALLOWED_CIDRS` to limit private addresses to specific networks. A private IP literal needs a matching range. For a literal, omit the host entry.
+- Prefer HTTPS. Private HTTP requires `http` in both URLs and `FOUNDRY_AGENTS_ALLOW_PRIVATE_HTTP=true`. A matching loopback origin follows the bridge’s loopback rule. For a separate loopback test endpoint, set `FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP` in both processes.
+
+The gateway checks the URL and every DNS answer at registration. The worker checks every answer again on each attempt, including retries, and connects only to an address checked for that attempt. DNS can rotate between allowed addresses. A single refused address stops delivery. Link-local and metadata addresses are always blocked. Foundry never follows redirects. These settings do not grant access to ordinary or Feishu webhooks. The worker uses the registered `run_starter` secret for this route. Keep the bridge token separate.
+
+To revoke access for one target, submit the same registration with only `enabled` set to `false`. This works even during a DNS outage. Enabling the target again requires a fresh address check. To withdraw private access for the installation, remove the matching host **and** network grants in both processes. Remove the HTTP opt-in if used. If the bridge URL would no longer be valid, remove or change it too. This also affects session wakes. Apply the new configuration to both processes. An open delivery stops on the next attempt with `Agent run address denied by network policy`. A previous unknown outcome stays unknown until reconciled.
 
 ## Save the process rule
 
