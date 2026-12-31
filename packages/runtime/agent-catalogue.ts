@@ -6,7 +6,7 @@ import type { Ontology } from '../ontology/model.js';
 import { resourceGroups } from '../ontology/resource-mapping.js';
 import type { OntologyDocument } from '../ontology/schema.js';
 import type { Task } from './tasks.js';
-import type { Access } from './access.js';
+import { Access } from './access.js';
 
 export const ontologyPathInstruction =
   'Before acting, use the supplied Ontology to identify the target, applicable Interface properties and Link path, then select a listed Function or Action. Never guess a missing contract.';
@@ -497,6 +497,7 @@ export function discoverOntology(
   const publication = { ontology: document.id, version: document.version, definition: model.digest };
   if (names) {
     const selected = new Set(names);
+    Access.observeDiscovery(model, document, selected);
     return { ...publication, resources: resources.filter(({ apiName }) => selected.has(apiName)) };
   }
   const limit = hybridOptions?.limit ?? 16;
@@ -606,7 +607,7 @@ export function catalogue(model: Ontology, access: Access, sandbox: boolean,
     compact ? { apiName, description } : { apiName, description: description.slice(0, 220),
       interfaces, properties: Object.keys(properties), ...(truncated?.has(apiName) ? { moreProperties: true } : {}) });
   const summary = ({ apiName, description }: Candidate) => ({ apiName, description: description?.slice(0, 220) });
-  return {
+  const result = {
     definition: model.digest,
     interfaces: compact ? document.interfaceTypes.map(summary) :
       document.interfaceTypes.map(({ apiName, description, properties, actions, links }) => ({
@@ -621,6 +622,10 @@ export function catalogue(model: Ontology, access: Access, sandbox: boolean,
     dataSources: compact ? document.dataSources.map(summary) :
       document.dataSources.map(({ apiName, objectType, function: fn }) => ({ apiName, objectType, function: fn })),
   };
+  if (!compact) Access.observeDiscovery(model, {
+    actionTypes: result.actions, interfaceTypes: result.interfaces, functionTypes: result.functions,
+  });
+  return result;
 }
 
 export function describeAgentResources(model: Ontology, access: Access, sandbox: boolean, names: string[],
@@ -638,8 +643,10 @@ export function describeAgentResources(model: Ontology, access: Access, sandbox:
       if (currency && !Object.hasOwn(type.properties, currency)) delete property.format;
     }
   }
+  document.actionTypes = document.actionTypes.map(actionContract);
+  Access.observeDiscovery(model, document, selected);
   return Object.values(resourceGroups).flatMap(field => {
-    const definitions: Candidate[] = field === 'actionTypes' ? document.actionTypes.map(actionContract) : document[field] ?? [];
+    const definitions: Candidate[] = document[field] ?? [];
     return definitions.filter(item => selected.has(item.apiName));
   });
 }

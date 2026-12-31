@@ -849,6 +849,7 @@ export function ontologyServices(
     emptyObjectSchema.extend({ solutionEvaluation: z.literal(true).optional() }),false,async (a,input)=>{
       const model=await active(), ontology=model.document.id;
       a.require(ontology,'view_definition',ontology);
+      a.observeRequestClassification(model.document.classification);
       const role=a.workbenchRole(ontology), writable=a.principal.scopes.includes('ontology:write');
       const result = {role,ontology,version:model.document.version,release:model.release,
         canAuthorWorkflows:writable && a.allows({ontology,resource:ontology,permission:'edit_definition'}),
@@ -1453,7 +1454,21 @@ export function ontologyServices(
     'Read the configured object view.',
     objectViewInputSchema,
     false,
-    async (a, input) => applications.view(a, await active(), input.type),
+    async (a, input) => {
+      const model = await active();
+      const view = await applications.view(a, model, input.type);
+      for (const field of view.properties) {
+        const label = model.object(input.type).properties[field]?.classification;
+        if (a.canSeeModelData(label)) a.observeRequestClassification(label);
+      }
+      for (const name of view.links) {
+        const navigation = model.navigation(input.type, name);
+        a.observeRequestClassification(model.links.get(navigation.link)?.classification);
+        a.observeRequestClassification(model.objects.get(navigation.target)?.classification);
+      }
+      for (const action of view.actions) a.observeRequestClassification(model.actions.get(action)?.classification);
+      return view;
+    },
   );
   register(
     'save_object_view',

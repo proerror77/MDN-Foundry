@@ -1,0 +1,123 @@
+{
+  "contract": "mdn-classification-v1",
+  "mcpMetaKey": "mdn.foundry/classification",
+  "httpHeader": "mdn-classification",
+  "description": "For success and error results, start at INTERNAL with no compartments, or PUBLIC with no compartments if the client cap is PUBLIC. Add every observed label, including reads omitted from the output. Take the highest sensitivity and the sorted, unique union of compartments. If any read cannot be measured or the result exceeds the client cap in sensitivity or compartments, omit the label. Never clamp. In these vectors null means absence, never a wire value.",
+  "sensitivityOrder": [
+    "PUBLIC",
+    "INTERNAL",
+    "CONFIDENTIAL",
+    "RESTRICTED"
+  ],
+  "compartments": "Required array of 0 to 100 distinct strings matching ^[A-Za-z0-9_.:-]{1,80}$ in ascending ASCII order. No extra fields on the label.",
+  "cases": [
+    {
+      "name": "empty_uncapped",
+      "observations": [],
+      "expected": {"sensitivity": "INTERNAL", "compartments": []}
+    },
+    {
+      "name": "empty_public_cap",
+      "cap": {"sensitivity": "PUBLIC", "compartments": []},
+      "observations": [],
+      "expected": {"sensitivity": "PUBLIC", "compartments": []}
+    },
+    {
+      "name": "public_only_public_cap",
+      "cap": {"sensitivity": "PUBLIC", "compartments": []},
+      "observations": [
+        {"sensitivity": "PUBLIC", "compartments": []}
+      ],
+      "expected": {"sensitivity": "PUBLIC", "compartments": []}
+    },
+    {
+      "name": "public_only_uncapped",
+      "observations": [
+        {"sensitivity": "PUBLIC", "compartments": []}
+      ],
+      "expected": {"sensitivity": "INTERNAL", "compartments": []}
+    },
+    {
+      "name": "mixed_compartments",
+      "cap": {"sensitivity": "RESTRICTED", "compartments": ["Finance", "HR"]},
+      "observations": [
+        {"sensitivity": "CONFIDENTIAL", "compartments": ["HR"]},
+        {"sensitivity": "INTERNAL", "compartments": ["Finance", "HR"]},
+        {"sensitivity": "CONFIDENTIAL", "compartments": ["HR"]}
+      ],
+      "expected": {"sensitivity": "CONFIDENTIAL", "compartments": ["Finance", "HR"]}
+    },
+    {
+      "name": "above_sensitivity_cap",
+      "cap": {"sensitivity": "INTERNAL", "compartments": ["HR"]},
+      "observations": [
+        {"sensitivity": "CONFIDENTIAL", "compartments": ["HR"]}
+      ],
+      "expected": null
+    },
+    {
+      "name": "outside_compartments",
+      "cap": {"sensitivity": "RESTRICTED", "compartments": ["Finance"]},
+      "observations": [
+        {"sensitivity": "CONFIDENTIAL", "compartments": ["HR"]}
+      ],
+      "expected": null
+    },
+    {
+      "name": "error_after_read",
+      "error": true,
+      "observations": [
+        {"sensitivity": "CONFIDENTIAL", "compartments": ["HR"]}
+      ],
+      "expected": {"sensitivity": "CONFIDENTIAL", "compartments": ["HR"]}
+    },
+    {
+      "name": "unmeasurable",
+      "measurable": false,
+      "observations": [
+        {"sensitivity": "CONFIDENTIAL", "compartments": ["HR"]}
+      ],
+      "expected": null
+    }
+  ],
+  "invalid": [
+    {
+      "name": "null",
+      "value": null
+    },
+    {
+      "name": "unknown_sensitivity",
+      "value": {"sensitivity": "PRIVATE", "compartments": []}
+    },
+    {
+      "name": "missing_compartments",
+      "value": {
+        "sensitivity": "PUBLIC"
+      }
+    },
+    {
+      "name": "invalid_compartment",
+      "value": {"sensitivity": "INTERNAL", "compartments": ["bad value"]}
+    },
+    {
+      "name": "duplicate_compartments",
+      "value": {"sensitivity": "CONFIDENTIAL", "compartments": ["HR", "HR"]}
+    },
+    {
+      "name": "unsorted_compartments",
+      "value": {"sensitivity": "INTERNAL", "compartments": ["HR", "Finance"]}
+    },
+    {
+      "name": "extra_field",
+      "value": {
+        "sensitivity": "INTERNAL",
+        "compartments": [],
+        "rank": 20
+      }
+    },
+    {
+      "name": "not_an_object",
+      "value": "INTERNAL"
+    }
+  ]
+}
