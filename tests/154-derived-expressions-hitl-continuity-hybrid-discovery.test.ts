@@ -708,6 +708,20 @@ test('154.2: Cross-release HITL Scenario review/approval/merge continuity & zero
     assert.equal(foundPending.authoredRelease, modelV1.release);
     assert.equal(foundWfPending.authoredRelease, modelV1.release);
 
+    // A matching parent digest and projection must not admit a different ontology.
+    const parentOntology = (id: string) => db.query(
+      `UPDATE ${db.schema}.releases SET body=jsonb_set(body,'{id}',to_jsonb($2::text)) WHERE digest=$1`,
+      [modelV1.release, id]);
+    await parentOntology('AnotherOntology');
+    try {
+      const foreign = await scenarios.pendingReviews(await Access.load(db, reviewer), modelV2, 1);
+      assert.ok(!foreign.items.some(item => item.id === wfSc.id || item.id === hitlSc.id));
+      await assert.rejects(scenarios.inspectReview(await Access.load(db, reviewer), modelV2, wfSc.id),
+        /Scenario review is unavailable/);
+    } finally {
+      await parentOntology(modelV1.document.id);
+    }
+
     // A legacy proposal recorded each stored read separately, including duplicate observations.
     const graph = new Objects(db, modelV2, await Access.load(db, operator));
     const facts = [];
