@@ -33,6 +33,7 @@ import { Access } from './access.js';
 import { authorizeDatasourceAccess } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
+import { authorizePipelineAccess, pipelineDefinitionBodySchema } from './pipelines.js';
 
 /**
  * Unified Read-Only Resource Catalog & Cross-Layer Workflow Lineage Graph.
@@ -153,7 +154,9 @@ export class ResourceCatalog {
     access.require(model.document.id, 'view_definition', model.document.id);
 
     const ontologyId = model.document.id;
-    const doc = model.resolvedDocument;
+    // Match describe_ontology for limited callers before computing counts, names and lineage.
+    const limited = access.hasClearanceLimit();
+    const doc = limited ? access.describe(model, Boolean(access.principal.memberAccess)) : model.resolvedDocument;
     const entries = new Map<string, CatalogResourceEntry>();
     const put = (entry: CatalogResourceEntry) => {
       entries.set(entry.rid, {
@@ -220,6 +223,7 @@ export class ResourceCatalog {
       )).rows;
 
       for (const row of connRows) {
+        if (limited && row.datasource && !knownDataSources.has(row.datasource)) continue;
         try {
           access.requireDataClassification(row.classification);
           authorizeDatasourceAccess(access, model, row.datasource, false);
@@ -270,7 +274,13 @@ export class ResourceCatalog {
 
       for (const row of pipeRows) {
         try {
-          authorizeDatasourceAccess(access, model, row.target_datasource, false);
+          if (limited) {
+            // A DAG can specify output datasources and dataset labels on individual nodes.
+            const definition = pipelineDefinitionBodySchema.parse(row.definition);
+            authorizePipelineAccess(access, model, row.target_datasource, definition, false);
+          } else {
+            authorizeDatasourceAccess(access, model, row.target_datasource, false);
+          }
         } catch {
           continue;
         }
@@ -491,8 +501,8 @@ export class ResourceCatalog {
             endpointKind: row.kind,
             executionMode: row.execution_mode,
             configDigest: row.config_digest,
-            boundFunctions,
-            ...(activeBinding
+            boundFunctions: limited ? boundFunctions.filter(name => knownFunctions.has(name)) : boundFunctions,
+            ...(activeBinding && (!limited || visibleModelArtifactRids.has(foundryModelArtifactRid(activeBinding.artifact_digest)))
               ? {
                   activeModelArtifactDigest: activeBinding.artifact_digest,
                   activeModelName: activeBinding.model_name,
@@ -548,7 +558,7 @@ export class ResourceCatalog {
         status: iface.status ?? 'active',
         dependencies: deps,
         metadata: {
-          extends: iface.extends ?? [],
+          extends: limited ? (iface.extends ?? []).filter(name => knownInterfaces.has(name)) : iface.extends ?? [],
         },
       });
     }
@@ -732,7 +742,7 @@ export class ResourceCatalog {
         dependencies: deps,
         metadata: {
           implementationKind: fn.implementation?.kind ?? 'builtin',
-          source: fn.source ?? null,
+          source: limited && fn.source && !knownDataSources.has(fn.source) ? null : fn.source ?? null,
         },
       });
     }
@@ -978,6 +988,12 @@ export class ResourceCatalog {
       }
 
     });
+    if (limited) {
+      // Derived expressions may still refer to properties outside the visible document.
+      for (const entry of entries.values()) {
+        entry.dependencies = entry.dependencies.filter(rid => entries.has(rid));
+      }
+    }
     return entries;
   }
 

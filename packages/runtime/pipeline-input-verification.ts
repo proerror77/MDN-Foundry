@@ -93,7 +93,7 @@ export async function verifiedInputTimes(
   const owner = access.principal.owner;
   const ontology = model.document.id;
   const { rows: [schedule] } = await db.query(
-    `SELECT sc.id, sc.created_by, sc.last_run_at, sc.input_verification,
+    `SELECT sc.id, sc.created_by, sc.client_id, sc.last_run_at, sc.input_verification,
             sc.claim_token, (sc.claim_token IS NOT NULL AND sc.lease_until > clock_timestamp()) AS lease_active,
             p.definition_digest, p.definition, p.target_datasource,
             b.input_snapshot_ids, b.output_classification
@@ -128,12 +128,12 @@ export async function verifiedInputTimes(
   let creatorAccess: Access;
   try {
     if (!verified(receipt)) return null;
-    if (scheduleCreator === access.actorOwner) {
+    if (scheduleCreator === access.actorOwner && (schedule.client_id ?? undefined) === access.principal.clientId) {
       creatorAccess = access;
     } else {
       const baseCreator = await Access.load(
         db,
-        { owner: scheduleCreator, scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'] },
+        { owner: scheduleCreator, clientId: schedule.client_id ?? undefined, scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'] },
         client,
         [ontology],
       );

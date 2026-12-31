@@ -10,7 +10,6 @@ import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { InvalidInput, ServiceUnavailable, type Principal } from '../packages/core/identity.js';
 import type { Classification } from '../packages/ontology/classification.js';
-import { requestClassification } from '../packages/ontology/request-classification.js';
 import { Ontology, parseOntologySql } from '../packages/ontology/model.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
@@ -19,6 +18,7 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
 import { KernelClient, KernelFailed } from '../packages/runtime/kernel/client.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { executeOntologySql } from '../packages/runtime/ontology-sql.js';
@@ -210,7 +210,10 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   const schema = 'eigos_sql_' + randomUUID().replaceAll('-', '');
   const db = new Database(url, schema);
   t.after(async () => {
-    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+    try {
+      await flushFunctionInvocations(db);
+      await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`);
+    } finally { await db.close(); }
   });
   await db.initialize();
 
@@ -498,6 +501,9 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
 
 
   const devToken = 'sql-suite-token-'.repeat(2);
+  const cappedToken = devToken + '-limited';
+  const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
+  await db.query(`INSERT INTO ${db.schema}.client_clearances(client_id,clearance) VALUES('sql-limited',$1)`, [internal]);
   const config = readConfig({
     DATABASE_URL: url,
     EIGOS_AUTH_MODE: 'development',
@@ -510,6 +516,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     sqlSuiteDoc.id,
     async token => {
       if (token === devToken) return alicePrincipal;
+      if (token === cappedToken) return { ...alicePrincipal, clientId: 'sql-limited' };
       throw new Error('Unauthorized');
     },
   );
@@ -528,11 +535,11 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.equal(sdkRes.readEvidence.ontology, sqlSuiteDoc.id);
 
   // MCP tools/list + query_ontology_sql + describe_ontology SQL hints
-  const mcpCall = async (method: string, params: Record<string, unknown>, path = '/mcp') => {
+  const mcpCall = async (method: string, params: Record<string, unknown>, path = '/mcp', bearer = devToken) => {
     const r = await fetch(baseUrl + path, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${devToken}`,
+        authorization: `Bearer ${bearer}`,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
       },
@@ -576,26 +583,25 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   if (!isDeepStrictEqual(denied._meta?.['mdn.foundry/classification'],
     { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] })) failures.push('denied type');
   assert.equal(mcpSqlPayload.rows[0]?.total, 3);
-  const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
   const counts = [
     ['objectTypes', 'Item', internal],
     ['objectTypes', 'DeniedSummary', { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] }],
     ['interfaces', 'DeniedInterface', { sensitivity: 'CONFIDENTIAL', compartments: ['CONTRACT'] }],
     ['linkTypes', 'DeniedLink', { sensitivity: 'CONFIDENTIAL', compartments: ['RELATION'] }],
   ] as const;
-  for (const transport of ['HTTP', 'MCP']) {
+  for (const bearer of [devToken, cappedToken]) for (const transport of ['HTTP', 'MCP']) {
     const sql = async (args: { query: string; explain?: boolean }, error = false) => {
       let content: string, label: Classification | undefined;
       if (transport === 'HTTP') {
         const response = await fetch(baseUrl + '/api/v2/ontologies/' + sqlSuiteDoc.id + '/sql/query', {
-          method: 'POST', headers: { authorization: 'Bearer ' + devToken, 'content-type': 'application/json' },
+          method: 'POST', headers: { authorization: 'Bearer ' + bearer, 'content-type': 'application/json' },
           body: JSON.stringify(args),
         });
         content = await response.text();
         assert.equal(response.status, error ? 400 : 200, content.slice(0, 200));
         label = JSON.parse(response.headers.get('mdn-classification') ?? 'null') ?? undefined;
       } else {
-        const { result } = await mcpCall('tools/call', { name: 'query_ontology_sql', arguments: args });
+        const { result } = await mcpCall('tools/call', { name: 'query_ontology_sql', arguments: args }, '/mcp', bearer);
         assert.ok(result);
         assert.equal(Boolean(result.isError), error, result.content?.[0]?.text);
         content = result.content![0]!.text;
@@ -603,13 +609,14 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
       }
       return { content, label };
     };
-    for (const [field, name, expected] of counts) {
+    for (const [field, name, classification] of counts) {
       const relation = (field === 'linkTypes' ? '"links".' : '') + '"' + name + '"';
       const { content, label } = await sql({ query: 'SELECT COUNT(*) AS total FROM ' + relation });
       const { readEvidence, rows } = JSON.parse(content);
       assert.deepEqual(readEvidence[field], [name]);
       assert.equal(rows[0].total, name === 'Item' ? 2 : 0);
-      if (!isDeepStrictEqual(label, expected)) failures.push(transport + ' count ' + name + ' ' + JSON.stringify(label));
+      const expected = bearer === cappedToken && name !== 'Item' ? undefined : classification;
+      if (!isDeepStrictEqual(label, expected)) failures.push(transport + (bearer === cappedToken ? ' capped count ' : ' count ') + name + ' ' + JSON.stringify(label));
     }
     for (const [kind, args] of Object.entries({
       star: { query: 'SELECT * FROM "Item"' },
@@ -623,13 +630,16 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
       if (kind === 'plan') assert.match(JSON.parse(content).explainPlan, /restrictedCost/);
       // A null cell, plan or error can include a masked property name without its value.
       const expected = internal;
-      if (!isDeepStrictEqual(label, expected)) failures.push(transport + ' ' + kind + ' ' + JSON.stringify(label));
-      if (label && !isDeepStrictEqual(requestClassification([label], internal), internal)) failures.push(transport + ' cap ' + kind);
+      if (!isDeepStrictEqual(label, expected)) failures.push(transport + (bearer === cappedToken ? ' capped ' : ' uncapped ') + kind + ' ' + JSON.stringify(label));
     }
   }
   const fn = (await mcpCall('tools/call', { name: 'evaluate_ontology', arguments: { function: 'ListItems', input: {} } }, '/mcp/admin')).result!;
   assert.ok(!fn.isError, fn.content?.[0]?.text);
   assert.match(fn.content![0]!.text, /restrictedCost/);
   if (!isDeepStrictEqual(fn._meta?.['mdn.foundry/classification'], internal)) failures.push('SQL Function');
+  const masked = (await mcpCall('tools/call', { name: 'evaluate_ontology', arguments: { function: 'ListItems', input: {} } }, '/mcp/admin', cappedToken)).result!;
+  assert.ok(!masked.isError, masked.content?.[0]?.text);
+  assert.match(masked.content![0]!.text, /restrictedCost/);
+  assert.deepEqual(masked._meta?.['mdn.foundry/classification'], internal);
   assert.deepEqual(failures, []);
 });

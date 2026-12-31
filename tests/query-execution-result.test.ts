@@ -108,6 +108,17 @@ test('verified local query results on PostgreSQL', { timeout: 60_000 }, async t 
     return removed;
   };
 
+  await t.test('a capped client cannot read a saved query result from an uncapped client of the same owner', async () => {
+    const { job, fence } = await claim();
+    const result = await service.publish(context, job.id, fence, output([partition(1, 2)]));
+    await db.query(`INSERT INTO ${db.schema}.client_clearances VALUES ($1,$2)`,
+      ['limited', { sensitivity: 'INTERNAL', compartments: [] }]);
+    const capped = await contextFor({ ...principal, clientId: 'limited' });
+    assert.equal((await service.readPage(context, job.id, result)).rows.length, 2);
+    await assert.rejects(store.getResult(capped, job.id, result), PermissionDenied);
+    await assert.rejects(service.readPage(capped, job.id, result), PermissionDenied);
+  });
+
   await t.test('frozen partition and row order, exact measurement and traversal across multiple pages', async () => {
     const { job, fence } = await claim();
     const sources = [partition(9, 1, 7, 3, 2), partition(), partition(6, 5, 4)];

@@ -208,6 +208,7 @@ export class Governance {
     const id = randomUUID();
     await this.db.transaction(async client => {
       await access.refresh(client);
+      access.requireDefinitionDocument(body);
       if (branch.project && !(await this.db.query(`SELECT 1 FROM ${this.db.schema}.ontology_projects WHERE ontology=$1 AND id=$2`, [branch.ontology,branch.project], client)).rowCount) throw new NotFound('Ontology project is unavailable');
       if (evidence) {
         const active = await this.metadata.active(input.ontology,client,true);
@@ -224,6 +225,7 @@ export class Governance {
     // Branch bodies include unchanged resources from the whole Ontology.
     access.require(row.ontology, 'view_definition', row.ontology);
     this.authorize(access,row,'edit_definition'); await access.refresh();
+    access.requireDefinitionDocument(row.body);
     const { machinery_evidence: evidence, evolve_actor: _actor, evolve_requester: _requester, evolve_binding: _binding, evolve_run_id: _run, ...branch } = row;
     const proposalEvidence = evidence && await visibleProposalEvidence(this.db,access,await this.metadata.get(evidence.release),evidence,
       branch.base_release===evidence.release ? branch.body.objectTypes.find(type=>type.apiName===evidence.process)?.machinery : undefined);

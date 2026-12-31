@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound, requireScope } from '../core/identity.js';
 import { ontologyName } from '../ontology/schema.js';
-import { Access, PermissionDenied, type ScopedPrincipal } from './access.js';
+import { Access, PermissionDenied } from './access.js';
+import { decodeWorkerPrincipal } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
@@ -59,14 +60,15 @@ export class MachineryReviews {
         throw new Conflict('The process publication changed');
       const body = { machineryReview: definition };
       const scopes = JSON.stringify(access.principal.scopes);
+      const { clientId, memberAccess } = access.principal;
       const result = id
         ? await this.db.query<Saved>(`UPDATE ${this.db.schema}.object_rules
-            SET name=$4,body=$5,enabled=$6,scopes=$7,actor_owner=$9,revision=revision+1,error=NULL,last_scan=NULL
+            SET name=$4,body=$5,enabled=$6,scopes=$7,actor_owner=$9,client_id=$10,member_access=$11,revision=revision+1,error=NULL,last_scan=NULL
             WHERE id=$1 AND owner=$2 AND ontology=$3 AND revision=$8 AND body ? 'machineryReview'
-            RETURNING id,revision`, [id, owner, model.document.id, input.name, body, enabled, scopes, revision, access.actorOwner], client)
-        : await this.db.query<Saved>(`INSERT INTO ${this.db.schema}.object_rules(id,owner,actor_owner,ontology,name,body,revision,enabled,scopes)
-            VALUES($1,$2,$3,$4,$5,$6,1,$7,$8) RETURNING id,revision`,
-          [randomUUID(), owner, access.actorOwner, model.document.id, input.name, body, enabled, scopes], client);
+            RETURNING id,revision`, [id, owner, model.document.id, input.name, body, enabled, scopes, revision, access.actorOwner, clientId ?? null, memberAccess ?? null], client)
+        : await this.db.query<Saved>(`INSERT INTO ${this.db.schema}.object_rules(id,owner,actor_owner,ontology,name,body,revision,enabled,scopes,client_id,member_access)
+            VALUES($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10) RETURNING id,revision`,
+          [randomUUID(), owner, access.actorOwner, model.document.id, input.name, body, enabled, scopes, clientId ?? null, memberAccess ?? null], client);
       if (!result.rowCount) throw new Conflict('Machinery review changed or is unavailable');
       return { ...definition, ...result.rows[0]!, enabled };
     });
@@ -261,11 +263,7 @@ export class MachineryReviews {
         let releaseAtStart = row.current_release;
         try {
           const actorOwner = row.actor_owner ?? row.owner;
-          const principal: ScopedPrincipal = {
-            owner: row.owner,
-            ...(actorOwner !== row.owner ? { actorOwner } : {}),
-            scopes: z.array(z.string()).parse(row.scopes),
-          };
+          const principal = decodeWorkerPrincipal(row.owner, row, actorOwner);
           requireScope(principal, 'ontology:read');
           const model = await this.metadata.active(row.ontology);
           releaseAtStart = model.release;

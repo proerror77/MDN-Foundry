@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { classificationSchema, combineClassification } from '../packages/ontology/classification.js';
 import { foundryEnv } from '../packages/core/env-compat.js';
 import { openInstallation } from '../packages/runtime/open-installation.js';
 import type { Installation } from '../packages/runtime/installation.js';
@@ -22,7 +23,7 @@ export async function manageInstallation(installation: Installation, [command, a
         version: model.document.version, digest: model.digest, document: model.document }) + '\n');
     } else console.log(JSON.stringify({ id: model.document.id, version: model.document.version, digest: model.digest,
       objects: model.objects.size, interfaces: model.interfaces.size, links: model.links.size, actions: model.actions.size, functions: model.functions.size }));
-  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'prepare', 'publish', 'activate', 'prune-projections', 'retire-semantic-index', 'reconcile-solution-install'].includes(command ?? '')) {
+  } else if (['initialize', 'upgrade', 'enable-owner-isolation', 'grant-business', 'grant-modeler', 'grant-reviewer', 'client-clearance', 'prepare', 'publish', 'activate', 'prune-projections', 'retire-semantic-index', 'reconcile-solution-install'].includes(command ?? '')) {
     const opened = openInstallation(installation);
     const { db } = opened;
     const adminUrl = process.env.ADMIN_DATABASE_URL ?? foundryEnv('ADMIN_DATABASE_URL');
@@ -46,6 +47,21 @@ export async function manageInstallation(installation: Installation, [command, a
         await setGrants(adminOrPrimary, publisher.owner, [{ resource: model.document.id, permission: 'manage_definition' }]);
       } else if (command === 'enable-owner-isolation') {
         console.log(JSON.stringify(await installOwnerIsolation(adminOrPrimary)));
+      } else if (command === 'client-clearance') {
+        const [clientId, json] = remaining;
+        if (!clientId?.trim() || clientId.length > 200 || remaining.length !== (argument === 'set' ? 2 : 1)) {
+          throw new Error('Use client-clearance set <clientId> <JSON>, show <clientId> or remove <clientId>');
+        }
+        const table = adminOrPrimary.schema + '.client_clearances';
+        if (argument === 'set') {
+          const clearance = combineClassification(classificationSchema.parse(JSON.parse(json!)));
+          await adminOrPrimary.query(`INSERT INTO ${table}(client_id,clearance) VALUES($1,$2)
+            ON CONFLICT(client_id) DO UPDATE SET clearance=excluded.clearance`, [clientId, clearance]);
+        } else if (argument === 'remove') {
+          await adminOrPrimary.query(`DELETE FROM ${table} WHERE client_id=$1`, [clientId]);
+        } else if (argument !== 'show') throw new Error('Expected set, show or remove');
+        const row = (await adminOrPrimary.query(`SELECT clearance FROM ${table} WHERE client_id=$1`, [clientId])).rows[0];
+        console.log(JSON.stringify({ clientId, clearance: row?.clearance ?? null }));
       } else if (command === 'grant-modeler' || command === 'grant-reviewer') {
         if (!argument?.trim() || argument.length > 200) throw new Error('Provide the verified owner');
         await adminOrPrimary.query(`INSERT INTO ${adminOrPrimary.schema}.resource_grants(subject,resource,permission)

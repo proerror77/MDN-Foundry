@@ -51,6 +51,7 @@ export interface ScenarioDecisionContext {
   owner: string;
   /** Scenario data scope. For a shared Scenario, owner identifies the author instead. */
   scenarioOwner?: string;
+  authorClientId?: string;
   reviewer: Access;
   client: Sql;
   review: {
@@ -541,7 +542,7 @@ export class Scenarios<Memory = unknown> {
       if (!this.decisions) return review;
       const authorActor = this.authorActorFor(row);
       const decisionMemory = await this.db.withTransactionOwner(client, row.owner, async () =>
-        this.decisions?.inspect({ model, owner: authorActor, scenarioOwner: row.owner, reviewer: access, client, review }));
+        this.decisions?.inspect({ model, owner: authorActor, scenarioOwner: row.owner, authorClientId: row.principal?.clientId, reviewer: access, client, review }));
       await access.refresh(client);
       return { ...review, ...(decisionMemory ? { decisionMemory } : {}) };
     });
@@ -569,7 +570,7 @@ export class Scenarios<Memory = unknown> {
         const parsed = support.parseDecision(decision);
         const authorActor = this.authorActorFor(row);
         await this.db.withTransactionOwner(client, row.owner, () => support.capture(
-          { model, owner: authorActor, scenarioOwner: row.owner, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
+          { model, owner: authorActor, scenarioOwner: row.owner, authorClientId: row.principal?.clientId, reviewer: access, client, review }, parsed, inserted.rows[0]?.approved_at));
       }
       await this.setReviewStatus(model, row, revision, 'approved', client);
       if (inserted.rowCount) await appendTrace(this.db, {
@@ -689,6 +690,7 @@ export class Scenarios<Memory = unknown> {
         scopes: row.principal?.scopes ? [...row.principal.scopes] : [],
         ...(isSharedScopeOwner(row.owner) ? { actorOwner: authorActor } : {}),
         ...(row.principal?.memberAccess ? { memberAccess: true } : {}),
+        clientId: row.principal?.clientId,
         ...(row.principal?.memberAudience ? { memberAudience: row.principal.memberAudience } : {}),
       };
       const author = await Access.load(this.db, authorPrincipal, client);
@@ -794,6 +796,7 @@ export class Scenarios<Memory = unknown> {
               scopes: run.scopes,
               ...(isSharedScopeOwner(row.owner) ? { actorOwner: authorActor } : {}),
               ...(row.principal?.memberAccess ? { memberAccess: true } : {}),
+              clientId: row.principal?.clientId,
               ...(row.principal?.memberAudience ? { memberAudience: row.principal.memberAudience } : {}),
             };
             const evidenceAccess = await Access.load(this.db, evidencePrincipal, client);
@@ -891,6 +894,7 @@ export class Scenarios<Memory = unknown> {
       const creator={
         owner,
         scopes:[...access.principal.scopes],
+        clientId: access.principal.clientId,
         ...(access.actorOwner !== owner ? { actorOwner: access.actorOwner } : {}),
         ...(access.principal.memberAccess?{memberAccess:true}:{}),
       };
@@ -1556,6 +1560,7 @@ export class Scenarios<Memory = unknown> {
       const author={
         owner,
         scopes:[...access.principal.scopes],
+        clientId: access.principal.clientId,
         ...(access.actorOwner !== owner ? { actorOwner: access.actorOwner } : {}),
         ...(access.principal.memberAccess?{memberAccess:true}:{}),
       };
@@ -1755,6 +1760,7 @@ export class Scenarios<Memory = unknown> {
           scopes: run.scopes,
           ...(isSharedScopeOwner(owner) ? { actorOwner: authorActor } : {}),
           ...(row.principal?.memberAccess ? { memberAccess: true } : {}),
+          clientId: row.principal?.clientId,
           ...(row.principal?.memberAudience ? { memberAudience: row.principal.memberAudience } : {}),
         };
         const author = await Access.load(this.db, authorPrincipal, client);
@@ -1794,7 +1800,7 @@ export class Scenarios<Memory = unknown> {
                 ...(approval.reviewer_member_access ? { memberAccess: true } : {}),
               }, client);
               const authorActor = this.authorActorFor(row);
-              if (!await this.decisions.validateApproval({ model, owner: authorActor, scenarioOwner: row.owner, reviewer, client, review })) continue;
+              if (!await this.decisions.validateApproval({ model, owner: authorActor, scenarioOwner: row.owner, authorClientId: row.principal?.clientId, reviewer, client, review })) continue;
             }
             approvalSnapshot = approval.snapshot;
             retainApprovalUntil = approval.verify_by;

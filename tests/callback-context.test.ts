@@ -16,6 +16,7 @@ import { activeProviderResilienceScope } from '../packages/runtime/external-oper
 import { FunctionCallbacks } from '../packages/runtime/function-callbacks.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { runWithoutComputeBridge, type FunctionContext, type FunctionHandler } from '../packages/runtime/functions.js';
+import { setModelClearance } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { closeSandboxFunctionWorkers, computeFunctionSourceDigest, executeSandboxedFunction } from '../packages/runtime/sandbox-function-runner.js';
@@ -116,26 +117,32 @@ test('a callback read joins the current proposal evidence', async t => {
   assert.deepEqual(rows[0]!.cognitive_evidence.map((entry: { read: unknown }) => entry.read), [{ kind: 'object', ref }]);
 });
 
-test('a Foundry model with INTERNAL clearance is refused both direct and callback Function reads', async t => {
-  const { db, metadata, runtime } = await classified(t);
-  const tasks = new Tasks(db, metadata);
-  await tasks.submit(principal, { requestId: 'model-call', message: 'Read CallbackName and DirectName' });
-  const task = await tasks.claim();
-  assert.ok(task);
-  const outcomes: string[] = [];
-  const agent = new OntologyAgent(db, metadata, tasks, runtime, {
-    model: 'fixture-local',
-    async run(_prompt, tools) {
-      for (const name of ['DirectName', 'CallbackName']) {
-        const [outcome] = await Promise.allSettled([tools.get('evaluate_function')!.invoke({ function: name, input: {} })]);
-        outcomes.push(outcome.status);
-      }
-      await tools.get('complete_with_function')!.invoke({ function: 'Finish', input: {} });
-    },
+for (const clearance of [internalClassification, confidential]) {
+  test(`a Foundry model with ${clearance.sensitivity} clearance checks both direct and callback Function reads`, async t => {
+    const { db, metadata, runtime } = await classified(t);
+    const provider = 'fixture-provider', model = 'fixture-local';
+    await setModelClearance(db, { owner: principal.owner, provider, model, clearance });
+    const tasks = new Tasks(db, metadata);
+    await tasks.submit(principal, { requestId: 'model-call', message: 'Read CallbackName and DirectName' });
+    const task = await tasks.claim();
+    assert.ok(task);
+    const outcomes: unknown[] = [];
+    const agent = new OntologyAgent(db, metadata, tasks, runtime, {
+      provider, model,
+      async run(_prompt, tools) {
+        for (const name of ['DirectName', 'CallbackName']) {
+          const [outcome] = await Promise.allSettled([tools.get('evaluate_function')!.invoke({ function: name, input: {} })]);
+          outcomes.push(outcome.status === 'fulfilled' ? outcome.value : 'rejected');
+        }
+        await tools.get('complete_with_function')!.invoke({ function: 'Finish', input: {} });
+      },
+    });
+    await agent.run(task, signal());
+    assert.deepEqual(outcomes, clearance === confidential
+      ? [{ name: 'record' }, { name: 'record' }]
+      : ['rejected', 'rejected']);
   });
-  await agent.run(task, signal());
-  assert.deepEqual(outcomes, ['rejected', 'rejected']);
-});
+}
 
 test('a reused sandbox worker keeps compute detachment, provider scope and timing with the call', async t => {
   const { runtime, context, model } = await classified(t);

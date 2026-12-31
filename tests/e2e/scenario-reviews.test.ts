@@ -31,7 +31,13 @@ function reviewedRecordDefinition() {
 
 test('published Scenario review Actions retain the legacy receipt and govern rejection, resubmission and merge', async () => {
   const definition = reviewedRecordDefinition();
-  const f = await fixture(definition);
+  const authors: (string | undefined)[] = [];
+  const f = await fixture(definition, { scenarioDecisions: {
+    async inspect() { return {}; },
+    parseDecision() { return {}; },
+    async capture() {},
+    async validateApproval(context) { authors.push(context.authorClientId); return true; },
+  } });
   try {
     const { db, model, capabilities } = f;
     const grant = businessGrants(model).filter(item => item.permission !== 'apply_action' || !reviewNames.some(name => item.resource === 'ScenarioFixture/action/' + name));
@@ -82,6 +88,7 @@ test('published Scenario review Actions retain the legacy receipt and govern rej
       { id: draft.id, revision: next.revision, record: record.id }, 'approved-merge');
     assert.equal((await new Objects(db, model, await access()).read(record)).properties.name, 'Reviewed record');
     assert.equal((await metadata()).state, 'merged');
+    assert.deepEqual(authors, [principal.clientId]);
     assert.equal((await metadata()).reviewStatus, 'approved');
     const { rows } = await db.query(`SELECT owner,action,count(*)::int AS count FROM ${db.schema}.actions
       WHERE action=ANY($1::text[]) GROUP BY owner,action ORDER BY action`, [reviewNames]);

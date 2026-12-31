@@ -168,8 +168,8 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
   private async matchPolicy(context: ScenarioDecisionContext): Promise<MatchedPolicy | undefined> {
     const { model, owner, reviewer, client, review } = context;
     if (!model.decisionPolicies.size) return undefined;
-    const principal: ScopedPrincipal = { owner: context.scenarioOwner ?? owner, actorOwner: owner, scopes: [] };
-    const author = principal.owner === owner && reviewer.principal.owner === owner
+    const principal: ScopedPrincipal = { owner: context.scenarioOwner ?? owner, actorOwner: owner, clientId: context.authorClientId, scopes: [] };
+    const author = principal.owner === owner && reviewer.principal.owner === owner && context.authorClientId === reviewer.principal.clientId
       ? reviewer
       : await Access.load(this.db, principal, client);
     const graph = new Objects(this.db, model, author, client);
@@ -552,7 +552,7 @@ export class DecisionLoopEngine implements ScenarioDecisionSupport<Record<string
     }
     return this.db.withTransactionOwner(client, owner, async () => {
       const author = await Access.load(this.db, {
-        owner, scopes: principal?.scopes ?? [], memberAccess: principal?.memberAccess, memberAudience: principal?.memberAudience,
+        owner, scopes: principal?.scopes ?? [], clientId: principal?.clientId, memberAccess: principal?.memberAccess, memberAudience: principal?.memberAudience,
       }, client);
       const graph = new Objects(this.db, model, author, client, change).withAllowedScopes([owner]);
       await graph.lockWrites();

@@ -123,7 +123,7 @@ export class ScheduledActions {
       WHERE owner=$1 AND state='scheduled' AND deadline>now() AND body @> ANY($2::jsonb[]) ORDER BY id FOR UPDATE`,
       [owner,patterns],client);
     for (const job of jobs.rows) {
-      const principal = { owner,scopes:job.scopes,memberAccess:job.body.memberAccess === true } as Principal;
+      const principal = { owner,scopes:job.scopes,clientId:job.body.paClient,memberAccess:job.body.memberAccess === true } as Principal;
       await this.refreshTransition(model,principal,job.id,job.body,client);
     }
   }
@@ -254,7 +254,7 @@ export class ScheduledActions {
       };
       if (new Date(row.deadline).getTime() <= Date.now()) return fail('Execution window expired');
       const model = await activeFor(row.body.plannedRelease);
-      const principal = { owner: row.owner, scopes: row.scopes, memberAccess: row.body.memberAccess === true } as Principal;
+      const principal = { owner: row.owner, scopes: row.scopes, clientId: row.body.paClient, memberAccess: row.body.memberAccess === true } as Principal;
       try {
         const access = await Access.load(this.db, principal, client);
         access.action(model, row.body.action);
