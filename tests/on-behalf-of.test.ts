@@ -13,6 +13,8 @@ import { digest, NotFound, PermissionDenied } from '../packages/core/identity.js
 import { Ontology } from '../packages/ontology/model.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { OntologyAgent } from '../packages/runtime/agent.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { checkModelClearance, setModelClearance } from '../packages/runtime/model-egress.js';
 import { Governance } from '../packages/runtime/governance.js';
 import { Organizations } from '../packages/runtime/organizations.js';
@@ -346,4 +348,41 @@ test('a registered service cannot review the branch it submitted for a person', 
   const review = services.get('review_branch')!;
   await assert.rejects(review.invoke(service, { id, revision, release }), PermissionDenied);
   assert.equal((await review.invoke(independent, { id, revision, release }) as { state: string }).state, 'approved');
+});
+
+test('a delegated task requires both model grants and keeps the person as the actor', async t => {
+  const { db, metadata, capabilities, model, add } = await setup(t);
+  await add();
+  const key = { provider: 'fixture', model: 'reader' };
+  const clearance = { sensitivity: 'INTERNAL', compartments: [] };
+  const tasks = new Tasks(db, metadata);
+  const submitted = await tasks.submit(person, { requestId: randomUUID(), message: 'Read inventory' });
+  const task = await tasks.claim();
+  assert.equal(task?.id, submitted.id);
+  assert.equal(task!.owner, person.owner);
+  let calls = 0;
+  const agent = new OntologyAgent(db, metadata, tasks, capabilities, {
+    ...key, async run(_prompt, tools) {
+      calls++;
+      await tools.get('complete_with_function')!.invoke({ function: 'ReadInventory', input: {} });
+    },
+  });
+  const run = () => agent.run(task!, AbortSignal.timeout(10000));
+  const access = await Access.load(db, person);
+  await setModelClearance(db, { ...key, owner: serviceOwner, clearance });
+  assert.equal((await checkModelClearance(db, access, model, key)).cleared, true);
+  try {
+    await assert.rejects(run(), /person/i);
+    assert.equal(calls, 0);
+    await setModelClearance(db, { ...key, owner: serviceOwner, clearance, active: false });
+    await setModelClearance(db, { ...key, owner: person.owner, clearance });
+    assert.equal((await checkModelClearance(db, access, model, key)).cleared, false);
+    await assert.rejects(run(), /service/i);
+    assert.equal(calls, 0);
+    await setModelClearance(db, { ...key, owner: serviceOwner, clearance });
+    await run();
+    assert.equal(calls, 1);
+  } finally {
+    await flushFunctionInvocations(db);
+  }
 });

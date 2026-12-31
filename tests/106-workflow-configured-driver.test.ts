@@ -928,6 +928,7 @@ for (const missing of ['person', 'service', undefined] as const) {
       const sent = local.sends.length;
       assert.equal(await worker.runOne(), true);
       const [task] = await rows(f, 'tasks', 'id', queued.proposal_task);
+      assert.ok(task);
       assert.equal(task.owner, principal.owner);
       assert.equal(task.state, allowed ? 'completed' : 'failed', task.error);
       if (missing) assert.match(task.error, new RegExp(missing, 'i'));
