@@ -102,7 +102,7 @@ function summarizePolicyExpression(expression: ObjectPolicy['read'], usesMarking
   };
 }
 type ScenarioRequirement = { id: string; release: string; merged?: true };
-export type Requirement = Grant & { ontology: string; security?: string; row?: RowRequirement; scenario?: ScenarioRequirement };
+export type Requirement = Grant & { ontology: string; classification?: Classification; security?: string; row?: RowRequirement; scenario?: ScenarioRequirement };
 export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
 export class TaskResult {
   constructor(readonly value: unknown, readonly permissions: Requirement[]) {}
@@ -413,7 +413,7 @@ export class Access {
     const scoped = new Access(
       this.db,
       { ...this.principal, owner: orgScopeOwner(id), actorOwner: this.actorOwner },
-      this.modelClearance(),
+      this.modelLimit(),
       this.ontologyScope ? [...this.ontologyScope] : undefined,
     );
     scoped.clientClearance = this.clientClearance;
@@ -432,7 +432,7 @@ export class Access {
     const scoped = new Access(
       this.db,
       { ...this.principal, owner: SHARED_PUBLIC_SCOPE, actorOwner: this.actorOwner },
-      this.modelClearance(),
+      this.modelLimit(),
       this.ontologyScope ? [...this.ontologyScope] : undefined,
     );
     scoped.clientClearance = this.clientClearance;
@@ -456,7 +456,7 @@ export class Access {
       ...(this.principal.memberAudience ? { memberAudience: this.principal.memberAudience } : {}),
       ...(this.principal.memberAccess ? { memberAccess: true } : {}),
     };
-    const child = new Access(this.db, actorPrincipal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
+    const child = new Access(this.db, actorPrincipal, this.modelLimit(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     await child.refresh(client);
     return child;
   }
@@ -479,7 +479,7 @@ export class Access {
   }
   async measureEgress<T>(operation: () => Promise<T>, requested?: Classification) {
     // Uncapped clients retain independent nested model measurements.
-    const current = this.modelClearance();
+    const current = this.modelLimit();
     const clearance = this.clientClearance ? intersectClearances(current, requested) : requested ?? current;
     const scope = { classification: internalClassification, requirements: new Map<string, Requirement>(), clearance };
     // Shadow only this Access. Other active instances still record their own reads.
@@ -491,11 +491,14 @@ export class Access {
     scope.requirements.clear();
     return { result, classification: scope.classification, requirements };
   }
+  private modelLimit() {
+    return this.egressScope()?.clearance ?? this.inheritedClearance;
+  }
   private modelClearance() {
-    return intersectClearances(this.clientClearance, this.egressScope()?.clearance ?? this.inheritedClearance);
+    return intersectClearances(this.clientClearance, this.modelLimit());
   }
   async fork(client?: Sql) {
-    const child = new Access(this.db, this.principal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
+    const child = new Access(this.db, this.principal, this.modelLimit(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     if (this.capturedObjectReads) {
       child.capturedObjectReads = new Map();
       child.capturedReadByRef = new WeakMap();
@@ -637,7 +640,10 @@ export class Access {
     if (!this.hasClassificationCompartments(label)) {
       throw new PermissionDenied('Required data classification markings are unavailable');
     }
-    const clearance = this.modelClearance();
+    if (this.clientClearance && !allowsClassification(this.clientClearance, label)) {
+      throw new PermissionDenied('Client clearance does not permit this data');
+    }
+    const clearance = this.modelLimit();
     if (clearance && !allowsClassification(clearance, label)) throw new ModelEgressDenied();
     this.observeClassification(label);
   }
@@ -1734,9 +1740,19 @@ export class Access {
   }
   function(model: Ontology, name: string) {
     this.requireAvailable(model, 'function', name);
-    this.useModelData(combineClassification(model.document.classification, model.functions.get(name)?.classification));
+    const ontology = model.document.id;
+    const target = resource(ontology, 'function', name);
+    const classification = combineClassification(model.document.classification, model.functions.get(name)?.classification);
+    this.useModelData(classification);
     this.definition(model, 'function', name);
-    this.require(model.document.id, 'execute_function', resource(model.document.id, 'function', name));
+    this.require(ontology, 'execute_function', target);
+    // Even a constant result depends on the function label. Older readers still
+    // understand the execute_function grant and ignore the additive field.
+    if (classification.sensitivity !== 'PUBLIC' || classification.compartments.length) {
+      this.recordData('function:' + target + ':' + digest(classification), {
+        ontology, resource: target, permission: 'execute_function', classification,
+      });
+    }
   }
   source(model: Ontology, name: string) { this.require(model.document.id, 'read_source', resource(model.document.id, 'source', name), true); }
   dispatchSource(model: Ontology, name: string) { this.require(model.document.id, 'dispatch_source', resource(model.document.id, 'source', name), true); }
@@ -1789,7 +1805,7 @@ export class Access {
   async checkReturnRequirements(requirements: Requirement[], client?: Sql): Promise<boolean> {
     const evidencedResources = new Set(requirements.filter(requirement => requirement.security === this.securityDigestFor(requirement.ontology)).map(requirement => requirement.resource));
     const grantsAllowed = requirements.every(requirement => {
-      if (!this.allows(requirement)) return false;
+      if (!this.allows(requirement) || !this.canSeeModelData(requirement.classification)) return false;
       if (requirement.permission !== 'view_objects') return true;
       if (!this.allows({ ...requirement, permission: 'view_definition' })) return false;
       const prefix = requirement.ontology + '/object/';
