@@ -10,6 +10,7 @@ import { allowsClassification, classificationSchema, combineClassification, inte
 import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from '../ontology/decision-definition.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import type { Ontology } from '../ontology/model.js';
+import { ontologySchema, type OntologyDocument } from '../ontology/schema.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { isSandboxResource } from '../ontology/sandbox.js';
 import { ModelEgressDenied } from './model-egress.js';
@@ -625,6 +626,21 @@ export class Access {
   }
   hasClearanceLimit(): boolean {
     return Boolean(this.modelClearance());
+  }
+  /** Editing and export require an intact document. Omitting a field could delete it on the next save. */
+  requireDefinitionDocument(document: OntologyDocument) {
+    if (!this.hasClearanceLimit()) return;
+    const labels: (Classification | undefined)[] = [document.classification];
+    for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes]) {
+      labels.push(type.classification);
+      for (const property of Object.values(type.properties ?? {})) labels.push(property.classification);
+    }
+    for (const item of [...document.actionTypes, ...document.functionTypes, ...document.dataSources,
+      ...(document.sharedProperties ?? []), ...(document.valueTypes ?? []), ...(document.structTypes ?? [])]) {
+      labels.push(item.classification);
+    }
+    this.useModelData(combineClassification(...labels));
+    for (const dependency of document.imports ?? []) this.requireDefinitionDocument(ontologySchema.parse(dependency.document));
   }
   hasClassificationCompartments(label?: Classification): boolean {
     return !label || label.compartments.every(tag => this.security.markings.includes(tag));

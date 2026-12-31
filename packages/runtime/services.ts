@@ -1374,7 +1374,8 @@ export function ontologyServices(
       const model = await active();
       return functions
         .versions()
-        .filter((fn) => model.functions.has(fn.name) && a.canDefine(model, 'function', fn.name));
+        .filter((fn) => model.functions.has(fn.name) && a.canDefine(model, 'function', fn.name)
+          && (!a.hasClearanceLimit() || a.canSeeModelData(model.document.classification) && a.canSeeModelData(model.functions.get(fn.name)?.classification)));
     },
   );
   register(
@@ -1400,6 +1401,7 @@ export function ontologyServices(
       const model = await active();
       a.require(model.document.id, 'view_definition', model.document.id);
       if (a.workbenchRole(model.document.id)==='member') throw new PermissionDenied('Ontology management requires service team access');
+      a.requireDefinitionDocument(model.document);
       return model.document;
     },
   );
@@ -1952,6 +1954,7 @@ export function ontologyServices(
   );
   register('proposal_diff','Compare a definition proposal to its base.',idSchema,false,async(a,input)=>{
     const branch=await governance.read(a,input.id),base=await metadata.get(branch.base_release),changes=[];
+    a.requireDefinitionDocument(base.document);
     for(const [kind,field] of Object.entries(resourceGroups)){
       const key=(item:{apiName:string;version?:unknown})=>item.apiName+(item.version?'@'+item.version:'');
       const before=new Map(((base.document as any)[field] as any[]??[]).map(item=>[key(item),item]));

@@ -808,6 +808,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       if (access.workbenchRole(model.document.id) === 'member') {
         throw new PermissionDenied('Ontology management requires service team access');
       }
+      access.requireDefinitionDocument(model.document);
       const cacheKey = digest({
         kind: 'raw_definition',
         ontology: model.document.id,

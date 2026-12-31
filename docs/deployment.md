@@ -36,6 +36,8 @@ A cap can only narrow access. Compartment order and repeated names have no effec
 Model and client limits use the lower sensitivity and the compartments they share.
 For limited clients, `list_resources` and `resource_lineage` use the definitions visible through `describe_ontology`.
 This filters definition names, property counts and lineage references. It does not classify user-supplied names of saved sets or rules.
+Raw definitions, branch bodies, proposal differences and package exports must be safe to return in full. A cap that excludes a required label blocks the entire response. Package checks cover the selected resources and their dependencies.
+Two kinds of operational metadata have no stored classification. `effect_status` can include an Action name and error text. Process notifications can include an object type, ID and message written by the author. Keep these operations out of a limited client’s profile when this metadata is sensitive.
 Changes apply on the next permission refresh, including when a worker resumes saved work.
 Older records without a client identity cannot be attributed retroactively. Re-save those rules and schedules under the intended client.
 

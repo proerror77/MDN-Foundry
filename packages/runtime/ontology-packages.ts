@@ -259,6 +259,7 @@ export class OntologyPackages {
     }
     const validated = new Ontology(document);
     await access.refresh();
+    access.requireDefinitionDocument({ ...validated.document, classification: model.document.classification });
     return {
       format: 'eigos-ontology-package-v1' as const,
       ontology: input.ontology,
