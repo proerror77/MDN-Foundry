@@ -12,7 +12,6 @@ import { Access, setGrants, businessGrants } from '../../packages/runtime/access
 import { assembleRuntime } from '../../packages/runtime/assembly.js';
 import { ComponentFunctions } from '../../packages/runtime/component-functions.js';
 import { Database } from '../../packages/runtime/database.js';
-import { initializeDatabase } from '../../packages/runtime/schema.js';
 import type { RuntimeExtensions } from '../../packages/runtime/extensions.js';
 import { FunctionInvocations, functionInvocationsQuery } from '../../packages/runtime/function-invocations.js';
 import { Metadata } from '../../packages/runtime/metadata.js';
@@ -28,7 +27,7 @@ async function setup(extensions: RuntimeExtensions) {
   const db=new Database(url.toString(),'eigos_f5_'+randomUUID().replaceAll('-',''));
   const close=async()=>{try {await db.query('DROP SCHEMA IF EXISTS '+db.schema+' CASCADE');}finally{await db.close();}};
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const metadata=new Metadata(db,'RecordFixture');
     await setGrants(db,'fixture-publisher',[{resource:'RecordFixture',permission:'manage_definition'}]);
     const publisher=await Access.load(db,{owner:'fixture-publisher',scopes:[]});

@@ -12,7 +12,6 @@ import { Access, businessGrants, resource, setGrants } from '../packages/runtime
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { DataConnections, InputSnapshots, probeParquetFile } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -177,7 +176,7 @@ async function createBatchTestFixture() {
   };
 
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const capabilities = assembleRuntime(
       db,
       doc.functionTypes,

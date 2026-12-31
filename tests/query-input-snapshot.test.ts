@@ -8,7 +8,6 @@ import { test, type TestContext } from 'node:test';
 import { digest, type Principal } from '../packages/core/identity.js';
 import { businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { PublishedOntology } from '../packages/runtime/metadata.js';
 import { objectPolicySchema } from '../packages/runtime/security.js';
 import { QueryInputSnapshotExporter } from '../packages/runtime/query-execution/input-snapshot.js';
@@ -70,7 +69,7 @@ async function fixture(t: TestContext) {
       properties: { note: string },
     }],
   }, digest(ontologyId), randomUUID(), 'fixture-runtime', { functions: {}, sources: {} });
-  await initializeDatabase(db);
+  await db.initialize();
   await db.query(`INSERT INTO ${db.schema}.releases(digest,body,definition_digest,projection,runtime_id,bindings,state,machinery_states)
     VALUES($1,$2,$3,$4,$5,$6,'active','{}')`, [model.release, model.document, model.digest, model.projection, model.runtimeId, model.bindings]);
   await db.query(`INSERT INTO ${db.schema}.ontology VALUES($1,$2)`, [ontologyId, model.release]);

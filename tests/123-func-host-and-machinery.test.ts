@@ -17,7 +17,6 @@ import { Automation, configuredWorkflowSchema, initializeAutomation } from '../p
 import { ComponentFunctions, initializeFunctionArtifacts } from '../packages/runtime/component-functions.js';
 import { ComponentModelSession, ComponentModels } from '../packages/runtime/component-models.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { DecisionLoopEngine } from '../packages/runtime/decision-loop.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { functionCallbacks } from '../packages/runtime/function-callbacks.js';
@@ -693,7 +692,7 @@ test('7. DecisionLoopEngine respects nav.forward === false (reverse links) and a
     try { await adminDb.query(`DROP SCHEMA IF EXISTS ${adminDb.schema} CASCADE`); } finally { await adminDb.close(); }
   });
 
-  await initializeDatabase(adminDb);
+  await adminDb.initialize();
   await initializeActionUndo(adminDb);
   await initializeScenarioLifecycle(adminDb);
 
@@ -948,7 +947,7 @@ test('8. Workflow adoption epsilon (0.2 + 0.1), origin===null independent review
   });
   process.env.FOUNDRY_WORKFLOW_GRAPH_POLICY = '';
 
-  await initializeDatabase(adminDb);
+  await adminDb.initialize();
   await initializeActionUndo(adminDb);
   await initializeScenarioLifecycle(adminDb);
   await initializeAutomation(adminDb);

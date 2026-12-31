@@ -49,7 +49,6 @@ import { Actions } from '../packages/runtime/actions.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { ExternalOperations, UnknownExternalOperation } from '../packages/runtime/external-operations.js';
 import { functionCallbacks } from '../packages/runtime/function-callbacks.js';
 import { Functions } from '../packages/runtime/functions.js';
@@ -98,7 +97,7 @@ async function openSchema() {
       await db.close();
     }
   };
-  await initializeDatabase(db);
+  await db.initialize();
   return { db, schema, close };
 }
 

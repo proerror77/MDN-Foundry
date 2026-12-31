@@ -6,7 +6,6 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { flushFunctionInvocations, FunctionInvocations } from '../packages/runtime/function-invocations.js';
 import {
   compactIndexTransactionPayloads,
@@ -33,7 +32,7 @@ async function createIsolatedDb() {
   assert.ok(connection, 'EIGOS_TEST_DATABASE_URL is required');
   const schema = `eigos_155_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const db = new Database(connection, schema);
-  await initializeDatabase(db);
+  await db.initialize();
   await initializeSemantic(db);
   return {
     db,

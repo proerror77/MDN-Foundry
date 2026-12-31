@@ -24,7 +24,6 @@ import {
   DataHealthEngine,
 } from '../packages/runtime/data-health.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { EntityResolution } from '../packages/runtime/entity-resolution.js';
 import { InboundListeners } from '../packages/runtime/inbound-listeners.js';
 import { Indexing } from '../packages/runtime/indexing.js';
@@ -183,7 +182,7 @@ async function setupLab(
     }
   };
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const handlers = new Map<string, (input: Record<string, unknown>, context: unknown) => Promise<unknown>>([
       ['ReadPublicOrders', async () => ({})],
       ['ReadSecretRecords', async () => ({})],

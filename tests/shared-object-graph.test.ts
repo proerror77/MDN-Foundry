@@ -22,7 +22,6 @@ import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import {
   aggregateWithKernel,
@@ -507,7 +506,7 @@ const sharedGraphDocument = buildSharedGraphDocument();
 async function createSharedFixture() {
   const schema = 'eigos_sg_' + randomUUID().replaceAll('-', '').slice(0, 14);
   const db = new Database(pgUrl, schema);
-  await initializeDatabase(db);
+  await db.initialize();
   await initializeActionUndo(db);
   await initializeEffects(db);
   await initializeAutomation(db);
@@ -1925,7 +1924,7 @@ test('Regression U1-U5: repeated in-place prepare digests, OntologyScenario lazy
   const schema = 'eigos_u15_' + randomUUID().replaceAll('-', '').slice(0, 14);
   const db = new Database(pgUrl, schema);
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const doc = structuredClone(sharedGraphDocument);
     doc.linkTypes.push({
       apiName: 'TripScenarios',

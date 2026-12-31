@@ -15,7 +15,6 @@ import { ontologySchema, type OntologyDocument } from '../packages/ontology/sche
 import { Access, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database, type Sql } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -111,7 +110,7 @@ async function dropTestSchema(db: Database) {
 test('74: publication history reads a bounded snapshot and checks distinct bodies across pages', async t => {
   const db = new Database(process.env.EIGOS_TEST_DATABASE_URL!, 'eigos_history_' + randomUUID().replaceAll('-', ''));
   t.after(() => dropTestSchema(db));
-  await initializeDatabase(db);
+  await db.initialize();
   const doc = {
     ...makeSqlFunctionsDoc('1', 'SELECT "id", "amount" FROM "Order" WHERE "region" = $region AND "amount" >= $minAmount'),
     valueTypes: [{ apiName: 'Label', description: 'Order label', version: '1', schema: { type: 'string' } }],
@@ -221,7 +220,7 @@ test('74: Declarative ontology_sql Functions — validation, immutable versionin
       }
     }
   });
-  await initializeDatabase(db);
+  await db.initialize();
 
   const v1Doc = makeSqlFunctionsDoc(
     '1',

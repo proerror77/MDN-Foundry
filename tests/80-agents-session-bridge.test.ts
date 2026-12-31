@@ -35,7 +35,6 @@ import {
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ChangeSubscriptions } from '../packages/runtime/change-subscriptions.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { MachineryExecution } from '../packages/runtime/machinery-execution.js';
 import { MachineryWatchPlanner } from '../packages/runtime/machinery-watch.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -319,7 +318,7 @@ async function createBridgeDb(ontology = 'BridgeOntology') {
   assert.equal(new URL(url).password, 'synthetic-only');
   const schema = 'eigos_bridge_' + randomUUID().replaceAll('-', '');
   const db = new Database(url, schema);
-  await initializeDatabase(db);
+  await db.initialize();
   const doc = { ...makeBridgeOntology(), id: ontology };
   const metadata = new Metadata(db, doc.id);
   const capabilities = assembleRuntime(db, [], new Map(), new Map());

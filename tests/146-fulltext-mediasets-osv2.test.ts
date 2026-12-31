@@ -17,7 +17,6 @@ import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { FullTextSearch } from '../packages/runtime/full-text-search.js';
 import { MediaSets } from '../packages/runtime/media-sets.js';
@@ -105,7 +104,7 @@ const classificationJsonSchema = {
 async function createEnv(doc: OntologyInput, opts?: { rls?: boolean }) {
   const schema = 'eigos_' + randomUUID().replaceAll('-', '').slice(0, 12);
   const adminDb = new Database(pgUrl, schema);
-  await initializeDatabase(adminDb);
+  await adminDb.initialize();
   await initializeAccounts(adminDb);
   await initializeActionUndo(adminDb);
   await initializeEffects(adminDb);
@@ -1368,7 +1367,7 @@ test('5. Verifier #130 regressions: paginated FTS filter scan, pg_trgm fuzzy pag
   let spyFunctionCalls = 0;
   const schema = 'eigos_' + randomUUID().replaceAll('-', '').slice(0, 12);
   const adminDb = new Database(pgUrl, schema);
-  await initializeDatabase(adminDb);
+  await adminDb.initialize();
   await initializeAccounts(adminDb);
   await initializeActionUndo(adminDb);
   await initializeEffects(adminDb);

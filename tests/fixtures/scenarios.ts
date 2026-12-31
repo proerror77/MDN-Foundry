@@ -6,7 +6,6 @@ import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { assembleRuntime } from '../../packages/runtime/assembly.js';
 import { Database } from '../../packages/runtime/database.js';
-import { initializeDatabase } from '../../packages/runtime/schema.js';
 import type { RuntimeExtensions } from '../../packages/runtime/extensions.js';
 import type { InstalledRuntime } from '../../packages/runtime/installation.js';
 import { Metadata } from '../../packages/runtime/metadata.js';
@@ -29,7 +28,7 @@ export async function fixture(definition: OntologyDocument = document, extension
   const db = new Database(url,'eigos_scenarios_'+randomUUID().replaceAll('-',''));
   const close = async () => { try { await db.query('DROP SCHEMA IF EXISTS '+db.schema+' CASCADE'); } finally { await db.close(); } };
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const metadata = new Metadata(db,definition.id);
     const capabilities: InstalledRuntime = { ...assembleRuntime(db,new Ontology(definition).resolvedDocument.functionTypes,
       new Map(),new Map(),extensions),projectTaskResult:result=>result };

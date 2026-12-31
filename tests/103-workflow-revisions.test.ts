@@ -6,7 +6,6 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { Actions } from '../packages/runtime/actions.js';
 import { Automation, workflowSchema } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { workflowEvidence } from '../packages/runtime/workflow-evidence.js';
 import { WorkflowMonitors } from '../packages/runtime/workflow-monitors.js';
@@ -106,7 +105,7 @@ test('workflow saves retain exact scoped revisions and publication stays pinned 
 
   const reopened = new Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
   t.after(() => reopened.close());
-  await initializeDatabase(reopened);
+  await reopened.initialize();
   assert.deepEqual((await readWorkflowRevision(reopened, identity, 1))?.body, firstBody);
   assert.deepEqual((await readWorkflowRevision(reopened, identity, 2))?.body,
     workflowSchema.parse({ ...definition(winner.value.name), id: first.id, revision: 1 }));

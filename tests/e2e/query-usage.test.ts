@@ -13,7 +13,6 @@ import { readConfig } from '../../packages/core/config.js';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { OntologyAgent, type AgentDriver } from '../../packages/runtime/agent.js';
 import { Database, type Sql } from '../../packages/runtime/database.js';
-import { initializeDatabase } from '../../packages/runtime/schema.js';
 import { loadInstallation } from '../../packages/runtime/installation.js';
 import { KernelClient } from '../../packages/runtime/kernel/client.js';
 import { defaultKernels } from '../../packages/runtime/kernel/registry.js';
@@ -38,7 +37,7 @@ test('worker query usage persists only scoped measurements and survives an ambig
     await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE');
     await db.close();
   });
-  await initializeDatabase(db);
+  await db.initialize();
   const installation = await loadInstallation(resolve('tests/fixtures/installed-ontology/installation.json'));
   const document = installation.model.document;
   const bindings = installation.assemble(db);

@@ -24,7 +24,6 @@ import {
 } from '../packages/runtime/data-connections.js';
 import { DataHealthEngine } from '../packages/runtime/data-health.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import {
@@ -118,7 +117,7 @@ async function createRlsFixture() {
   };
 
   try {
-    await initializeDatabase(adminDb);
+    await adminDb.initialize();
     const { tables } = await installOwnerIsolation(adminDb);
     for (const table of tables) {
       await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);
@@ -1565,7 +1564,6 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
   const [
     cfgMod,
     dbMod,
-    schemaMod,
     metaMod,
     asmMod,
     rlsMod,
@@ -1575,7 +1573,6 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
   ] = await Promise.all([
     loadEngine('packages/core/config.js'),
     loadEngine('packages/runtime/database.js'),
-    loadEngine('packages/runtime/schema.js'),
     loadEngine('packages/runtime/metadata.js'),
     loadEngine('packages/runtime/assembly.js'),
     loadEngine('packages/runtime/owner-isolation.js'),
@@ -1614,7 +1611,7 @@ test('Compiled dist/engine live E2E: Gateway + Worker + PG17 FORCE RLS + simulat
     }
   });
 
-  await schemaMod.initializeDatabase(adminDb);
+  await adminDb.initialize();
   const { tables } = await rlsMod.installOwnerIsolation(adminDb);
   for (const table of tables) {
     await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);

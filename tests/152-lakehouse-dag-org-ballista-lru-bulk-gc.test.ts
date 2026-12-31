@@ -17,7 +17,6 @@ import {
 } from '../packages/runtime/blob-store.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Datasets } from '../packages/runtime/datasets.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { evaluateWithKernel, KernelClient } from '../packages/runtime/kernel/client.js';
@@ -348,7 +347,7 @@ async function createPhase2Fixture() {
     ],
   };
 
-  await initializeDatabase(db);
+  await db.initialize();
   const capabilities = assembleRuntime(
     db,
     doc.functionTypes,

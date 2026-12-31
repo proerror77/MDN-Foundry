@@ -24,7 +24,6 @@ import {
   type DataHealthScheduledAlertEvent,
 } from '../packages/runtime/data-health.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import type { VersionedFunction } from '../packages/runtime/functions.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ModelEgress } from '../packages/runtime/model-egress.js';
@@ -215,7 +214,7 @@ async function createRlsFixture(options?: { functions?: VersionedFunction[]; wit
   };
 
   try {
-    await initializeDatabase(adminDb);
+    await adminDb.initialize();
     await installOwnerIsolation(adminDb);
     await adminDb.query(`CREATE ROLE "${roleName}" LOGIN PASSWORD 'synthetic-only' NOSUPERUSER NOBYPASSRLS`);
     await adminDb.query(`GRANT USAGE ON SCHEMA ${adminDb.schema} TO "${roleName}"`);

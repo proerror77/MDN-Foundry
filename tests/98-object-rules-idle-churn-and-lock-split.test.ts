@@ -14,7 +14,6 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
 import { latestCommit } from '../packages/runtime/change-feed.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { Functions, withScenarioEvaluation, type FunctionHandler } from '../packages/runtime/functions.js';
 import { InboundListeners } from '../packages/runtime/inbound-listeners.js';
@@ -609,7 +608,7 @@ test('4. Multi-indexer concurrent CAS + real NOSUPERUSER NOBYPASSRLS (private + 
   const adminDb = new Database(url, schema, undefined, undefined, true);
   let rlsHandle: Awaited<ReturnType<typeof openRlsRoleDatabase>> | undefined;
   try {
-    await initializeDatabase(adminDb);
+    await adminDb.initialize();
     await initializeActionUndo(adminDb);
     await initializeScenarioLifecycle(adminDb);
     await initializeScenarioEvaluations(adminDb);
@@ -1367,7 +1366,7 @@ test('11. [P1 #7] Mid-scan org editor->viewer demotion under real NOSUPERUSER NO
   const adminDb = new Database(url, schema, undefined, undefined, true);
   let rlsHandle: Awaited<ReturnType<typeof openRlsRoleDatabase>> | undefined;
   try {
-    await initializeDatabase(adminDb);
+    await adminDb.initialize();
     await initializeActionUndo(adminDb);
     await initializeScenarioLifecycle(adminDb);
     await initializeScenarioEvaluations(adminDb);

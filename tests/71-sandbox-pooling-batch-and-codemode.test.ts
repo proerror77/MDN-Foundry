@@ -24,7 +24,6 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ComponentFunctions, initializeFunctionArtifacts } from '../packages/runtime/component-functions.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { flushFunctionInvocations, FunctionInvocations, initializeFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -546,7 +545,7 @@ test('Suite 71.5: Pipelines wasm_row_transform executes 200 rows via batched /in
     finally { await db.close(); }
   });
 
-  await initializeDatabase(db);
+  await db.initialize();
   await initializeFunctionArtifacts(db);
   await initializeFunctionInvocations(db);
 

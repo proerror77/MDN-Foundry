@@ -16,7 +16,6 @@ import { Automation } from '../packages/runtime/automation.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { DataHealthEngine } from '../packages/runtime/data-health.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { EditHistory } from '../packages/runtime/edit-history.js';
 import { Indexing, computeIndexPartition, computePartitionHash } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -203,7 +202,7 @@ async function createRlsFixture(doc: OntologyDocument = testOntology) {
   };
 
   try {
-    await initializeDatabase(adminDb);
+    await adminDb.initialize();
     const { tables } = await installOwnerIsolation(adminDb);
     for (const table of tables) {
       await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);
@@ -1168,7 +1167,7 @@ test('6. Online DB upgrade from pre-F4 schema with FORCE RLS & non-owner runtime
   let rlsDb: Database | undefined;
 
   try {
-    await initializeDatabase(adminDb);
+    await adminDb.initialize();
     const { tables } = await installOwnerIsolation(adminDb);
     for (const table of tables) {
       await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);

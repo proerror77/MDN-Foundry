@@ -7,7 +7,6 @@ import { internalClassification, type Classification } from '../../packages/onto
 import type { DerivedExpression } from '../../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { Database } from '../../packages/runtime/database.js';
-import { initializeDatabase } from '../../packages/runtime/schema.js';
 import { loadInstallation } from '../../packages/runtime/installation.js';
 import { aggregateWithKernel, evaluateWithKernel, KernelClient, queryWithKernel } from '../../packages/runtime/kernel/client.js';
 import { storedPushdown } from '../../packages/runtime/kernel/plan.js';
@@ -27,7 +26,7 @@ test('bounded traversals, intersections and directional differences match the re
   const db = new Database(url,'eigos_kernel_'+randomUUID().replaceAll('-',''));
   let kernel: KernelClient | undefined;
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const installation = await loadInstallation(resolve('tests/fixtures/installed-ontology/installation.json'));
     const document = structuredClone(installation.model.document);
     document.linkTypes.push({apiName:'TestRecordChildren',description:'Synthetic hierarchy',
@@ -223,7 +222,7 @@ test('Object Set page limits count visible members and each selected frontier', 
   const db = new Database(url, 'eigos_kernel_scale_' + randomUUID().replaceAll('-', ''));
   let kernel: KernelClient | undefined;
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const installation = await loadInstallation(resolve('tests/fixtures/installed-ontology/installation.json'));
     const document = structuredClone(installation.model.document);
     document.linkTypes.push({apiName: 'TestRecordChildren', description: 'Synthetic hierarchy',

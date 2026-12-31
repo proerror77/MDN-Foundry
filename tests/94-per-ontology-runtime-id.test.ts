@@ -16,7 +16,6 @@ import {
   resolveRuntimeId,
   type OntologyRuntimeIdsInput,
 } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import type { InstalledRuntime, Installation } from '../packages/runtime/installation.js';
 import { implementationDigest } from '../packages/runtime/implementation.js';
 import { Metadata, type Bindings } from '../packages/runtime/metadata.js';
@@ -364,7 +363,7 @@ test('co-hosted multi-ontology runtimeId isolation across HTTP actions, validate
   // Bootstrap schema & initial publish of Primary + Secondary under (CORE_V1, PRIMARY_IMPL_V1, SECONDARY_IMPL_V1).
   let host = await openHost(CORE_V1, PRIMARY_IMPL_V1, SECONDARY_IMPL_V1);
   try {
-    await initializeDatabase(host.db);
+    await host.db.initialize();
     await setGrants(host.db, PUBLISHER_PRINCIPAL.owner, [
       { resource: 'Primary', permission: 'manage_definition' },
       { resource: 'Primary', permission: 'edit_definition' },
@@ -742,7 +741,7 @@ test('single-ontology legacy host without per-ontology runtimeId map retains 100
     assert.equal(db.ontologyRuntimeIds.size, 0);
     assert.equal(resolveRuntimeId(db, 'LegacyApp'), legacyRtid1);
 
-    await initializeDatabase(db);
+    await db.initialize();
     await setGrants(db, PUBLISHER_PRINCIPAL.owner, [
       { resource: 'LegacyApp', permission: 'manage_definition' },
       { resource: 'LegacyApp', permission: 'edit_definition' },
@@ -859,7 +858,7 @@ test('openInstallation extraInstallations and HostAppOptions.ontologyRuntimeIds 
     },
   });
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     await setGrants(db, PUBLISHER_PRINCIPAL.owner, [
       { resource: 'OpenPrimary', permission: 'manage_definition' },
       { resource: 'OpenPrimary', permission: 'edit_definition' },

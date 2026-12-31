@@ -9,7 +9,6 @@ import type { LinkData, ObjectRef, OntologyDocument } from '../packages/ontology
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import type { FunctionHandler } from '../packages/runtime/functions.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -341,7 +340,7 @@ async function setupFixture(hooks: TestHooks = {}) {
     finally { await db.close(); }
   };
   try {
-    await initializeDatabase(db);
+    await db.initialize();
     const handlers = new Map<string, FunctionHandler>([
       ['planRouteBatched', async (input, ctx) => {
         await hooks.duringSource?.();

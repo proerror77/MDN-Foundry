@@ -14,7 +14,6 @@ import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
-import { initializeDatabase } from '../packages/runtime/schema.js';
 import { EditHistory } from '../packages/runtime/edit-history.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { Metadata, type PublishedOntology } from '../packages/runtime/metadata.js';
@@ -85,7 +84,7 @@ const emptyBindings = {
 async function createEnv(doc: OntologyInput, opts?: { rls?: boolean; extraDocs?: OntologyInput[] }) {
   const schema = 'eigos_' + randomUUID().replaceAll('-', '').slice(0, 12);
   const adminDb = new Database(pgUrl, schema);
-  await initializeDatabase(adminDb);
+  await adminDb.initialize();
   await initializeAccounts(adminDb);
   await initializeActionUndo(adminDb);
   await initializeEffects(adminDb);
