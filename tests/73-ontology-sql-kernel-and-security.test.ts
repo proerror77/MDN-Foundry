@@ -320,6 +320,25 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.equal(health.sql, true);
   await kernel.load(db, model, url);
 
+  // Request metadata must not change admission to a model running inside Foundry.
+  for (const relation of ['Item', 'DeniedSummary']) {
+    await t.test('preserve model egress for ' + relation, async () => {
+      const access = await Access.load(db, alicePrincipal, undefined, [sqlSuiteDoc.id]);
+      const clearance: Classification = { sensitivity: 'INTERNAL', compartments: [] };
+      const measured = await access.measureEgress(() => executeOntologySql({
+        db, model, access, graph: new Objects(db, model, access), kernel,
+        query: 'SELECT * FROM "' + relation + '"',
+      }), clearance);
+      if (relation === 'Item') {
+        assert.equal(measured.result.rows.length, 2);
+        assert.ok(measured.result.rows.every(row => row.restrictedCost === null));
+      } else {
+        assert.deepEqual(measured.result.rows, []);
+      }
+      assert.deepEqual(measured.classification, clearance);
+    });
+  }
+
   // 2. ObjectType + backtick normalization + GROUP BY + window function
   const aggRes = await executeOntologySql({
     db, model, access: aliceAccess, graph: aliceObjects, kernel,
