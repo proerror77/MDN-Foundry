@@ -96,6 +96,8 @@ function discoveryDocument(): OntologyDocument {
       { ...action('NarrowAction'), parameters, objectParameters: { target: 'Visible' }, objectListParameters: { batch: 'Visible' } },
       { ...action('ParameterFiltered'), objectParameters: { target: 'ParameterRecord' } },
       { ...action('ListFiltered'), objectListParameters: { batch: 'ListRecord' } },
+      { ...action('ExternalAction'), effects: [{ name: 'Notify', payload: {},
+        webhook: { source: 'ExternalProvider', method: 'POST', path: '/notify' } }] },
       { ...action('DependencyAction'), ...marked('DependencyAction') },
     ],
     functionTypes: [
@@ -112,6 +114,7 @@ function discoveryDocument(): OntologyDocument {
       { ...fn('VisibleSql'), version: '1.0.0', implementation: { kind: 'ontology_sql',
         sql: 'SELECT 1 FROM "SqlRecord", "SqlContract", "links"."SqlLink"' } },
       { ...fn('VisibleDescription'), description: 'DescriptionOnly' },
+      { ...fn('ExternalRead'), source: 'ExternalProvider' },
       fn('Projection'),
     ],
     dataSources: ['WebhookSource', 'ReservationSource', 'DependencySource', 'FunctionSource'].map(name =>
@@ -136,11 +139,14 @@ test('only definition references retained by discovery add request compartments'
     new Map(doc.functionTypes.filter(fn => !fn.implementation).map(fn => [fn.apiName, async () => ({})])),
     new Map(doc.dataSources.map(source => [source.apiName, { async assertCurrent() {}, async apply() { throw new Error('Unexpected projection'); } }])),
     { componentSources: { egress: new ComponentSourceEgress({
+      ExternalProvider: { baseUrl: 'https://external.invalid/', methods: ['POST'],
+        webhooks: [{ method: 'POST', path: '/notify', clearance: internalClassification }] },
       WebhookSource: { baseUrl: 'https://example.invalid/', methods: ['POST'],
         webhooks: [{ method: 'POST', path: '/notify', clearance: internalClassification }] },
     }) } });
   const model = await metadata.publish(doc, runtime, publisher);
   await setGrants(db, principal.owner, [...businessGrants(model),
+    { permission: 'dispatch_source', resource: doc.id + '/source/ExternalProvider' },
     { permission: 'dispatch_source', resource: doc.id + '/source/WebhookSource' }]);
   const access = await Access.load(db, principal);
   const token = 'synthetic-contract-gateway-test-token';
@@ -173,6 +179,7 @@ test('only definition references retained by discovery add request compartments'
   const modes = { index: {}, search: { query: 'Visible' }, exact: { names }, unknown: { names: ['DescriptionOnly'] },
     action: { names: ['VisibleAction'] }, fn: { names: ['VisibleFunction'] }, sql: { names: ['VisibleSql'] },
     property: { names: ['Visible'] }, interface: { names: ['VisibleContract'] },
+    providerFunction: { names: ['ExternalRead'] }, providerWebhook: { names: ['ExternalAction'] },
   };
   for (const temperature of ['cold', 'warm']) {
     const response = await fetch(url + '/ontology', { headers });
@@ -192,6 +199,7 @@ test('only definition references retained by discovery add request compartments'
       ? text.split('\n').filter(line => line.startsWith('data:')).at(-1)?.slice(5) : text;
     const { result } = JSON.parse(envelope!);
     assert.ok(!result.isError, result.content[0].text);
+    if (mode.startsWith('provider')) assert.match(result.content[0].text, /ExternalProvider/);
     verify('MCP ' + mode, JSON.parse(result.content[0].text), result._meta?.['mdn.foundry/classification']);
   }
   const document = access.describe(model, true);
@@ -211,13 +219,29 @@ test('only definition references retained by discovery add request compartments'
     assert.deepEqual(measured.classification, internalClassification, mode + ' model admission');
     verify(mode, measured.result, label);
   }
-  // Source identifiers can also refer to an external provider with no local definition.
+  // A component source without a local data source inherits the enclosing contract's label.
+  const external = structuredClone(document);
+  external.functionTypes.find(fn => fn.apiName === 'VisibleFunction')!.source = 'ExternalProvider';
+  let externalLabel: Classification | undefined;
+  const result = await Access.measureRequest(db, principal, async () => discoverOntology(model, external, modes.fn),
+    label => { externalLabel = label; });
+  verify('external provider', result, externalLabel);
   const unresolved = structuredClone(document);
-  unresolved.functionTypes.find(fn => fn.apiName === 'VisibleFunction')!.source = 'ExternalProvider';
+  unresolved.functionTypes.find(fn => fn.apiName === 'VisibleFunction')!.dependencies!.objectTypes = ['UnknownRecord'];
   let unmeasured: Classification | undefined = internalClassification;
   await Access.measureRequest(db, principal, async () => discoverOntology(model, unresolved, modes.fn),
     label => { unmeasured = label; });
   assert.equal(unmeasured, undefined, 'unresolved references withhold the label');
+  await setGrants(db, principal.owner, [...businessGrants(model), { permission: 'edit_definition', resource: doc.id }]);
+  const warn = t.mock.method(console, 'warn', () => {});
+  for (let i = 0; i < 2; i++) {
+    const admin = await fetch(url + '/ontology', { headers });
+    assert.equal(admin.status, 200);
+    assert.equal(admin.headers.get('mdn-classification'), null);
+    assert.match(await admin.text(), /ParameterRecord/);
+  }
+  const warnings = warn.mock.calls.map(call => JSON.parse(call.arguments[0]).operation);
+  if (warnings.length !== 1 || warnings[0] !== 'describe_ontology') failures.push('admin warnings ' + warnings.length);
   const filtered = ['DescriptionOnly', 'PropertyOnly', 'OtherVersion', 'ParameterRecord', 'ListRecord', 'GroupRecord', 'ProfileRecord', 'ProcessRecord', 'PolicyFunction'];
   assert.deepEqual([...hidden].filter(name => !all.has(name)).sort(), filtered.sort(), 'each field exercised');
   assert.deepEqual(failures, []);
