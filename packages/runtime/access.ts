@@ -730,17 +730,6 @@ export class Access {
     const markings = markingsOf(this.policies.get(model.document.id + '/' + type), properties);
     return combineClassification(model.document.classification, definition.classification, dynamic, marksClassification(markings));
   }
-  /** A continuation token can return a snapshot key even when the row is omitted. */
-  observeRequestObjectKey(model: Ontology, type: string, properties: Record<string, unknown>) {
-    if (!egressScopes.getStore()?.request) return;
-    try {
-      const definition = model.object(type);
-      this.observeRequestClassification(this.rowClassification(model, type, properties));
-      this.observeRequestClassification(definition.properties[definition.primaryKey]?.classification);
-    } catch {
-      Access.unmeasuredRead();
-    }
-  }
   observeRowClassification(model: Ontology, type: string, properties: Record<string, unknown>) {
     this.observeClassification(this.rowClassification(model, type, properties));
   }
