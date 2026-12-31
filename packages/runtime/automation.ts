@@ -873,7 +873,7 @@ export class Automation {
     const save = async (client: Sql) => {
       await this.active(model, client);
       if (input.proposal?.llm)
-        await admitWorkflowLlm(this.db, model, access.principal.owner, input.proposal.llm, this.workflowLlmDriver, client);
+        await admitWorkflowLlm(this.db, model, access, input.proposal.llm, this.workflowLlmDriver, client);
       const revision = await saveWorkflowRevision(this.db, client, {
         id, owner: access.principal.owner, ontology: model.document.id,
         name: input.name, body: input, revision: input.revision, savedBy: access.actorOwner,
@@ -917,7 +917,7 @@ export class Automation {
         if (!revision || revision.body_digest !== digest(revision.body) || revision.body_digest !== digest(published_body))
           throw new Conflict('Configured Workflow publication does not match its immutable revision');
         if (rule.enabled)
-          await admitWorkflowLlm(this.db, model, owner, definition.proposal.llm, this.workflowLlmDriver, client, published_target);
+          await admitWorkflowLlm(this.db, model, access, definition.proposal.llm, this.workflowLlmDriver, client, published_target, owner);
       }
       return { definition, revision: published_revision, publication };
     }
@@ -2087,7 +2087,7 @@ export class Automation {
     targetType: string, definition: z.output<typeof configuredWorkflowSchema>, verifiedRelated = false) {
     if (!verifiedRelated) rejectUnverifiedGuard(model.document.id, targetType, definition);
     if (definition.proposal?.llm)
-      await admitWorkflowLlm(this.db, model, owner, definition.proposal.llm, this.workflowLlmDriver, client, targetType);
+      await admitWorkflowLlm(this.db, model, access, definition.proposal.llm, this.workflowLlmDriver, client, targetType, owner);
     this.authorize(access, model, definition.steps);
     for (const step of definition.steps) {
       authorizeCondition(access, model, targetType, step);
@@ -3872,7 +3872,7 @@ export class Automation {
       if (configured) await this.db.transaction(async client => {
         await guard(client);
         await this.active(model, client);
-        await admitWorkflowLlm(this.db, model, access.principal.owner, configured.configuration,
+        await admitWorkflowLlm(this.db, model, access, configured.configuration,
           this.workflowLlmDriver, client, triggeringObject.type);
       });
       // A skipped position never starts the process. Dwell checks still apply to the first actual Action.
@@ -4241,7 +4241,7 @@ export class Automation {
         const taskId = randomUUID(), requestId = 'workflow-proposal:' + row.id;
         const { reviewers, timeoutSeconds } = proposal;
         if (proposal.llm)
-          await admitWorkflowLlm(this.db, model, owner, proposal.llm, this.workflowLlmDriver, client, object.type);
+          await admitWorkflowLlm(this.db, model, access, proposal.llm, this.workflowLlmDriver, client, object.type, owner);
         const scenario = await new Scenarios(this.db).create(access, model, {
           requestId, name: proposal.name, ttlSeconds: timeoutSeconds,
         }, undefined, { client, runId: row.id, reviewers });

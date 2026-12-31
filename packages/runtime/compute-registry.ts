@@ -4348,13 +4348,13 @@ export class ComputeRegistry {
     if (ep.kind === 'llm_model') {
       const llmDecision = await new ModelEgress(
         this.db,
-        scopeOwner,
+        access,
         previewClearanceModel,
         ep.name,
         this.modelEgress,
       ).decide(combineClassification(ep.classification, callerExportedClassification), true);
       if (!llmDecision.allowed) {
-        throw new ModelEgressDenied();
+        throw new ModelEgressDenied(llmDecision.deniedBy);
       }
     }
     await access.refresh(client);
@@ -4455,13 +4455,13 @@ export class ComputeRegistry {
           if (effectiveClearanceModel !== previewClearanceModel || hasTargetArtifactRow) {
             const boundDecision = await new ModelEgress(
               this.db,
-              scopeOwner,
+              access,
               effectiveClearanceModel,
               ep.name,
               this.modelEgress,
             ).decide(combineClassification(effectiveInvocationClassification, callerExportedClassification), true);
             if (!boundDecision.allowed) {
-              throw new ModelEgressDenied();
+              throw new ModelEgressDenied(boundDecision.deniedBy);
             }
           }
         }
@@ -7326,7 +7326,7 @@ export class ComputeRegistry {
     if (ep.kind === 'llm_model') {
       const decision = await new ModelEgress(
         this.db,
-        scopeOwner,
+        access,
         `${String(artRow.model_name)}:${String(artRow.model_version)}`,
         ep.name,
         this.modelEgress,
@@ -7570,13 +7570,13 @@ export class ComputeRegistry {
         if (ep.kind === 'llm_model') {
           const llmDecision = await new ModelEgress(
             this.db,
-            scopeOwner,
+            access,
             `${String(artRow.model_name)}:${String(artRow.model_version)}`,
             ep.name,
             this.modelEgress,
           ).decide(combinedClass, true);
           if (!llmDecision.allowed) {
-            throw new ModelEgressDenied();
+            throw new ModelEgressDenied(llmDecision.deniedBy);
           }
         }
         resolvedRoutes.push({

@@ -13,6 +13,7 @@ import type { FunctionInvocationMetrics } from './function-invocations.js';
 import {
   ModelEgress,
   ModelEgressDenied,
+  modelClearanceDenial,
   ModelEgressGateway,
   OutcomeUnknownError,
   configuredModelEgress,
@@ -86,9 +87,9 @@ export class ComponentModels {
       await access.refresh();
       signal.throwIfAborted();
       if (!await access.canDisclose(access.requirements())) throw new PermissionDenied('Model input permissions changed');
-      const decision = await new ModelEgress(this.db, context.principal.owner, config.model, config.provider, this.modelEgress)
+      const decision = await new ModelEgress(this.db, access, config.model, config.provider, this.modelEgress)
         .decide(combineClassification(access.exportedClassification(), context.execution?.task.input.classification), true);
-      if (!decision.allowed) throw new PermissionDenied('Model egress is not authorized');
+      if (!decision.allowed) throw new PermissionDenied(decision.deniedBy ? modelClearanceDenial(decision.deniedBy) : 'Model egress is not authorized');
     };
     await authorize();
     const credential = await this.secrets.get(config.secret);

@@ -55,7 +55,7 @@ import type { Metadata, PublishedOntology } from './metadata.js';
 import {
   OutcomeUnknownError,
   configuredModelEgress,
-  readModelClearance,
+  executionModelPolicy, modelClearanceDenial,
   type ModelEgressGateway,
 } from './model-egress.js';
 import { Objects } from './objects.js';
@@ -1544,14 +1544,15 @@ export class WorkflowTrials {
           model,
           caseTargetType && model.objects.has(caseTargetType) ? caseTargetType : undefined,
         );
-        const clearance = await readModelClearance(
+        const { owner, grant: clearance, deniedBy } = await executionModelPolicy(
           this.db,
-          access.principal.owner,
+          access,
           variant.llm.model.provider,
           variant.llm.model.name,
+          requiredClassification,
         );
         const admission = validateWorkflowLlmModel(variant.llm.model, {
-          owner: access.principal.owner,
+          owner,
           requiredClassification,
           clearance,
           driver: installedDriver,
@@ -1563,7 +1564,7 @@ export class WorkflowTrials {
             reason: admission.reason,
             message: admission.reason === 'model_unsupported'
               ? 'Installed Workflow driver does not support the configured model'
-              : 'Owner clearance does not cover the configured Workflow model and classification',
+              : modelClearanceDenial(deniedBy),
             validationFn,
             effectiveModel,
           });

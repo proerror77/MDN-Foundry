@@ -250,7 +250,7 @@ export async function runCognitiveStepTrial(params: {
   const egressGateway = params.modelEgress ?? configuredModelEgress(db, { resilience: capabilities.functions.providerResilience });
   const egress = new ModelEgress(
     db,
-    access.principal.owner,
+    access,
     effectiveModel.name,
     configuration ? configuration.model.provider : driver.provider,
     egressGateway,
@@ -295,7 +295,7 @@ export async function runCognitiveStepTrial(params: {
   let visibleCatalogue: ReturnType<typeof buildCognitivePromptCatalogue>;
   let initialRequirements: Requirement[];
   try {
-    if (!initialDecision.allowed) throw new ModelEgressDenied();
+    if (!initialDecision.allowed) throw new ModelEgressDenied(initialDecision.deniedBy);
     const initial = await access.measureEgress(async () => {
       const scenarioGraph = new Objects(db, await view(scenarioId), access);
       const target = await scenarioGraph.read(object);
@@ -309,8 +309,9 @@ export async function runCognitiveStepTrial(params: {
       });
     }, initialDecision.clearance);
     disclosed = combineClassification(disclosed, initial.classification);
-    if (!(await decideEgress(disclosed)).allowed || !(await access.canDisclose(initial.requirements))) {
-      throw new ModelEgressDenied();
+    const decision = await decideEgress(disclosed);
+    if (!decision.allowed || !(await access.canDisclose(initial.requirements))) {
+      throw new ModelEgressDenied(decision.deniedBy);
     }
     visibleCatalogue = initial.result;
     initialRequirements = initial.requirements;
@@ -409,7 +410,7 @@ export async function runCognitiveStepTrial(params: {
         toolCalls += 1;
         await access.refresh();
         const check = await decideEgress(disclosed);
-        if (!check.allowed) throw new ModelEgressDenied();
+        if (!check.allowed) throw new ModelEgressDenied(check.deniedBy);
         const scoped = await access.measureEgress(async () => {
           await boundaryReads(input);
           const output = await execute(input);
@@ -422,7 +423,7 @@ export async function runCognitiveStepTrial(params: {
         const classification = combineClassification(disclosed, scoped.classification);
         const decision = await decideEgress(classification);
         if (!decision.allowed || !(await access.canDisclose(scoped.requirements))) {
-          throw new ModelEgressDenied();
+          throw new ModelEgressDenied(decision.deniedBy);
         }
         signal.throwIfAborted();
         if (closing) throw new Error('The task response has already been selected');
@@ -430,7 +431,7 @@ export async function runCognitiveStepTrial(params: {
         const output = completion ? completion.response : scoped.result;
         const delivery = await decideEgress(combineClassification(disclosed, classification));
         if (!delivery.allowed || !(await access.canDisclose(scoped.requirements))) {
-          throw new ModelEgressDenied();
+          throw new ModelEgressDenied(delivery.deniedBy);
         }
         signal.throwIfAborted();
         if (closing) throw new Error('The task response has already been selected');
@@ -466,7 +467,7 @@ export async function runCognitiveStepTrial(params: {
         if (error instanceof ModelEgressDenied || (error instanceof PermissionDenied && effectiveModel.provider)) {
           traceEntry.outcome = 'blocked';
           traceEntry.error = error.message;
-          throw new ModelEgressDenied();
+          throw error instanceof ModelEgressDenied ? error : new ModelEgressDenied();
         }
         traceEntry.outcome = 'failed';
         traceEntry.error = error instanceof Error ? error.message : String(error);
@@ -532,7 +533,7 @@ export async function runCognitiveStepTrial(params: {
     await access.refresh();
     const delivery = await decideEgress(disclosed);
     if (!delivery.allowed || !(await access.canDisclose(configuration ? access.dataRequirements() : initialRequirements))) {
-      throw new ModelEgressDenied();
+      throw new ModelEgressDenied(delivery.deniedBy);
     }
     signal.throwIfAborted();
     if (configuration && closing) throw new ModelEgressDenied();
@@ -836,11 +837,11 @@ export class OntologyAgent {
     const model = await this.metadata.get(task.release), stopped = new AbortController();
     const signal = AbortSignal.any([outerSignal, stopped.signal, AbortSignal.timeout(120000)]);
     this.metadata.checkBindings(model, this.capabilities);
+    const access = await Access.load(this.db, principal, undefined, [model.document.id]);
     const configured = await resolveConfiguredTask(this.db, this.metadata, model, task,
-      this.options.configuredWorkflows ? this.driver : undefined);
+      access, this.options.configuredWorkflows ? this.driver : undefined);
     const modelName = configured?.configuration.model.name ?? this.driver.model;
     const provider = configured ? configured.configuration.model.provider : this.driver.provider;
-    const access = await Access.load(this.db, principal, undefined, [model.document.id]);
     const sandbox = this.options.sandbox === true;
     const requireCapability = (kind: 'action' | 'function', name: string) =>
       checkAgentCapability(model, sandbox, kind, name);
@@ -880,7 +881,7 @@ export class OntologyAgent {
         return new TaskResult(direct.result, []);
       }
     }
-    const egress = new ModelEgress(this.db, principal.owner, modelName, provider, this.modelEgress);
+    const egress = new ModelEgress(this.db, access, modelName, provider, this.modelEgress);
     const decideEgress = async (required: Classification) => {
       await configured?.assertActive();
       return egress.decide(required, Boolean(configured));
@@ -985,7 +986,7 @@ export class OntologyAgent {
           await checkLegacyEvidence();
           const check = await decideEgress(disclosed);
           proof = check.policyDigest;
-          if (!check.allowed) throw new ModelEgressDenied();
+          if (!check.allowed) throw new ModelEgressDenied(check.deniedBy);
           const scoped = await captureEvidence(check.clearance, () => access.measureEgress(async () => {
             workflow?.checkTool(name, input);
             const scenarioId = cognitive?.scenarioId ??
@@ -1005,7 +1006,7 @@ export class OntologyAgent {
           const classification = combineClassification(disclosed, scoped.classification);
           const decision = await decideEgress(classification);
           proof = decision.policyDigest;
-          if (!decision.allowed || workflow && isProtected(classification)) throw new ModelEgressDenied();
+          if (!decision.allowed || workflow && isProtected(classification)) throw new ModelEgressDenied(decision.deniedBy);
           if (!await access.canDisclose(scoped.requirements)) {
             blockCode = 'access_revoked';
             throw new ModelEgressDenied();
@@ -1036,7 +1037,7 @@ export class OntologyAgent {
           // current model grant again immediately before handing off the reply.
           const delivery = await decideEgress(combineClassification(disclosed, classification));
           proof = delivery.policyDigest;
-          if (!delivery.allowed) throw new ModelEgressDenied();
+          if (!delivery.allowed) throw new ModelEgressDenied(delivery.deniedBy);
           if (!await access.canDisclose(scoped.requirements)) {
             blockCode = 'access_revoked';
             throw new ModelEgressDenied();
@@ -1074,7 +1075,7 @@ export class OntologyAgent {
           if (error instanceof ModelEgressDenied || error instanceof PermissionDenied && provider) {
             if (proof) await recordModelTrace({ kind: 'egress', state: 'blocked', policyDigest: proof,
               code: error instanceof PermissionDenied ? 'tool_permission_denied' : blockCode });
-            throw new ModelEgressDenied();
+            throw error instanceof ModelEgressDenied ? error : new ModelEgressDenied();
           }
           if (error instanceof MissingActionContract) throw error;
           if (provider) throw new Error('Model tool operation failed');
@@ -1251,7 +1252,7 @@ export class OntologyAgent {
     let taskPrompt: ReturnType<AgentTaskPrompt>;
     const { classification: _classification, ...userRequest } = task.input;
     try {
-      if (!initialDecision.allowed) throw new ModelEgressDenied();
+      if (!initialDecision.allowed) throw new ModelEgressDenied(initialDecision.deniedBy);
       await checkLegacyEvidence();
       const initial = await captureEvidence(initialDecision.clearance, () => access.measureEgress(async () => {
         const prompt = this.capabilities.taskPrompt?.(model, access, userRequest);
@@ -1277,8 +1278,9 @@ export class OntologyAgent {
           .map(hint => hint.text)) };
       }, initialDecision.clearance));
       disclosed = combineClassification(disclosed, initial.classification);
-      if (!(await decideEgress(disclosed)).allowed || !await access.canDisclose(initial.requirements)
-        || workflow && isProtected(disclosed)) throw new ModelEgressDenied();
+      const decision = await decideEgress(disclosed);
+      if (!decision.allowed || !await access.canDisclose(initial.requirements)
+        || workflow && isProtected(disclosed)) throw new ModelEgressDenied(decision.deniedBy);
       visibleCatalogue = initial.result.catalogue;
       if (readOnly) {
         for (const tool of ['apply_action', 'complete_with_action', 'refresh_sources', 'save_object_set', 'create_scenario', 'discard_scenario'])
@@ -1334,7 +1336,7 @@ export class OntologyAgent {
       if (!delivery.allowed || !await access.canDisclose(configured ? access.dataRequirements() : initialRequirements)) {
         await recordModelTrace({ kind: 'egress', state: 'blocked', policyDigest: delivery.policyDigest,
           code: delivery.allowed ? 'access_revoked' : 'egress_policy_denied' });
-        throw new ModelEgressDenied();
+        throw new ModelEgressDenied(delivery.deniedBy);
       }
       signal.throwIfAborted();
       if (configured && closing) throw new ModelEgressDenied();
