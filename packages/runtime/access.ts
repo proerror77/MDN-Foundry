@@ -279,7 +279,19 @@ export class Access {
     if (this.registeredClient) throw new PermissionDenied('Clients registered for delegated calls cannot make this decision');
   }
   readonly actorOwner: string;
-  readonly principal: ScopedPrincipal;
+  private readonly identity: ScopedPrincipal;
+  private delegatedPrincipal?: ScopedPrincipal;
+  // Workers restore the actor and client ID, including from the older array-and-columns format.
+  // The current registration supplies the same delegation boundary as a signed request.
+  get principal(): ScopedPrincipal {
+    if (!this.service || this.identity.onBehalfOf) return this.identity;
+    return this.delegatedPrincipal ??= Object.freeze({ ...this.identity, onBehalfOf: true as const });
+  }
+  get taskClient(): string | null { return this.service ? this.identity.clientId! : null; }
+  static async taskClient(db: Database, principal: Principal, client?: Sql): Promise<string | null> {
+    if (!principal.clientId && !principal.onBehalfOf) return null;
+    return (await Access.load(db, principal, client)).taskClient;
+  }
   private constructor(private readonly db: Database, principal: ScopedPrincipal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
     const incomingActor = principal.actorOwner;
     if (isSharedScopeOwner(principal.owner) || principal.owner.startsWith('shared:')) {
@@ -293,7 +305,7 @@ export class Access {
       }
       this.actorOwner = principal.owner;
     }
-    this.principal = Object.freeze({
+    this.identity = Object.freeze({
       owner: principal.owner,
       scopes: Object.freeze([...principal.scopes]),
       clientId: principal.clientId,
@@ -922,6 +934,7 @@ export class Access {
     }
   }
   private checkRequired() {
+    if (this.identity.onBehalfOf && !this.service) throw new PermissionDenied('Delegated client is unavailable');
     const scopedOrg = parseOrgScopeOwner(this.principal.owner);
     if (scopedOrg && !this.orgMemberships.has(scopedOrg)) {
       throw new PermissionDenied(`Principal is no longer an active member of organization ${scopedOrg}`);

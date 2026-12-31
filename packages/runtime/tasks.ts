@@ -176,7 +176,7 @@ export class Tasks {
       const prior = (existing ?? (await this.db.query(`SELECT * FROM ${table} WHERE owner=$1 AND request_id=$2 AND ontology=$3`,
         [owner, parsedRequestId, ontologyId], client)).rows[0]) as Task | undefined;
       if (!prior) return undefined;
-      if ((principal.onBehalfOf || prior.input.paClient) && prior.input.paClient !== principal.clientId) {
+      if (prior.input.paClient !== principal.clientId && (prior.input.paClient || await Access.taskClient(this.db, principal, client))) {
         throw new Conflict('Request ID belongs to another PA');
       }
       if (codeDigest !== undefined && prior.input.codeDigest !== codeDigest) {
@@ -255,7 +255,7 @@ export class Tasks {
       const prior = existing ?? (await this.db.query(`SELECT * FROM ${table} WHERE owner=$1 AND request_id=$2 AND ontology=$3`, [owner, input.requestId, ontologyId], client)).rows[0];
       if (prior) {
         if ((prior.task_kind ?? 'user') !== taskKind) throw new Conflict('Request ID already used with different input');
-        if ((principal.onBehalfOf || prior.input.paClient) && prior.input.paClient !== principal.clientId) throw new Conflict('Request ID belongs to another PA');
+        if (prior.input.paClient !== principal.clientId && (prior.input.paClient || await Access.taskClient(this.db, principal, client))) throw new Conflict('Request ID belongs to another PA');
         if (codeExecution) {
           if (prior.input.codeDigest !== codeExecution.digest) throw new Conflict('Request ID already used with different input');
           if (prior.input.codeResult) {
@@ -326,7 +326,7 @@ export class Tasks {
     await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('task-inbox', ...key)], client);
   }
   async visible(principal: Principal, task: Task): Promise<Task> {
-    if (task.owner !== principal.owner || (principal.onBehalfOf && (!task.input.paClient || task.input.paClient !== principal.clientId))) {
+    if (task.owner !== principal.owner || (task.input.paClient !== principal.clientId && await Access.taskClient(this.db, principal))) {
       throw new NotFound('Task is unavailable');
     }
     if (task.result !== null && (!task.result_permissions || !await (await Access.load(this.db, principal)).canReturn(task.result_permissions))) return { ...task, result: null, error: 'Result access is unavailable' };
@@ -350,8 +350,10 @@ export class Tasks {
         [principal.owner, id],
         client,
       )).rows[0];
+      if ((!existing || existing.input.paClient !== principal.clientId) && await Access.taskClient(this.db, principal, client))
+        throw new NotFound('Task is unavailable');
       if (!existing) throw new Conflict('Task is unavailable or already terminal');
-      if ((principal.onBehalfOf || existing.input.paClient) && existing.input.paClient !== principal.clientId) {
+      if (existing.input.paClient && existing.input.paClient !== principal.clientId) {
         throw new NotFound('Task belongs to the original client');
       }
       if (!['submitted', 'working', 'input-required'].includes(existing.state)) {
@@ -385,9 +387,10 @@ export class Tasks {
     return this.continueTaskInput(principal, id, taskInputAnswerSchema.parse(input));
   }
   async resumeInput(principal: Principal, task: Task, response: unknown, client: Sql) {
-    if ((principal.onBehalfOf || task.input.paClient) && task.input.paClient !== principal.clientId)
-      throw new NotFound('The Action input belongs to the original client');
     const access = await Access.load(this.db, principal, client);
+    if (access.taskClient && task.input.paClient !== access.taskClient) throw new NotFound('Task is unavailable');
+    if (task.input.paClient && task.input.paClient !== principal.clientId)
+      throw new NotFound('The Action input belongs to the original client');
     if (!task.result_permissions || !await access.canReturn(task.result_permissions, client))
       throw new Conflict('Task input permissions changed');
     const nextInput = applyLegacyActionInput(task, response);
@@ -411,6 +414,7 @@ export class Tasks {
       const table = `${this.db.schema}.tasks`;
       const task = (await this.db.query<Task>(`SELECT * FROM ${table} WHERE owner=$1 AND id=$2 AND state='input-required' FOR UPDATE`,
         [principal.owner, id], client)).rows[0];
+      if (!task && await Access.taskClient(this.db, principal, client)) throw new NotFound('Task is unavailable');
       if (!task) throw new Conflict('The task is not waiting for input');
       const resumed = await this.resumeInput(principal, task, response, client);
       const pending = task.input.placeContinuation?.pending;

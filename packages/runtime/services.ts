@@ -1926,7 +1926,7 @@ export function ontologyServices(
     const rows = (
       await db.query(`SELECT id FROM ${db.schema}.tasks
         WHERE owner=$1 AND ontology=$2 AND ($3::text IS NULL OR input->>'paClient'=$3)
-        ORDER BY created_at DESC LIMIT 100`, [a.principal.owner, ontologyId, a.principal.onBehalfOf ? a.principal.clientId : null])
+        ORDER BY created_at DESC LIMIT 100`, [a.principal.owner, ontologyId, a.taskClient])
     ).rows;
     const tasks = new Tasks(db, metadata);
     return {

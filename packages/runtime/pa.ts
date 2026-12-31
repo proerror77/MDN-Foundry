@@ -29,13 +29,19 @@ export class PARequests {
   async pending(principal:Principal,raw:unknown={}){
     requireScope(principal,'tasks:read');const input=paInboxSchema.parse(raw),{db}=this.tasks,access=await Access.load(db,principal);
     let after:{created_at:Date;id:string}|undefined;
-    if(input.cursor){after=(await db.query(`SELECT created_at,id FROM ${db.schema}.pa_requests WHERE owner=$1 AND id=$2`,[principal.owner,input.cursor])).rows[0] as typeof after;if(!after)throw new NotFound('PA request cursor is unavailable');}
+    if (input.cursor) {
+      after = (await db.query(`SELECT r.created_at,r.id FROM ${db.schema}.pa_requests r
+        JOIN ${db.schema}.tasks t ON t.id=r.task_id AND t.owner=r.owner
+        WHERE r.owner=$1 AND r.id=$2 AND ($3::text IS NULL OR t.input->>'paClient'=$3)`,
+        [principal.owner, input.cursor, access.taskClient])).rows[0] as typeof after;
+      if (!after) throw new NotFound('PA request cursor is unavailable');
+    }
     const rows=(await db.query(`SELECT r.id,r.created_at,t.id AS task_id,t.result,t.result_permissions,s.id AS schedule_id,s.body->>'sourceTaskId' AS source_task_id
       FROM ${db.schema}.pa_requests r JOIN ${db.schema}.tasks t ON t.id=r.task_id AND t.owner=r.owner
       LEFT JOIN ${db.schema}.scheduled_actions s ON s.task_id=t.id AND s.owner=t.owner
       WHERE r.owner=$1 AND ($5::text IS NULL OR t.input->>'paClient'=$5)
         AND r.response IS NULL AND t.state='input-required' AND t.result->>'requestId'=r.id::text
-        AND ($2::timestamptz IS NULL OR (r.created_at,r.id)>($2::timestamptz,$3::uuid)) ORDER BY r.created_at,r.id LIMIT $4`,[principal.owner,after?.created_at??null,after?.id??null,input.limit+1,principal.onBehalfOf ? principal.clientId : null])).rows;
+        AND ($2::timestamptz IS NULL OR (r.created_at,r.id)>($2::timestamptz,$3::uuid)) ORDER BY r.created_at,r.id LIMIT $4`,[principal.owner,after?.created_at??null,after?.id??null,input.limit+1,access.taskClient])).rows;
     const page=rows.slice(0,input.limit);
     await access.refresh();
     const items=[];
@@ -86,8 +92,9 @@ export class PARequests {
     const { db } = this.tasks;
     const task = (await db.query<Task>(`SELECT * FROM ${db.schema}.tasks
       WHERE owner=$1 AND id=$2 FOR UPDATE`, [principal.owner, taskId], client)).rows[0];
-    if (!task) throw new NotFound('Task is unavailable');
-    if ((principal.onBehalfOf || task.input.paClient) && principal.clientId !== task.input.paClient)
+    if (!task || (principal.clientId !== task.input.paClient && await Access.taskClient(db, principal, client)))
+      throw new NotFound('Task is unavailable');
+    if (task.input.paClient && principal.clientId !== task.input.paClient)
       throw new NotFound('The PA request belongs to the original client');
     return task;
   }

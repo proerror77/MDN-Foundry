@@ -704,7 +704,7 @@ export function attachMcpTasksAndSkills(ctx: McpExtensionsContext): void {
         const pageSize = params.limit ?? 50;
         const cursor = params.cursor ? decodeTaskCursor(params.cursor) : undefined;
         const table = `${db.schema}.tasks`;
-        const taskClient = principal.onBehalfOf ? principal.clientId : null;
+        const taskClient = await Access.taskClient(db, principal);
         type CursorTaskRow = Task & { cursor_created_at: string };
         const queryResult = cursor
           ? await db.query<CursorTaskRow>(

@@ -220,6 +220,34 @@ type Root = {
   state?: string;
 };
 
+// Delegated trace reads must check all task links before pagination. Older Actions
+// can have only an edit-history link. An Action without any task is still valid.
+function actionTaskVisible(schema: string, client: `$${number}`) {
+  return `(${client}::text IS NULL OR
+    CASE WHEN a.task_id IS NOT NULL THEN EXISTS (
+      SELECT 1 FROM ${schema}.tasks bound WHERE bound.owner=a.owner AND bound.id=a.task_id
+        AND bound.input->>'paClient'=${client}
+    ) ELSE NOT EXISTS (
+      SELECT 1 FROM ${schema}.edit_history h
+      LEFT JOIN ${schema}.tasks bound ON bound.owner=h.owner AND bound.id::text=h.task_id
+      WHERE h.owner=a.owner AND h.release=a.release AND h.request_id=a.request_id AND h.task_id IS NOT NULL
+        AND bound.input->>'paClient' IS DISTINCT FROM ${client}
+    ) END)`;
+}
+
+// A correlation can carry only a request ID, or link both an Action and a task.
+function traceTaskVisible(schema: string, row: 't' | 'op', client: `$${number}`) {
+  return `(${client}::text IS NULL OR (
+    (${row}.task_id IS NULL OR EXISTS (
+      SELECT 1 FROM ${schema}.tasks bound WHERE bound.owner=${row}.owner AND bound.id=${row}.task_id
+        AND bound.input->>'paClient'=${client}
+    )) AND NOT EXISTS (
+      SELECT 1 FROM ${schema}.actions a WHERE a.owner=${row}.owner AND a.request_id=${row}.request_id
+        AND NOT ${actionTaskVisible(schema, client)}
+    )
+  ))`;
+}
+
 function authorizePipelineBuild(
   access: Access,
   model: PublishedOntology,
@@ -268,8 +296,9 @@ export class ExecutionTrace {
         const row = (await this.db.query<{ release: string; projection: string }>(
           `SELECT t.release, p.projection
            FROM ${schema}.tasks t JOIN ${schema}.releases p ON p.digest=t.release
-           WHERE t.id=$1 AND t.owner=$2 AND p.body->>'id'=$3`,
-          [input.taskId, owner, model.document.id],
+           WHERE t.id=$1 AND t.owner=$2 AND p.body->>'id'=$3
+             AND ($4::text IS NULL OR t.input->>'paClient'=$4)`,
+          [input.taskId, owner, model.document.id, access.taskClient],
         )).rows[0];
         if (!row) throw new NotFound('Task is unavailable for trace correlation');
         release = row.release;
@@ -293,8 +322,9 @@ export class ExecutionTrace {
         const row = (await this.db.query<{ action: string; release: string; projection: string }>(
           `SELECT a.action, a.release, p.projection
            FROM ${schema}.actions a JOIN ${schema}.releases p ON p.digest=a.release
-           WHERE a.request_id=$1 AND a.owner=$2 AND p.body->>'id'=$3`,
-          [input.requestId, owner, model.document.id],
+           WHERE a.request_id=$1 AND a.owner=$2 AND p.body->>'id'=$3
+             AND ${actionTaskVisible(schema, '$4')}`,
+          [input.requestId, owner, model.document.id, access.taskClient],
         )).rows[0];
         if (!row || !access.allows({ ontology: model.document.id, permission: 'apply_action', resource: resource(model.document.id, 'action', row.action) })) {
           throw new NotFound('Action request is unavailable for trace correlation');
@@ -383,20 +413,22 @@ export class ExecutionTrace {
       const root = await this.root(access, ontology, input);
       const db = this.db, schema = db.schema;
       const scenarios = (await db.query<{ scenario_id: string }>(`SELECT DISTINCT scenario_id FROM (
-        SELECT scenario_id FROM ${schema}.execution_trace WHERE owner=$1 AND release=ANY($2::text[])
+        SELECT scenario_id FROM ${schema}.execution_trace t WHERE owner=$1 AND release=ANY($2::text[])
+          AND ${traceTaskVisible(schema, 't', '$7')}
           AND (task_id=ANY($3::uuid[]) OR request_id=ANY($4::text[])
             OR ($5::text IS NOT NULL AND external_run_id=$5)
             OR ($6::uuid IS NOT NULL AND pipeline_build_id=$6))
           AND scenario_id IS NOT NULL
         UNION ALL SELECT scenario_id FROM ${schema}.scenario_actions WHERE owner=$1 AND task_id=ANY($3::uuid[])
       ) related ORDER BY scenario_id LIMIT 100`, [
-        owner, root.releases, root.taskIds, root.requestIds, input.externalRunId ?? null, input.pipelineBuildId ?? null,
+        owner, root.releases, root.taskIds, root.requestIds, input.externalRunId ?? null, input.pipelineBuildId ?? null, access.taskClient,
       ])).rows.map(row => row.scenario_id);
 
       const rows = (await db.query<TraceRow>(`SELECT t.sequence::text,t.release,t.projection,t.task_id,t.scenario_id,t.request_id,t.external_run_id,t.pipeline_build_id,t.occurred_at,t.event,t.requirements
         FROM ${schema}.execution_trace t
         JOIN ${schema}.releases p ON p.digest=t.release
         WHERE t.owner=$1 AND p.body->>'id'=$11 AND t.sequence>$8::bigint
+          AND ${traceTaskVisible(schema, 't', '$12')}
           AND (
             ($10::boolean AND t.task_id=ANY($3::uuid[]))
             OR ($6::text IS NOT NULL AND t.external_run_id=$6)
@@ -407,7 +439,7 @@ export class ExecutionTrace {
         [
           owner, root.releases, root.taskIds, root.requestIds, scenarios,
           input.externalRunId ?? null, input.pipelineBuildId ?? null,
-          input.after, input.limit + 1, Boolean(input.taskId), ontology,
+          input.after, input.limit + 1, Boolean(input.taskId), ontology, access.taskClient,
         ])).rows;
 
       const model = await this.metadata.active(ontology);
@@ -503,12 +535,14 @@ export class ExecutionTrace {
     if (input.taskId) {
       const row = (await db.query<{ id: string; release: string; projection: string; state: string }>(`SELECT t.id,t.release,p.projection,t.state
         FROM ${db.schema}.tasks t JOIN ${db.schema}.releases p ON p.digest=t.release
-        WHERE t.id=$1 AND t.owner=$2 AND p.body->>'id'=$3`, [input.taskId, owner, ontology])).rows[0];
+        WHERE t.id=$1 AND t.owner=$2 AND p.body->>'id'=$3
+          AND ($4::text IS NULL OR t.input->>'paClient'=$4)`, [input.taskId, owner, ontology, access.taskClient])).rows[0];
       if (row) return { taskId: row.id, taskIds: [row.id], requestIds: [], release: row.release, releases: [row.release], projection: row.projection, state: row.state };
     } else if (input.requestId) {
       const row = (await db.query<ActionRow>(`SELECT a.action,a.task_id,a.release,p.projection FROM ${db.schema}.actions a
-        JOIN ${db.schema}.releases p ON p.digest=a.release WHERE a.owner=$1 AND a.request_id=$2 AND p.body->>'id'=$3`,
-        [owner, input.requestId, ontology])).rows[0];
+        JOIN ${db.schema}.releases p ON p.digest=a.release WHERE a.owner=$1 AND a.request_id=$2 AND p.body->>'id'=$3
+          AND ${actionTaskVisible(db.schema, '$4')}`,
+        [owner, input.requestId, ontology, access.taskClient])).rows[0];
       if (row && access.allows({ ontology, permission: 'apply_action', resource: resource(ontology, 'action', row.action) }))
         return {
           taskId: row.task_id,
@@ -540,8 +574,9 @@ export class ExecutionTrace {
          FROM ${db.schema}.execution_trace t
          JOIN ${db.schema}.releases p ON p.digest=t.release
          WHERE t.owner=$1 AND p.body->>'id'=$2
+           AND ${traceTaskVisible(db.schema, 't', '$5')}
            AND (($3::text IS NOT NULL AND t.external_run_id=$3) OR ($4::uuid IS NOT NULL AND t.pipeline_build_id=$4))`,
-        [owner, ontology, input.externalRunId ?? null, input.pipelineBuildId ?? null],
+        [owner, ontology, input.externalRunId ?? null, input.pipelineBuildId ?? null, access.taskClient],
       )).rows;
       if (matches.length) {
         const first = matches[0]!;
@@ -573,12 +608,13 @@ export class ExecutionTrace {
           AND h.task_id=ANY($3::text[]) LIMIT 1
       ) history ON true
       WHERE a.owner=$1 AND a.release=ANY($2::text[])
+        AND ${actionTaskVisible(schema, '$7')}
         AND (a.task_id=ANY($4::uuid[]) OR a.request_id=ANY($5::text[]) OR history.task_id IS NOT NULL
-          OR EXISTS(SELECT 1 FROM ${schema}.execution_trace trace
-          WHERE trace.owner=a.owner AND trace.release=a.release AND trace.request_id=a.request_id AND trace.scenario_id=ANY($6::uuid[])
-            AND trace.event->>'kind'='merge'))
+          OR EXISTS(SELECT 1 FROM ${schema}.execution_trace t
+          WHERE t.owner=a.owner AND t.release=a.release AND t.request_id=a.request_id AND t.scenario_id=ANY($6::uuid[])
+            AND t.event->>'kind'='merge' AND ${traceTaskVisible(schema, 't', '$7')}))
       ORDER BY a.applied_at,a.request_id LIMIT 100`, [
-      access.principal.owner, root.releases, root.taskIds, root.taskIds, root.requestIds, scenarios,
+      access.principal.owner, root.releases, root.taskIds, root.taskIds, root.requestIds, scenarios, access.taskClient,
     ])).rows;
     return rows.filter(row => {
       const actionResource = resource(ontology, 'action', row.action);
@@ -604,7 +640,8 @@ export class ExecutionTrace {
       FROM ${db.schema}.external_operations op LEFT JOIN ${db.schema}.action_effects effect
         ON effect.owner=op.owner AND effect.id=op.operation_key AND effect.id=ANY($4::text[])
       WHERE op.owner=$1 AND (op.task_id=ANY($2::uuid[]) OR op.request_id=ANY($3::text[]) OR effect.id IS NOT NULL)
-        ORDER BY op.created_at,op.operation_key LIMIT 100`, [owner, root.taskIds, requestIds, effects.map(row => row.id)])).rows;
+        AND ${traceTaskVisible(db.schema, 'op', '$5')}
+        ORDER BY op.created_at,op.operation_key LIMIT 100`, [owner, root.taskIds, requestIds, effects.map(row => row.id), access.taskClient])).rows;
     const external = [];
     for (const row of receipts)
       if (Array.isArray(row.requirements) && await access.canReturn(row.requirements))
