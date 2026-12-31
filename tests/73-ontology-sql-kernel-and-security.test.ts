@@ -113,6 +113,15 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
         price: { description: 'Item price', schema: { type: 'number' }, required: true },
       },
     },
+    {
+      apiName: 'DeniedSummary', displayName: 'Summary', description: 'Classified type', primaryKey: 'id', titleProperty: 'id',
+      classification: { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] }, interfaces: {},
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        detail: { description: 'Detail', schema: { type: 'string' }, required: false,
+          classification: { sensitivity: 'RESTRICTED', compartments: ['DETAIL'] } },
+      },
+    },
     scenarioObjectType,
   ],
   linkTypes: [
@@ -202,6 +211,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   // - Order.secretCode requires view_property (alice does NOT have it; admin DOES)
   // - Order.tier has conditional cell policy: visible only when region == 'US'
   const baseGrants = [
+    { resource: sqlSuiteDoc.id + '/object/DeniedSummary', permission: 'view_objects' as const },
     { resource: sqlSuiteDoc.id + '/function/ListItems', permission: 'execute_function' as const },
     { resource: sqlSuiteDoc.id, permission: 'view_definition' as const },
     { resource: `${sqlSuiteDoc.id}/object/Order`, permission: 'view_objects' as const },
@@ -511,7 +521,6 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     arguments: { ontology: sqlSuiteDoc.id, query: 'SELECT COUNT(*) AS total FROM "Order"' },
   })).result!.content![0]!.text);
   const failures: string[] = [];
-  const missed: string[] = [];
   for (const [type, field] of [['Order', 'classifiedTag'], ['Auditable', 'secretBadge']] as const) {
     const { result } = await mcpCall('tools/call', {
       name: 'query_ontology_sql', arguments: { ontology: sqlSuiteDoc.id, query: 'SELECT * FROM "' + type + '"' },
@@ -521,9 +530,17 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     assert.ok(columns.some((column: { name: string }) => column.name === field), field);
     assert.ok(rows.length > 0 && rows.every((row: Record<string, unknown>) => row[field] === null), field);
     const label = result._meta?.['mdn.foundry/classification'];
-    if (label?.sensitivity !== 'CONFIDENTIAL' || !label.compartments.includes('SEC')) missed.push(field);
+    if (label?.sensitivity !== 'CONFIDENTIAL' || !label.compartments.includes('SEC')) failures.push(field);
   }
-  if (missed.length) failures.push(...missed);
+  const denied = (await mcpCall('tools/call', {
+    name: 'query_ontology_sql', arguments: { query: 'SELECT * FROM "DeniedSummary"' },
+  })).result!;
+  assert.ok(!denied.isError, denied.content?.[0]?.text);
+  const empty = JSON.parse(denied.content![0]!.text);
+  assert.deepEqual(empty.rows, []);
+  assert.ok(empty.columns.some((column: { name: string }) => column.name === 'detail'));
+  if (!isDeepStrictEqual(denied._meta?.['mdn.foundry/classification'],
+    { sensitivity: 'RESTRICTED', compartments: ['DETAIL', 'SUMMARY'] })) failures.push('denied type');
   assert.equal(mcpSqlPayload.rows[0]?.total, 3);
   const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
   const sensitive: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['COST'] };
