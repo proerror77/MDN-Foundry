@@ -318,7 +318,7 @@ test('a registered client cannot decide through either identity, even with no ac
     'publish_workflow', 'publish_workflow_candidate', 'rollback_workflow', 'withdraw_workflow',
     'adjudicate_published_workflow_run', 'adjudicate_workflow_outcome', 'promote_workflow_graph',
     'install_solution_package', 'activate_solution_upgrade', 'apply_component', 'bind_endpoint_model', 'rollback_endpoint_model',
-    'register_function_component', 'set_endpoint_traffic_split',
+    'register_function_component', 'set_endpoint_traffic_split', 'set_bundle_policy',
   ]) {
     const entry = services.get(op);
     assert.ok(entry, op);
@@ -338,6 +338,36 @@ test('only human sign-off is refused before looking up a bundle', async t => {
   }
   await assert.rejects(evaluation.invoke(independent, { ...input, evaluatorKind: 'human_signoff' }), NotFound);
 });
+
+for (const [creator, evaluator] of [[person, service], [service, person]] as const) {
+  test(`a registered client cannot provide the distinct evaluator for a bundle created as ${creator === person ? 'a person' : 'the service'}`, async t => {
+    const { db, model, services } = await decisionFixture(t);
+    const reviewer = { ...independent, owner: owner('second') };
+    await setGrants(db, reviewer.owner, [{ resource: model.document.id, permission: 'manage_definition' }]);
+    await db.query(`INSERT INTO ${db.schema}.organizations(id,display_name,created_by) VALUES ('team','Team',$1)`, [person.owner]);
+    await db.query(`INSERT INTO ${db.schema}.organization_members(organization_id,member_owner,role,added_by)
+      VALUES ('team',$1,'admin',$1), ('team',$2,'admin',$1), ('team',$3,'admin',$1)`, [person.owner, serviceOwner, reviewer.owner]);
+    const setPolicy = (requireDistinctFromCreator: boolean) => services.get('set_bundle_policy')!.invoke(reviewer, {
+      requiredPolicies: [{ policy: 'quality', evaluatorKind: 'agent_eval', requireDistinctFromCreator }],
+    }, 'team');
+    await setPolicy(true);
+    const bundle = await services.get('create_candidate_bundle')!.invoke(creator, {
+      name: 'candidate', ontologyRelease: model.release, agentConfigDigest: 'a'.repeat(64),
+    }, 'team') as { bundleDigest: string; createdBy: string };
+    assert.equal(bundle.createdBy, creator.owner);
+    const evaluate = (caller: typeof person) => services.get('record_bundle_evaluation')!.invoke(caller, {
+      bundleDigest: bundle.bundleDigest, policy: 'quality', evaluatorKind: 'agent_eval',
+      passed: true, checks: [{ name: 'quality', passed: true }],
+    }, 'team') as Promise<{ evaluation: { recordedBy: string }; bundleState: string }>;
+    await assert.rejects(evaluate(evaluator), PermissionDenied);
+    await assert.rejects(evaluate({ ...creator, clientId: 'ordinary' }), PermissionDenied);
+    const approved = await evaluate(reviewer);
+    assert.equal(approved.evaluation.recordedBy, reviewer.owner);
+    assert.equal(approved.bundleState, 'approved');
+    await setPolicy(false);
+    assert.equal((await evaluate(evaluator)).evaluation.recordedBy, evaluator.owner);
+  });
+}
 
 test('a registered service cannot review the branch it submitted for a person', async t => {
   const { db, model, metadata, capabilities, services } = await decisionFixture(t);
