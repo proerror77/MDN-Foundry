@@ -25,6 +25,7 @@ import {
 } from '../packages/runtime/provider-budgets.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { ActionSourceWebhooks } from '../packages/runtime/action-webhooks.js';
+import { FunctionHostClient, type FunctionCallback } from '../packages/function-host/client.js';
 import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
 import { Database } from '../packages/runtime/database.js';
@@ -791,6 +792,62 @@ test('ComponentSourceEgress integrates circuit breaker, Retry-After, read-reconc
   assert.equal(recovered.status, 200);
   assert.equal(resilience.snapshot('AlphaApi').providerCircuit?.state, 'closed');
 });
+
+for (const kind of ['in-process', 'component', 'component with PostgreSQL permits']) {
+  test(`one provider slot is enough for a ${kind} data source read`, async t => {
+    const f = await fixture();
+    t.after(f.close);
+    const provider = 'TestInventory';
+    const resilience = new ProviderResilience({
+      [provider]: { maxConcurrent: 1, maxConcurrentPerOwner: 1, circuitBreaker: { failureThreshold: 1, cooldownMs: 60_000 } },
+    }, { emitEvents: false, ...(kind === 'component with PostgreSQL permits' && { db: f.db }) });
+    const snapshot = () => resilience.snapshotAsync(provider, principal.owner);
+    let calls = 0;
+    const fetchInventory = async () => {
+      const held = await snapshot();
+      assert.equal(held.inflight, 1);
+      assert.equal(held.ownerInflight, 1);
+      return { status: ++calls === 1 ? 200 : 503, contentType: 'application/json', body: '{}' };
+    };
+    const egress = new ComponentSourceEgress({ [provider]: { baseUrl: 'https://inventory.example.test/', methods: ['GET'] } },
+      fetchInventory, () => {}, undefined, resilience);
+    const host = FunctionHostClient.connect('http://127.0.0.1:0');
+    const limits = { fuel: 10_000, memoryMb: 16, deadlineMs: 5000 };
+    t.mock.method(host, 'health', async () => ({ protocol: 3, maxima: limits }));
+    t.mock.method(host, 'upload', async () => ({ cached: false }));
+    t.mock.method(host, 'invoke', async (_sha: string, _input: string, _limits: unknown, _signal: unknown, callback: FunctionCallback) => {
+      const response = await fetch(callback.url, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: callback.token, operation: 'outgoing', arguments: { request: { method: 'GET', path: '/items' } } }) });
+      const answer = await response.json();
+      return { output: JSON.stringify(answer.result ?? answer.error), fuelUsed: 1, ms: 1 };
+    });
+    const components = new ComponentFunctions(f.db, async () => host, { egress });
+    const document = structuredClone(f.model.document);
+    if (kind !== 'in-process') {
+      const { sha256 } = await components.upload(Buffer.from('fixture'), principal);
+      document.functionTypes[0] = { ...document.functionTypes[0]!, version: '1.0.0', implementation: { kind: 'component', sha256, limits } };
+    }
+    const functions = new Functions(new Map([['ReadInventory', fetchInventory]]), document.functionTypes, [], components,
+      undefined, undefined, resilience);
+    const projections = new Map([[provider, { async assertCurrent() {}, async apply() { throw new Error('unused'); } }]]);
+    const sources = new Sources(f.db, functions, projections, resilience);
+    const model = await f.metadata.publish({ ...document, version: '2' }, {
+      describe: m => ({ functions: functions.bindings(m), sources: sources.bindings(m) }),
+      checkRelease: m => functions.checkRelease(m),
+    }, f.publisher);
+    const read = () => sources.read(model, provider, {}, f.access, undefined, undefined, AbortSignal.timeout(5000));
+    assert.deepEqual(await read(), { status: 200, contentType: 'application/json', body: '{}' });
+    assert.equal(calls, 1);
+    assert.equal((await snapshot()).inflight, 0);
+    if (kind === 'in-process') return;
+
+    // The component can return a normal result for an HTTP failure. Keep the provider outcome.
+    assert.deepEqual(await read(), { status: 503, contentType: 'application/json', body: '{}' });
+    assert.equal((await snapshot()).providerCircuit?.state, 'open');
+    await assert.rejects(read(), err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open');
+    assert.equal(calls, 2);
+  });
+}
 
 test('Sources integrates ProviderResilience with read-reconcile exemption and failure rate threshold', async () => {
   const f = await fixture();
