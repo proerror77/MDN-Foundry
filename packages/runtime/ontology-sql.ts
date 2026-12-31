@@ -640,6 +640,13 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
   // 1. Parse, validate read-only SQL, normalize backticks & DECLARE/@param -> $param
   const parsed = parseOntologySql(options.query, model);
 
+  // Read evidence names the ontology and every requested relation, even when
+  // rows are denied. Plans and errors can mention them before any row is read.
+  access.observeClassification(model.document.classification);
+  for (const type of parsed.objectTypes) access.observeClassification(model.object(type).classification);
+  for (const name of parsed.interfaces) access.observeClassification(model.interfaces.get(name)?.classification);
+  for (const name of parsed.linkTypes) access.observeClassification(model.links.get(name)?.classification);
+
   // 2. Merge DECLARE defaults with caller parameters and verify all referenced parameters are bound
   const mergedParams: Record<string, SqlParamValue> = { ...parsed.declaredDefaults };
   if (options.parameters) {
@@ -691,7 +698,6 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     const contract = model.interfaces.get(ifaceName)!;
     const ifaceLabel = combineClassification(model.document.classification, contract.classification);
     const ifaceVisible = canSeeClassification(access, ifaceLabel);
-    if (ifaceVisible) access.observeClassification(ifaceLabel);
 
     const colKinds = new Map<string, KernelKind>();
     for (const [propName, propDef] of Object.entries(contract.properties)) {
@@ -774,7 +780,6 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     access.read(model, link.to.type);
     const linkLabel = combineClassification(model.document.classification, link.classification);
     const visible = canSeeClassification(access, linkLabel);
-    if (visible) access.observeClassification(linkLabel);
     const fromRule = compiler.compileRule(link.from.type);
     const toRule = compiler.compileRule(link.to.type);
     linkSpecs.push({
