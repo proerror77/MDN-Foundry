@@ -145,6 +145,7 @@ async function startInMemoryWatermarksGateway(
         rows: [
           {
             security_epoch: state.securityEpoch,
+            client_clearance: null,
             cacheable: true,
             grants: [{ resource: ontologyId, permission: 'view_definition', subject: owner }],
             properties: [],
