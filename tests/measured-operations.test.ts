@@ -260,13 +260,17 @@ test('measured responses on HTTP and MCP', async t => {
     assert.doesNotMatch(body, /Ontology service is unavailable/);
     check(name, body, JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
   }
-  for (const [name, input] of Object.entries(tools)) {
+  const callTool = async (name: string, input: unknown) => {
     const response = await post('/mcp/admin', { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: input, ...(name === 'stream_ontology_function' && { _meta: { progressToken: 1 } }) } });
     const text = await response.text();
     const envelope = response.headers.get('content-type')?.includes('text/event-stream')
       ? text.split('\n').filter(line => line.startsWith('data:')).at(-1)?.slice(5) : text;
     const { result } = JSON.parse(envelope!) as { result: { content: unknown; _meta?: Record<string, Classification>; isError?: boolean } };
     assert.ok(result, name);
+    return result;
+  };
+  for (const [name, input] of Object.entries(tools)) {
+    const result = await callTool(name, input);
     assert.equal(Boolean(result.isError), errors.has(name.replace(/^ontology_/, '')), name + ' ' + JSON.stringify(result.content).slice(0, 125));
     if (name === 'query_ontology_sql') {
       assert.match(JSON.stringify(result.content), kernel ? /specialField/ : /requires the native DataFusion Query Kernel/);
@@ -294,4 +298,37 @@ test('measured responses on HTTP and MCP', async t => {
   delete tools.ontology_ocpm_mine;
   assert.deepEqual(new Set(Object.keys(services)), gateway.measuredServices);
   assert.deepEqual(new Set(Object.keys(tools)), gateway.measuredTools);
+
+  await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking'`, [principal.owner]);
+  for (const [mode, input] of Object.entries({ index: {}, search: { query: type }, exact: { names: [type] } })) {
+    await t.test('filtered discovery still names its ontology in ' + mode, async () => {
+      const result = await callTool('describe_ontology', input);
+      assert.ok(!result.isError);
+      const publication = JSON.parse((result.content as { text: string }[])[0]!.text);
+      assert.equal(publication.ontology, document.id);
+      assert.equal(publication.version, document.version);
+      assert.equal(publication.definition, model.digest);
+      if (mode === 'index') assert.deepEqual(publication.catalogue, {});
+      else assert.deepEqual(publication.resources, []);
+      checkLabel(result._meta?.['mdn.foundry/classification'], catalogue, mode);
+    });
+  }
+  await t.test('classified names in filtered results and errors still carry their compartments', async () => {
+    const missed: string[] = [];
+    const verify = (operation: string, body: string, classification?: Classification) => {
+      if (!classification) return; // Unknown labels already prevent model forwarding.
+      for (const [name, compartment] of Object.entries(names)) {
+        if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
+      }
+    };
+    for (const [name, input] of Object.entries(services)) {
+      const response = await post('/ontology/services/' + name, input);
+      verify(name, await response.text(), JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
+    }
+    for (const [name, input] of Object.entries(tools)) {
+      const result = await callTool(name, input);
+      verify(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
+    }
+    assert.deepEqual(missed, []);
+  });
 });
