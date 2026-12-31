@@ -26,6 +26,7 @@ import { Database } from '../packages/runtime/database.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ModelEgress } from '../packages/runtime/model-egress.js';
 import {
+  evaluateEgressReceipt,
   NotificationEgressDispatcher,
   notificationEgressSecretResource,
 } from '../packages/runtime/notification-egress.js';
@@ -2632,3 +2633,303 @@ test('27. [Round 5 P1] Uppercase rule.id.toUpperCase() in pauseRule canonicalize
   assert.equal(Number(runRow.step), 1);
   assert.equal(Number(runRow.attempts), 1);
 });
+
+type AgentReply = { status: number; body: unknown } | 'timeout' | 'disconnect';
+async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliveryLimit = 100) {
+  const doc = buildProcessAlertOntology();
+  const type = doc.objectTypes.find(type => type.apiName === 'AlertTicket')!;
+  type.classification = { sensitivity: 'CONFIDENTIAL', compartments: [] };
+  type.properties.title!.classification = { sensitivity: 'RESTRICTED', compartments: ['restricted'] };
+  const f = await createRlsFixture(doc);
+  t.after(f.close);
+  const replies: AgentReply[] = [], requests: { key: string; body: string; url: string; auth: boolean }[] = [];
+  const runId = randomUUID(), workflow = randomUUID(), token = randomUUID();
+  const server = await startMockServer((req, body, res) => {
+    requests.push({ key: String(req.headers['idempotency-key']), body, url: req.method + ' ' + req.url,
+      auth: req.headers.authorization === 'Bearer ' + token });
+    const reply = replies.shift() ?? { status: 200, body: { id: runId, status: 'running' } };
+    if (reply === 'timeout') return;
+    if (reply === 'disconnect') { res.destroy(); return; }
+    res.writeHead(reply.status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(reply.body));
+  });
+  t.after(server.close);
+  const dispatcher = (db = f.rlsDb) => new NotificationEgressDispatcher(db, {
+    allowLocalHttp: true, allowedSecretRefs: ['run-starter'],
+    secrets: { get: async name => { assert.equal(name, 'run-starter'); return token; } },
+  });
+  const target = { name: 'agent', egressType: 'agent_run', workflow, dailyDeliveryLimit,
+    bearerTokenSecretRef: 'run-starter', url: new URL('/api/workflow-runs', server.url).href, timeoutMs: 300 };
+  const automation = new Automation(f.rlsDb, f.metadata, f.runtime.actions);
+  const inbox = new ProcessNotifications(f.rlsDb, f.metadata);
+  const notify = { message: 'Inbox message only', egressType: 'agent_run', egressTarget: target.name };
+  const spec = { name: 'Start on acknowledgement', process: { type: 'AlertTicketStatusLog', to: 'acked', dwellSeconds: 1 },
+    notify, enabled: true, cooldownSeconds: 0 };
+  const clientId = 'rule-author';
+  const author = await Access.load(f.rlsDb, { ...ownerA, clientId });
+  const register = (changes = {}) => dispatcher().registerTarget(f.accessA, f.model, { ...target, ...changes });
+  const save = (changes = {}) => automation.rule(author, f.model, { ...spec, ...changes });
+  const objects = new Objects(f.rlsDb, f.model, f.accessA);
+  const change = (id: string) => f.rlsDb.withOwner(ownerA.owner, () =>
+    objects.edit({ type: 'AlertTicket', id }, 2, { status: 'closed' }));
+  const row = async (id: string) => (await f.adminDb.query(`SELECT * FROM ${f.schema}.process_notifications WHERE id=$1`, [id])).rows[0]!;
+  const trigger = async () => {
+    const id = randomUUID();
+    const ref = { type: 'AlertTicket', id };
+    await f.rlsDb.withOwner(ownerA.owner, async () => {
+      await objects.create(ref, { id, title: 'Restricted ticket detail', status: 'open' });
+      await objects.edit(ref, 1, { status: 'acked' });
+    });
+    await automation.scanProcessRules(true);
+    const queued = (await f.adminDb.query(`UPDATE ${f.schema}.process_notifications SET available_at=now()-interval '2 seconds'
+      WHERE object_ref->>'id'=$1 RETURNING id,delivery_id,trigger`, [id])).rows;
+    assert.equal(queued.length, 1);
+    await f.adminDb.query(`UPDATE ${f.schema}.process_notification_dispatch SET available_at=now()-interval '2 seconds'
+      WHERE notification_id=$1`, [queued[0]!.id]);
+    assert.equal(await inbox.deliverOne(), true);
+    const notificationId = String(queued[0]!.id);
+    return { ref, notificationId, deliveryId: queued[0]!.delivery_id, trigger: queued[0]!.trigger,
+      state: () => row(notificationId), send: (allowRetryRejected = false) =>
+        dispatcher().deliverNotification(f.accessA, f.model, { notificationId, allowRetryRejected }) };
+  };
+  // Each sweep starts with a fresh worker connection. Use the worker clock to advance backoff.
+  const sweep = async (minutes = 0) => {
+    const db = f.openFreshRlsDb();
+    try {
+      return await dispatcher(db).sweepPendingDeliveriesForWorker(new Metadata(db, f.model.document.id),
+        { now: new Date(Date.now() + minutes * 60_000) });
+    } finally { await db.close(); }
+  };
+  return { ...f, dispatcher, target, automation, inbox, register, save, change, trigger, requests, replies, runId, sweep, notify, clientId };
+}
+
+test('agent_run validates a scoped registered target and refuses collapsed or manual notifications', async t => {
+  const f = await agentRuleFixture(t);
+  const { target, notify, save, register, dispatcher, accessA, model } = f;
+  for (const changes of [{ dailyDeliveryLimit: undefined }, { workflow: undefined }, { bearerTokenSecretRef: undefined },
+    { workflow: 'draft' }, { url: target.url.replace('workflow-runs', 'sessions') }]) {
+    await assert.rejects(register(changes));
+  }
+  await assert.rejects(save(), /target/i);
+  await dispatcher().registerTarget(f.accessB, model, target);
+  await assert.rejects(save(), /target/i);
+  await dispatcher().registerTarget(accessA, model, { name: target.name, egressType: 'webhook', url: target.url });
+  await assert.rejects(save(), /target/i);
+  await register({ enabled: false });
+  await assert.rejects(save(), /disabled|target/i);
+  const registered = await register();
+  assert.equal(registered.egressType, 'agent_run');
+  assert.equal(registered.idempotentReceiver, true);
+  assert.equal((await dispatcher().listTargets(accessA, model))[0]!.workflow, target.workflow);
+  for (const extra of [{ dedupKey: 'ticket' }, { collapseWindowSeconds: 10 }, { egressTarget: undefined }]) {
+    await assert.rejects(save({ notify: { ...notify, ...extra } }));
+  }
+  await assert.rejects(f.inbox.emit(accessA, model, notify));
+  await save();
+  assert.equal(f.requests.length, 0);
+});
+
+test('agent_run sends only immutable references and records the remote run in the normal inbox', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  const rule = await f.save();
+  const item = await f.trigger();
+  await f.automation.scanProcessRules(true);
+  assert.equal((await f.sweep()).delivered, 1);
+  assert.equal((await f.sweep(5)).swept, 0);
+  assert.equal(f.requests.length, 1);
+  const request = f.requests[0]!;
+  assert.equal(request.auth, true);
+  assert.equal(request.url, 'POST /api/workflow-runs');
+  assert.equal(request.key, item.deliveryId);
+  assert.match(request.key, /^[!-~]{1,200}$/);
+  assert.deepEqual(JSON.parse(request.body), {
+    workflow_definition_id: f.target.workflow, title: 'Foundry rule ' + rule.id,
+    input_payload: { source: 'mdn-foundry', ontology: f.model.document.id, object: item.ref,
+      rule: { id: rule.id, revision: rule.revision }, process: { type: 'AlertTicketStatusLog' }, sequence: item.trigger.sequence },
+  });
+  assert.doesNotMatch(request.body, /Restricted ticket detail|acked|Inbox message only|attempt|release/);
+  const inbox = await f.inbox.list(f.accessA, {});
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.items[0]!.message, f.notify.message);
+  assert.equal(inbox.items[0]!.deliveryReceiptId, f.runId);
+  assert.equal(inbox.items[0]!.deliveryState, 'delivered');
+  assert.equal((await f.inbox.list(f.accessB, {})).items.length, 0);
+});
+
+test('agent_run reuses the persisted key and bytes after a timeout, dwell exit and worker restart', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  f.replies.push('timeout', { status: 200, body: { id: f.runId, status: 'initializing' } });
+  assert.equal((await item.send()).deliveryState, 'delivery_unknown');
+  await f.change(item.ref.id);
+  assert.equal((await f.sweep()).swept, 0);
+  assert.equal((await f.sweep(2)).swept, 1);
+  assert.equal((await item.state()).delivery_receipt_id, f.runId);
+  assert.equal((await f.sweep(2)).swept, 0);
+  assert.equal((await f.sweep(4)).delivered, 1);
+  assert.equal((await f.sweep(20)).swept, 0);
+  assert.equal(f.requests.length, 3);
+  for (const req of f.requests) assert.deepEqual(req, f.requests[0]);
+  assert.equal(f.requests[0]!.key, item.deliveryId);
+  const history = await f.inbox.listDeliveryAttempts(f.accessA, { notificationId: item.notificationId });
+  assert.equal(history.length, 3);
+  assert.equal(history[0]!.receiptId, f.runId);
+});
+
+test('agent_run treats a lost attempt as uncertain across restart even before a receipt was persisted', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  // Simulate the worker exiting between the network call and the final transaction.
+  const query = f.rlsDb.query.bind(f.rlsDb);
+  const mock = t.mock.method(f.rlsDb, 'query', async (text: string, ...args: unknown[]) => {
+    if (text.includes('INSERT INTO') && text.includes('.process_notification_delivery_attempts')) throw new Error('fixture interrupted');
+    return Reflect.apply(query, f.rlsDb, [text, ...args]);
+  });
+  await assert.rejects(item.send(), /fixture interrupted/);
+  mock.mock.restore();
+  assert.equal(f.requests.length, 1);
+  await f.change(item.ref.id);
+  assert.equal((await f.sweep(5)).delivered, 1);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.requests[1], f.requests[0]);
+});
+
+test('agent_run closes permanent refusals and never retries a confirmed failed run', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  for (const status of [400, 401, 403, 404, 409]) {
+    const item = await f.trigger();
+    const code = status === 409 ? 'idempotency_key_reused' : 'run_refused';
+    f.replies.push({ status, body: { code, message: 'Do not store this diagnostic' } });
+    const result = await item.send();
+    assert.equal(result.deliveryState, 'rejected');
+    assert.equal(result.businessCode, code);
+    assert.doesNotMatch(JSON.stringify(result), /Do not store/);
+    assert.equal((await f.sweep(5)).swept, 0);
+  }
+  const item = await f.trigger();
+  f.replies.push({ status: 200, body: { id: f.runId, status: 'initializing' } },
+    { status: 200, body: { id: f.runId, status: 'failed', detail: 'Do not store this diagnostic' } });
+  await item.send();
+  await f.sweep(2);
+  const row = await item.state();
+  assert.equal(row.delivery_state, 'rejected');
+  assert.equal(row.delivery_receipt_id, f.runId);
+  assert.equal(row.last_business_code, 'run_failed');
+  assert.doesNotMatch(row.last_error, /Do not store/);
+  await assert.rejects(item.send(true), /failed|retry/i);
+  assert.equal((await f.sweep(15)).swept, 0);
+  assert.equal(f.requests.length, 7);
+});
+
+test('agent_run retries 429 and server errors with backoff and stops after five attempts', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  f.replies.push(...[429, 502, 503, 500, 504].map(status => ({ status, body: { code: 'busy' } })));
+  await item.send();
+  for (const minute of [0, 20, 40, 60, 80, 100]) {
+    await f.sweep(minute);
+    assert.equal(f.requests.length, Math.min(5, minute / 20 + 1));
+  }
+  assert.equal((await item.state()).attempt_count, 5);
+  for (const req of f.requests) assert.deepEqual(req, f.requests[0]);
+});
+
+test('agent_run preserves an unknown delivery after a refusal, paused rule or changed destination', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  const rule = await f.save();
+  for (const reason of ['refusal', 'destination', 'pause']) {
+    const item = await f.trigger();
+    f.replies.push('disconnect');
+    await item.send();
+    const hits = f.requests.length;
+    if (reason === 'refusal') f.replies.push({ status: 409, body: { code: 'idempotency_key_reused' } });
+    if (reason === 'destination') await f.register({ workflow: randomUUID() });
+    if (reason === 'pause') await f.automation.pauseRule(f.accessA, f.model, { id: rule.id });
+    await f.sweep(2);
+    assert.equal(f.requests.length, hits + Number(reason === 'refusal'));
+    assert.equal((await item.state()).delivery_state, 'delivery_unknown');
+    assert.equal((await f.sweep(20)).swept, 0);
+    if (reason === 'destination') await f.register();
+  }
+});
+
+test('agent_run checks rule revision, target, dwell and the saved client cap before the first POST', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  const rule = await f.save();
+  const exited = await f.trigger();
+  await f.change(exited.ref.id);
+  assert.equal((await exited.send()).deliveryState, 'rejected');
+  const disabled = await f.trigger();
+  await f.register({ enabled: false });
+  assert.match((await disabled.send()).error ?? '', /disabled/);
+  await f.register();
+  const capped = await f.trigger();
+  await f.adminDb.query(`INSERT INTO ${f.schema}.client_clearances VALUES ($1,$2)`, [f.clientId, { sensitivity: 'INTERNAL', compartments: [] }]);
+  assert.equal((await capped.send()).deliveryState, 'rejected');
+  await f.adminDb.query(`DELETE FROM ${f.schema}.client_clearances WHERE client_id=$1`, [f.clientId]);
+  const previous = await f.trigger();
+  await f.save({ id: rule.id, revision: rule.revision });
+  assert.equal((await previous.send()).deliveryState, 'rejected');
+  assert.equal(f.requests.length, 0);
+});
+
+test('agent_run charges the target daily limit across worker restarts', async t => {
+  const f = await agentRuleFixture(t, 1);
+  await f.register();
+  await f.save();
+  await f.trigger();
+  assert.equal((await f.sweep()).delivered, 1);
+  const limited = await f.trigger();
+  assert.equal((await f.sweep()).capExceeded, 1);
+  assert.equal((await limited.state()).delivery_state, 'rejected');
+  assert.equal(f.requests.length, 1);
+});
+
+test('agent_run receipt parsing requires a run ID and status and never copies response bodies', () => {
+  const id = randomUUID();
+  const parse = (statusCode: number, data: unknown) => evaluateEgressReceipt('agent_run',
+    { statusCode, body: Buffer.from(JSON.stringify(data)), headers: {} }, { attemptId: randomUUID() });
+  for (const status of ['queued', 'running', 'completed']) {
+    const receipt = parse(200, { id, status });
+    assert.equal(receipt.resultingState, 'delivered');
+    assert.equal(receipt.receiptId, id);
+  }
+  assert.equal(parse(200, { id, status: 'initializing' }).resultingState, 'delivery_unknown');
+  assert.equal(parse(200, { id, status: 'failed' }).businessCode, 'run_failed');
+  for (const data of [{ id }, { status: 'running' }, { ok: true }, { id: 'untrusted value', status: 'running' }]) {
+    assert.equal(parse(200, data).resultingState, 'delivery_unknown');
+  }
+  const refused = parse(403, { error: { code: 'run_refused' }, detail: 'Private request context' });
+  assert.equal(refused.businessCode, 'run_refused');
+  assert.doesNotMatch(JSON.stringify(refused), /Private request context/);
+});
+
+for (const mode of ['online', 'maintenance'] as const) {
+  test('agent_run upgrades the previous webhook-only target constraint in ' + mode + ' mode', async t => {
+    const f = await agentRuleFixture(t);
+    const s = f.adminDb.schema;
+    await f.adminDb.query(`ALTER TABLE ${s}.notification_egress_targets
+      DROP CONSTRAINT notification_egress_targets_egress_type_check,
+      DROP COLUMN IF EXISTS workflow,
+      ADD CHECK (egress_type IN ('webhook','feishu_webhook'));
+      ALTER TABLE ${s}.process_notifications DROP COLUMN IF EXISTS agent_binding;
+      DELETE FROM ${s}.schema_migrations WHERE id='0.20.3-agent-run-egress'`);
+    await upgradePublicationStorage(f.adminDb, { mode });
+    await upgradePublicationStorage(f.adminDb, { mode });
+    await assertOwnerIsolation(f.rlsDb);
+    await f.adminDb.query(`SELECT agent_binding FROM ${s}.process_notifications LIMIT 0`);
+    await f.register();
+    assert.equal((await f.dispatcher().listTargets(f.accessA, f.model))[0]!.workflow, f.target.workflow);
+  });
+}
