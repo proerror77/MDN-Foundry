@@ -11,8 +11,9 @@ import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
-import { functionCallbacks } from '../packages/runtime/function-callbacks.js';
-import type { FunctionHandler } from '../packages/runtime/functions.js';
+import { FunctionHostClient, type FunctionCallback } from '../packages/function-host/client.js';
+import { ComponentFunctions } from '../packages/runtime/component-functions.js';
+import { Functions, type FunctionHandler } from '../packages/runtime/functions.js';
 import { Materializations } from '../packages/runtime/materializations.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -23,7 +24,7 @@ const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
 const hr: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['HR'] };
 const mixed: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['Finance', 'HR'] };
 
-async function gateway(t: TestContext) {
+async function gateway(t: TestContext, component = false) {
   const { db, metadata, publisher, close } = await fixture();
   t.after(async () => {
     await flushFunctionInvocations(db);
@@ -41,22 +42,9 @@ async function gateway(t: TestContext) {
     functionTypes: [{
       apiName: 'Summarize', description: 'Return a constant after reading several sources',
       parameters: { type: 'object', properties: { fail: { type: 'boolean' } } }, returns: { type: 'object' },
-    }, {
-      apiName: 'CallbackRead', description: 'Read one record through the Function host callback',
-      parameters: { type: 'object', properties: { type: { type: 'string' } }, required: ['type'] }, returns: { type: 'object' },
     }],
   };
-  const callbackRead: FunctionHandler = async (input, ctx) => {
-    const session = await functionCallbacks.open(db, ctx);
-    try {
-      const response = await fetch(session.callback.url, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
-        body: JSON.stringify({ token: session.callback.token, operation: 'get', arguments: { type: input.type, id: 'one' } }) });
-      const answer = await response.json();
-      assert.ok(answer.result, JSON.stringify(answer.error));
-      return answer.result;
-    } finally { session.close(); }
-  };
-  const runtime = assembleRuntime(db, doc.functionTypes, new Map<string, FunctionHandler>([['CallbackRead', callbackRead], ['Summarize', async (input, ctx) => {
+  const handlers = new Map<string, FunctionHandler>([['Summarize', async (input, ctx) => {
     const other = await Access.load(db, ctx.principal);
     await other.measureEgress(async () => {
       other.useModelData({ sensitivity: 'INTERNAL', compartments: ['HR', 'Finance'] });
@@ -64,7 +52,32 @@ async function gateway(t: TestContext) {
     });
     if (input.fail) throw new Error('Synthetic read failed');
     return { count: 1 };
-  }]]));
+  }]]);
+  const runtime = assembleRuntime(db, doc.functionTypes, handlers);
+  if (component) {
+    // Replace only the native host. Publication, invocation and the loopback
+    // Ontology callback use the same runtime code as a deployed component.
+    const client = FunctionHostClient.connect('http://127.0.0.1:0');
+    const limits = { fuel: 10_000, memoryMb: 16, deadlineMs: 5000 };
+    t.mock.method(client, 'health', async () => ({ protocol: 2, maxima: limits }));
+    t.mock.method(client, 'upload', async () => ({ cached: false }));
+    t.mock.method(client, 'invoke', async (_digest: string, input: string, _limits: unknown, _signal: unknown, callback: FunctionCallback) => {
+      const response = await fetch(callback.url, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
+        body: JSON.stringify({ token: callback.token, operation: 'get', arguments: { type: JSON.parse(input).type, id: 'one' } }) });
+      const answer = await response.json();
+      assert.ok(answer.result, JSON.stringify(answer.error));
+      return { output: JSON.stringify(answer.result), fuelUsed: 1, ms: 1 };
+    });
+    const components = new ComponentFunctions(db, async () => client);
+    const { sha256 } = await components.upload(Buffer.from('fixture'), principal);
+    doc.functionTypes.push({
+      apiName: 'CallbackRead', version: '1.0.0', description: 'Read one record through the Function host callback',
+      parameters: { type: 'object', properties: { type: { type: 'string' } }, required: ['type'] }, returns: { type: 'object' },
+      implementation: { kind: 'component', sha256, limits },
+    });
+    runtime.functions = new Functions(handlers, doc.functionTypes, [], components);
+    runtime.checkRelease = model => runtime.functions.checkRelease(model);
+  }
   const model = await metadata.publish(doc, runtime, publisher);
   await setGrants(db, principal.owner, businessGrants(model));
   await db.query(`INSERT INTO ${db.schema}.security_memberships VALUES ($1,'marking','HR'),($1,'marking','Finance')`, [principal.owner]);
@@ -187,21 +200,29 @@ for (const [name, input] of [
   });
 }
 
-test('component callback sessions label only their own sequential and concurrent MCP reads', async t => {
-  const { call } = await gateway(t);
-  const read = async (type: string) => {
-    const result = await call('evaluate_ontology', { function: 'CallbackRead', input: { type } });
-    const body = result.content[0]!.text;
-    assert.ok(!result.isError, body);
-    assert.equal(JSON.parse(body).ref.type, type);
-    return result._meta?.[key];
-  };
-  assert.deepEqual(await read('TestRecord'), internal);
-  const labels = [await read('Payroll'), ...await Promise.all([read('Payroll'), read('TestRecord')]), await read('TestRecord')];
-  assert.deepEqual(labels, [hr, hr, internal, internal]);
-});
-
 for (const transport of ['HTTP', 'MCP']) {
+  test(transport + ' component callback sessions label only their own sequential and concurrent reads', async t => {
+    const { call, post } = await gateway(t, true);
+    const read = async (type: string) => {
+      const input = { function: 'CallbackRead', input: { type } };
+      if (transport === 'HTTP') {
+        const response = await post('/ontology/functions', input);
+        const body = await response.text();
+        assert.equal(response.status, 200, body);
+        assert.equal(JSON.parse(body).ref.type, type);
+        return JSON.parse(response.headers.get('mdn-classification') ?? 'null');
+      }
+      const result = await call('evaluate_ontology', input);
+      const body = result.content[0]!.text;
+      assert.ok(!result.isError, body);
+      assert.equal(JSON.parse(body).ref.type, type);
+      return result._meta?.[key];
+    };
+    const labels = [await read('TestRecord'), await read('Payroll'), await read('TestRecord'),
+      ...await Promise.all([read('Payroll'), read('TestRecord')])];
+    assert.deepEqual(labels, [internal, hr, internal, hr, internal]);
+  });
+
   test(transport + ' continues past a hidden snapshot row without naming it in the cursor', async t => {
     const { graph, model, db, post, call } = await gateway(t);
     const type = 'Payroll';
