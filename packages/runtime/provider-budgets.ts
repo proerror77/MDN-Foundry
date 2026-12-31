@@ -368,6 +368,64 @@ export interface ProviderResiliencePermit {
   releaseAsync?(): Promise<void>;
 }
 
+export interface ActiveProviderResilienceScope {
+  provider: string;
+  resilience: ProviderResilience;
+  permitHeld: boolean;
+  sourcePermit?: { owner: string; permit: ProviderResiliencePermit };
+  signal?: AbortSignal;
+}
+
+export const activeProviderResilienceScope = new AsyncLocalStorage<ActiveProviderResilienceScope>();
+
+export async function withProviderPermit<T>(
+  resilience: ProviderResilience,
+  permit: ProviderResiliencePermit,
+  owner: string,
+  signal: AbortSignal,
+  run: () => Promise<T>,
+): Promise<T> {
+  const scope: ActiveProviderResilienceScope = {
+    provider: permit.provider, resilience, permitHeld: resilience.hasPolicy(permit.provider),
+    sourcePermit: { owner, permit }, signal,
+  };
+  try {
+    return await activeProviderResilienceScope.run(scope, run);
+  } finally {
+    // A scheduled continuation may retain the async scope after the call ends.
+    scope.permitHeld = false;
+    delete scope.sourcePermit;
+  }
+}
+
+// The host may finish while its HTTP callback is still running. The last user
+// releases the slot. Only the outer call settles success or a neutral outcome.
+const borrowedReads = new WeakMap<ProviderResiliencePermit, { outerEnded: boolean }>();
+
+async function releaseProviderPermit(permit: ProviderResiliencePermit) {
+  if (permit.releaseAsync) await permit.releaseAsync();
+  else permit.release();
+}
+
+export function borrowProviderPermit(resilience: ProviderResilience, provider: string, owner?: string) {
+  const scope = activeProviderResilienceScope.getStore();
+  if (!scope?.permitHeld || scope.provider !== provider || scope.resilience !== resilience ||
+      !scope.sourcePermit || scope.sourcePermit.owner !== owner) return;
+  const { permit } = scope.sourcePermit;
+  if (borrowedReads.has(permit)) return;
+  const read = { outerEnded: false };
+  borrowedReads.set(permit, read);
+  return {
+    permit,
+    async finish() {
+      borrowedReads.delete(permit);
+      if (!read.outerEnded) return;
+      try { await releaseProviderPermit(permit); }
+      catch { console.warn('Could not release a provider slot after the enclosing call ended'); }
+    },
+  };
+}
+
 export interface ProviderResilienceInit {
   now?: () => number;
   registry?: MetricsRegistry;
@@ -1454,11 +1512,9 @@ export class ProviderResilience {
       span.setStatus('error', error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
-      if (permit.releaseAsync) {
-        await permit.releaseAsync();
-      } else {
-        permit.release();
-      }
+      const read = borrowedReads.get(permit);
+      if (read) read.outerEnded = true;
+      else await releaseProviderPermit(permit);
       span.end();
     }
   }

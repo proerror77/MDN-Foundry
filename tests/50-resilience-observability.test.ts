@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { gatewayMetricsOptions } from '../apps/gateway/start.js';
 import { readConfig } from '../packages/core/config.js';
@@ -22,9 +23,11 @@ import {
   ProviderResilience,
   configuredProviderResilience,
   parseRetryAfterMs,
+  withProviderPermit,
 } from '../packages/runtime/provider-budgets.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { ActionSourceWebhooks } from '../packages/runtime/action-webhooks.js';
+import { FunctionHostClient, type FunctionCallback } from '../packages/function-host/client.js';
 import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
 import { Database } from '../packages/runtime/database.js';
@@ -791,6 +794,196 @@ test('ComponentSourceEgress integrates circuit breaker, Retry-After, read-reconc
   assert.equal(recovered.status, 200);
   assert.equal(resilience.snapshot('AlphaApi').providerCircuit?.state, 'closed');
 });
+
+for (const kind of ['in-process', 'component', 'component with PostgreSQL permits']) {
+  const routes = kind === 'in-process' ? ['source', 'direct'] : ['source', 'direct', 'nested', 'batch'];
+  for (const route of routes) test(`one provider slot is enough for ${route} reads (${kind})`, async t => {
+    const f = await fixture();
+    t.after(f.close);
+    const provider = 'TestInventory';
+    const resilience = new ProviderResilience({
+      [provider]: { maxConcurrent: 1, maxConcurrentPerOwner: 1, circuitBreaker: { failureThreshold: 1, cooldownMs: 60_000 } },
+    }, { emitEvents: false, ...(kind === 'component with PostgreSQL permits' && { db: f.db }) });
+    const snapshot = () => resilience.snapshotAsync(provider, principal.owner);
+    const intermediateStatus = route === 'nested' ? 404 : 200;
+    const entered = deferred(), release = deferred();
+    const later = deferred<ReturnType<typeof AsyncLocalStorage.snapshot>>();
+    let calls = 0;
+    const fetchInventory = async () => {
+      const held = await snapshot();
+      assert.equal(held.inflight, 1);
+      assert.equal(held.ownerInflight, 1);
+      later.resolve(AsyncLocalStorage.snapshot());
+      if (++calls === 2) {
+        if (kind === 'in-process') throw Object.assign(new SourceReadFailure('Inventory unavailable'), { status: 503 });
+        entered.resolve();
+        await release.promise;
+      }
+      return { status: calls === 1 ? 200 : calls === 2 ? intermediateStatus : 503, contentType: 'application/json', body: '{}' };
+    };
+    const egress = new ComponentSourceEgress({ [provider]: { baseUrl: 'https://inventory.example.test/', methods: ['GET'] } },
+      fetchInventory, () => {}, undefined, resilience);
+    const host = FunctionHostClient.connect('http://127.0.0.1:0');
+    const limits = { fuel: 10_000, memoryMb: 16, deadlineMs: 5000 };
+    t.mock.method(host, 'health', async () => ({ protocol: 3, maxima: limits }));
+    t.mock.method(host, 'upload', async () => ({ cached: false }));
+    const invoke = async (callback: FunctionCallback) => {
+      const outgoing = async () => {
+        const response = await fetch(callback.url, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
+          body: JSON.stringify({ token: callback.token, operation: 'outgoing', arguments: { request: { method: 'GET', path: '/items' } } }) });
+        return response.json();
+      };
+      if (calls === 1) {
+        // A simultaneous callback needs its own slot. A subsequent one can reuse the first.
+        const active = outgoing();
+        try {
+          await Promise.race([entered.promise, active]);
+          assert.equal((await outgoing()).error?.code, 'unavailable');
+        } finally { release.resolve(); }
+        assert.equal((await active).result.status, intermediateStatus);
+      }
+      const answer = await outgoing();
+      assert.equal((await snapshot()).inflight, route === 'source' || route === 'nested' ? 1 : 0);
+      return { output: JSON.stringify(answer.result ?? answer.error), fuelUsed: 1, ms: 1 };
+    };
+    t.mock.method(host, 'invoke', (_sha: string, _input: string, _limits: unknown, _signal: unknown, callback: FunctionCallback) =>
+      invoke(callback));
+    t.mock.method(host, 'invokeBatch', (_sha: string, _inputs: string[], _limits: unknown, _signal: unknown, callbacks: FunctionCallback[]) =>
+      Promise.all(callbacks.map(invoke)));
+    const components = new ComponentFunctions(f.db, async () => host, { egress });
+    const document = structuredClone(f.model.document);
+    if (kind !== 'in-process') {
+      const { sha256 } = await components.upload(Buffer.from('fixture'), principal);
+      document.functionTypes[0] = { ...document.functionTypes[0]!, version: '1.0.0', implementation: { kind: 'component', sha256, limits } };
+    }
+    const functions = new Functions(new Map([['ReadInventory', fetchInventory]]), document.functionTypes, [], components,
+      undefined, undefined, resilience);
+    const projections = new Map([[provider, { async assertCurrent() {}, async apply() { throw new Error('unused'); } }]]);
+    const sources = new Sources(f.db, functions, projections, resilience);
+    const model = await f.metadata.publish({ ...document, version: '2' }, {
+      describe: m => ({ functions: functions.bindings(m), sources: sources.bindings(m) }),
+      checkRelease: m => functions.checkRelease(m),
+    }, f.publisher);
+    const context = (release = model) => ({
+      principal, objects: new Objects(f.db, release, f.access), signal: AbortSignal.timeout(5000),
+    });
+    const direct = () => functions.invoke(model, 'ReadInventory', {}, context());
+    const read = async () => {
+      if (route === 'direct') return direct();
+      if (route === 'nested') {
+        const outer = new Functions(new Map([['ReadInventory', direct]]), f.model.document.functionTypes, [],
+          undefined, undefined, undefined, resilience);
+        return outer.invoke(f.model, 'ReadInventory', {}, context(f.model));
+      }
+      if (route === 'batch') {
+        const impl = document.functionTypes[0]!.implementation;
+        assert.ok(impl?.kind === 'component');
+        const ctx = context();
+        const [result] = await components.invokeBatch('ReadInventory', impl, [{}], ctx.signal, ctx,
+          { source: { name: provider, binding: egress.binding(provider) } });
+        assert.ok(result?.ok);
+        return result.value;
+      }
+      return sources.read(model, provider, {}, f.access, undefined, undefined, AbortSignal.timeout(5000));
+    };
+    assert.deepEqual(await read(), { status: 200, contentType: 'application/json', body: '{}' });
+    assert.equal(calls, 1);
+    assert.equal((await snapshot()).inflight, 0);
+    if (kind === 'in-process') {
+      // Work scheduled in the source scope must use a new permit after the source returns.
+      const resume = await later.promise;
+      const occupied = resilience.acquire(provider, { owner: principal.owner });
+      try {
+        await assert.rejects(resume(() => egress.send(provider, egress.binding(provider), { method: 'GET', path: '/items' }, {
+          mode: 'read', owner: principal.owner, signal: AbortSignal.timeout(5000), authorize: async () => {}, secret: async () => '',
+        })), ProviderBudgetExceeded);
+      } finally { occupied.release(); }
+      assert.equal(calls, 1);
+      await assert.rejects(read(), SourceReadFailure);
+    } else {
+      // The component can return a normal result for an HTTP failure. Keep the provider outcome.
+      assert.deepEqual(await read(), { status: 503, contentType: 'application/json', body: '{}' });
+    }
+    assert.equal((await snapshot()).providerCircuit?.state, 'open');
+    if (route === 'batch' || route === 'direct' && kind !== 'in-process') {
+      assert.equal((await read() as { code: string }).code, 'unavailable');
+    } else {
+      await assert.rejects(read(), err => err instanceof ProviderBudgetExceeded && err.reason === 'circuit_open');
+    }
+    assert.equal(calls, kind === 'in-process' ? 2 : 3);
+  });
+}
+
+for (const store of ['memory', 'PostgreSQL']) {
+  const provider = 'Inventory', owner = principal.owner;
+  const connection = { baseUrl: 'https://inventory.example.test/', methods: ['GET'] };
+  async function setup(t: TestContext, failureThreshold = 1) {
+    const f = store === 'PostgreSQL' ? await fixture() : undefined;
+    if (f) t.after(f.close);
+    const signal = AbortSignal.timeout(5000);
+    const resilience = new ProviderResilience({
+      [provider]: { maxConcurrent: 1, circuitBreaker: { failureThreshold, cooldownMs: 60_000 } },
+    }, { emitEvents: false, db: f?.db });
+    const run = (work: () => Promise<unknown>) => resilience.execute(provider, { owner }, permit =>
+      withProviderPermit(resilience, permit, owner, signal, work));
+    const read = (egress: ComponentSourceEgress) => egress.send(provider, egress.binding(provider), { method: 'GET', path: '/items' }, {
+      mode: 'read', owner, signal, authorize: async () => {}, secret: async () => 'fixture',
+    });
+    return { resilience, run, read };
+  }
+
+  for (const [first, last] of [[404, 503], ['OAuth refusal', 503], [404, 200]] as const) {
+    test(`borrowed provider slot counts ${first} then ${last} once (${store})`, async t => {
+      const { resilience, run, read } = await setup(t);
+      const oauth = { grant: 'client_credentials', tokenUrl: 'https://inventory.example.test/token', clientId: 'test', clientSecret: 'test' };
+      let initial = true;
+      const egress = new ComponentSourceEgress({ [provider]: { ...connection, ...(first === 'OAuth refusal' && { oauth }) } },
+        async url => {
+          const start = initial;
+          initial = false;
+          if (url.pathname === '/token') {
+            return { status: start ? 400 : 200, contentType: 'application/json',
+              body: JSON.stringify(start ? { error: 'invalid_client' } : { access_token: 'test', token_type: 'bearer' }) };
+          }
+          return { status: start ? 404 : last, contentType: 'application/json', body: '{}' };
+        }, () => {}, undefined, resilience);
+      await run(async () => {
+        if (first === 'OAuth refusal') await assert.rejects(read(egress), SourceReadFailure);
+        else assert.equal((await read(egress)).status, first);
+        assert.equal((await read(egress)).status, last);
+      });
+      const circuit = (await resilience.snapshotAsync(provider)).providerCircuit!;
+      assert.equal(circuit.state, last === 503 ? 'open' : 'closed');
+      if (last === 200) assert.deepEqual([circuit.windowSamples, circuit.windowFailures], [1, 0]);
+    });
+  }
+
+  test(`a borrowed provider slot outlives the host deadline until HTTP finishes (${store})`, { timeout: 10_000 }, async t => {
+    const { resilience, run, read } = await setup(t, 2);
+    const entered = deferred(), finish = deferred();
+    const egress = new ComponentSourceEgress({ [provider]: connection }, async () => {
+      entered.resolve();
+      await finish.promise;
+      return { status: 200, contentType: 'application/json', body: '{}' };
+    }, () => {}, undefined, resilience);
+    let callback: Promise<unknown> | undefined;
+    const host = run(async () => {
+      callback = read(egress);
+      await entered.promise;
+      throw new Error('Host deadline');
+    });
+    try {
+      await assert.rejects(host, /Host deadline/);
+      assert.equal((await resilience.snapshotAsync(provider)).inflight, 1);
+      await assert.rejects(run(async () => true), err => err instanceof ProviderBudgetExceeded && err.reason === 'concurrency');
+    } finally {
+      finish.resolve();
+      await callback;
+    }
+    assert.equal((await resilience.snapshotAsync(provider)).inflight, 0);
+    assert.equal(await run(async () => true), true);
+  });
+}
 
 test('Sources integrates ProviderResilience with read-reconcile exemption and failure rate threshold', async () => {
   const f = await fixture();
