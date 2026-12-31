@@ -11,8 +11,8 @@ import type {
   FunctionComputeBridge,
   FunctionComputeInvokeRequest,
 } from './compute-registry.js';
-import { ProviderResilience, type ProviderBudgets } from './provider-budgets.js';
-import { activeProviderResilienceScope, isObservingExternalOperations, withProviderPermit } from './external-operations.js';
+import { activeProviderResilienceScope, ProviderResilience, type ProviderBudgets, withProviderPermit } from './provider-budgets.js';
+import { isObservingExternalOperations } from './external-operations.js';
 import { timeOperation } from '../core/operation-timing.js';
 import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
 import { validator, type Ontology, type SqlParamValue } from '../ontology/model.js';

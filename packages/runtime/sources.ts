@@ -8,8 +8,7 @@ import { Tasks, type Task } from './tasks.js';
 import { Access } from './access.js';
 import type { PublishedOntology } from './metadata.js';
 import { appendTrace } from './execution-trace.js';
-import { withProviderPermit } from './external-operations.js';
-import { ProviderResilience } from './provider-budgets.js';
+import { ProviderResilience, withProviderPermit } from './provider-budgets.js';
 
 export interface SourceReadOptions {
   /** Allows read-only reconciliation of an existing operation even when the provider circuit is open. */

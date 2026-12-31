@@ -23,13 +23,13 @@ import {
   ProviderResilience,
   configuredProviderResilience,
   parseRetryAfterMs,
+  withProviderPermit,
 } from '../packages/runtime/provider-budgets.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { ActionSourceWebhooks } from '../packages/runtime/action-webhooks.js';
 import { FunctionHostClient, type FunctionCallback } from '../packages/function-host/client.js';
 import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
-import { withProviderPermit } from '../packages/runtime/external-operations.js';
 import { Database } from '../packages/runtime/database.js';
 import { Functions } from '../packages/runtime/functions.js';
 import { KernelFailed } from '../packages/runtime/kernel/client.js';
