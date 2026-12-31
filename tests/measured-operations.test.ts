@@ -144,6 +144,7 @@ test('measured responses on HTTP and MCP', async t => {
   await setGrants(db, principal.owner, [...businessGrants(model), { permission: 'edit_definition', resource: document.id }]);
   const writer = await Access.load(db, principal);
   const graph = new Objects(db, model, writer);
+  const empty = await new Materializations(db).capture(writer, model, { name: 'empty', requestId: randomUUID(), types: [type] });
   const object = { type, id: 'one' }, other = { type, id: 'two' };
   for (const ref of [object, other]) {
     await graph.create(ref, { id: ref.id, specialField: 'sample-OnlyWithFieldMark', coordinates: { lat: 1, lng: 2 } });
@@ -285,7 +286,7 @@ test('measured responses on HTTP and MCP', async t => {
       checkLabel(classification, expected[operation.replace(/^ontology_/, '')]!, operation);
     }
   });
-  const classifiedNames = { ...names, [document.version]: 'catalogue', [model.digest]: 'catalogue' };
+  const classifiedNames = { ...names, [document.version]: 'catalogue', [model.digest]: 'catalogue', [model.release]: 'catalogue' };
   await t.test('every classified name in a response contributes its compartment', () => {
     const seen = new Set<string>();
     for (const { operation, body, classification } of responses) {
@@ -311,6 +312,25 @@ test('measured responses on HTTP and MCP', async t => {
       [principal.owner, missing]);
   };
   await hide(['catalogue']);
+  for (const transport of ['HTTP', 'MCP']) {
+    await t.test(transport + ' labels the release of an empty materialization without the catalogue marking', async () => {
+      let snapshot, classification;
+      if (transport === 'HTTP') {
+        const response = await post('/ontology/services/read_materialization', empty);
+        assert.equal(response.status, 200);
+        snapshot = await response.json();
+        classification = JSON.parse(response.headers.get('mdn-classification') ?? 'null');
+      } else {
+        const result = await callTool('ontology_read_materialization', empty);
+        assert.ok(!result.isError);
+        snapshot = JSON.parse((result.content as { text: string }[])[0]!.text);
+        classification = result._meta?.['mdn.foundry/classification'];
+      }
+      assert.deepEqual(snapshot.items, []);
+      assert.equal(snapshot.release, model.release);
+      checkLabel(classification, catalogue, transport + ' empty materialization');
+    });
+  }
   await t.test('request-only publication metadata leaves internal model egress unchanged', async () => {
     const access = await Access.load(db, principal);
     let requestLabel: Classification | undefined;
