@@ -328,6 +328,9 @@ test('measured responses on HTTP and MCP', async t => {
       const verify = (operation: string, body: string, classification?: Classification) => {
         if (!classification) return; // Unknown labels already prevent model forwarding.
         for (const [name, compartment] of Object.entries(classifiedNames)) {
+          // An invalid time series reference echoes the input field even if it
+          // does not exist. The control below checks both responses and labels.
+          if (name === 'specialField' && operation.replace(/^ontology_/, '') === 'read_time_series') continue;
           if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
         }
       };
@@ -342,4 +345,31 @@ test('measured responses on HTTP and MCP', async t => {
       assert.deepEqual(missed, []);
     });
   }
+  await t.test('an unknown time series property and a hidden one produce the same error and label', async () => {
+    await hide(['field']);
+    for (const transport of ['HTTP', 'MCP']) {
+      const error = async (property: string) => {
+        const input = { object, property };
+        if (transport === 'HTTP') {
+          const response = await post('/ontology/services/read_time_series', input);
+          assert.equal(response.status, 400);
+          return { error: (await response.text()).replaceAll(property, 'FIELD'), label: response.headers.get('mdn-classification') };
+        }
+        const result = await callTool('ontology_read_time_series', input);
+        assert.equal(result.isError, true);
+        return { error: JSON.stringify(result.content).replaceAll(property, 'FIELD'), label: result._meta?.['mdn.foundry/classification'] };
+      };
+      const hidden = await error('specialField');
+      assert.match(hidden.error, /Property FIELD on SampleEntity has no time series reference/);
+      assert.deepEqual(hidden, await error('nonexistentField'), transport);
+    }
+  });
+  await t.test('selecting just the visible identifier does not report the masked field', async () => {
+    await hide(['field']);
+    const result = await callTool('query_ontology', { query: { type, select: ['id'] } });
+    assert.ok(!result.isError);
+    assert.match(JSON.stringify(result.content), /SampleEntity/);
+    assert.doesNotMatch(JSON.stringify(result.content), /specialField/);
+    checkLabel(result._meta?.['mdn.foundry/classification'], aggregate, 'select id');
+  });
 });
