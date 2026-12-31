@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 import { PermissionDenied } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants, type Grant } from '../packages/runtime/access.js';
@@ -173,7 +174,7 @@ async function receiptForBothTypes({ db, model, metadata, runtime, access }: Set
     workflowId: wf.id, baseRevision: wf.revision, cases: [{ name: 'Both', object: record,
       evidence: [record, other].map(object => ({ object, revision: 1 })) }],
   });
-  const read = async () => trials.getReceipt(await access(), model, { receiptId: receipt.receiptId });
+  const read = async (reader?: Access) => trials.getReceipt(reader ?? await access(), model, { receiptId: receipt.receiptId });
   const context = (await db.query(`SELECT access_context FROM ${db.schema}.workflow_trial_receipts WHERE id=$1`,
     [receipt.receiptId])).rows[0]!.access_context;
   return { receipt, read, context };
@@ -182,9 +183,14 @@ async function receiptForBothTypes({ db, model, metadata, runtime, access }: Set
 test('trial receipt checks both concrete implementations of a shared property', async t => {
   const f = await savedGrants(t, service);
   const { read, receipt, context } = await receiptForBothTypes(f);
-  assert.deepEqual(await read(), receipt);
-  assert.deepEqual(context.extraGrants.filter((g: Grant) => g.resource === shared).map((g: { concreteProperty: string }) => g.concreteProperty),
-    [concrete(other.type), concrete(record.type)]);
+  const reader = await f.access();
+  assert.deepEqual(await read(reader), receipt);
+  const expected = [other.type, record.type].map(type => ({
+    ontology: f.model.document.id, permission: 'view_property', resource: shared, concreteProperty: concrete(type),
+  }));
+  for (const saved of [context.extraGrants, reader.dataRequirements()]) {
+    assert.deepEqual(saved.filter((g: Grant) => g.resource === shared), expected);
+  }
   await f.grant(person.owner, concrete(record.type));
   await assert.rejects(read(), PermissionDenied);
 });
@@ -194,11 +200,10 @@ test('ordinary effect and trial preserve the single shared grant stored by the p
   const { read, receipt, context } = await receiptForBothTypes(f);
   assert.deepEqual(await read(), receipt);
   const { row, effects, calls } = await enqueue(f);
-  const expected = [{ ontology: f.model.document.id, permission: 'view_property', resource: shared }];
-  for (const saved of [context.extraGrants, (await row()).requirements]) {
-    assert.deepEqual(saved.filter((g: Grant) => g.resource === shared), expected);
-    assert.ok(saved.every((g: Grant) => !('concreteProperty' in g)));
-  }
+  // The previous engine at 52fe940 writes a different projection UUID per installation.
+  const stored = JSON.stringify([(await row()).requirements, context], (_, v) => v === f.model.projection ? '$projection' : v);
+  const previous = JSON.parse(readFileSync('tests/fixtures/saved-grants.json', 'utf8'));
+  assert.equal(stored, JSON.stringify(previous));
   await effects.runOne();
   assert.equal(calls(), 1);
 });
