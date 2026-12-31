@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import type { AgentBinding } from './agent-run-egress.js';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
@@ -46,7 +47,8 @@ export const PROCESS_NOTIFICATION_RLS_TABLES = [
   'process_notification_delivery_attempts',
 ] as const;
 
-export const notificationEgressTypeSchema = z.enum(['webhook', 'feishu_webhook', 'feishu']);
+const webhookType = z.enum(['webhook', 'feishu_webhook', 'feishu']);
+export const notificationEgressTypeSchema = webhookType.or(z.literal('agent_run'));
 export type NotificationEgressType = z.infer<typeof notificationEgressTypeSchema>;
 
 export const notificationDeliveryStateSchema = z.enum([
@@ -75,7 +77,8 @@ export const notifySchema = z.strictObject({
   collapseWindowSeconds: z.number().int().min(MIN_COLLAPSE_WINDOW_SECONDS).max(MAX_COLLAPSE_WINDOW_SECONDS).optional(),
   egressTarget: notificationEgressTargetNameSchema.optional(),
   egressType: notificationEgressTypeSchema.optional(),
-});
+}).refine(input => input.egressType !== 'agent_run' || Boolean(input.egressTarget && !input.dedupKey && !input.collapseWindowSeconds),
+  'Agent runs require a registered egress target and cannot collapse notifications');
 
 export const notificationsSchema = z.strictObject({
   unread: z.boolean().default(false),
@@ -96,7 +99,7 @@ export const emitProcessNotificationSchema = z.strictObject({
   message: z.string().min(1).max(1000),
   object: objectRefSchema.optional(),
   egressTarget: notificationEgressTargetNameSchema.optional(),
-  egressType: notificationEgressTypeSchema.optional(),
+  egressType: webhookType.optional(),
 });
 
 export const listNotificationDeliveryAttemptsSchema = z.strictObject({
@@ -106,10 +109,10 @@ export const listNotificationDeliveryAttemptsSchema = z.strictObject({
 
 export function normalizeNotificationEgressType(
   raw?: NotificationEgressType | string | null,
-): 'webhook' | 'feishu_webhook' | null {
+): 'webhook' | 'feishu_webhook' | 'agent_run' | null {
   if (!raw) return null;
   if (raw === 'feishu' || raw === 'feishu_webhook') return 'feishu_webhook';
-  if (raw === 'webhook') return 'webhook';
+  if (raw === 'webhook' || raw === 'agent_run') return raw;
   return null;
 }
 
@@ -152,6 +155,7 @@ export function processNotificationExpandColumns(): Array<{ column: string; defi
     { column: 'attempt_count', definition: 'integer NOT NULL DEFAULT 0' },
     { column: 'egress_target', definition: 'text' },
     { column: 'egress_type', definition: 'text' },
+    { column: 'agent_binding', definition: 'jsonb' },
     { column: 'last_http_status', definition: 'integer' },
     { column: 'last_business_code', definition: 'text' },
     { column: 'last_error', definition: 'text' },
@@ -213,6 +217,7 @@ export function processNotificationAuxiliaryTableStatements(schema: string): str
       http_status integer,
       business_code text,
       receipt_id text,
+      operator_reconciliation boolean,
       error text,
       delivery_semantics text NOT NULL DEFAULT 'at_least_once',
       recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -288,6 +293,7 @@ export type QueuedNotification = {
   collapseWindowSeconds?: number | null;
   egressTarget?: string | null;
   egressType?: NotificationEgressType | null;
+  agentBinding?: AgentBinding;
   inboxImmediate?: boolean;
   now?: Date;
   emitWake?: boolean;
@@ -317,7 +323,7 @@ export interface ProcessNotificationRecord {
   deliveryState: NotificationDeliveryState;
   attemptCount: number;
   egressTarget: string | null;
-  egressType: 'webhook' | 'feishu_webhook' | null;
+  egressType: 'webhook' | 'feishu_webhook' | 'agent_run' | null;
   lastHttpStatus: number | null;
   lastBusinessCode: string | null;
   lastError: string | null;
@@ -375,6 +381,7 @@ type Row = {
   attempt_count?: number;
   egress_target?: string | null;
   egress_type?: string | null;
+  agent_binding?: unknown;
   last_http_status?: number | null;
   last_business_code?: string | null;
   last_error?: string | null;
@@ -419,7 +426,8 @@ export function mapProcessNotificationRow(row: Row): ProcessNotificationRecord {
     deliveryState: (row.delivery_state as NotificationDeliveryState) ?? 'local_only',
     attemptCount: Number(row.attempt_count ?? 0),
     egressTarget: row.egress_target ?? null,
-    egressType: normalizeNotificationEgressType(row.egress_type),
+    // An older dispatcher may rewrite the type on a refused retry. The saved binding survives.
+    egressType: row.agent_binding != null ? 'agent_run' : normalizeNotificationEgressType(row.egress_type),
     lastHttpStatus: row.last_http_status == null ? null : Number(row.last_http_status),
     lastBusinessCode: row.last_business_code ?? null,
     lastError: row.last_error ?? null,
@@ -480,13 +488,14 @@ export async function syncProcessNotificationDispatchTx(
     availableAt: Date | string;
     inboxState: string;
     deliveryState: NotificationDeliveryState;
+    stopRetries?: boolean;
   },
 ): Promise<void> {
   if (!(await hasDispatchTable(db, client))) return;
   const needsDispatch =
     params.inboxState === 'pending'
     || params.deliveryState === 'pending'
-    || params.deliveryState === 'delivery_unknown';
+    || (params.deliveryState === 'delivery_unknown' && !params.stopRetries);
   if (!needsDispatch) {
     await db.query(
       `DELETE FROM ${db.schema}.process_notification_dispatch WHERE notification_id = $1`,
@@ -619,7 +628,7 @@ export async function emitCollapsedNotificationTx(
          dedup_key, collapse_window_seconds, collapse_window_until,
          occurrence_count, first_seen_at, last_seen_at,
          delivery_id, delivery_state, attempt_count,
-         egress_target, egress_type, delivery_semantics, client_id, member_access
+         egress_target, egress_type, delivery_semantics, client_id, member_access, agent_binding
        )
        VALUES (
          $1,$2,$3,$4,$5,$6,$7,
@@ -628,7 +637,7 @@ export async function emitCollapsedNotificationTx(
          $15,$16,$17::timestamptz,
          1,$18::timestamptz,$18::timestamptz,
          $19,$20,0,
-         $21,$22,$23,$24,$25
+         $21,$22,$23,$24,$25,$26
        )
        ON CONFLICT (owner, request_id) DO NOTHING
        RETURNING *`,
@@ -658,6 +667,7 @@ export async function emitCollapsedNotificationTx(
         NOTIFICATION_DELIVERY_SEMANTICS,
         item.clientId ?? null,
         item.memberAccess ?? null,
+        item.agentBinding ?? null,
       ],
       client,
     )

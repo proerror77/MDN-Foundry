@@ -38,6 +38,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
 import { processStart, readCommittedTransitions, readProcessTransitions, type ProcessPosition } from './process-logs.js';
+import { AgentTargetUnavailable, agentBinding } from './agent-run-egress.js';
 import { emitCollapsedNotificationTx, notifySchema, queueNotifications, type QueuedNotification } from './process-notifications.js';
 import {
   AUTOMATE_GUARDRAILS_INDEXES,
@@ -1001,6 +1002,13 @@ export class Automation {
         if (input.enabled || !(error instanceof RulePublicationRequired)) throw error;
       }
       const target = 'process' in input ? processTarget(graph, input.process) : undefined;
+      if ('notify' in input && input.notify.egressType === 'agent_run') {
+        access.requireWriteScope(graph.owner);
+        if (input.enabled) {
+          await this.db.setOwner(client, access.actorOwner);
+          await agentBinding(this.db, graph.owner, model.document.id, input.notify.egressTarget!, client);
+        }
+      }
       if ('effect' in input && target) {
         const action = model.action(input.effect.action);
         const related = input.effect.related;
@@ -2399,7 +2407,8 @@ export class Automation {
     if (retryableConflict) return { retryableConflict: true, updated: false };
     const permanent = error instanceof PermissionDenied || error instanceof Conflict || error instanceof NotFound
       || error instanceof InvalidInput || error instanceof z.ZodError;
-    const storedError = `Rule scan failed; review permissions, publication and trigger before enabling it again [${diag.summary}]`;
+    const storedError = error instanceof AgentTargetUnavailable ? error.message
+      : `Rule scan failed; review permissions, publication and trigger before enabling it again [${diag.summary}]`;
     const updated = await this.db.transaction(async (tx) => {
       const casWhere = cas.process
         ? `AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5
@@ -2602,7 +2611,8 @@ export class Automation {
           const graph = new Objects(this.db, model, access, client);
           const { definition: body, publication } = await this.ruleDefinition(input, graph);
           this.authorize(access, model, body.steps);
-          const requiresWriteScope = body.steps.length > 0 || Boolean(body.proposal);
+          const requiresWriteScope = body.steps.length > 0 || Boolean(body.proposal)
+            || ('notify' in input && input.notify.egressType === 'agent_run');
           if (requiresWriteScope) access.requireWriteScope(owner);
           const mutations = 'process' in input
             ? await this.planProcessScan(
@@ -2786,8 +2796,10 @@ export class Automation {
               const parsedNotify = (locked.body && typeof locked.body === 'object' && 'notify' in (locked.body as Record<string, unknown>))
                 ? notifySchema.safeParse((locked.body as { notify?: unknown }).notify)
                 : undefined;
-              const stormEgressTarget = parsedNotify?.success ? (parsedNotify.data.egressTarget ?? null) : null;
-              const stormEgressType = parsedNotify?.success ? (parsedNotify.data.egressType ?? null) : null;
+              // A storm alert belongs in the inbox. It must never start another run.
+              const stormNotify = parsedNotify?.success && parsedNotify.data.egressType !== 'agent_run' ? parsedNotify.data : undefined;
+              const stormEgressTarget = stormNotify?.egressTarget ?? null;
+              const stormEgressType = stormNotify?.egressType ?? null;
 
               // Atomically pause rule in PG (persists across restarts until explicitly resumed).
               await this.db.query(
@@ -3461,6 +3473,9 @@ export class Automation {
       this.relatedContract(graph, target.objectType, target.type, input.effect.action, related, input.effect.input);
     const runsToInsert: WorkflowRunIntent[] = [];
     const notificationsToInsert: QueuedNotification[] = [];
+    const binding = 'notify' in input && input.notify.egressType === 'agent_run'
+      ? await agentBinding(this.db, owner, model.document.id, input.notify.egressTarget!, client)
+      : undefined;
     const encodedScopes = encodePrincipalScopes(access.principal);
     for (const item of page) {
       const log = await matchingTransition(graph, input.process, item.sequence);
@@ -3525,6 +3540,7 @@ export class Automation {
             collapseWindowSeconds: input.notify.collapseWindowSeconds ?? null,
             egressTarget: input.notify.egressTarget ?? null,
             egressType: input.notify.egressType ?? null,
+            agentBinding: binding,
           });
           continue;
         }

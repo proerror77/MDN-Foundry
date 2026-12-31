@@ -643,3 +643,33 @@ test('online-partition preserves GENERATED ALWAYS AS IDENTITY values and sequenc
     await f.close();
   }
 });
+
+test('online-partition ignores a concurrent schema drop and leaves an unused identity uncalled', async () => {
+  const f = await fixture();
+  const other = await f.db.pool.connect();
+  const unrelated = f.schema + '_concurrent';
+  try {
+    const plan = { table: 'empty_items', partitionKey: 'owner', partitions: 2, lockTimeoutMs: 500 };
+    await f.db.query(`CREATE TABLE ${f.db.schema}.empty_items (
+      owner text NOT NULL, id bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY (owner, id)
+    )`);
+    await createShadowHashPartitions(f.db, plan);
+    await installChangeCapture(f.db, plan);
+    assert.equal((await backfillChunk(f.db, plan)).done, true);
+    await other.query(`CREATE SCHEMA ${unrelated};
+      CREATE TABLE ${unrelated}.scratch (id bigint GENERATED ALWAYS AS IDENTITY)`);
+    // Hold the unrelated sequence's drop lock through cutover. A database-wide
+    // sequence scan will wait on this lock even though the two tables share nothing.
+    await other.query(`BEGIN; DROP SCHEMA ${unrelated} CASCADE`);
+    const cut = await cutoverShadow(f.db, plan);
+    await other.query('COMMIT');
+    assert.equal(cut.status, 'cutover');
+    const first = await f.db.query(`INSERT INTO ${f.db.schema}.empty_items (owner) VALUES ('first') RETURNING id`);
+    assert.equal(first.rows[0]!.id, '1');
+  } finally {
+    await other.query('ROLLBACK');
+    await other.query(`DROP SCHEMA IF EXISTS ${unrelated} CASCADE`);
+    other.release();
+    await f.close();
+  }
+});

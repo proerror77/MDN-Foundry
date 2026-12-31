@@ -1515,12 +1515,9 @@ async function syncIdentitySequences(
     }
     if (srcSeq) {
       const lastRes = await client.query<{ last_val: string | null }>(
-        `SELECT ps.last_value::text AS last_val
-         FROM pg_catalog.pg_class c
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         JOIN pg_catalog.pg_sequences ps ON ps.schemaname = n.nspname AND ps.sequencename = c.relname
-         WHERE c.oid = $1::regclass`,
-        [srcSeq],
+        // pg_get_serial_sequence supplies a qualified, quoted identifier. Reading it
+        // directly avoids opening unrelated sequences being dropped in other schemas.
+        `SELECT CASE WHEN is_called THEN last_value::text END AS last_val FROM ${srcSeq}`,
       );
       if (lastRes.rows[0]?.last_val !== null && lastRes.rows[0]?.last_val !== undefined) {
         const srcLast = BigInt(lastRes.rows[0].last_val);
