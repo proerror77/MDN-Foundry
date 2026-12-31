@@ -10,8 +10,10 @@ import { jwtVerifier } from '../apps/gateway/auth.js';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { digest, NotFound, PermissionDenied } from '../packages/core/identity.js';
+import { Ontology } from '../packages/ontology/model.js';
+import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
-import { checkModelClearance } from '../packages/runtime/model-egress.js';
+import { checkModelClearance, setModelClearance } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { PARequests } from '../packages/runtime/pa.js';
 import { Tasks } from '../packages/runtime/tasks.js';
@@ -153,7 +155,32 @@ test('the service bounds grants, organization roles and markings while groups st
     assert.equal(a.allows({ ontology, resource, permission: 'edit_definition' }), false);
     assert.throws(() => a.read(model, 'TestRecord'), PermissionDenied);
   }
-  assert.equal((await checkModelClearance(db, view, model, { provider: 'fixture', model: 'fixture' })).owner, serviceOwner);
+  const modelKey = { provider: 'fixture', model: 'fixture' };
+  const clearance = { sensitivity: 'RESTRICTED', compartments: [] };
+  await setModelClearance(db, { ...modelKey, owner: person.owner, clearance });
+  assert.equal((await checkModelClearance(db, view, model, modelKey)).cleared, false);
+  await setModelClearance(db, { ...modelKey, owner: serviceOwner, clearance });
+  const decision = await checkModelClearance(db, view, model, modelKey);
+  assert.equal(decision.owner, serviceOwner);
+  assert.equal(decision.cleared, true);
+});
+
+test('a deferred Action cannot decide a review under an application-specific name', async t => {
+  const { db, model, add, command } = await setup(t);
+  await add();
+  const reviewModel = new Ontology({ ...model.document, interfaceTypes: [scenarioInterface], objectTypes: [scenarioObjectType, ...model.document.objectTypes],
+    actionTypes: scenarioReviewDefinitions.map((a, i) => ({ ...a, apiName: 'RecordReview' + i })) });
+  for (const actor of [person.owner, serviceOwner]) await setGrants(db, actor, businessGrants(reviewModel));
+  await command('remove', clientId, v.keyId);
+  const view = await Access.load(db, person);
+  const personal = await Access.load(db, { ...person, clientId: 'direct' });
+  for (const a of reviewModel.actions.values()) {
+    const rule = a.rules![0]!;
+    assert.ok(rule.op === 'reviewScenario');
+    personal.action(reviewModel, a.apiName);
+    if (rule.review.kind === 'submit' && !rule.review.authorizeMerge) view.action(reviewModel, a.apiName);
+    else assert.throws(() => view.action(reviewModel, a.apiName), PermissionDenied);
+  }
 });
 
 test('a delegated task reader, responder and canceller must have started the task with this client', async t => {
@@ -163,15 +190,25 @@ test('a delegated task reader, responder and canceller must have started the tas
   const delegated = { ...person, onBehalfOf: true as const };
   for (const client of ['other', undefined, clientId]) {
     const task = await tasks.submit({ ...person, clientId: client }, { requestId: randomUUID(), message: 'Review record' });
+    const requestId = randomUUID();
+    const request = { capability: 'review', input: {}, responseSchema: { type: 'object' } };
+    await db.query(`INSERT INTO ${db.schema}.pa_requests(id,task_id,owner,request_key,request) VALUES($1,$2,$3,$4,$5)`,
+      [requestId, task.id, person.owner, randomUUID(), request]);
+    await db.query(`UPDATE ${db.schema}.tasks SET state='input-required',result=$2,result_permissions='[]' WHERE id=$1`,
+      [task.id, { kind: 'pa-request', requestId }]);
+    const inbox = await pa.pending(delegated);
     if (client === clientId) {
+      assert.deepEqual(inbox.items.map(i => i.taskId), [task.id]);
       assert.equal((await tasks.get(delegated, task.id)).id, task.id);
+      assert.equal((await pa.respond(delegated, task.id, { requestId, response: {} })).state, 'submitted');
       assert.equal((await tasks.cancel(delegated, task.id)).state, 'canceled');
       continue;
     }
+    assert.deepEqual(inbox.items, []);
     await assert.rejects(tasks.get(delegated, task.id), NotFound);
-    await assert.rejects(pa.respond(delegated, task.id, { requestId: randomUUID(), response: {} }), /original client/);
+    await assert.rejects(pa.respond(delegated, task.id, { requestId, response: {} }), /original client/);
     await assert.rejects(tasks.cancel(delegated, task.id), NotFound);
-    assert.equal((await tasks.get(person, task.id)).state, 'submitted');
+    assert.equal((await tasks.get(person, task.id)).state, 'input-required');
   }
 });
 
