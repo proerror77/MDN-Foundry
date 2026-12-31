@@ -102,7 +102,7 @@ function summarizePolicyExpression(expression: ObjectPolicy['read'], usesMarking
   };
 }
 type ScenarioRequirement = { id: string; release: string; merged?: true };
-export type Requirement = Grant & { ontology: string; classification?: Classification; security?: string; clientClearance?: Classification; row?: RowRequirement; scenario?: ScenarioRequirement };
+export type Requirement = Grant & { ontology: string; concreteProperty?: string; classification?: Classification; security?: string; clientClearance?: Classification; row?: RowRequirement; scenario?: ScenarioRequirement };
 export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
 export class TaskResult {
   constructor(readonly value: unknown, readonly permissions: Requirement[]) {}
@@ -162,6 +162,7 @@ const MAX_CAPTURED_SET_QUERIES = 500;
 interface AccessSnapshot {
   clientClearance?: Classification;
   service?: Access;
+  registeredClient: boolean;
   epoch: string;
   grants: Set<string>;
   properties: Set<string>;
@@ -253,9 +254,10 @@ export class Access {
   // An immutable second view with no client binding. Both principals must allow
   // each requirement, even when they satisfy it with grants at different levels.
   private service?: Access;
+  private registeredClient = false;
   get serviceOwner(): string | undefined { return this.service?.actorOwner; }
   requirePersonalDecision() {
-    if (this.service) throw new PermissionDenied('Delegated requests cannot approve, reject or publish for a person');
+    if (this.registeredClient) throw new PermissionDenied('Delegated clients cannot approve, reject or publish for a person');
   }
   readonly actorOwner: string;
   readonly principal: ScopedPrincipal;
@@ -426,6 +428,7 @@ export class Access {
     );
     scoped.clientClearance = this.clientClearance;
     scoped.service = this.service;
+    scoped.registeredClient = this.registeredClient;
     scoped.grants = this.grants;
     scoped.properties = this.properties;
     scoped.policies = this.policies;
@@ -446,6 +449,7 @@ export class Access {
     );
     scoped.clientClearance = this.clientClearance;
     scoped.service = this.service;
+    scoped.registeredClient = this.registeredClient;
     scoped.grants = this.grants;
     scoped.properties = this.properties;
     scoped.policies = this.policies;
@@ -829,6 +833,7 @@ export class Access {
       }
       access.clientClearance = previous.clientClearance;
       access.service = previous.service;
+      access.registeredClient = previous.registeredClient;
       access.grants = previous.grants;
       access.properties = previous.properties;
       access.policies = previous.policies;
@@ -851,6 +856,7 @@ export class Access {
   private applySnapshot(snapshot: AccessSnapshot) {
     this.clientClearance = snapshot.clientClearance;
     this.service = snapshot.service;
+    this.registeredClient = snapshot.registeredClient;
     this.grants = snapshot.grants;
     this.properties = snapshot.properties;
     this.policies = snapshot.policies;
@@ -966,7 +972,7 @@ export class Access {
     subjects.push(this.principal.clientId ?? null);
     const clearanceQuery = `(SELECT clearance::text FROM ${this.db.schema}.client_clearances WHERE client_id=$${subjects.length}) AS client_clearance,
       (SELECT service_owner FROM ${this.db.schema}.on_behalf_of_clients
-         WHERE client_id=$${subjects.length} AND service_owner<>$1) AS service_owner`;
+         WHERE client_id=$${subjects.length}) AS service_owner`;
     let queryText: string;
     if (explicitScope) {
       subjects.push(explicitScope);
@@ -1003,7 +1009,7 @@ export class Access {
     const result = await this.db.query(queryText, subjects, client);
     const row = result.rows[0]!;
     // Never remove the service bound just because its last signing key was retired.
-    const service = row.service_owner && !isMemberAccess
+    const service = row.service_owner && row.service_owner !== this.actorOwner && !isMemberAccess
       ? await Access.load(this.db, { owner: row.service_owner, scopes: [] }, client, explicitScope)
       : undefined;
     const grants = row.grants as (Grant & { subject: string })[];
@@ -1051,6 +1057,7 @@ export class Access {
     const snapshot: AccessSnapshot = {
       epoch: String(row.security_epoch ?? ''),
       service,
+      registeredClient: Boolean(row.service_owner),
       clientClearance: row.client_clearance === null ? undefined : combineClassification(classificationSchema.parse(JSON.parse(row.client_clearance))),
       grants: grantSet,
       properties: propertySet,
@@ -1074,9 +1081,9 @@ export class Access {
       ? { txId: txSnapshot.id, cacheKey, generation, securityVersion: txSnapshot.securityVersion }
       : undefined;
   }
-  allows({ permission, resource: target, ontology, security, clientClearance }: Requirement): boolean {
+  allows({ permission, resource: target, ontology, security, clientClearance, concreteProperty }: Requirement): boolean {
     if (security && security !== this.securityDigestFor(ontology)) return false;
-    if (this.service && !this.service.allows({ permission, resource: target, ontology })) return false;
+    if (this.service && !this.service.allows({ permission, resource: target, ontology, concreteProperty })) return false;
     // A saved object read without a cap may contain data at any level. A new or
     // narrower cap cannot safely reuse those observations, even on the same owner.
     if (security && this.clientClearance && (!clientClearance || !allowsClassification(this.clientClearance, clientClearance))) return false;
@@ -1088,7 +1095,8 @@ export class Access {
         return true;
       }
       if (isSharedProp) {
-        return this.grants.has(`view_property:${target}`) || this.grants.has(`view_property:${spSecKey}`);
+        return this.grants.has(`view_property:${target}`) || this.grants.has(`view_property:${spSecKey}`)
+          || Boolean(concreteProperty && this.grants.has(`view_property:${concreteProperty}`));
       }
     }
     const permissions: Permission[] = permission === 'view_definition' ? ['view_definition', 'edit_definition', 'manage_definition']
@@ -1324,25 +1332,22 @@ export class Access {
     };
   }
   private sharedPropertyGrantAllowed(ontology: string, concreteTarget: string, sp: string, record: boolean): boolean {
-    const spSecKey = resource(ontology, 'property', `sharedProperty/${sp}`);
-    const spGrantTarget = resource(ontology, 'sharedProperty', sp);
-    if (!this.properties.has(spSecKey)) {
-      if (record) this.require(ontology, 'view_property', spGrantTarget, true);
-      return true;
+    // A shared grant or an explicit override can satisfy this requirement for
+    // each actor independently. Preserve both targets for deferred rechecks.
+    const requirement: Requirement = {
+      ontology, permission: 'view_property', resource: resource(ontology, 'sharedProperty', sp), concreteProperty: concreteTarget,
+    };
+    if (!this.allows(requirement)) return false;
+    if (record && !this.service) {
+      // Preserve the previous engine's receipt format for ordinary callers.
+      const shared = { ontology, permission: 'view_property' as const, resource: requirement.resource };
+      this.require(ontology, 'view_property', this.allows(shared) ? shared.resource : concreteTarget, true);
+    } else if (record) {
+      const key = `view_property:${requirement.resource}:${concreteTarget}`;
+      this.required.set(key, requirement);
+      this.recordData(key, requirement);
     }
-    if (this.allows({ ontology, permission: 'view_property', resource: spGrantTarget })) {
-      if (record) this.require(ontology, 'view_property', spGrantTarget, true);
-      return true;
-    }
-    if (this.allows({ ontology, permission: 'view_property', resource: spSecKey })) {
-      if (record) this.require(ontology, 'view_property', spSecKey, true);
-      return true;
-    }
-    if (this.grants.has(`view_property:${concreteTarget}`) && (!this.service || this.service.grants.has(`view_property:${concreteTarget}`))) {
-      if (record) this.require(ontology, 'view_property', concreteTarget, true);
-      return true;
-    }
-    return false;
+    return true;
   }
   private sharedPropertyAllowed(model: Ontology, type: string, field: string, record: boolean): boolean {
     const ontology = model.document.id;
@@ -1762,7 +1767,7 @@ export class Access {
     const action = model.actions.get(name);
     // Applications may expose the same review rule under a different Action name.
     if (action?.rules?.some(rule => rule.op === 'reviewScenario' && (rule.review.kind !== 'submit' || rule.review.authorizeMerge)) ||
-        /^(?:[Aa]pprove|[Rr]eject|[Pp]ublish)(?:[A-Z_]|$)/.test(name)) this.requirePersonalDecision();
+        this.service && /^(?:[Aa]pprove|[Rr]eject|[Pp]ublish)(?:[A-Z_]|$)/.test(name)) this.requirePersonalDecision();
     this.useModelData(combineClassification(model.document.classification, action?.classification));
     if (!this.principal.memberAccess && action && isScenarioReviewAction(action)) {
       this.require(model.document.id, 'view_definition', model.document.id);

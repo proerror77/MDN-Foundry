@@ -2429,6 +2429,7 @@ export class CandidateBundles {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     if (input.evaluatorKind === 'human_signoff') {
+      access.requirePersonalDecision();
       access.require(model.document.id, 'manage_definition', model.document.id);
     } else {
       access.require(model.document.id, 'edit_definition', model.document.id);

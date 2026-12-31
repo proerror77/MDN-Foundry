@@ -417,6 +417,13 @@ export class Organizations {
       )
     ).rows[0];
     if (!orgRow) throw new NotFound('Organization is unavailable');
+    // Active organization roles in Access already intersect both memberships.
+    // A direct administrator retains the separate suspended-organization path.
+    if (access.serviceOwner) {
+      const role = access.organizationRole(organizationId);
+      if (!role || (requireAdmin && !roleAllowsAdmin(role))) throw new PermissionDenied('Organization access denied');
+      return { org: orgRow, role };
+    }
     const memberRow = (
       await this.db.query<{ role: OrganizationRole }>(
         `SELECT role FROM ${s}.organization_members WHERE organization_id = $1 AND member_owner = $2`,
@@ -506,6 +513,12 @@ export class Organizations {
       [actor, Boolean(input.includeSuspended)],
       client,
     );
+    if (access.serviceOwner) {
+      return rows.flatMap(row => {
+        const role = access.organizationRole(row.id);
+        return role ? [{ ...formatOrg(row), role }] : [];
+      });
+    }
     if (collabPrefixes) {
       return rows
         .filter(row => isMemberCollaborationOrganizationId(row.id, collabPrefixes))
@@ -577,7 +590,7 @@ export class Organizations {
     const run = async (client: Sql) => {
       await access.refresh(client);
       await this.lockOrg(input.organizationId, client);
-      const selfLeave = input.memberOwner === actor;
+      const selfLeave = !access.serviceOwner && input.memberOwner === actor;
       await this.requireMemberOrOperator(access, input.organizationId, client, !selfLeave);
       const s = this.db.schema;
       const admins = (

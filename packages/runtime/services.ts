@@ -752,6 +752,7 @@ export function ontologyServices(
     'publish_workflow', 'publish_workflow_candidate', 'rollback_workflow', 'withdraw_workflow',
     'adjudicate_published_workflow_run', 'adjudicate_workflow_outcome', 'promote_workflow_graph',
     'install_solution_package', 'activate_solution_upgrade', 'apply_component', 'bind_endpoint_model', 'rollback_endpoint_model',
+    'register_function_component', 'set_endpoint_traffic_split',
   ]);
   const register = <S extends z.ZodType>(
     name: string,
