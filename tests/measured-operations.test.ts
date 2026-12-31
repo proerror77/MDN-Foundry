@@ -122,7 +122,7 @@ test('measured responses on HTTP and MCP', async t => {
   const document: OntologyDocument = {
     id: 'PlatformFixture', version: 'DistinctCatalogueVersion', classification: label('PlatformFixture'), dataSources: [],
     interfaceTypes: [{ apiName: 'SampleIdentity', description: 'Entity identifiers', optionalProperties: [], links: {}, actions: {},
-      properties: { maskedAlias: { ...text, classification: label('specialField') } } }],
+      properties: { maskedAlias: { ...text, classification: confidential('alias') } } }],
     objectTypes: [{ apiName: type, displayName: 'Entity', description: 'Sample', primaryKey: 'id', titleProperty: 'id',
       interfaces: { SampleIdentity: { properties: { maskedAlias: 'id' }, links: {}, actions: {} } },
       classification: label(type), properties: { id: text, specialField: { ...text, classification: label('specialField') },
@@ -383,7 +383,7 @@ test('measured responses on HTTP and MCP', async t => {
       const page = JSON.parse((result.content as { text: string }[])[0]!.text);
       assert.ok(page.items.length > 0);
       assert.equal(page.items[0].properties.maskedAlias, null);
-      checkLabel(result._meta?.['mdn.foundry/classification'], fields, 'masked interface property');
+      assert.ok(result._meta?.['mdn.foundry/classification']?.compartments.includes('alias'));
     });
   }
 });
