@@ -34,6 +34,11 @@ Model and client limits use the lower sensitivity and the compartments they shar
 Changes apply on the next permission refresh, including when a worker resumes saved work.
 Older records without a client identity cannot be attributed retroactively. Re-save those rules and schedules under the intended client.
 
+During a rolling upgrade or rollback, the previous engine can still read new work records.
+It ignores client limits and does not record the client on new work.
+Keep capped clients and their workers on the new engine if the limits must apply.
+After upgrading again, re-save any rules and schedules created by the previous engine.
+
 ## Accepting a local Query Kernel with Object Set bounds
 
 Use this gate for a candidate that includes the `setBounds` contract and its

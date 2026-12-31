@@ -17,3 +17,16 @@ export function decodePrincipal(owner: string, raw: unknown, actorOwner?: string
   const identity = storedPrincipalSchema.parse(Array.isArray(raw) ? { scopes: raw } : raw);
   return { owner, ...(actorOwner && actorOwner !== owner ? { actorOwner } : {}), ...identity };
 }
+
+// Older workers require a string array in scopes. Keep the rest of the identity in nullable columns.
+export function decodeWorkerPrincipal(
+  owner: string,
+  row: { scopes?: unknown; client_id?: unknown; member_access?: unknown },
+  actorOwner?: string | null,
+): ScopedPrincipal {
+  return decodePrincipal(owner, {
+    scopes: row.scopes,
+    ...(row.client_id != null ? { clientId: row.client_id } : {}),
+    ...(row.member_access ? { memberAccess: row.member_access } : {}),
+  }, actorOwner);
+}

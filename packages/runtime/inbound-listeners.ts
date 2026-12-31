@@ -5,7 +5,7 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, diges
 import { foundryEnv, foundryHeader } from '../core/env-compat.js';
 import { ontologyName } from '../ontology/schema.js';
 import { Access, type Permission } from './access.js';
-import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
+import { decodeWorkerPrincipal } from './stored-principal.js';
 import { isSharedScopeOwner } from './organizations.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
@@ -133,6 +133,7 @@ export async function initializeInboundListeners(db: Database) {
       created_at timestamptz NOT NULL DEFAULT now(),
       revoked_at timestamptz);
     ALTER TABLE ${db.schema}.inbound_listeners ADD COLUMN IF NOT EXISTS created_by text;
+    ALTER TABLE ${db.schema}.inbound_listeners ADD COLUMN IF NOT EXISTS client_id text, ADD COLUMN IF NOT EXISTS member_access boolean;
     CREATE INDEX IF NOT EXISTS inbound_listeners_owner ON ${db.schema}.inbound_listeners(owner,ontology,datasource);
     CREATE TABLE IF NOT EXISTS ${db.schema}.inbound_listener_buckets (
       listener_id uuid PRIMARY KEY REFERENCES ${db.schema}.inbound_listeners(id) ON DELETE CASCADE,
@@ -261,7 +262,7 @@ function listenerActorOwner(listener: ListenerRow): string {
 }
 
 function listenerPrincipal(listener: ListenerRow) {
-  return decodePrincipal(listener.owner, listener.scopes, listenerActorOwner(listener));
+  return decodeWorkerPrincipal(listener.owner, listener, listenerActorOwner(listener));
 }
 
 function publicListener(row: ListenerRow) {
@@ -340,8 +341,8 @@ export class InboundListeners {
     const id = randomUUID();
     const row = (await this.db.query<ListenerRow>(
       `INSERT INTO ${this.db.schema}.inbound_listeners(
-          id,owner,created_by,ontology,datasource,stream,scopes,auth_kind,secret_ref,secret_hash,secret_material,normalizer_function,rate_limit,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+          id,owner,created_by,ontology,datasource,stream,scopes,auth_kind,secret_ref,secret_hash,secret_material,normalizer_function,rate_limit,expires_at,client_id,member_access)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
       [
         id,
         access.principal.owner,
@@ -349,7 +350,7 @@ export class InboundListeners {
         model.document.id,
         input.datasource,
         input.stream,
-        encodePrincipalScopes(access.principal),
+        JSON.stringify(access.principal.scopes),
         input.authKind,
         input.secretRef ?? null,
         secretHash,
@@ -357,6 +358,8 @@ export class InboundListeners {
         input.normalizerFunction ?? null,
         JSON.stringify(input.rateLimit),
         input.expiresAt,
+        access.principal.clientId ?? null,
+        access.principal.memberAccess ?? null,
       ],
     )).rows[0]!;
     return {

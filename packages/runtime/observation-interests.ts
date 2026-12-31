@@ -4,7 +4,7 @@ import { Conflict, digest, NotFound, PermissionDenied, requireScope } from '../c
 import { ontologyName, objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { validator } from '../ontology/model.js';
 import { Access, type Requirement } from './access.js';
-import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
+import { decodeWorkerPrincipal } from './stored-principal.js';
 import { latestCommit, objectsOrLinksTouched } from './change-feed.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
@@ -91,6 +91,7 @@ export async function initializeObservationInterests(db: Database) {
     phase_started_at timestamptz NOT NULL DEFAULT clock_timestamp(),last_sequence bigint,
     evidence_requirements jsonb NOT NULL DEFAULT '[]',evidence_markings jsonb NOT NULL DEFAULT '[]',last_observed_at timestamptz,last_state text,deadline timestamptz NOT NULL,UNIQUE(owner,request_id));
     ALTER TABLE ${db.schema}.observation_interests ADD COLUMN IF NOT EXISTS watch_commit bigint;
+    ALTER TABLE ${db.schema}.observation_interests ADD COLUMN IF NOT EXISTS client_id text, ADD COLUMN IF NOT EXISTS member_access boolean;
     ALTER TABLE ${db.schema}.observation_interests ADD COLUMN IF NOT EXISTS watch_scan timestamptz;
     CREATE INDEX IF NOT EXISTS observation_interests_due ON ${db.schema}.observation_interests(next_scan,id) WHERE state='watching';
     CREATE INDEX IF NOT EXISTS observation_interests_watch ON ${db.schema}.observation_interests(watch_scan NULLS FIRST,id) WHERE state='watching';
@@ -234,8 +235,8 @@ export class ObservationInterests {
     const watchCommit = await latestCommit(this.db, graph.owner, client);
     const row = (
       await this.db.query<Row>(
-        `INSERT INTO ${this.db.schema}.observation_interests(id,owner,ontology,release,request_id,digest,plan,scopes,deadline,watch_commit)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::bigint) RETURNING *`,
+        `INSERT INTO ${this.db.schema}.observation_interests(id,owner,ontology,release,request_id,digest,plan,scopes,deadline,watch_commit,client_id,member_access)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::bigint,$11,$12) RETURNING *`,
         [
           randomUUID(),
           graph.owner,
@@ -244,9 +245,11 @@ export class ObservationInterests {
           plan.requestId,
           digest(plan),
           plan,
-          encodePrincipalScopes({ ...access.principal, scopes: options.scopes ?? access.principal.scopes }),
+          JSON.stringify(options.scopes ?? access.principal.scopes),
           plan.deadline,
           watchCommit,
+          access.principal.clientId ?? null,
+          access.principal.memberAccess ?? null,
         ],
         client,
       )
@@ -766,7 +769,7 @@ export class ObservationInterests {
       await client.query('SAVEPOINT observation_scan');
       try {
         const model = await this.metadata.active(row.ontology, client, true),
-          access = await Access.load(this.db, decodePrincipal(row.owner, row.scopes), client);
+          access = await Access.load(this.db, decodeWorkerPrincipal(row.owner, row), client);
         const graph = new Objects(this.db, model, access, client);
         await graph.lockWrites();
         await this.validate(graph, row.plan, row.release);
@@ -777,7 +780,7 @@ export class ObservationInterests {
         await client.query('ROLLBACK TO SAVEPOINT observation_scan');
         if (['55P03', '40001', '40P01'].includes((error as { code: string }).code)) return true;
         const model = await this.metadata.active(row.ontology, client);
-        const access = await Access.load(this.db, decodePrincipal(row.owner, row.scopes), client);
+        const access = await Access.load(this.db, decodeWorkerPrincipal(row.owner, row), client);
         await this.stopOwned(row, new Objects(this.db, model, access, client));
         await this.finish(row, 'blocked', 'permissions_or_contract_unavailable', client);
       }

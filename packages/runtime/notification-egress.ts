@@ -8,7 +8,7 @@ import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
-import { decodePrincipal } from './stored-principal.js';
+import { decodeWorkerPrincipal } from './stored-principal.js';
 import { configuredComponentSourceSecrets } from './component-source-secrets.js';
 import {
   configuredAllowLocalHttp,
@@ -1248,7 +1248,7 @@ export class NotificationEgressDispatcher {
 
     await this.db.query('SAVEPOINT egress_process_validate', [], tx);
     try {
-      const principal = decodePrincipal(owner, row.scopes, actorOwner);
+      const principal = decodeWorkerPrincipal(owner, row, actorOwner);
       const liveAccess = await Access.load(
         this.db,
         principal,
@@ -1438,7 +1438,7 @@ export class NotificationEgressDispatcher {
           || (!target.signingSecret && target.signingSecretRef),
         );
         if (usesSecretRef) {
-          const principal = decodePrincipal(owner, row.scopes, actorOwner);
+          const principal = decodeWorkerPrincipal(owner, row, actorOwner);
           const secretAccess = options.callerAccess
             ? (await options.callerAccess.refresh(tx), options.callerAccess)
             : await Access.load(

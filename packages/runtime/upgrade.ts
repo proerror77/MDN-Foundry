@@ -2158,9 +2158,12 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     onlineSafe: true,
     async apply(db, opts) {
       await initializeClientClearances(db);
-      for (const table of ['pipeline_sync_schedules', 'data_health_checks', 'data_health_alerts']) {
-        if ((await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`])).rows[0]?.reg) {
-          await ensureColumnOnline(db, { table, column: 'client_id', definition: 'text' }, opts);
+      const workerTables = ['index_transactions', 'inbound_listeners', 'observation_interests', 'process_notifications', 'object_rules'];
+      for (const table of ['pipeline_sync_schedules', 'data_health_checks', 'data_health_alerts', ...workerTables]) {
+        if (!(await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`])).rows[0]?.reg) continue;
+        await ensureColumnOnline(db, { table, column: 'client_id', definition: 'text' }, opts);
+        if (workerTables.includes(table)) {
+          await ensureColumnOnline(db, { table, column: 'member_access', definition: 'boolean' }, opts);
         }
       }
       await propagateTableGrantsOnline(db, 'client_clearances', ['resource_grants'], ['SELECT'], opts);

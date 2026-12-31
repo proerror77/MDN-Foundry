@@ -37,7 +37,14 @@ for (const mode of ['online', 'maintenance'] as const) {
     for (const table of ['pipeline_sync_schedules', 'data_health_checks', 'data_health_alerts']) {
       await db.query(`ALTER TABLE ${db.schema}.${table} DROP COLUMN IF EXISTS client_id`);
     }
+    const workerTables = ['index_transactions', 'inbound_listeners', 'observation_interests', 'process_notifications', 'object_rules'];
+    for (const table of workerTables) {
+      await db.query(`ALTER TABLE ${db.schema}.${table} DROP COLUMN IF EXISTS client_id, DROP COLUMN IF EXISTS member_access`);
+    }
     await upgradePublicationStorage(db, { mode });
+    for (const table of workerTables) {
+      await db.query(`SELECT client_id, member_access FROM ${db.schema}.${table} LIMIT 0`);
+    }
     for (const table of ['pipeline_sync_schedules', 'data_health_checks', 'data_health_alerts']) {
       await db.query(`SELECT client_id FROM ${db.schema}.${table} LIMIT 0`);
     }

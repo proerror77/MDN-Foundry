@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { z } from 'zod';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dispatchAutomation } from '../apps/indexer/dispatch.js';
 import { Conflict } from '../packages/core/identity.js';
@@ -15,6 +16,11 @@ import { latestCommit } from '../packages/runtime/change-feed.js';
 import { Database } from '../packages/runtime/database.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { Functions, withScenarioEvaluation, type FunctionHandler } from '../packages/runtime/functions.js';
+import { InboundListeners } from '../packages/runtime/inbound-listeners.js';
+import { Indexing } from '../packages/runtime/indexing.js';
+import { ObservationInterests } from '../packages/runtime/observation-interests.js';
+import { ProcessNotifications, queueNotification } from '../packages/runtime/process-notifications.js';
+import { decodeWorkerPrincipal } from '../packages/runtime/stored-principal.js';
 import { MachineryReviews } from '../packages/runtime/machinery-reviews.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -148,6 +154,94 @@ async function setupProcessFixture(build = buildProcessDocument) {
   });
   return { ...f, doc, model, access, objects, actions, automation, machinery, workflow };
 }
+
+test('bulk indexing coalesces only offsets from the same client', async t => {
+  const { db, metadata, model, close } = await fixture();
+  t.after(close);
+  await setGrants(db, principal.owner, [
+    ...businessGrants(model),
+    { resource: 'PlatformFixture/datasource/TestInventory', permission: 'ingest_source' },
+  ]);
+  const indexing = new Indexing(db, metadata);
+  const observedAt = new Date().toISOString();
+  for (const [i, clientId] of ['first', 'second', 'second'].entries()) {
+    const access = await Access.load(db, { ...principal, clientId });
+    await indexing.submitNext(access, model, {
+      source: 'TestInventory', stream: 'same', observedAt, mode: 'batch', rows: [{ id: String(i), name: 'sample' }],
+    }, { bulkBatch: true, provenance: 'same' });
+  }
+  const states = async () => (await db.query(`SELECT state FROM ${db.schema}.index_transactions ORDER BY offset_value`))
+    .rows.map(row => row.state);
+  await indexing.runOne();
+  assert.deepEqual(await states(), ['applied', 'pending', 'pending']);
+  await indexing.runOne();
+  assert.deepEqual(await states(), ['applied', 'applied', 'applied']);
+});
+
+test('previous workers can parse stored scopes for client-bound work', async t => {
+  const f = await setupProcessFixture();
+  t.after(f.close);
+  const { db, model, metadata } = f;
+  const actor = { ...principal, clientId: 'catalogue-reader' };
+  await setGrants(db, actor.owner, [
+    ...businessGrants(model),
+    { resource: 'PlatformFixture/datasource/TestInventory', permission: 'ingest_source' },
+    { resource: 'PlatformFixture/listener/TestInventory', permission: 'ingest_listener' },
+  ]);
+  const access = await Access.load(db, actor);
+  const indexing = new Indexing(db, metadata);
+  const batch = {
+    source: 'TestInventory', stream: 'incoming', observedAt: new Date().toISOString(),
+    mode: 'stream', rows: [{ id: 'one', name: 'sample' }],
+  };
+  await indexing.submit(access, model, { ...batch, offset: 1 });
+  await indexing.submitNext(access, model, batch);
+  const deadline = new Date(Date.now() + 3_600_000).toISOString();
+  await new InboundListeners(db, metadata, f.capabilities.functions).create(access, model, {
+    datasource: batch.source, stream: 'listener', authKind: 'bearer_token',
+    rateLimit: { perMinute: 60, burst: 10 }, expiresAt: deadline,
+  });
+  const object = { type: 'TestRecord', id: 'watched' };
+  await f.objects.create(object, { id: object.id, name: 'sample', status: 'active' });
+  await new ObservationInterests(db, metadata).start(access, model, {
+    requestId: 'watch', object, deadline,
+    phases: [{ name: 'wait-close', process: 'TestRecordStatusLog', wait: { maxSilenceSeconds: 600 }, complete: ['closed'] }],
+  });
+  await new ProcessNotifications(db, metadata).emit(access, model, { message: 'sample', object });
+  const review = await f.machinery.save(access, model, {
+    revision: 0, name: 'Status review', type: 'TestRecordStatusLog', periodDays: 7,
+    durationClock: 'recordedAt', minCases: 1, enabled: true,
+  });
+
+  for (const table of ['index_transactions', 'inbound_listeners', 'observation_interests', 'process_notifications', 'object_rules']) {
+    await t.test(table, async () => {
+      const { rows } = await db.query(`SELECT * FROM ${db.schema}.${table}`);
+      assert.equal(rows.length, table === 'index_transactions' ? 2 : 1);
+      for (const row of rows) {
+        // Previous workers parse an array of strings or spread it into a fresh Access.
+        assert.deepEqual(z.array(z.string()).parse(row.scopes), actor.scopes);
+        assert.equal(row.client_id, actor.clientId);
+        assert.equal(row.member_access, null);
+        assert.deepEqual(decodeWorkerPrincipal(row.owner, row), actor);
+      }
+    });
+  }
+  const ruleId = randomUUID();
+  const member = { ...actor, memberAccess: true as const };
+  await db.transaction(client => queueNotification(db, client, {
+    ...member, ontology: model.document.id, ruleId, requestId: 'member', object,
+    trigger: { ruleId, revision: 1, sequence: '1', process: { type: 'TestRecordStatusLog', to: 'closed' } },
+    message: 'sample', availableAt: new Date(),
+  }));
+  const queued = (await db.query(`SELECT * FROM ${db.schema}.process_notifications WHERE rule_id=$1`, [ruleId])).rows[0]!;
+  assert.deepEqual(z.array(z.string()).parse(queued.scopes), member.scopes);
+  assert.deepEqual(decodeWorkerPrincipal(queued.owner, queued), member);
+
+  await f.machinery.save(f.access, model, { ...review, enabled: false });
+  const updated = (await db.query(`SELECT * FROM ${db.schema}.object_rules WHERE id=$1`, [review.id])).rows[0]!;
+  assert.deepEqual(updated.scopes, principal.scopes);
+  assert.equal(updated.client_id, null);
+});
 
 function instrumentObjectRuleUpdates(db: Database) {
   const originalQuery = db.query.bind(db);

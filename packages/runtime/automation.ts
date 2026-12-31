@@ -692,6 +692,7 @@ export async function initializeAutomation(db: Database) {
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS match_reconciled_at timestamptz;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS consecutive_failures integer NOT NULL DEFAULT 0;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS actor_owner text;
+    ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS client_id text, ADD COLUMN IF NOT EXISTS member_access boolean;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS pause_reason text;
     ALTER TABLE ${db.schema}.object_rules ADD COLUMN IF NOT EXISTS paused_at timestamptz;

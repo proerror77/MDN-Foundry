@@ -4,7 +4,7 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
-import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
+import { decodeWorkerPrincipal } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
@@ -242,6 +242,7 @@ export async function initializeProcessNotifications(db: Database) {
       state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','delivered','dropped')), reason text,
       available_at timestamptz NOT NULL, delivered_at timestamptz, read_at timestamptz,
       created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (owner, request_id));
+    ALTER TABLE ${s}.process_notifications ADD COLUMN IF NOT EXISTS client_id text, ADD COLUMN IF NOT EXISTS member_access boolean;
     CREATE INDEX IF NOT EXISTS process_notifications_due ON ${s}.process_notifications(available_at) WHERE state='pending';
     CREATE INDEX IF NOT EXISTS process_notifications_inbox ON ${s}.process_notifications(owner, delivered_at DESC, id)
       WHERE state='delivered';`);
@@ -618,7 +619,7 @@ export async function emitCollapsedNotificationTx(
          dedup_key, collapse_window_seconds, collapse_window_until,
          occurrence_count, first_seen_at, last_seen_at,
          delivery_id, delivery_state, attempt_count,
-         egress_target, egress_type, delivery_semantics
+         egress_target, egress_type, delivery_semantics, client_id, member_access
        )
        VALUES (
          $1,$2,$3,$4,$5,$6,$7,
@@ -627,7 +628,7 @@ export async function emitCollapsedNotificationTx(
          $15,$16,$17::timestamptz,
          1,$18::timestamptz,$18::timestamptz,
          $19,$20,0,
-         $21,$22,$23
+         $21,$22,$23,$24,$25
        )
        ON CONFLICT (owner, request_id) DO NOTHING
        RETURNING *`,
@@ -641,7 +642,7 @@ export async function emitCollapsedNotificationTx(
         item.requestId,
         JSON.stringify(item.object),
         JSON.stringify(item.trigger),
-        encodePrincipalScopes(item),
+        JSON.stringify(item.scopes),
         item.message ?? null,
         inboxState,
         item.availableAt.toISOString(),
@@ -655,6 +656,8 @@ export async function emitCollapsedNotificationTx(
         egressTarget,
         egressType,
         NOTIFICATION_DELIVERY_SEMANTICS,
+        item.clientId ?? null,
+        item.memberAccess ?? null,
       ],
       client,
     )
@@ -952,7 +955,7 @@ export class ProcessNotifications {
         const model = await this.metadata.active(row.ontology, client, true);
         const access = await Access.load(
           this.db,
-          decodePrincipal(row.owner, row.scopes, claimed.actorOwner),
+          decodeWorkerPrincipal(row.owner, row, claimed.actorOwner),
           client,
         );
         const trigger = processTriggerSchema.parse(row.trigger);
