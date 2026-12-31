@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { describe, test, type TestContext } from 'node:test';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
+import { internalClassification, type Classification } from '../../packages/ontology/classification.js';
 import type { DerivedExpression } from '../../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../../packages/runtime/access.js';
 import { Database } from '../../packages/runtime/database.js';
@@ -10,7 +11,7 @@ import { loadInstallation } from '../../packages/runtime/installation.js';
 import { aggregateWithKernel, evaluateWithKernel, KernelClient, queryWithKernel } from '../../packages/runtime/kernel/client.js';
 import { storedPushdown } from '../../packages/runtime/kernel/plan.js';
 import { kernelMode } from '../../packages/runtime/kernel/registry.js';
-import { kernelCursor } from '../../packages/runtime/kernel/routing.js';
+import { compareWithKernel, kernelCursor } from '../../packages/runtime/kernel/routing.js';
 import { Metadata } from '../../packages/runtime/metadata.js';
 import { ObjectSets, type SetExpression } from '../../packages/runtime/object-sets.js';
 import { Objects, querySchema } from '../../packages/runtime/objects.js';
@@ -476,7 +477,8 @@ describe('Sampling routed kernel reads', () => {
   const setting = 'FOUNDRY_KERNEL_ROUTE_SAMPLE';
 
   function sampling(t: TestContext, rate?: string) {
-    const keys = [setting, 'MDN_' + setting, 'EIGOS_KERNEL_ROUTE_SAMPLE', 'EIGOS_KERNEL_SHADOW_STRICT'];
+    const keys = [setting, 'MDN_' + setting, 'EIGOS_KERNEL_ROUTE_SAMPLE',
+      'FOUNDRY_KERNEL_SHADOW_STRICT', 'MDN_FOUNDRY_KERNEL_SHADOW_STRICT', 'EIGOS_KERNEL_SHADOW_STRICT'];
     const saved = keys.map(key => process.env[key]);
     for (const key of keys) delete process.env[key];
     if (rate !== undefined) process.env[setting] = rate;
@@ -606,12 +608,81 @@ describe('Sampling routed kernel reads', () => {
     assert.equal((await next()).mismatch, 'row dependencies');
   });
 
-  test('query, follow, evaluate and aggregate match PostgreSQL with the native kernel', { skip: !binary }, async t => {
+  const confidential: Classification = { sensitivity: 'CONFIDENTIAL', compartments: [] };
+  const restricted: Classification = { sensitivity: 'RESTRICTED', compartments: [] };
+  const registry = { kernelFor: async () => ({} as KernelClient) };
+
+  async function requestLabel(db: Database, run: () => Promise<void>) {
+    let label: Classification | undefined;
+    await Access.measureRequest(db, principal, run, value => { label = value; });
+    return label;
+  }
+
+  for (const mode of ['route', 'shadow', 'strict shadow'] as const) {
+    for (const read of ['higher', 'unmeasured'] as const) {
+      test(`${mode} comparison leaves the open request label unchanged after a read (${read})`, { timeout: 10000 }, async t => {
+        const { next } = sampling(t, '1');
+        if (mode === 'strict shadow') process.env.FOUNDRY_KERNEL_SHADOW_STRICT = 'true';
+        const f = await fixture();
+        t.after(f.close);
+        let finish!: () => void;
+        const replayed = new Promise<void>(resolve => { finish = resolve; });
+        const replay = async (fork: Access) => {
+          if (read === 'higher') fork.useModelData(restricted);
+          else Access.unmeasuredRead();
+          return 1;
+        };
+        const label = await requestLabel(f.db, async () => {
+          f.access.useModelData(confidential);
+          await compareWithKernel(f.db, { mode: mode === 'route' ? 'route' : 'shadow', registry }, f.access, f.model,
+            'query', {}, replay, async (_, fork) => {
+              const result = await replay(fork);
+              finish();
+              // A declined background shadow needs no more database work after this read.
+              return mode === 'shadow' ? undefined : result;
+            });
+          if (mode === 'route') assert.equal((await next()).outcome, 'compared');
+          await replayed;
+        });
+        assert.deepEqual(label, confidential);
+      });
+    }
+  }
+
+  test('both replay forks keep the owner, client cap and active model limit', async t => {
+    const { next } = sampling(t, '1');
+    const f = await fixture();
+    const db = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema, undefined, undefined, true);
+    t.after(async () => { await db.close(); await f.close(); });
+    const client = { ...principal, clientId: 'sample-reader' };
+    await f.db.query(`INSERT INTO ${f.schema}.client_clearances(client_id,clearance) VALUES($1,$2)`, [client.clientId, confidential]);
+    assert.equal(db.readsAsOwner(client.owner), false);
+    await db.withOwner(client.owner, () => Access.measureRequest(db, client, async () => {
+      const access = await Access.load(db, client);
+      const check = async (canReadConfidential: boolean) => {
+        const observations: unknown[] = [];
+        const inspect = async (fork: Access) => {
+          observations.push([fork.actorOwner, fork.principal.clientId, db.readsAsOwner(client.owner),
+            fork.canSeeModelData(confidential), fork.canSeeModelData(restricted)]);
+          return 1;
+        };
+        await compareWithKernel(db, { mode: 'route', registry }, access, f.model, 'query', {}, inspect, (_, fork) => inspect(fork));
+        assert.equal((await next()).outcome, 'compared');
+        const expected = [client.owner, client.clientId, true, canReadConfidential, false];
+        assert.deepEqual(observations, [expected, expected]);
+      };
+      await check(true);
+      await access.measureEgress(() => check(false), internalClassification);
+    }, label => assert.deepEqual(label, internalClassification)));
+  });
+
+  test('query, follow, evaluate and aggregate match PostgreSQL and keep their request labels with the native kernel', { skip: !binary }, async t => {
     const { next } = sampling(t, '1');
     const f = await fixture();
     t.after(f.close);
     const doc = structuredClone(f.model.document);
     doc.version = '2';
+    doc.objectTypes[0]!.classification = confidential;
     doc.linkTypes.push({apiName: 'RecordChildren', description: 'Synthetic hierarchy',
       from: {type, name: 'children', cardinality: 'many'}, to: {type, name: 'parents', cardinality: 'many'}});
     const model = await f.metadata.publish(doc, f.capabilities, f.publisher);
@@ -625,18 +696,22 @@ describe('Sampling routed kernel reads', () => {
     const registry = { kernelFor: async () => kernel };
     t.mock.method(Objects, 'kernels', () => ({mode: 'route', registry}));
     const sets = new ObjectSets(f.db, 10000, {mode: 'route', registry});
-    const check = async (operation: string) => {
-      const event = await next();
-      assert.equal(event.operation, operation);
-      assert.equal(event.outcome, 'compared', JSON.stringify(event));
+    const check = async (operation: string, run: () => Promise<unknown>) => {
+      process.env[setting] = '0';
+      const off = await requestLabel(f.db, async () => { await run(); });
+      assert.deepEqual(off, confidential, operation);
+      process.env[setting] = '1';
+      const on = await requestLabel(f.db, async () => {
+        await run();
+        const event = await next();
+        assert.equal(event.operation, operation);
+        assert.equal(event.outcome, 'compared', JSON.stringify(event));
+      });
+      assert.deepEqual(on, off, operation);
     };
-    await graph.query({type, orderBy: [{property: 'id'}], limit: 1});
-    await check('query');
-    await graph.follow(ref, 'children');
-    await check('follow');
-    await sets.evaluate(await Access.load(f.db, principal), model, {set, limit: 1});
-    await check('evaluate');
-    await sets.aggregate(await Access.load(f.db, principal), model, {set, groupBy: [], metrics: {members: {op: 'count'}}});
-    await check('aggregate');
+    await check('query', () => graph.query({type, orderBy: [{property: 'id'}], limit: 1}));
+    await check('follow', () => graph.follow(ref, 'children'));
+    await check('evaluate', async () => sets.evaluate(await Access.load(f.db, principal), model, {set, limit: 1}));
+    await check('aggregate', async () => sets.aggregate(await Access.load(f.db, principal), model, {set, groupBy: [], metrics: {members: {op: 'count'}}}));
   });
 });
