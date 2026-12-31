@@ -211,6 +211,8 @@ for (const transport of ['HTTP', 'MCP']) {
         ...(index === 99 && { label: { sensitivity: 'INTERNAL', compartments: ['Finance'] } }) } };
     }));
     const { id } = await new Materializations(db).capture(graph.access, model, { name: 'page', requestId: randomUUID(), types: [type] });
+    // The live row remains readable, but the historical row at the boundary needs Finance.
+    await graph.edit({ type, id: '099' }, 1, { label: internal });
     await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking' AND name='Finance'`, [principal.owner]);
     const read = async (cursor?: string) => {
       if (transport === 'HTTP') {
