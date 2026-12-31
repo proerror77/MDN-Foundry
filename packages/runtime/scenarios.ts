@@ -836,15 +836,24 @@ export class Scenarios<Memory = unknown> {
             if (!draftKeys.has(key)) refs.set(key, { ref });
           }
         }
-        for (const { ref, revision } of [...refs.values()].sort((a, b) =>
-          a.ref.type.localeCompare(b.ref.type) || a.ref.id.localeCompare(b.ref.id))) {
-          const data = await current(ref);
-          if (!data) {
-            evidenceChanged = true;
-            continue;
+        const ordered = [...refs.values()].sort((a, b) =>
+          a.ref.type.localeCompare(b.ref.type) || a.ref.id.localeCompare(b.ref.id));
+        for (let i = 0; i < ordered.length; i += 100) {
+          const batch = ordered.slice(i, i + 100);
+          const { rows } = await this.db.query<{ revision: string | null; properties: Properties }>(
+            `SELECT o.revision,o.properties FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS k(ref,ord)
+              LEFT JOIN ${this.db.schema}.objects o ON o.projection=$1 AND o.owner=$2
+                AND o.type=k.ref->>'type' AND o.id=k.ref->>'id' ORDER BY k.ord`,
+            [model.projection, row.owner, JSON.stringify(batch.map(item => item.ref))], client);
+          for (const [index, { ref, revision }] of batch.entries()) {
+            const data = rows[index]!;
+            if (data.revision === null) {
+              evidenceChanged = true;
+              continue;
+            }
+            check(ref.type, data.properties);
+            evidence.push({ ref, revision: revision ?? Number(data.revision) });
           }
-          check(ref.type, data.properties);
-          evidence.push({ ref, revision: revision ?? Number(data.revision) });
         }
         await author.refresh(client);
         await approver.refresh(client);
@@ -1300,7 +1309,9 @@ export class Scenarios<Memory = unknown> {
     }
     const check: DecisionCheckpoint = async (prefix, step, offset) => {
       const key = step + ':' + offset;
-      for (const observation of pending.get(key) ?? []) {
+      const group = pending.get(key) ?? [];
+      for (let i = 0; i < group.length; i++) {
+        const observation = group[i]!;
         const read = observation.read;
         if (read.kind === 'pa') {
           const response = (await this.db.query(`SELECT response FROM ${this.db.schema}.pa_requests
@@ -1310,6 +1321,19 @@ export class Scenarios<Memory = unknown> {
           continue;
         }
         const graph = new Objects(this.db, observation.view === 'live' ? model : prefix.model, access, prefix.client);
+        // The journal cannot advance inside a checkpoint. Never prefetch across views or edits.
+        if (read.kind === 'stored') {
+          let end = i + 1;
+          while (end < group.length && end < i + 100) {
+            const next = group[end]!;
+            if (next.view !== observation.view || next.read.kind !== 'stored' || next.read.ref.type !== read.ref.type) break;
+            end++;
+          }
+          if (end > i + 1 && await graph.replayStoredGroup(scenarioId, group.slice(i, end))) {
+            i = end - 1;
+            continue;
+          }
+        }
         await replayRead(graph, { scenarioId }, observation, () => {
           switch (read.kind) {
             case 'object': return graph.read(read.ref);

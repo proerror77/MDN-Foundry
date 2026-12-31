@@ -4,7 +4,7 @@ import { scenarioInterfaceName } from '../ontology/scenario-definition.js';
 import { HotEditBuffer } from './hot-edit-buffer.js';
 import type { CognitiveStep } from './cognitive-workflow.js';
 import { scenarioMetadataRead, scenarioMetadataQuery, scenarioMetadataType } from './scenario-metadata.js';
-import { capturingDecisionReads, observeDecisionRead, observedObject, observedObjects, observedPage } from './decision-evidence.js';
+import { capturingDecisionReads, observeDecisionRead, observedObject, observedObjects, observedPage, replayRead, type DecisionObservation } from './decision-evidence.js';
 import { DerivedProperties } from './derived.js';
 import { asOfSchema, followLinksAsOf, followLinksAsOfPage, queryObjectsAsOf, readObjectAsOf, type AsOf } from './bitemporal.js';
 import {
@@ -590,6 +590,32 @@ export class Objects {
   async readStored(input: ObjectRef): Promise<ObjectData> {
     return observeDecisionRead(this, { kind: 'stored', ref: objectRefSchema.parse(input) },
       () => this.loadStored(input), observedObject);
+  }
+  /** Only share the row lookup. Every observation still checks its own clearance and fingerprint. */
+  async replayStoredGroup(scenarioId: string, group: readonly DecisionObservation[]) {
+    const first = group[0]?.read;
+    if (first?.kind !== 'stored' || group.length < 2 || this.client === this.db.pool
+      || this.change || this.overriddenOwner || this.model.evaluation || this.db.objectScoped(this.client)
+      || HotEditBuffer.for(this.client, this.model, this.owner)
+      || !this.ordinaryType(first.ref.type) || !this.access.canRead(this.model, first.ref.type)) return false;
+    const refs = new Map<string, ObjectRef>();
+    for (const { read } of group) {
+      if (read.kind !== 'stored' || read.ref.type !== first.ref.type) return false;
+      refs.set(read.ref.id, read.ref);
+    }
+    const rows = await this.scopedRowsByKey([...refs.values()]);
+    const byId = new Map(rows.map(row => [String(row.id), row]));
+    for (const observation of group) {
+      const read = observation.read;
+      if (read.kind !== 'stored') return false;
+      await replayRead(this, { scenarioId }, observation, () => observeDecisionRead(this, read, async () => {
+        this.access.read(this.model, read.ref.type);
+        const row = byId.get(read.ref.id);
+        if (!row) throw new NotFound('Object is unavailable');
+        return this.visible(this.row(row));
+      }, observedObject));
+    }
+    return true;
   }
   /**
    * Batch live visibility and permission check for a list of object references, deduplicating

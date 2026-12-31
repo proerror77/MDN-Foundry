@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { MCP_AGENT_CORE_TOOLS } from '../apps/gateway/mcp-profiles.js';
 import { readConfig } from '../packages/core/config.js';
-import { Conflict, type Principal } from '../packages/core/identity.js';
+import { Conflict, digest, type Principal } from '../packages/core/identity.js';
 import { Ontology } from '../packages/ontology/model.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -493,7 +493,7 @@ test('154.1: OSv2 Derived Properties (linked.where, coalesce, compare, case, sca
   }
 });
 
-test('154.2: Cross-release HITL Scenario review/approval/merge continuity & zero-downtime allowLiveApprovals online upgrade', async () => {
+test('154.2: Cross-release HITL Scenario review/approval/merge continuity & zero-downtime allowLiveApprovals online upgrade', async t => {
   const connection = process.env.EIGOS_TEST_DATABASE_URL;
   assert.ok(connection, 'EIGOS_TEST_DATABASE_URL is required');
   const schema = 'eigos_154_2_' + randomUUID().replaceAll('-', '');
@@ -707,6 +707,39 @@ test('154.2: Cross-release HITL Scenario review/approval/merge continuity & zero
     assert.ok(foundWfPending, 'Compatible ancestor Workflow waiting-approval Scenario must appear in pendingReviews');
     assert.equal(foundPending.authoredRelease, modelV1.release);
     assert.equal(foundWfPending.authoredRelease, modelV1.release);
+
+    // A legacy proposal recorded each stored read separately, including duplicate observations.
+    const graph = new Objects(db, modelV2, await Access.load(db, operator));
+    const facts = [];
+    for (let i = 0; i < 24; i++) {
+      const ref = { type: 'Account', id: 'evidence-' + i };
+      await graph.create(ref, { id: ref.id, name: ref.id, baseCreditLimit: 1_000 });
+      const value = await graph.readStored(ref);
+      facts.push({ read: { kind: 'stored', ref }, view: 'scenario', step: 0, offset: 0,
+        fingerprint: digest({ value }), refs: [{ ref, revision: value.revision }] });
+    }
+    const setEvidence = (rows: unknown[]) => db.query(
+      `UPDATE ${db.schema}.tasks SET cognitive_evidence=$2::jsonb WHERE id=$1`, [wfTaskId, JSON.stringify(rows)]);
+    const inspect = async () => scenarios.inspectReview(await Access.load(db, reviewer), modelV2, wfSc.id);
+    await setEvidence([facts[0]]);
+    const queries = t.mock.method(db, 'query');
+    const reads = t.mock.method(db, 'readQuery');
+    const calls = () => queries.mock.callCount() + reads.mock.callCount();
+    assert.equal((await inspect()).evidenceChanged, false);
+    const single = calls();
+    await setEvidence([...facts, facts[0]]);
+    const start = calls();
+    const packet = await inspect();
+    const many = calls() - start;
+    t.diagnostic(`database calls for one vs 25 observations: ${single} vs ${many}`);
+    assert.equal(packet.evidenceChanged, false);
+    assert.equal(packet.evidence?.length, facts.length);
+    assert.ok(many <= single + 5, `database calls for one vs 25 observations: ${single} vs ${many}`);
+    await setEvidence([...facts, { ...facts[0], fingerprint: '0'.repeat(64) }]);
+    assert.equal((await inspect()).evidenceChanged, true);
+    await setEvidence(cogEvidence);
+    reads.mock.restore();
+    queries.mock.restore();
 
     const reviewPacket = (await scenarios.inspectReview(
       await Access.load(db, reviewer),

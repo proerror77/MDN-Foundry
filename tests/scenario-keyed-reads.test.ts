@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digest, LimitExceededError, NotFound } from '../packages/core/identity.js';
+import { digest, LimitExceededError, NotFound, PermissionDenied } from '../packages/core/identity.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -51,6 +51,17 @@ test('scenario key lookups preserve scope and policy without scanning all live o
       `SELECT seq_scan,idx_scan FROM pg_stat_xact_user_tables WHERE schemaname=$1 AND relname='objects'`, [schema], client,
     )).rows[0]!;
     const before = await scans();
+    // An old stored observation must still see the masked value, the Scenario edit
+    // and deletion, and must not fall back to a readable same-ID public row.
+    const fact = (id: string, fingerprint: string) => ({
+      read: { kind: 'stored' as const, ref: ref(id) }, view: 'scenario' as const,
+      fingerprint, step: 0, offset: 0, refs: [],
+    });
+    const masked = fact('1', digest({ value: await graph.readStored(ref('1')) }));
+    const edited = fact('2', digest({ value: await graph.readStored(ref('2')) }));
+    const missing = fact('4', digest({ missing: true }));
+    assert.equal(await graph.replayStoredGroup(trial.id, [masked, edited, missing, masked]), true);
+    await assert.rejects(graph.replayStoredGroup(trial.id, [masked, fact('3', edited.fingerprint)]), PermissionDenied);
     const visible = await graph.propertyVisibility(['1','2','3','4','2'].map(id => ({ ref: ref(id), names: ['name'] })));
     assert.deepEqual(visible, new Map([[digest([ref('1'), 'name']), false], [digest([ref('2'), 'name']), true]]));
     assert.equal((await scans()).seq_scan, before.seq_scan, 'property visibility');
