@@ -11,8 +11,8 @@ import type {
   FunctionComputeBridge,
   FunctionComputeInvokeRequest,
 } from './compute-registry.js';
-import { ProviderResilience, type ProviderBudgets } from './provider-budgets.js';
-import { activeProviderResilienceScope, isObservingExternalOperations } from './external-operations.js';
+import { activeProviderResilienceScope, ProviderResilience, type ProviderBudgets, withProviderPermit } from './provider-budgets.js';
+import { isObservingExternalOperations } from './external-operations.js';
 import { timeOperation } from '../core/operation-timing.js';
 import type { FunctionInvocationMetrics, FunctionInvocations } from './function-invocations.js';
 import { validator, type Ontology, type SqlParamValue } from '../ontology/model.js';
@@ -574,15 +574,7 @@ export class Functions {
     return this.resilience.execute(
       definition.source,
       { owner: access.principal.owner, allowReadReconcile, operation: name },
-      () => activeProviderResilienceScope.run(
-        {
-          provider: definition.source!,
-          resilience: this.resilience,
-          permitHeld: this.resilience.hasPolicy(definition.source!),
-          signal: context.signal,
-        },
-        executeHandler,
-      ),
+      permit => withProviderPermit(this.resilience, permit, access.principal.owner, context.signal, executeHandler),
       context.signal,
     );
   }

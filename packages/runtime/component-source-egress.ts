@@ -11,7 +11,7 @@ import { allowsClassification, classificationSchema, type Classification } from 
 import { ComponentSourceSecrets } from './component-source-secrets.js';
 import { ComponentOAuthGrants, SourceOAuthReauthorization, SourceOAuthRejection } from './component-source-oauth.js';
 import type { Database } from './database.js';
-import { ProviderBudgetExceeded, ProviderResilience } from './provider-budgets.js';
+import { borrowProviderPermit, classifyProviderFailure, ProviderBudgetExceeded, ProviderResilience } from './provider-budgets.js';
 
 const method = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const httpsUrl = z.url().transform(value => new URL(value)).refine(url =>
@@ -418,10 +418,12 @@ export class ComponentSourceEgress {
         allowReadReconcile: context.mode === 'read' && context.allowReadReconcile === true,
         operation: context.mode,
       };
-      const permit = this.resilience.isDistributed
+      const borrowed = context.mode === 'read' ? borrowProviderPermit(this.resilience, source, context.owner) : undefined;
+      const permit = borrowed?.permit ?? (this.resilience.isDistributed
         ? await this.resilience.acquireAsync(source, permitOptions)
-        : this.resilience.acquire(source, permitOptions);
+        : this.resilience.acquire(source, permitOptions));
       let response: ReadResponse;
+      let refusedResponse = false;
       try {
         const oauth = connection.oauth;
         let credential: string | undefined;
@@ -437,27 +439,32 @@ export class ComponentSourceEgress {
         signal.throwIfAborted();
         response = await this.transport(url, { method, body, headers, networks: connection.networks, signal });
         if (response.status >= 300 && response.status < 400) {
-          permit.recordNeutral();
+          refusedResponse = true;
           throw new PermissionDenied('Source redirects are not allowed');
         }
         if (credential && (response.body.includes(credential) || response.contentType?.includes(credential))) {
-          permit.recordNeutral();
+          refusedResponse = true;
           throw new SourceReadFailure('Source response cannot be returned');
         }
-        permit.recordHttpStatus(response.status, response.retryAfter);
+        // A later callback can fail. Only provider failures settle a borrowed permit.
+        const { status } = response;
+        if (!borrowed || status === 429 || status === 408 || status >= 500)
+          permit.recordHttpStatus(status, response.retryAfter);
       } catch (transportError) {
-        if (context.signal.aborted) {
-          permit.recordNeutral();
+        if (refusedResponse || context.signal.aborted) {
+          if (!borrowed) permit.recordNeutral();
         } else if (signal.aborted) {
           permit.recordFailure({ kind: 'timeout' });
         } else if (transportError instanceof SourceOAuthRejection || transportError instanceof SourceOAuthReauthorization) {
-          permit.recordNeutral();
-        } else {
+          if (!borrowed) permit.recordNeutral();
+        } else if (!borrowed || classifyProviderFailure(transportError, context.signal).tripWorthy) {
           permit.recordError(transportError, context.signal);
         }
         throw transportError;
       } finally {
-        if (permit.releaseAsync) {
+        if (borrowed) {
+          await borrowed.finish();
+        } else if (permit.releaseAsync) {
           await permit.releaseAsync();
         } else {
           permit.release();
