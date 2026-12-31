@@ -486,7 +486,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
       body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
     });
     assert.equal(r.status, 200);
-    return await r.json() as { result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean } };
+    return await r.json() as { result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean; _meta?: Record<string, { sensitivity: string; compartments: string[] }> } };
   };
 
   const tools = new Set((await mcpCall('tools/list', {})).result?.tools?.map(x => x.name));
@@ -501,5 +501,18 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     name: 'query_ontology_sql',
     arguments: { ontology: sqlSuiteDoc.id, query: 'SELECT COUNT(*) AS total FROM "Order"' },
   })).result!.content![0]!.text);
+  const missed: string[] = [];
+  for (const [type, field] of [['Order', 'classifiedTag'], ['Auditable', 'secretBadge']] as const) {
+    const { result } = await mcpCall('tools/call', {
+      name: 'query_ontology_sql', arguments: { ontology: sqlSuiteDoc.id, query: 'SELECT * FROM "' + type + '"' },
+    });
+    assert.ok(result && !result.isError, result?.content?.[0]?.text);
+    const { columns, rows } = JSON.parse(result.content![0]!.text);
+    assert.ok(columns.some((column: { name: string }) => column.name === field), field);
+    assert.ok(rows.length > 0 && rows.every((row: Record<string, unknown>) => row[field] === null), field);
+    const label = result._meta?.['mdn.foundry/classification'];
+    if (label?.sensitivity !== 'CONFIDENTIAL' || !label.compartments.includes('SEC')) missed.push(field);
+  }
+  assert.deepEqual(missed, [], 'masked values still reveal classified column names');
   assert.equal(mcpSqlPayload.rows[0]?.total, 3);
 });
