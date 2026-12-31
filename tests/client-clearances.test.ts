@@ -15,6 +15,7 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { Applications } from '../packages/runtime/applications.js';
 import { Effects } from '../packages/runtime/effects.js';
 import { Tasks } from '../packages/runtime/tasks.js';
+import { getHotReadCacheStats, ontologyServices } from '../packages/runtime/services.js';
 import { DataHealthEngine } from '../packages/runtime/data-health.js';
 import { NotificationEgressDispatcher } from '../packages/runtime/notification-egress.js';
 import { Pipelines } from '../packages/runtime/pipelines.js';
@@ -377,8 +378,8 @@ test('default and saved object views hide classified fields', async t => {
   assert.deepEqual(await read(limited), ['id']);
 });
 
-test('a classified pipeline output is hidden in both list and get', async t => {
-  const { db, model, close, publisher } = await fixture();
+test('a classified pipeline output is hidden in list, get and the warmed cache of another client', async t => {
+  const { db, model, close, publisher, metadata, capabilities } = await fixture();
   t.after(close);
   const pipelines = new Pipelines(db, { snapshotStorageRoot: tmpdir() });
   const pipeline = await pipelines.register(publisher, model, { name: 'classified', version: '1.0.0',
@@ -391,6 +392,16 @@ test('a classified pipeline output is hidden in both list and get', async t => {
   assert.equal((await pipelines.list(publisher, model)).length, 1);
   assert.deepEqual(await pipelines.list(reader, model), []);
   await assert.rejects(pipelines.get(reader, model, pipeline.id), PermissionDenied);
+  const list = ontologyServices(db, metadata, { ...capabilities, projectTaskResult: value => value },
+    capabilities.functions, capabilities.effects, capabilities.actions, model.document.id,
+    { dataConnections: { snapshotStorageRoot: tmpdir() } }).get('list_pipelines')!;
+  const read = (clientId: string) => list.invoke({ ...principal, owner: publisher.actorOwner, clientId }, {});
+  assert.match(JSON.stringify(await read(other.clientId)), /classified/);
+  const hits = getHotReadCacheStats(db).hits;
+  assert.match(JSON.stringify(await read(other.clientId)), /classified/);
+  assert.equal(getHotReadCacheStats(db).hits, hits + 1);
+  assert.deepEqual(await read(limited.clientId), { items: [] });
+  assert.equal(getHotReadCacheStats(db).hits, hits + 1);
 });
 
 for (const lane of ['legacy', 'legacy-revoked', 'f3', 'f3-secret'] as const) {
