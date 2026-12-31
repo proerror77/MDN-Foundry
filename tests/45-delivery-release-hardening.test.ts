@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { FALLBACK_ENGINE_VERSION } from '../packages/core/version.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { computeImplementationDigest, isRuntimeImplementationPath } from '../packages/runtime/implementation.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -19,6 +20,16 @@ const groupType = {
   properties: { id: property(), name: property() }, interfaces: {},
 };
 const emptyBindings = { describe: () => ({ functions: {}, sources: {} }) };
+
+test('engine, SDK, lockfile and standalone fallback versions agree', async () => {
+  const { version } = JSON.parse(await readFile('package.json', 'utf8'));
+  const sdk = JSON.parse(await readFile('packages/sdk/package.json', 'utf8'));
+  const lock = JSON.parse(await readFile('package-lock.json', 'utf8'));
+  assert.equal(sdk.version, version, 'SDK');
+  assert.equal(lock.version, version, 'lockfile');
+  assert.equal(lock.packages[''].version, version, 'locked engine');
+  assert.equal(FALLBACK_ENGINE_VERSION, version, 'standalone engine');
+});
 
 test('compatibilityDigest separates contract compatibility from strict runtimeId checks', async () => {
   const f = await fixture();
