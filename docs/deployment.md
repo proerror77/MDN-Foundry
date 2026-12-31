@@ -30,6 +30,8 @@ To distribute a new platform version, bump the Engine and SDK package versions t
 
 See [Run MCP calls for a person](on-behalf-of.md) for optional MDN-Agents setup, key rotation, access limits and rollback.
 
+See [Start an agent run from a process rule](process-rule-agent-runs.md) for the dedicated starter role, target limits, delivery history and rollback order.
+
 ## Service client read limits
 
 Run the installation storage upgrade before starting the new runtime. Both online and maintenance upgrades support client clearances.

@@ -1739,7 +1739,7 @@ export function ontologyServices(
   );
   register(
     'save_rule',
-    'Configure an object-set entry, field-change or due-time rule, or a committed process transition rule with optional related-object inputs.',
+    'Configure an object-set entry, field-change or due-time rule, or a committed process transition rule with optional related-object inputs or an agent_run notification.',
     saveRuleSchema,
     true,
     async (a, input) => automation.rule(a, await define(a), input),
@@ -1800,7 +1800,7 @@ export function ontologyServices(
   );
   register(
     'register_notification_egress_target',
-    'Register or update an SSRF-validated native external delivery target (webhook or feishu_webhook) with daily delivery cap and strict receipt contract.',
+    'Register or update an SSRF-validated notification target. An agent_run needs a released workflow UUID, bearerTokenSecretRef and explicit dailyDeliveryLimit.',
     registerNotificationEgressTargetSchema,
     true,
     async (a, input) => notificationEgress.registerTarget(a, await active(), input),
