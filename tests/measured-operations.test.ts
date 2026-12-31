@@ -99,7 +99,7 @@ test('every measured operation covers each classified name it returns on both tr
     ocpm_mine: { objectTypes: [type], from: new Date(Date.now() - 60000).toISOString(), to: new Date().toISOString() },
     get_compute_invocation: { invocationId: randomUUID() }, list_compute_invocations: {}, get_training_run: { trainingRunId: randomUUID() },
     list_training_runs: {}, get_model_artifact: { artifactId: randomUUID() }, list_model_artifacts: {}, list_endpoint_model_bindings: {},
-    list_compute_outcomes: {}, summarize_compute_outcomes: {}, compare_canary_outcomes: { endpointId: randomUUID() },
+    list_compute_outcomes: {}, summarize_compute_outcomes: { endpointId: randomUUID() }, compare_canary_outcomes: { endpointId: randomUUID() },
   };
   const tools: Record<string, unknown> = {
     query_ontology: { query }, query_ontology_sql: { query: 'SELECT * FROM "SampleEntity"' },
@@ -107,9 +107,19 @@ test('every measured operation covers each classified name it returns on both tr
     execute_ontology: { code: 'async ({query}) => query({type:"SampleEntity"})' }, describe_ontology: {},
     ...Object.fromEntries(Object.entries(services).map(([name, input]) => ['ontology_' + name, input])),
   };
+  // A subset deliberately exercises failures (including classified error text).
+  // Never let a route disappearing or a success becoming an error pass silently.
+  const errors = new Set(['read_time_series', 'semantic_search', 'preview_input_snapshot', 'preview_pipeline',
+    'get_pipeline_build', 'get_quarantined_row', 'ocpm_mine', 'get_compute_invocation', 'get_training_run',
+    'get_model_artifact', 'summarize_compute_outcomes', 'compare_canary_outcomes']);
   const failures: string[] = [];
   const seen = new Set<string>();
   const check = (operation: string, body: string, classification?: Classification) => {
+    if (operation === 'ocpm_mine' || operation === 'ontology_ocpm_mine') {
+      assert.match(body, /SampleEntity/);
+      assert.equal(classification ?? null, null);
+      return;
+    }
     for (const [name, compartment] of Object.entries(names)) {
       if (!body.includes(name)) continue;
       seen.add(compartment);
@@ -119,21 +129,25 @@ test('every measured operation covers each classified name it returns on both tr
   for (const [name, input] of Object.entries(services)) {
     const response = await post('/ontology/services/' + name, input);
     const body = await response.text();
-    if (!response.ok) t.diagnostic(name + ' ' + response.status + ' ' + body.slice(0, 120));
+    assert.equal(response.ok, !errors.has(name), name + ' ' + body.slice(0, 120));
+    assert.doesNotMatch(body, /Ontology service is unavailable/);
     check(name, body, JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
   }
   for (const [name, input] of Object.entries(tools)) {
-    const response = await post('/mcp/admin', { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: input } });
+    const response = await post('/mcp/admin', { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: input, ...(name === 'stream_ontology_function' && { _meta: { progressToken: 1 } }) } });
     const text = await response.text();
     const envelope = response.headers.get('content-type')?.includes('text/event-stream')
       ? text.split('\n').filter(line => line.startsWith('data:')).at(-1)?.slice(5) : text;
     const { result } = JSON.parse(envelope!) as { result: { content: unknown; _meta?: Record<string, Classification>; isError?: boolean } };
     assert.ok(result, name);
-    if (result.isError) t.diagnostic(name + ' ' + JSON.stringify(result.content).slice(0, 125));
+    if (name !== 'query_ontology_sql') assert.equal(Boolean(result.isError), name === 'stream_ontology_function' ||
+      errors.has(name.replace(/^ontology_/, '')), name + ' ' + JSON.stringify(result.content).slice(0, 125));
     check(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
   }
   assert.deepEqual(failures, []);
   assert.deepEqual(seen, new Set(Object.values(names)));
+  delete services.ocpm_mine;
+  delete tools.ontology_ocpm_mine;
   assert.deepEqual(new Set(Object.keys(services)), gateway.measuredServices);
   assert.deepEqual(new Set(Object.keys(tools)), gateway.measuredTools);
 });

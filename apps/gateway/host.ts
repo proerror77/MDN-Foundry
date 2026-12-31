@@ -101,7 +101,7 @@ const serviceRequestBody = z.record(z.string(), z.unknown());
 
 // Require read-time observations before labelling a new operation. Stored results,
 // raw definitions and extension tools may have no record of the original reads.
-const measuredServices = new Set([
+export const measuredServices: ReadonlySet<string> = new Set([
   'workbench_access', 'check_model_clearance', 'list_cleared_models',
   'read_object', 'follow_links', 'follow_links_batch', 'object_view', 'explore_graph', 'map_objects',
   'evaluate_set', 'aggregate_set', 'read_time_series', 'read_as_of', 'follow_as_of',
@@ -110,11 +110,11 @@ const measuredServices = new Set([
   'preview_dataset_rows', 'diff_dataset_schemas', 'list_media_sets', 'get_media_set', 'get_media_item', 'list_media_items',
   'list_data_connections', 'list_input_snapshots', 'preview_input_snapshot', 'preview_pipeline',
   'get_pipeline_build', 'list_pipeline_builds', 'get_quarantined_row', 'list_quarantined_rows',
-  'ocpm_mine', 'get_compute_invocation', 'list_compute_invocations',
+  'get_compute_invocation', 'list_compute_invocations',
   'get_training_run', 'list_training_runs', 'get_model_artifact', 'list_model_artifacts', 'list_endpoint_model_bindings',
   'list_compute_outcomes', 'summarize_compute_outcomes', 'compare_canary_outcomes',
 ]);
-const measuredTools = new Set([
+export const measuredTools: ReadonlySet<string> = new Set([
   'query_ontology', 'query_ontology_sql', 'evaluate_ontology', 'stream_ontology_function', 'execute_ontology',
   'describe_ontology', ...Array.from(measuredServices, name => 'ontology_' + name),
 ]);

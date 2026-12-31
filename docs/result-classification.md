@@ -23,6 +23,7 @@ The gateway records queries, SQL, Functions, code mode and filtered discovery.
 The [gateway's measuredServices and measuredTools sets](../apps/gateway/host.ts) list the exact operations.
 The same service list covers HTTP and the corresponding `ontology_*` MCP tools.
 
+- `ocpm_mine` can report type and link names during validation before reading the corresponding definitions.
 - Raw definitions and full administrative discovery can return unprojected metadata.
 - `list_resources` and `resource_lineage` include catalogue definitions without recording all their classifications.
 - Cached introspection (`installed_solution_views`, `list_pipelines`, `machinery_processes`, `machinery_reviews`)
