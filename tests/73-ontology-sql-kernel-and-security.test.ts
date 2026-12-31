@@ -5,9 +5,12 @@ import { existsSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { InvalidInput, ServiceUnavailable, type Principal } from '../packages/core/identity.js';
+import type { Classification } from '../packages/ontology/classification.js';
+import { requestClassification } from '../packages/ontology/request-classification.js';
 import { Ontology, parseOntologySql } from '../packages/ontology/model.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
@@ -56,7 +59,10 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
     },
   ],
   dataSources: [],
-  functionTypes: [],
+  functionTypes: [{
+    apiName: 'ListItems', version: '1.0.0', description: 'Items with SQL column metadata', parameters: { type: 'object' }, returns: { type: 'object' },
+    implementation: { kind: 'ontology_sql', sql: 'SELECT * FROM "Item"' },
+  }],
   objectTypes: [
     {
       apiName: 'Order',
@@ -102,6 +108,8 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
       properties: {
         id: { description: 'Item ID', schema: { type: 'string' }, required: true },
         title: { description: 'Item title', schema: { type: 'string' }, required: true },
+        restrictedCost: { description: 'Hidden cost', schema: { type: 'number' }, required: false,
+          classification: { sensitivity: 'CONFIDENTIAL', compartments: ['COST'] } },
         price: { description: 'Item price', schema: { type: 'number' }, required: true },
       },
     },
@@ -194,6 +202,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   // - Order.secretCode requires view_property (alice does NOT have it; admin DOES)
   // - Order.tier has conditional cell policy: visible only when region == 'US'
   const baseGrants = [
+    { resource: sqlSuiteDoc.id + '/function/ListItems', permission: 'execute_function' as const },
     { resource: sqlSuiteDoc.id, permission: 'view_definition' as const },
     { resource: `${sqlSuiteDoc.id}/object/Order`, permission: 'view_objects' as const },
     { resource: `${sqlSuiteDoc.id}/object/Item`, permission: 'view_objects' as const },
@@ -475,8 +484,8 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.equal(sdkRes.readEvidence.ontology, sqlSuiteDoc.id);
 
   // MCP tools/list + query_ontology_sql + describe_ontology SQL hints
-  const mcpCall = async (method: string, params: Record<string, unknown>) => {
-    const r = await fetch(`${baseUrl}/mcp`, {
+  const mcpCall = async (method: string, params: Record<string, unknown>, path = '/mcp') => {
+    const r = await fetch(baseUrl + path, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${devToken}`,
@@ -486,7 +495,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
       body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
     });
     assert.equal(r.status, 200);
-    return await r.json() as { result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean; _meta?: Record<string, { sensitivity: string; compartments: string[] }> } };
+    return await r.json() as { result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean; _meta?: Record<string, Classification> } };
   };
 
   const tools = new Set((await mcpCall('tools/list', {})).result?.tools?.map(x => x.name));
@@ -501,6 +510,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     name: 'query_ontology_sql',
     arguments: { ontology: sqlSuiteDoc.id, query: 'SELECT COUNT(*) AS total FROM "Order"' },
   })).result!.content![0]!.text);
+  const failures: string[] = [];
   const missed: string[] = [];
   for (const [type, field] of [['Order', 'classifiedTag'], ['Auditable', 'secretBadge']] as const) {
     const { result } = await mcpCall('tools/call', {
@@ -513,6 +523,44 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     const label = result._meta?.['mdn.foundry/classification'];
     if (label?.sensitivity !== 'CONFIDENTIAL' || !label.compartments.includes('SEC')) missed.push(field);
   }
-  assert.deepEqual(missed, [], 'masked values still reveal classified column names');
+  if (missed.length) failures.push(...missed);
   assert.equal(mcpSqlPayload.rows[0]?.total, 3);
+  const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
+  const sensitive: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['COST'] };
+  for (const transport of ['HTTP', 'MCP']) {
+    for (const [kind, args] of Object.entries({
+      star: { query: 'SELECT * FROM "Item"' },
+      visible: { query: 'SELECT "id" FROM "Item"' },
+      plan: { query: 'SELECT "restrictedCost" AS "amount" FROM "Item"', explain: true },
+      error: { query: 'SELECT "unknownField" FROM "Item"' },
+    })) {
+      let content: string, label: Classification | undefined;
+      if (transport === 'HTTP') {
+        const response = await fetch(baseUrl + '/api/v2/ontologies/' + sqlSuiteDoc.id + '/sql/query', {
+          method: 'POST', headers: { authorization: 'Bearer ' + devToken, 'content-type': 'application/json' },
+          body: JSON.stringify(args),
+        });
+        content = await response.text();
+        assert.equal(response.status, kind === 'error' ? 400 : 200, content.slice(0, 200));
+        label = JSON.parse(response.headers.get('mdn-classification') ?? 'null') ?? undefined;
+      } else {
+        const { result } = await mcpCall('tools/call', { name: 'query_ontology_sql', arguments: args });
+        assert.ok(result);
+        assert.equal(Boolean(result.isError), kind === 'error', result.content?.[0]?.text);
+        content = result.content![0]!.text;
+        label = result._meta?.['mdn.foundry/classification'];
+      }
+      if (kind === 'visible') assert.doesNotMatch(content, /restrictedCost/);
+      else assert.match(content, /restrictedCost/);
+      if (kind === 'plan') assert.match(JSON.parse(content).explainPlan, /restrictedCost/);
+      const expected = kind === 'visible' ? internal : sensitive;
+      if (!isDeepStrictEqual(label, expected)) failures.push(transport + ' ' + kind + ' ' + JSON.stringify(label));
+      if (label && !isDeepStrictEqual(requestClassification([label], internal), kind === 'visible' ? internal : undefined)) failures.push(transport + ' cap ' + kind);
+    }
+  }
+  const fn = (await mcpCall('tools/call', { name: 'evaluate_ontology', arguments: { function: 'ListItems', input: {} } }, '/mcp/admin')).result!;
+  assert.ok(!fn.isError, fn.content?.[0]?.text);
+  assert.match(fn.content![0]!.text, /restrictedCost/);
+  if (!isDeepStrictEqual(fn._meta?.['mdn.foundry/classification'], sensitive)) failures.push('SQL Function');
+  assert.deepEqual(failures, []);
 });
