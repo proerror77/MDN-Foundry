@@ -1,5 +1,7 @@
 // Count static source imports and re-exports, including ordinary imports that
 // the compiler currently elides. Only explicit type-only references are exempt.
+// Database.initialize() deliberately imports the schema at call time. This keeps
+// the existing engine API without loading schema owners when Database loads.
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { API } from 'typescript/unstable/sync';
 import { isExportDeclaration, isImportDeclaration, SyntaxKind } from 'typescript/unstable/ast';

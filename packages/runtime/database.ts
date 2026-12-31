@@ -1004,4 +1004,11 @@ export class Database {
     await this.queryPool?.end();
     await this.pool.end();
   }
+
+  // Other repositories load this class from the built engine and call this method.
+  // Import at call time to keep schema owners out of the static dependency graph.
+  async initialize() {
+    const { initializeDatabase } = await import('./schema.js');
+    await initializeDatabase(this);
+  }
 }
