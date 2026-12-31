@@ -1800,7 +1800,7 @@ export class Scenarios<Memory = unknown> {
                 ...(approval.reviewer_member_access ? { memberAccess: true } : {}),
               }, client);
               const authorActor = this.authorActorFor(row);
-              if (!await this.decisions.validateApproval({ model, owner: authorActor, scenarioOwner: row.owner, reviewer, client, review })) continue;
+              if (!await this.decisions.validateApproval({ model, owner: authorActor, scenarioOwner: row.owner, authorClientId: row.principal?.clientId, reviewer, client, review })) continue;
             }
             approvalSnapshot = approval.snapshot;
             retainApprovalUntil = approval.verify_by;

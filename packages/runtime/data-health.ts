@@ -10,7 +10,6 @@ import { classificationSchema } from '../ontology/classification.js';
 import { ontologyName } from '../ontology/schema.js';
 import type { TimeSeriesRef } from '../ontology/time-series.js';
 import { Access } from './access.js';
-import { encodePrincipalScopes } from './stored-principal.js';
 import { latestCommit, type ConsumerLagEntry } from './change-feed.js';
 import {
   authorizeDatasourceAccess,
@@ -2524,6 +2523,28 @@ export class DataHealthEngine {
     }
   }
 
+  /** Check both the evidence at emission and the current check before either delivery adapter sends. */
+  async authorizeAlertDelivery(access: Access, model: PublishedOntology, notificationId: string, client: Sql) {
+    const owner = access.principal.owner;
+    access.requireReadScope(owner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const { rows: [row] } = await this.db.query(
+      `SELECT a.client_id, c.kind, c.target, e.check_kind, e.check_target
+         FROM ${this.db.schema}.data_health_alerts a
+         JOIN ${this.db.schema}.data_health_checks c ON c.id=a.check_id AND c.owner=a.owner AND c.ontology=a.ontology
+         JOIN ${this.db.schema}.data_health_evaluations e ON e.id=a.evaluation_id AND e.owner=a.owner AND e.ontology=a.ontology
+        WHERE a.owner=$1 AND a.ontology=$2 AND a.notification_id=$3`,
+      [owner, model.document.id, notificationId], client,
+    );
+    if (!row || (row.client_id ?? undefined) !== access.principal.clientId) {
+      throw new PermissionDenied('Data health alert authorization is unavailable');
+    }
+    await this.authorizeCheckTarget(access, model, owner, row.kind, row.target, client);
+    if (row.check_kind !== row.kind || digest(row.check_target) !== digest(row.target)) {
+      await this.authorizeCheckTarget(access, model, owner, row.check_kind, row.check_target, client);
+    }
+  }
+
   private async canAccessCheckTarget(
     access: Access,
     model: PublishedOntology,
@@ -4083,7 +4104,16 @@ export class DataHealthEngine {
 
         let attempt: DataHealthAlertDeliveryAttemptResult;
         try {
-          attempt = await deliverer.deliver(alert, options?.signal);
+          const allowed = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async tx => {
+            await access.refresh(tx);
+            await this.authorizeAlertDelivery(access, model, alert.notificationId, tx);
+          })).then(() => true, error => {
+            if (error instanceof PermissionDenied || error instanceof NotFound) return false;
+            throw error;
+          });
+          attempt = allowed ? await deliverer.deliver(alert, options?.signal) : {
+            attemptId: randomUUID(), outcome: 'transport_rejected', errorCode: 'ALERT_ACCESS_DENIED',
+          };
         } catch (deliverErr) {
           clearInterval(leaseHeartbeat);
           await renewingLease;
@@ -4442,7 +4472,7 @@ export class DataHealthEngine {
            dedup_key, collapse_window_seconds, collapse_window_until,
            occurrence_count, first_seen_at, last_seen_at,
            delivery_id, delivery_state, attempt_count,
-           egress_target, egress_type, delivery_semantics
+           egress_target, egress_type, delivery_semantics, client_id, member_access
          )
          VALUES (
            $1,$2,$3,$4,$5,$6,$7,
@@ -4451,7 +4481,7 @@ export class DataHealthEngine {
            $13,$14,$15::timestamptz,
            1,$12::timestamptz,$12::timestamptz,
            $16,$17,0,
-           $18,$19,$20
+           $18,$19,$20,$21,$22
          )
          ON CONFLICT (owner, request_id) DO NOTHING`,
         [
@@ -4464,7 +4494,7 @@ export class DataHealthEngine {
           requestId,
           JSON.stringify(objectRef),
           JSON.stringify(triggerPayload),
-          encodePrincipalScopes(access.principal),
+          JSON.stringify(access.principal.scopes),
           notifMessage,
           tsIso,
           dedupKey,
@@ -4475,6 +4505,8 @@ export class DataHealthEngine {
           enqueueToF3 ? egressTarget : null,
           inferredEgressType,
           DATA_HEALTH_DELIVERY_SEMANTICS,
+          access.principal.clientId ?? null,
+          access.principal.memberAccess ?? null,
         ],
         client,
       );

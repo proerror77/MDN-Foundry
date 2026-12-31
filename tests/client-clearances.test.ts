@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
-import { NotFound } from '../packages/core/identity.js';
+import { NotFound, PermissionDenied } from '../packages/core/identity.js';
 import { foundryObjectTypeRid, foundryPropertyRid } from '../packages/core/rid.js';
 import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
@@ -20,6 +20,7 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation } from '../packages/runtime/automation.js';
 import type { Database, Sql } from '../packages/runtime/database.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
+import type { FunctionHandler } from '../packages/runtime/functions.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { ResourceCatalog } from '../packages/runtime/resource-catalog.js';
@@ -151,10 +152,10 @@ async function catalog(t: TestContext) {
   };
   document.functionTypes.push({ ...document.functionTypes[0]!, apiName: 'ListPrivate', dependencies: { objectTypes: ['PrivateRecord'] } });
   document.functionTypes.push({ ...document.functionTypes[0]!, apiName: 'PrivateConstant', classification: confidential, dependencies: {} });
-  const runtime = assembleRuntime(db, document.functionTypes, new Map([
-    ['PrivateConstant', async () => ({ value: 'classified-constant' })],
+  const runtime = assembleRuntime(db, document.functionTypes, new Map<string, FunctionHandler>([
     ['ListRecords', async (_, ctx) => ctx.objects.query({ type: 'TestRecord' })],
     ['ListPrivate', async (_, ctx) => ctx.objects.query({ type: 'PrivateRecord' })],
+    ['PrivateConstant', async () => ({ value: 'classified-constant' })],
   ]));
   const model = await metadata.publish(document, runtime, publisher);
   await setGrants(db, principal.owner, businessGrants(model));
@@ -387,7 +388,7 @@ test('a classified pipeline output is hidden in both list and get', async t => {
   const reader = await Access.load(db, { ...limited, owner: publisher.actorOwner });
   assert.equal((await pipelines.list(publisher, model)).length, 1);
   assert.deepEqual(await pipelines.list(reader, model), []);
-  await assert.rejects(pipelines.get(reader, model, pipeline.id), { name: 'PermissionDenied' });
+  await assert.rejects(pipelines.get(reader, model, pipeline.id), PermissionDenied);
 });
 
 for (const lane of ['legacy', 'f3', 'f3-secret'] as const) {
