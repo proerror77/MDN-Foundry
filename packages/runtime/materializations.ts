@@ -172,6 +172,8 @@ export class Materializations {
       }
       await access.refresh(undefined,[model.document.id]);
       const last=rows[Math.min(rows.length,100)-1];
+      // The response names the publication even when there are no visible rows.
+      access.observeRequestClassification(model.document.classification);
       return {id,name:header.name,release:header.release,capturedAt:header.captured_at,items,cursor:rows.length>100?Buffer.from(JSON.stringify({id,type:last!.type,key:last!.id})).toString('base64url'):undefined};
     });
   }
