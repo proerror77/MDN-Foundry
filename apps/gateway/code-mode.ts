@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
@@ -199,7 +200,8 @@ export class CodeMode {
         );
         signal.addEventListener('abort', abort, { once: true });
         const unavailable = () => end(new ServiceUnavailable('Code Mode runner stopped. Retry or use query_ontology.'));
-        const onMessage = (message: WorkerMessage) => {
+        // A pooled worker emits in its creator's context. Bind reads to this call.
+        const onMessage = AsyncResource.bind((message: WorkerMessage) => {
           if (!open || message.runId !== runId || message.kind === 'cancelled') return;
           if (message.kind === 'invalid') {
             workerSettledCleanly = true;
@@ -250,7 +252,7 @@ export class CodeMode {
           })().catch(error => end(error));
           inFlight.add(task);
           void task.finally(() => inFlight.delete(task));
-        };
+        });
         worker.on('error', unavailable);
         worker.once('exit', unavailable);
         worker.on('message', onMessage);
