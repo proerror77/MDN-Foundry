@@ -1241,9 +1241,9 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       }, label => { classification = label; });
       entry = { ...precompressBuffer(Buffer.from(JSON.stringify(document), 'utf8'), { brotliQuality: 4, gzipLevel: 6 }), classification };
       metadataResponseCache.set(cacheKey, entry);
+      if (!classification) warnUnknownClassification('describe_ontology');
     }
     if (entry.classification) res.set(classificationHeader, JSON.stringify(entry.classification));
-    else warnUnknownClassification('describe_ontology');
     sendPrecompressed(req, res, entry, 'application/json; charset=utf-8', {
       cacheControl: 'private, no-cache',
     });

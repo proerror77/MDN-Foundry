@@ -24,8 +24,9 @@ Named definitions contribute to the label, including the ontology, object types,
 Discovery includes references in the returned contracts, such as Action results and Function dependencies.
 Resolve typed references only after projection. This includes nested Action rules, SQL relations, pinned value types,
 shared properties, structs, derived link paths and Interface contracts. Descriptions, property names and requested
-names alone do not add labels. If a reference cannot be resolved, omit the label.
-The filtered HTTP definition caches the label and the response together.
+names alone do not add labels. An external provider name is part of its Function or Action.
+When a matching data source exists, include its label too. Omit the label for unresolved ontology references.
+The filtered HTTP definition caches the label and the response together. It warns once per unlabelled cache entry.
 An empty catalogue or evaluation set can still name the ontology. SQL read evidence includes the ontology and every named relation, even when rows are denied.
 
 A masked property can keep its name and have a null value. Its name alone does not raise the label.

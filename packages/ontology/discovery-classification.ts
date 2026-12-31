@@ -26,6 +26,12 @@ export function discoveryClassification(model: Ontology, returned: DiscoveryDefi
     if (definition.classification) labels.add(definition.classification);
   };
   const type = (name: string) => observe(model.objects.get(name) ?? model.interfaces.get(name));
+  // Provider and webhook identifiers can name an external component source.
+  // Only a matching ontology data source has an additional classification.
+  const componentSource = (name: string) => {
+    const definition = model.sources.get(name);
+    if (definition) observe(definition);
+  };
   const values = new Map(model.resolvedDocument.valueTypes?.map(value => [value.apiName + '@' + value.version, value]));
   const structs = new Map(model.resolvedDocument.structTypes?.map(struct => [struct.apiName, struct]));
   // Mirror the typed ObjectRef and pinned value references in resource-mapping.ts.
@@ -105,7 +111,7 @@ export function discoveryClassification(model: Ontology, returned: DiscoveryDefi
     if (action.function) observe(model.functions.get(action.function));
     for (const criterion of action.submissionCriteria ?? []) observe(model.functions.get(criterion.function));
     for (const effect of action.effects ?? []) if ('webhook' in effect) {
-      observe(model.sources.get(effect.webhook.source));
+      componentSource(effect.webhook.source);
       if (effect.webhook.function) observe(model.functions.get(effect.webhook.function));
     }
     if (action.reservation?.sharedSource) observe(model.sources.get(action.reservation.sharedSource));
@@ -127,7 +133,7 @@ export function discoveryClassification(model: Ontology, returned: DiscoveryDefi
   for (const fn of selected(returned.functionTypes)) {
     schema(fn.parameters);
     schema(fn.returns);
-    if (fn.source) observe(model.sources.get(fn.source));
+    if (fn.source) componentSource(fn.source);
     const deps = fn.dependencies;
     deps?.objectTypes?.forEach(type);
     deps?.interfaceTypes?.forEach(type);
