@@ -25,6 +25,23 @@ const names = {
 };
 const label = (name: keyof typeof names): Classification => ({ sensitivity: 'CONFIDENTIAL', compartments: [names[name]] });
 
+function checkLabel(body: string, actual: Classification | undefined, _expected: Classification) {
+  for (const [name, compartment] of Object.entries(names)) {
+    if (body.includes(name)) assert.ok(actual?.compartments.includes(compartment), 'missed ' + name);
+  }
+}
+
+const aggregate: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['catalogue', 'entity'] };
+for (const [defect, actual] of [
+  ['missing label', undefined],
+  ['missing compartment', label('PlatformFixture')],
+  ['wrong sensitivity', { ...aggregate, sensitivity: 'INTERNAL' }],
+] as const) {
+  test('reject an aggregate count with a ' + defect, () => {
+    assert.throws(() => checkLabel('{"count":2}', actual, aggregate), assert.AssertionError);
+  });
+}
+
 test('every measured operation covers each classified name it returns on both transports', async t => {
   const { db, metadata, publisher, close } = await fixture();
   t.after(async () => {
