@@ -52,6 +52,8 @@ import { actionRequestSchema as actionInput, functionRequestSchema as functionIn
 import { ontologyName } from '../../packages/ontology/schema.js';
 import { withoutExternalDispatch } from '../../packages/runtime/external-operations.js';
 import { Access } from '../../packages/runtime/access.js';
+import type { Classification } from '../../packages/ontology/classification.js';
+import { classificationHeader, mcpClassificationKey } from '../../packages/ontology/request-classification.js';
 import { extractOntologyContracts } from '../../packages/runtime/network-federation.js';
 import { InboundListeners } from '../../packages/runtime/inbound-listeners.js';
 import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex } from '../../packages/runtime/agent-catalogue.js';
@@ -96,6 +98,31 @@ const mcpDescription = 'Without arguments it returns a compact index of resource
 const discoverySchema = discoveryOptions.extend({ ontology: z.string().optional() });
 const scenarioCreateInput = createScenarioSchema.safeExtend({ ontology: ontologyName.optional() });
 const serviceRequestBody = z.record(z.string(), z.unknown());
+
+// Require read-time observations before labelling a new operation. Stored results,
+// raw definitions and extension tools may have no record of the original reads.
+export const measuredServices: ReadonlySet<string> = new Set([
+  'workbench_access', 'check_model_clearance', 'list_cleared_models',
+  'read_object', 'follow_links', 'follow_links_batch', 'object_view', 'explore_graph', 'map_objects',
+  'evaluate_set', 'aggregate_set', 'read_time_series', 'read_as_of', 'follow_as_of',
+  'read_materialization', 'materialized_links', 'evaluation_cases_from_set', 'semantic_search', 'full_text_search',
+  'list_datasets', 'get_dataset', 'list_dataset_branches', 'list_dataset_transactions', 'read_dataset_view',
+  'preview_dataset_rows', 'diff_dataset_schemas', 'list_media_sets', 'get_media_set', 'get_media_item', 'list_media_items',
+  'list_data_connections', 'list_input_snapshots', 'preview_input_snapshot', 'preview_pipeline',
+  'get_pipeline_build', 'list_pipeline_builds', 'get_quarantined_row', 'list_quarantined_rows',
+  'get_compute_invocation', 'list_compute_invocations',
+  'get_training_run', 'list_training_runs', 'get_model_artifact', 'list_model_artifacts', 'list_endpoint_model_bindings',
+  'list_compute_outcomes', 'summarize_compute_outcomes', 'compare_canary_outcomes',
+]);
+export const measuredTools: ReadonlySet<string> = new Set([
+  'query_ontology', 'query_ontology_sql', 'evaluate_ontology', 'stream_ontology_function', 'execute_ontology',
+  'describe_ontology', ...Array.from(measuredServices, name => 'ontology_' + name),
+]);
+
+function warnUnknownClassification(operation: string) {
+  console.warn(JSON.stringify({ event: 'classification_unavailable', operation }));
+}
+
 const scenarioDiscardBody = z.object({ revision: z.number().int().positive(), ontology: z.string().optional() });
 const executeOntologyActionInput = codeModeInput.extend({ requestId: submitSchema.shape.requestId });
 const claimTaskDispatchInput = z.strictObject({ taskId: z.uuid(), ...paDispatchClaimSchema.shape });
@@ -335,7 +362,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     });
   }
   app.use(httpCompressionMiddleware());
-  const metadataResponseCache = new BoundedLruCache<string, PrecompressedPayload>(128);
+  const metadataResponseCache = new BoundedLruCache<string, PrecompressedPayload & { classification?: Classification }>(128);
   // Behind a reverse proxy, `req.ip` (the per-address rate limits) is the forwarded client only if the proxy is trusted.
   if (config.EIGOS_TRUST_PROXY) app.set('trust proxy', /^\d+$/.test(config.EIGOS_TRUST_PROXY) ? Number(config.EIGOS_TRUST_PROXY) : config.EIGOS_TRUST_PROXY);
   app.post(['/mcp', '/mcp/:profile'], (req, res, next) => {
@@ -787,7 +814,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     inputSchema: business ? submitSchema : genericSubmitInput,
   };
   const codeMode = new CodeMode();
-  app.post('/ontology/services/:operation',async(req,res)=>{
+  const invokeService = async (req: Request, res: express.Response) => {
     const {_ontology,_organization,...input}=serviceRequestBody.parse(req.body);
     const name=_ontology===undefined?ontologyId:ontologyName.parse(_ontology);
     const org=_organization===undefined?undefined:organizationIdSchema.parse(_organization);
@@ -827,7 +854,25 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       return;
     }
     if (service.httpOnly) res.set('Cache-Control', 'private, no-store');
-    res.json(await service.invoke(principal(req),input,org));
+    return service.invoke(principal(req), input, org);
+  };
+  const measuredHttpRead = <T>(req: Request, res: express.Response, operation: string, run: () => Promise<T>) =>
+    Access.measureRequest(db, principal(req), run, label => {
+      if (label) res.set(classificationHeader, JSON.stringify(label));
+      else warnUnknownClassification(operation);
+    });
+  app.post('/ontology/services/:operation', async (req, res) => {
+    const operation = req.params.operation;
+    const service = services.get(operation);
+    const run = () => invokeService(req, res);
+    if (service && !service.write && measuredServices.has(operation)) {
+      const value = await measuredHttpRead(req, res, operation, run);
+      res.json(value);
+      return;
+    }
+    if (service && !service.write) warnUnknownClassification(operation);
+    const value = await run();
+    if (!res.headersSent) res.json(value);
   });
   // Authenticated Stream Proxy: pushes batches without caller-managed monotonic offsets, idempotent by batchId.
   app.post('/ingest/streams/:ontology/:datasource/:stream', async (req, res) => {
@@ -1188,9 +1233,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     });
     let entry = metadataResponseCache.get(cacheKey);
     if (!entry) {
-      entry = precompressBuffer(Buffer.from(JSON.stringify(access.describe(model)), 'utf8'), { brotliQuality: 4, gzipLevel: 6 });
+      let classification: Classification | undefined;
+      const document = await Access.measureRequest(db, p, async () => {
+        const result = access.describe(model);
+        Access.observeDiscovery(model, result);
+        return result;
+      }, label => { classification = label; });
+      entry = { ...precompressBuffer(Buffer.from(JSON.stringify(document), 'utf8'), { brotliQuality: 4, gzipLevel: 6 }), classification };
       metadataResponseCache.set(cacheKey, entry);
+      if (!classification) warnUnknownClassification('describe_ontology');
     }
+    if (entry.classification) res.set(classificationHeader, JSON.stringify(entry.classification));
     sendPrecompressed(req, res, entry, 'application/json; charset=utf-8', {
       cacheControl: 'private, no-cache',
     });
@@ -1252,7 +1305,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   app.post('/ontology/query', async (req, res) => res.json(await query(principal(req), req.body, req)));
   app.post('/api/v2/ontologies/:ontology/sql/query', async (req, res) => {
     const ontology = ontologyName.parse(String(req.params.ontology));
-    res.json(await sqlQuery(principal(req), req.body, ontology, req));
+    res.json(await measuredHttpRead(req, res, 'query_ontology_sql', () => sqlQuery(principal(req), req.body, ontology, req)));
   });
   mountDatasetRoutes(app, {
     db,
@@ -1273,7 +1326,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   });
   app.post('/ontology/functions', async (req, res) => {
     if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')
-      return res.json(await evaluate(principal(req),req.body));
+      return res.json(await measuredHttpRead(req, res, 'evaluate_ontology', () => evaluate(principal(req), req.body)));
     const closed=new AbortController(), signal=AbortSignal.any([closed.signal,AbortSignal.timeout(30000)]);
     res.once('close',()=>closed.abort());
     res.set({'Content-Type':'text/event-stream','Cache-Control':'no-store','X-Accel-Buffering':'no'});
@@ -1352,11 +1405,13 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
         };
       }
     };
+    const registeredTools = new Set<string>();
     const originalRegisterTool = server.registerTool.bind(server);
     server.registerTool = ((name: string, toolConfig: unknown, cb: unknown) => {
       if (!member && !isToolAllowedInProfile(activeProfile, name)) {
         return undefined as never;
       }
+      registeredTools.add(name);
       return originalRegisterTool(name, toolConfig as never, cb as never);
     }) as McpServer['registerTool'];
     const originalSetRequestHandler = server.server.setRequestHandler.bind(server.server) as (...args: unknown[]) => unknown;
@@ -1395,7 +1450,25 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
           }
           return handler(request, ctx);
         };
-        return originalSetRequestHandler(...args.slice(0, -1), wrapped);
+        // Wrap the SDK handler, including validation, profile denials and tool errors.
+        const classified = async (request: Parameters<typeof wrapped>[0], ctx: unknown) => {
+          const name = request.params?.name;
+          const operation = name && (registeredTools.has(name) || measuredTools.has(name)) ? name : 'tools/call';
+          const run = () => wrapped(request, ctx) as Promise<CallToolResult>;
+          let label: Classification | undefined;
+          const result = measuredTools.has(operation)
+            ? await Access.measureRequest(db, p, run, value => { label = value; })
+            : await run();
+          if (!label) {
+            warnUnknownClassification(operation);
+            if (!result._meta) return result;
+          }
+          const meta = { ...result._meta };
+          if (label) meta[mcpClassificationKey] = label;
+          else delete meta[mcpClassificationKey];
+          return { ...result, _meta: meta };
+        };
+        return originalSetRequestHandler(...args.slice(0, -1), classified);
       }
       return originalSetRequestHandler(...args);
     }) as typeof server.server.setRequestHandler;

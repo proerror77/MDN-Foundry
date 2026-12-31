@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { Conflict, LimitExceededError, NotFound, digest } from '../core/identity.js';
+import { Conflict, InvalidInput, LimitExceededError, NotFound, digest } from '../core/identity.js';
 import type { ObjectData, ObjectRef } from '../ontology/schema.js';
 import type { Database } from './database.js';
 import type { Access } from './access.js';
@@ -153,11 +153,20 @@ export class Materializations {
   async read(access:Access,model:PublishedOntology,id:string,cursor?:string) {
     return this.db.withOwner(access.actorOwner,async()=>{
       const header=await this.header(access,model,id);
-      const token=cursor?z.strictObject({id:z.literal(id),type:z.string(),key:z.string()}).parse(JSON.parse(Buffer.from(cursor,'base64url').toString())):undefined;
-      const args:unknown[]=[id];
-      let clause='';
-      if(token){args.push(token.type,token.key);clause=' AND (type COLLATE "C",id COLLATE "C")>($2,$3)';}
-      const rows=(await this.db.query(`SELECT type,id,revision,properties,provenance FROM ${this.db.schema}.materialized_objects WHERE materialization_id=$1${clause} ORDER BY type COLLATE "C",id COLLATE "C" LIMIT 101`,args)).rows;
+      let offset = 0;
+      if (cursor !== undefined) {
+        try {
+          const token = JSON.parse(Buffer.from(cursor, 'base64url').toString());
+          offset = z.strictObject({ id: z.literal(id), offset: z.number().int().positive() }).parse(token).offset;
+        } catch {
+          throw new InvalidInput('Invalid materialization cursor');
+        }
+      }
+      // Snapshot rows are immutable. Advance by rows scanned, including filtered rows,
+      // without embedding their object keys in the continuation token.
+      const rows = (await this.db.query(`SELECT type,id,revision,properties,provenance
+        FROM ${this.db.schema}.materialized_objects WHERE materialization_id=$1
+        ORDER BY type COLLATE "C",id COLLATE "C" OFFSET $2 LIMIT 101`, [id, offset])).rows;
       const pageRows=rows.slice(0,100);
       const graph=new Objects(this.db,model,access),items:MaterializedObjectData[]=[];
       const refs=pageRows.map(row=>({type:String(row.type),id:String(row.id)}));
@@ -171,8 +180,12 @@ export class Materializations {
         items.push({ref,revision:Number(row.revision),properties,...(provenance?{provenance}:{})});
       }
       await access.refresh(undefined,[model.document.id]);
-      const last=rows[Math.min(rows.length,100)-1];
-      return {id,name:header.name,release:header.release,capturedAt:header.captured_at,items,cursor:rows.length>100?Buffer.from(JSON.stringify({id,type:last!.type,key:last!.id})).toString('base64url'):undefined};
+      const next = rows.length > pageRows.length
+        ? Buffer.from(JSON.stringify({ id, offset: offset + pageRows.length })).toString('base64url')
+        : undefined;
+      // The response names the publication even when there are no visible rows.
+      access.observeRequestClassification(model.document.classification);
+      return {id,name:header.name,release:header.release,capturedAt:header.captured_at,items,cursor:next};
     });
   }
   async links(access:Access,model:PublishedOntology,id:string,after=0) {

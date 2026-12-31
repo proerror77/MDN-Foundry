@@ -461,6 +461,8 @@ export class ScenarioEvaluations {
         release:model.release,
         caseObjectVersions,
       });
+      // Empty sets still return the publication identity.
+      access.observeRequestClassification(model.document.classification);
       return {
         cases,
         total:refs.length,

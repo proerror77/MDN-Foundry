@@ -640,6 +640,13 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
   // 1. Parse, validate read-only SQL, normalize backticks & DECLARE/@param -> $param
   const parsed = parseOntologySql(options.query, model);
 
+  // Read evidence names the ontology and every requested relation, even when
+  // rows are denied. Plans and errors can mention them before any row is read.
+  access.observeRequestClassification(model.document.classification);
+  for (const type of parsed.objectTypes) access.observeRequestClassification(model.object(type).classification);
+  for (const name of parsed.interfaces) access.observeRequestClassification(model.interfaces.get(name)?.classification);
+  for (const name of parsed.linkTypes) access.observeRequestClassification(model.links.get(name)?.classification);
+
   // 2. Merge DECLARE defaults with caller parameters and verify all referenced parameters are bound
   const mergedParams: Record<string, SqlParamValue> = { ...parsed.declaredDefaults };
   if (options.parameters) {
