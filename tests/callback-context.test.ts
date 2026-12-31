@@ -16,6 +16,7 @@ import { activeProviderResilienceScope } from '../packages/runtime/external-oper
 import { FunctionCallbacks } from '../packages/runtime/function-callbacks.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { runWithoutComputeBridge, type FunctionContext, type FunctionHandler } from '../packages/runtime/functions.js';
+import { setModelClearance } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { closeSandboxFunctionWorkers, computeFunctionSourceDigest, executeSandboxedFunction } from '../packages/runtime/sandbox-function-runner.js';
@@ -119,13 +120,15 @@ test('a callback read joins the current proposal evidence', async t => {
 for (const clearance of [internalClassification, confidential]) {
   test(`a Foundry model with ${clearance.sensitivity} clearance checks both direct and callback Function reads`, async t => {
     const { db, metadata, runtime } = await classified(t);
+    const provider = 'fixture-provider', model = 'fixture-local';
+    await setModelClearance(db, { owner: principal.owner, provider, model, clearance });
     const tasks = new Tasks(db, metadata);
     await tasks.submit(principal, { requestId: 'model-call', message: 'Read CallbackName and DirectName' });
     const task = await tasks.claim();
     assert.ok(task);
     const outcomes: unknown[] = [];
     const agent = new OntologyAgent(db, metadata, tasks, runtime, {
-      model: 'fixture-local',
+      provider, model,
       async run(_prompt, tools) {
         for (const name of ['DirectName', 'CallbackName']) {
           const [outcome] = await Promise.allSettled([tools.get('evaluate_function')!.invoke({ function: name, input: {} })]);
