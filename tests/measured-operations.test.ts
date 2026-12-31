@@ -120,8 +120,11 @@ test('measured responses on HTTP and MCP', async t => {
   const type = 'SampleEntity', link = 'connectedSamples';
   const text = { description: 'Text', schema: { type: 'string' }, required: true };
   const document: OntologyDocument = {
-    id: 'PlatformFixture', version: 'DistinctCatalogueVersion', classification: label('PlatformFixture'), interfaceTypes: [], dataSources: [],
-    objectTypes: [{ apiName: type, displayName: 'Entity', description: 'Sample', primaryKey: 'id', titleProperty: 'id', interfaces: {},
+    id: 'PlatformFixture', version: 'DistinctCatalogueVersion', classification: label('PlatformFixture'), dataSources: [],
+    interfaceTypes: [{ apiName: 'SampleIdentity', description: 'Entity identifiers', optionalProperties: [], links: {}, actions: {},
+      properties: { maskedAlias: { ...text, classification: label('specialField') } } }],
+    objectTypes: [{ apiName: type, displayName: 'Entity', description: 'Sample', primaryKey: 'id', titleProperty: 'id',
+      interfaces: { SampleIdentity: { properties: { maskedAlias: 'id' }, links: {}, actions: {} } },
       classification: label(type), properties: { id: text, specialField: { ...text, classification: label('specialField') },
         coordinates: { description: 'Location', required: false, schema: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' } } } },
       } }],
@@ -372,4 +375,15 @@ test('measured responses on HTTP and MCP', async t => {
     assert.doesNotMatch(JSON.stringify(result.content), /specialField/);
     checkLabel(result._meta?.['mdn.foundry/classification'], aggregate, 'select id');
   });
+  for (const at of [undefined, asOf]) {
+    await t.test('masked interface column names contribute their own label' + (at ? ' in history' : ''), async () => {
+      await hide(['field']);
+      const result = await callTool('query_ontology', { query: { type: 'SampleIdentity', asOf: at } });
+      assert.ok(!result.isError, JSON.stringify(result.content));
+      const page = JSON.parse((result.content as { text: string }[])[0]!.text);
+      assert.ok(page.items.length > 0);
+      assert.equal(page.items[0].properties.maskedAlias, null);
+      checkLabel(result._meta?.['mdn.foundry/classification'], fields, 'masked interface property');
+    });
+  }
 });
