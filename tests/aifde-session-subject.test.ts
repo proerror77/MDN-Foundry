@@ -37,7 +37,7 @@ for (const token of ['synthetic-operator', undefined]) {
       return (path: string, post = false) => fetch(url + '/workbench/aifde/' + path, {
         method: post ? 'POST' : 'GET', headers: { authorization: 'Bearer synthetic', 'x-mdn-agents-subject': 'untrusted',
           'content-type': 'application/json' },
-        ...(post && { body: JSON.stringify({ message: 'hello', created_by: 'untrusted' }) }),
+        ...(post && { body: JSON.stringify(path.startsWith('evolve/') ? {} : { message: 'hello', created_by: 'untrusted' }) }),
       });
     };
     const first = await start('person-1');
@@ -63,7 +63,7 @@ for (const token of ['synthetic-operator', undefined]) {
     assert.equal((await noSubject('sessions', true)).status, 401);
     assert.equal((await noSubject('sessions/fixture/events')).status, 401);
     assert.equal(calls.length, before);
-    await noSubject('evolve/runs/preview-brief', true);
+    assert.equal((await noSubject('evolve/runs/preview-brief', true)).status, 200);
     assert.equal(calls.at(-1)?.subject, 'owner-digest');
   });
 }

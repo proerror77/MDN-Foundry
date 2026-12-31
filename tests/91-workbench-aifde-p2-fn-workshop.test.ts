@@ -278,6 +278,10 @@ async function startP2MockMdnAgents(
       return;
     }
 
+    const detail = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'GET' && detail && sessions.has(detail[1]!)) {
+      return sendJson(res, 200, { id: detail[1], created_by: 'p2-operator' });
+    }
     if (req.method === 'POST' && url.pathname === '/api/sessions') {
       const body = (await readJson(req)) ?? {};
       const id = `sess-p2-${++seqCounter}`;
@@ -293,7 +297,7 @@ async function startP2MockMdnAgents(
         });
       }
       sessions.set(id, sess);
-      sendJson(res, 201, { id, mode, title: body.title ?? 'P2 Session' });
+      sendJson(res, 201, { id, created_by: req.headers['x-mdn-agents-subject'], mode, title: body.title ?? 'P2 Session' });
       return;
     }
 
@@ -443,7 +447,7 @@ async function setupP2LabHost(
 
   const doc = p2LabOntology();
   const model = new Ontology(doc);
-  const adminPrincipal = { owner: 'user:p2-operator', scopes: ['ontology:read', 'ontology:write'] };
+  const adminPrincipal = { owner: 'user:p2-operator', subject: 'p2-operator', scopes: ['ontology:read', 'ontology:write'] };
 
   await setGrants(f.db, adminPrincipal.owner, [
     ...businessGrants(model),
