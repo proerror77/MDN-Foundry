@@ -110,7 +110,7 @@ const measuredServices = new Set([
   'preview_dataset_rows', 'diff_dataset_schemas', 'list_media_sets', 'get_media_set', 'get_media_item', 'list_media_items',
   'list_data_connections', 'list_input_snapshots', 'preview_input_snapshot', 'preview_pipeline',
   'get_pipeline_build', 'list_pipeline_builds', 'get_quarantined_row', 'list_quarantined_rows',
-  'list_resources', 'resource_lineage', 'ocpm_mine', 'get_compute_invocation', 'list_compute_invocations',
+  'ocpm_mine', 'get_compute_invocation', 'list_compute_invocations',
   'get_training_run', 'list_training_runs', 'get_model_artifact', 'list_model_artifacts', 'list_endpoint_model_bindings',
   'list_compute_outcomes', 'summarize_compute_outcomes', 'compare_canary_outcomes',
 ]);

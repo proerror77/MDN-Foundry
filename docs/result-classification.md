@@ -24,6 +24,7 @@ The [gateway's measuredServices and measuredTools sets](../apps/gateway/host.ts)
 The same service list covers HTTP and the corresponding `ontology_*` MCP tools.
 
 - Raw definitions and full administrative discovery can return unprojected metadata.
+- `list_resources` and `resource_lineage` include catalogue definitions without recording all their classifications.
 - Cached introspection (`installed_solution_views`, `list_pipelines`, `machinery_processes`, `machinery_reviews`)
   can return a stored response without the original observations.
 - Task and action receipts, workflow and scenario history, staged jobs and other administrative records

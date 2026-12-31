@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
+import { foundryObjectTypeRid } from '../packages/core/rid.js';
 import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -145,3 +146,21 @@ test('discovery observes the visible catalogue and a suppressed read still raise
   assert.equal(error.isError, true);
   assert.deepEqual(error._meta?.[key], hr);
 });
+
+for (const [name, input] of [
+  ['list_resources', { query: 'Payroll' }],
+  ['resource_lineage', { rid: foundryObjectTypeRid('PlatformFixture', 'Payroll') }],
+] as const) {
+  test(`${name} omits the label for a catalogue containing a classified type`, async t => {
+    const { post, call } = await gateway(t);
+    const warn = t.mock.method(console, 'warn', () => {});
+    const http = await post('/ontology/services/' + name, input);
+    assert.equal(http.status, 200);
+    assert.match(await http.text(), /Payroll/);
+    const result = await call('ontology_' + name, input);
+    assert.equal(Boolean(result.isError), false, result.content[0]!.text);
+    assert.match(result.content[0]!.text, /Payroll/);
+    assert.deepEqual([http.headers.get('mdn-classification'), result._meta?.[key]], [null, undefined]);
+    assert.deepEqual(warn.mock.calls.map(c => JSON.parse(c.arguments[0]).operation), [name, 'ontology_' + name]);
+  });
+}
