@@ -28,7 +28,29 @@ export function discoveryClassification(model: Ontology, returned: DiscoveryDefi
   const type = (name: string) => observe(model.objects.get(name) ?? model.interfaces.get(name));
   const values = new Map(model.resolvedDocument.valueTypes?.map(value => [value.apiName + '@' + value.version, value]));
   const structs = new Map(model.resolvedDocument.structTypes?.map(struct => [struct.apiName, struct]));
-  const parameters = (contract: { objectParameters?: Record<string, string>; objectListParameters?: Record<string, string> }) => {
+  // Mirror the typed ObjectRef and pinned value references in resource-mapping.ts.
+  // Traverse schema keywords only, so properties, examples and descriptions stay data.
+  const schema = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const value = node as Record<string, unknown>;
+    const pinned = value.valueType as { name: string; version: string } | undefined;
+    if (pinned) observe(values.get(pinned.name + '@' + pinned.version));
+    const fields = value.properties as Record<string, Record<string, unknown>> | undefined;
+    if (fields?.id && fields.type) {
+      const discriminator = fields.type;
+      for (const name of [discriminator.const, ...(Array.isArray(discriminator.enum) ? discriminator.enum : [])]) {
+        if (typeof name === 'string' && (model.objects.has(name) || model.interfaces.has(name))) type(name);
+      }
+    }
+    for (const key of ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas',
+      'allOf', 'anyOf', 'oneOf', 'prefixItems']) {
+      const children = value[key];
+      if (children && typeof children === 'object') Object.values(children).forEach(schema);
+    }
+    for (const key of ['items', 'additionalProperties', 'contains', 'not', 'if', 'then', 'else', 'propertyNames']) schema(value[key]);
+  };
+  const parameters = (contract: { parameters?: unknown; objectParameters?: Record<string, string>; objectListParameters?: Record<string, string> }) => {
+    schema(contract.parameters);
     Object.values(contract.objectParameters ?? {}).forEach(type);
     Object.values(contract.objectListParameters ?? {}).forEach(type);
   };
@@ -59,6 +81,7 @@ export function discoveryClassification(model: Ontology, returned: DiscoveryDefi
     }
   };
   const property = (owner: string, field: Property) => {
+    schema(field.schema);
     if (field.sharedProperty) observe(model.sharedProperty(field.sharedProperty));
     if (field.valueType) observe(values.get(field.valueType.name + '@' + field.valueType.version));
     if (field.struct) observe(structs.get(field.struct.type));
@@ -70,6 +93,8 @@ export function discoveryClassification(model: Ontology, returned: DiscoveryDefi
     }
   }
   for (const item of selected(returned.sharedProperties)) property(item.apiName, item);
+  for (const item of selected(returned.valueTypes)) schema(item.schema);
+  for (const item of selected(returned.structTypes)) Object.values(item.fields).forEach(schema);
   for (const iface of selected(returned.interfaceTypes)) {
     for (const name of iface.extends ?? []) observe(model.interfaces.get(name));
     Object.values(iface.actions ?? {}).forEach(parameters);
@@ -100,6 +125,8 @@ export function discoveryClassification(model: Ontology, returned: DiscoveryDefi
     }
   }
   for (const fn of selected(returned.functionTypes)) {
+    schema(fn.parameters);
+    schema(fn.returns);
     if (fn.source) observe(model.sources.get(fn.source));
     const deps = fn.dependencies;
     deps?.objectTypes?.forEach(type);

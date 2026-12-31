@@ -106,9 +106,9 @@ function discoveryDocument(): OntologyDocument {
         returns: { type: 'array', items: { type: 'object', properties: {
           type: { enum: ['ReturnSchemaRecord'] }, id: { type: 'string' } } } },
         dependencies: {
-        objectTypes: ['DependencyRecord'], interfaceTypes: ['DependencyContract'], linkTypes: ['DependencyLink'],
-        functions: ['DependencyFunction'], dataSources: ['DependencySource'], actions: ['DependencyAction'],
-      } },
+          objectTypes: ['DependencyRecord'], interfaceTypes: ['DependencyContract'], linkTypes: ['DependencyLink'],
+          functions: ['DependencyFunction'], dataSources: ['DependencySource'], actions: ['DependencyAction'],
+        } },
       { ...fn('VisibleSql'), version: '1.0.0', implementation: { kind: 'ontology_sql',
         sql: 'SELECT 1 FROM "SqlRecord", "SqlContract", "links"."SqlLink"' } },
       { ...fn('VisibleDescription'), description: 'DescriptionOnly' },
