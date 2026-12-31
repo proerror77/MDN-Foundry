@@ -3,10 +3,40 @@ import { Conflict, InvalidInput, digest } from '../core/identity.js';
 import type { Database, Sql } from './database.js';
 import type { ProcessNotificationRecord } from './process-notifications.js';
 
-// Agents settles a stranded initialization only once it is older than five minutes.
-// Poll once more past that boundary, but keep transport retries bounded separately.
-export function agentRunAttemptLimit(httpStatus: number | null, code: string | null) {
-  return httpStatus === 200 && code === 'initializing' ? 7 : 5;
+const TRANSPORT_LIMIT = 5;
+// Seven one-minute polls reach beyond the receiver's five-minute recovery window.
+const INITIALIZING_LIMIT = 7;
+
+export async function agentRunAttempts(db: Database, notification: ProcessNotificationRecord, tx: Sql) {
+  // The inbox retains a prior run ID across later errors. Only a single receipt
+  // in the attempt history can establish an initialization or a failed run.
+  let initializing = 0;
+  if (notification.attemptCount) {
+    const { rows: [history] } = await db.query<{ initializing: number; failed: boolean }>(
+      `SELECT count(*) FILTER (WHERE business_code = 'initializing')::int AS initializing,
+              bool_or(business_code = 'run_failed') AS failed
+         FROM ${db.schema}.process_notification_delivery_attempts
+        WHERE notification_id = $1 AND egress_type = 'agent_run'
+          AND http_status = 200 AND receipt_id IS NOT NULL`,
+      [notification.id], tx,
+    );
+    if (history!.failed) throw new Conflict('The agent run failed. Retrying this delivery would return the same failed run');
+    initializing = history!.initializing;
+  }
+  // A worker can exit after reserving an attempt but before recording a receipt.
+  // Such gaps still count against the transport limit.
+  const transport = notification.attemptCount - initializing;
+  return { initializing, transport, exhausted: initializing >= INITIALIZING_LIMIT || transport >= TRANSPORT_LIMIT };
+}
+
+export function agentRunRetryAt(
+  attempts: Awaited<ReturnType<typeof agentRunAttempts>>, initializing: boolean, now: Date,
+): Date | undefined {
+  // Even a manual call that switches categories cannot reopen an exhausted series.
+  if (attempts.exhausted) return;
+  if (initializing ? attempts.initializing + 1 >= INITIALIZING_LIMIT : attempts.transport + 1 >= TRANSPORT_LIMIT) return;
+  const minutes = initializing ? 1 : 2 ** attempts.transport;
+  return new Date(now.getTime() + minutes * 60_000);
 }
 
 export class AgentTargetUnavailable extends Conflict {
@@ -54,24 +84,22 @@ export function agentRunPayload(notification: ProcessNotificationRecord, workflo
 
 // Only fixed codes leave the transport boundary. Native error messages can include
 // the destination, certificate details or other configuration.
-const connectionErrors = new Set([
+const transportErrors = new Set([
   'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH',
   'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'ERR_TLS_CERT_ALTNAME_INVALID',
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'TIMEOUT', 'ABORT_ERR',
 ]);
-const transferErrors = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'TIMEOUT', 'ABORT_ERR']);
 
 export function agentRunTransportFailure(error: unknown) {
-  const detail = error as (NodeJS.ErrnoException & { afterSend?: boolean }) | undefined;
+  const detail = error as (NodeJS.ErrnoException & { connectionReady?: boolean }) | undefined;
   const unresolved = error instanceof InvalidInput && error.message.includes('did not resolve');
   if (error instanceof InvalidInput && !unresolved) {
     return { retry: false, afterSend: false, error: 'Agent run address denied by network policy' };
   }
   const code = unresolved ? 'ENOTFOUND' : detail?.code ?? '';
-  // Socket bytesWritten can include buffered bytes before TCP connect succeeds.
-  const beforeSend = connectionErrors.has(code);
-  const safeCode = beforeSend || transferErrors.has(code) ? code : 'UNKNOWN';
-  return { retry: true, afterSend: !beforeSend && Boolean(detail?.afterSend), error: 'run_transport_error: ' + safeCode };
+  const safeCode = transportErrors.has(code) ? code : 'UNKNOWN';
+  return { retry: true, afterSend: Boolean(detail?.connectionReady), error: 'run_transport_error: ' + safeCode };
 }
 
 const runResponse = z.object({ id: z.uuid(), status: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) });
@@ -95,7 +123,7 @@ export function agentRunReceipt(status: number, bytes: Buffer) {
   }
   if (status >= 500 || (status >= 200 && status < 300))
     return result('delivery_unknown', 'delivery_unknown', 'HTTP_' + status, null, true);
-  const parsed = errorCode.safeParse(json?.code ?? json?.error?.code ?? json?.error);
+  const parsed = errorCode.safeParse(json?.code);
   const code = parsed.success ? parsed.data : 'HTTP_' + status;
   return result('transport_rejected', status === 429 ? 'pending' : 'rejected', code, null, status === 429);
 }

@@ -9,7 +9,8 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScop
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
 import {
-  agentBinding, agentBindingSchema, agentDestination, agentRunAttemptLimit, agentRunPayload, agentRunReceipt, agentRunTransportFailure,
+  agentBinding, agentBindingSchema, agentDestination, agentRunAttempts, agentRunPayload, agentRunReceipt,
+  agentRunRetryAt, agentRunTransportFailure,
 } from './agent-run-egress.js';
 import { DataHealthEngine } from './data-health.js';
 import { decodeWorkerPrincipal } from './stored-principal.js';
@@ -515,6 +516,7 @@ async function pinnedEgressPost(
   return new Promise<HttpPostResult>((resolvePromise, rejectPromise) => {
     let settled = false;
     let requestSent = false;
+    let connectionReady = false;
     let activeSocket: { bytesWritten?: number } | undefined;
 
     const didSend = () => requestSent || Boolean(activeSocket && (activeSocket.bytesWritten ?? 0) > 0);
@@ -524,6 +526,7 @@ async function pinnedEgressPost(
       settled = true;
       clearTimeout(timer);
       if (options.signal) options.signal.removeEventListener('abort', onAbort);
+      if (err instanceof Error) Object.assign(err, { connectionReady });
       if (err !== undefined) rejectPromise(err);
       else resolvePromise(result!);
     };
@@ -587,6 +590,9 @@ async function pinnedEgressPost(
 
     req.on('socket', socket => {
       activeSocket = socket;
+      // A fresh socket can buffer bytes before TCP or TLS is ready. After
+      // readiness even a routing error can occur while reading the receipt.
+      socket.once(url.protocol === 'https:' ? 'secureConnect' : 'connect', () => { connectionReady = true; });
     });
 
     const onAbort = () => {
@@ -1389,9 +1395,7 @@ export class NotificationEgressDispatcher {
           throw new Conflict('Notification delivery is in rejected state; pass allowRetryRejected=true to retry');
         }
         const agent = notification.egressType === 'agent_run';
-        if (agent && notification.lastBusinessCode === 'run_failed' && notification.deliveryReceiptId) {
-          throw new Conflict('The agent run failed. Retrying this delivery would return the same failed run');
-        }
+        const agentAttempts = agent ? await agentRunAttempts(this.db, notification, tx) : undefined;
         const existingClaim = row.delivery_claim_token == null ? null : String(row.delivery_claim_token);
         const existingClaimExpiresMs = row.delivery_claim_expires_at == null
           ? 0
@@ -1416,8 +1420,7 @@ export class NotificationEgressDispatcher {
         // Never reinterpret an ordinary notification as a run, or fall back to a webhook
         // if the registered target is changed or removed. Validate before resolving a secret.
         let denied: string | undefined;
-        const exhausted = automatic && notification.attemptCount >=
-          agentRunAttemptLimit(notification.lastHttpStatus, notification.lastBusinessCode);
+        const exhausted = automatic && agentAttempts?.exhausted;
         if (exhausted) {
           if (!existingClaim) throw new Conflict('Agent run delivery attempt limit reached');
           // A worker exited during its last allowed attempt. Settle the expired claim without another POST.
@@ -1588,6 +1591,7 @@ export class NotificationEgressDispatcher {
           target,
           egressType,
           parsedUrl,
+          agentAttempts,
           agentBody: agent ? agentRunPayload(notification, target.workflow!, processTriggerSchema.parse(row.trigger).revision) : undefined,
           claimLeaseMs,
           wasUnknown: notification.deliveryState === 'delivery_unknown',
@@ -1696,7 +1700,8 @@ export class NotificationEgressDispatcher {
               egressTarget: target.name,
               egressType,
               outcome: 'transport_rejected' as const,
-              deliveryState: current.deliveryState === 'delivery_unknown' ? 'delivery_unknown' as const : 'rejected' as const,
+              deliveryState: egressType === 'agent_run' && current.deliveryState === 'delivery_unknown'
+                ? 'delivery_unknown' as const : 'rejected' as const,
               attemptCount: nextAttempt,
               httpStatus: null,
               businessCode: null,
@@ -1880,7 +1885,8 @@ export class NotificationEgressDispatcher {
               egressTarget: target.name,
               egressType,
               outcome: 'transport_rejected' as const,
-              deliveryState: current.deliveryState === 'delivery_unknown' ? 'delivery_unknown' as const : 'rejected' as const,
+              deliveryState: egressType === 'agent_run' && current.deliveryState === 'delivery_unknown'
+                ? 'delivery_unknown' as const : 'rejected' as const,
               attemptCount: attemptNumber,
               httpStatus: null,
               businessCode: null,
@@ -2026,10 +2032,9 @@ export class NotificationEgressDispatcher {
     // A keyed 200 with a failed run is authoritative even after a lost response.
     const confirmedFailure = egressType === 'agent_run' && httpStatus === 200 && businessCode === 'run_failed' && !!receiptId;
     const resolvedByRetry = wasUnknown && (resultingState === 'delivered' || confirmedFailure);
-    // One manual replay after exhaustion must not restart polling, even on initializing.
-    const alreadyExhausted = notification.attemptCount >= agentRunAttemptLimit(notification.lastHttpStatus, notification.lastBusinessCode);
-    const retryAt = retry && !alreadyExhausted && attemptNumber < agentRunAttemptLimit(httpStatus, businessCode)
-      ? new Date(finishedAt.getTime() + 60_000 * (httpStatus === 200 && businessCode === 'initializing' ? 1 : 2 ** (attemptNumber - 1)))
+    const initializing = httpStatus === 200 && businessCode === 'initializing' && !!receiptId;
+    const retryAt = retry && claimed.agentAttempts
+      ? agentRunRetryAt(claimed.agentAttempts, initializing, finishedAt)
       : undefined;
     if (resultingState === 'pending' && !retryAt) resultingState = 'rejected';
     const effectiveState = wasUnknown && !resolvedByRetry ? 'delivery_unknown' : resultingState;
