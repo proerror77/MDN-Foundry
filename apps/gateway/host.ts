@@ -362,7 +362,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     });
   }
   app.use(httpCompressionMiddleware());
-  const metadataResponseCache = new BoundedLruCache<string, PrecompressedPayload>(128);
+  const metadataResponseCache = new BoundedLruCache<string, PrecompressedPayload & { classification?: Classification }>(128);
   // Behind a reverse proxy, `req.ip` (the per-address rate limits) is the forwarded client only if the proxy is trusted.
   if (config.EIGOS_TRUST_PROXY) app.set('trust proxy', /^\d+$/.test(config.EIGOS_TRUST_PROXY) ? Number(config.EIGOS_TRUST_PROXY) : config.EIGOS_TRUST_PROXY);
   app.post(['/mcp', '/mcp/:profile'], (req, res, next) => {
@@ -1233,9 +1233,17 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
     });
     let entry = metadataResponseCache.get(cacheKey);
     if (!entry) {
-      entry = precompressBuffer(Buffer.from(JSON.stringify(access.describe(model)), 'utf8'), { brotliQuality: 4, gzipLevel: 6 });
+      let classification: Classification | undefined;
+      const document = await Access.measureRequest(db, p, async () => {
+        const result = access.describe(model);
+        Access.observeDiscovery(model, result);
+        return result;
+      }, label => { classification = label; });
+      entry = { ...precompressBuffer(Buffer.from(JSON.stringify(document), 'utf8'), { brotliQuality: 4, gzipLevel: 6 }), classification };
       metadataResponseCache.set(cacheKey, entry);
     }
+    if (entry.classification) res.set(classificationHeader, JSON.stringify(entry.classification));
+    else warnUnknownClassification('describe_ontology');
     sendPrecompressed(req, res, entry, 'application/json; charset=utf-8', {
       cacheControl: 'private, no-cache',
     });
@@ -1490,15 +1498,6 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       if (!member && !readScope) access.require(model.document.id, 'view_definition', model.document.id);
       const document = access.describe(model, member);
       const base = query || names ? discoverOntology(model, document, { query, names }) : ontologyIndex(model, document);
-      if ('resources' in base) {
-        // Contracts can name definitions that were filtered out of the catalogue,
-        // including Action results, rules and Function dependencies. Match only
-        // returned identifiers, never the search text or requested names.
-        const identifiers = new Set(JSON.stringify(base.resources).match(/[A-Za-z0-9]+/g));
-        for (const collection of [model.objects, model.interfaces, model.links, model.actions, model.functions, model.sources]) {
-          for (const name of identifiers) access.observeRequestClassification(collection.get(name)?.classification);
-        }
-      }
       const sqlHints = {
         dialect: 'Ontology SQL (DataFusion)',
         ...(document.objectTypes.length ? { objectTypes: document.objectTypes.slice(0, 16).map(t => `"${t.apiName}"`) } : {}),

@@ -1,0 +1,119 @@
+import { combineClassification, type Classification } from './classification.js';
+import type { Ontology } from './model.js';
+import type { DerivedExpression, OntologyDocument } from './schema.js';
+import { parseOntologySql } from './sql.js';
+
+type Contract<T extends { apiName: string }> = Pick<T, 'apiName'> & Partial<T>;
+type Interface = OntologyDocument['interfaceTypes'][number];
+type Property = Interface['properties'][string];
+export type DiscoveryDefinitions = Partial<Pick<OntologyDocument, 'objectTypes' | 'linkTypes' | 'sharedProperties' | 'valueTypes' | 'structTypes'>> & {
+  interfaceTypes?: (Contract<Omit<Interface, 'properties'>> & { properties?: Interface['properties'] | string[] })[];
+  actionTypes?: Contract<OntologyDocument['actionTypes'][number]>[];
+  functionTypes?: Contract<OntologyDocument['functionTypes'][number]>[];
+};
+
+/**
+ * A visible contract can reference a definition omitted by the catalogue filters.
+ * Follow only references in the returned projection, never the referenced definition's
+ * own dependencies, descriptions, property keys, literal values or caller input.
+ */
+export function discoveryClassification(model: Ontology, returned: DiscoveryDefinitions, names?: ReadonlySet<string>) {
+  const selected = <T extends { apiName: string }>(items?: T[]) =>
+    names ? items?.filter(item => names.has(item.apiName)) ?? [] : items ?? [];
+  const labels = new Set<Classification>();
+  const observe = (definition: { classification?: Classification } | undefined) => {
+    if (!definition) throw new Error('Unresolved discovery reference');
+    if (definition.classification) labels.add(definition.classification);
+  };
+  const type = (name: string) => observe(model.objects.get(name) ?? model.interfaces.get(name));
+  const values = new Map(model.resolvedDocument.valueTypes?.map(value => [value.apiName + '@' + value.version, value]));
+  const structs = new Map(model.resolvedDocument.structTypes?.map(struct => [struct.apiName, struct]));
+  const parameters = (contract: { objectParameters?: Record<string, string>; objectListParameters?: Record<string, string> }) => {
+    Object.values(contract.objectParameters ?? {}).forEach(type);
+    Object.values(contract.objectListParameters ?? {}).forEach(type);
+  };
+  const derived = (owner: string, node: DerivedExpression): void => {
+    switch (node.op) {
+      case 'linked': {
+        let current = owner;
+        for (const hop of node.path) {
+          if (hop.as) observe(model.interfaces.get(hop.as));
+          if (model.interfaces.has(current)) {
+            const target = model.interfaces.get(hop.as ?? current)?.links[hop.link]?.target;
+            if (!target) throw new Error('Unresolved discovery navigation');
+            current = target;
+          } else {
+            const next = model.navigation(current, hop.link, hop.as);
+            observe(model.links.get(next.link));
+            current = next.target;
+          }
+        }
+        return;
+      }
+      case 'case':
+        for (const branch of node.branches) { derived(owner, branch.when); derived(owner, branch.then); }
+        return derived(owner, node.else);
+      case 'coalesce': derived(owner, node.value); return derived(owner, node.fallback);
+      case 'property': case 'literal': case 'timeseries': return;
+      default: derived(owner, node.left); derived(owner, node.right);
+    }
+  };
+  const property = (owner: string, field: Property) => {
+    if (field.sharedProperty) observe(model.sharedProperty(field.sharedProperty));
+    if (field.valueType) observe(values.get(field.valueType.name + '@' + field.valueType.version));
+    if (field.struct) observe(structs.get(field.struct.type));
+    if (field.derived) derived(owner, field.derived);
+  };
+  for (const item of [...selected(returned.objectTypes), ...selected(returned.interfaceTypes), ...selected(returned.linkTypes)]) {
+    if (item.properties && !Array.isArray(item.properties)) {
+      for (const field of Object.values(item.properties)) property(item.apiName, field);
+    }
+  }
+  for (const item of selected(returned.sharedProperties)) property(item.apiName, item);
+  for (const iface of selected(returned.interfaceTypes)) {
+    for (const name of iface.extends ?? []) observe(model.interfaces.get(name));
+    Object.values(iface.actions ?? {}).forEach(parameters);
+  }
+  for (const action of selected(returned.actionTypes)) {
+    parameters(action);
+    if (action.result) type(action.result.type);
+    if (action.function) observe(model.functions.get(action.function));
+    for (const criterion of action.submissionCriteria ?? []) observe(model.functions.get(criterion.function));
+    for (const effect of action.effects ?? []) if ('webhook' in effect) {
+      observe(model.sources.get(effect.webhook.source));
+      if (effect.webhook.function) observe(model.functions.get(effect.webhook.function));
+    }
+    if (action.reservation?.sharedSource) observe(model.sources.get(action.reservation.sharedSource));
+    for (const outer of action.rules ?? []) {
+      for (const rule of outer.op === 'forEachObject' ? outer.rules : [outer]) {
+        if (rule.op === 'createObject') type(rule.object.type);
+        if (rule.op === 'addLink' || rule.op === 'removeLink') {
+          observe(model.links.get(rule.link));
+          if ('type' in rule.from) type(rule.from.type);
+          if ('type' in rule.to) type(rule.to.type);
+        }
+        if (rule.op === 'applyScenario') {
+          rule.objectTypes.forEach(type);
+          for (const link of rule.linkTypes) observe(model.links.get(link));
+        }
+      }
+    }
+  }
+  for (const fn of selected(returned.functionTypes)) {
+    if (fn.source) observe(model.sources.get(fn.source));
+    const deps = fn.dependencies;
+    deps?.objectTypes?.forEach(type);
+    deps?.interfaceTypes?.forEach(type);
+    for (const name of deps?.linkTypes ?? []) observe(model.links.get(name));
+    for (const name of deps?.actions ?? []) observe(model.actions.get(name));
+    for (const name of deps?.functions ?? []) observe(model.functions.get(name));
+    for (const name of deps?.dataSources ?? []) observe(model.sources.get(name));
+    if (fn.implementation?.kind === 'ontology_sql') {
+      const sql = parseOntologySql(fn.implementation.sql, model);
+      sql.objectTypes.forEach(type);
+      sql.interfaces.forEach(type);
+      for (const name of sql.linkTypes) observe(model.links.get(name));
+    }
+  }
+  return combineClassification(...labels);
+}

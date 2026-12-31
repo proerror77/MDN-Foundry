@@ -8,6 +8,7 @@ import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
 import { allowsClassification, classificationSchema, combineClassification, internalClassification, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
 import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from '../ontology/decision-definition.js';
+import { discoveryClassification, type DiscoveryDefinitions } from '../ontology/discovery-classification.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import type { Ontology } from '../ontology/model.js';
 import { processLogTarget } from '../ontology/process-definition.js';
@@ -798,6 +799,17 @@ export class Access {
         finish(requestClassification(request.observed ? [request.observed] : [], request.cap, request.measurable));
       }
     });
+  }
+
+  /** References in the returned projection change only the gateway label. */
+  static observeDiscovery(model: Ontology, definitions: DiscoveryDefinitions, names?: ReadonlySet<string>) {
+    const request = egressScopes.getStore()?.request;
+    if (!request?.measurable) return;
+    try {
+      request.observed = combineClassification(request.observed, discoveryClassification(model, definitions, names));
+    } catch {
+      request.measurable = false;
+    }
   }
 
   static unmeasuredRead() {

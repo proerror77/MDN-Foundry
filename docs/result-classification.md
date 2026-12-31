@@ -1,7 +1,7 @@
 # Classification of gateway reads
 
 MCP `tools/call` places the label in `result._meta["mdn.foundry/classification"]`.
-HTTP reads under `/ontology/services/*` and `/api/v2/ontologies/:ontology/sql/query` send the same JSON in `mdn-classification`.
+HTTP reads of `GET /ontology`, `/ontology/services/*` and `/api/v2/ontologies/:ontology/sql/query` send the same JSON in `mdn-classification`.
 Both include errors returned by the operation. An error can contain data from an earlier read.
 
 ```json
@@ -22,7 +22,10 @@ or cannot be measured. It logs one `classification_unavailable` warning with onl
 The gateway records queries, SQL, Functions, code mode and filtered discovery.
 Named definitions contribute to the label, including the ontology, object types, interfaces, links, actions and Functions.
 Discovery includes references in the returned contracts, such as Action results and Function dependencies.
-An identifier in a returned description can conservatively raise the label. The requested names alone do not.
+Resolve typed references only after projection. This includes nested Action rules, SQL relations, pinned value types,
+shared properties, structs, derived link paths and Interface contracts. Descriptions, property names and requested
+names alone do not add labels. If a reference cannot be resolved, omit the label.
+The filtered HTTP definition caches the label and the response together.
 An empty catalogue or evaluation set can still name the ontology. SQL read evidence includes the ontology and every named relation, even when rows are denied.
 
 A masked property can keep its name and have a null value. Its name alone does not raise the label.
