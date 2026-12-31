@@ -15,6 +15,7 @@ import { Datasets } from '../packages/runtime/datasets.js';
 import { Materializations } from '../packages/runtime/materializations.js';
 import { MediaSets } from '../packages/runtime/media-sets.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -26,7 +27,10 @@ const label = (name: keyof typeof names): Classification => ({ sensitivity: 'CON
 
 test('every measured operation covers each classified name it returns on both transports', async t => {
   const { db, metadata, publisher, close } = await fixture();
-  t.after(close);
+  t.after(async () => {
+    await flushFunctionInvocations(db);
+    await close();
+  });
   const type = 'SampleEntity', link = 'connectedSamples';
   const text = { description: 'Text', schema: { type: 'string' }, required: true };
   const document: OntologyDocument = {

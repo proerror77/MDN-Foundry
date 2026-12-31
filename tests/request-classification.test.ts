@@ -11,6 +11,7 @@ import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { fixture, principal } from './platform-fixture.js';
 
@@ -21,7 +22,10 @@ const mixed: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['Fin
 
 async function gateway(t: TestContext) {
   const { db, metadata, publisher, close } = await fixture();
-  t.after(close);
+  t.after(async () => {
+    await flushFunctionInvocations(db);
+    await close();
+  });
   const text = { description: 'Text', schema: { type: 'string' }, required: true };
   const doc: OntologyDocument = {
     id: 'PlatformFixture', version: '2', interfaceTypes: [], linkTypes: [], dataSources: [], actionTypes: [],
