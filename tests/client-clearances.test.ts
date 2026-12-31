@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
@@ -10,6 +12,10 @@ import { foundryObjectTypeRid, foundryPropertyRid } from '../packages/core/rid.j
 import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
+import { Applications } from '../packages/runtime/applications.js';
+import { DataHealthEngine } from '../packages/runtime/data-health.js';
+import { NotificationEgressDispatcher } from '../packages/runtime/notification-egress.js';
+import { Pipelines } from '../packages/runtime/pipelines.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation } from '../packages/runtime/automation.js';
 import type { Database, Sql } from '../packages/runtime/database.js';
@@ -144,7 +150,9 @@ async function catalog(t: TestContext) {
     }],
   };
   document.functionTypes.push({ ...document.functionTypes[0]!, apiName: 'ListPrivate', dependencies: { objectTypes: ['PrivateRecord'] } });
+  document.functionTypes.push({ ...document.functionTypes[0]!, apiName: 'PrivateConstant', classification: confidential, dependencies: {} });
   const runtime = assembleRuntime(db, document.functionTypes, new Map([
+    ['PrivateConstant', async () => ({ value: 'classified-constant' })],
     ['ListRecords', async (_, ctx) => ctx.objects.query({ type: 'TestRecord' })],
     ['ListPrivate', async (_, ctx) => ctx.objects.query({ type: 'PrivateRecord' })],
   ]));
@@ -305,3 +313,119 @@ test('a malformed stored cap cannot become an uncapped client', async t => {
   await assert.rejects(Access.load(db, limited), { name: 'ZodError' });
   assert.ok((await Access.load(db, other)).canSeeModelData(confidential));
 });
+
+test('a capped HTTP metadata read is forbidden and health lists omit only inaccessible targets', async t => {
+  const { db, model, runtime } = await catalog(t);
+  const engine = new DataHealthEngine(db);
+  await setGrants(db, principal.owner, [...businessGrants(model), { resource: model.document.id, permission: 'manage_definition' }]);
+  const admin = await Access.load(db, other);
+  for (const objectType of ['PrivateRecord', 'TestRecord']) {
+    await engine.registerCheck(admin, model, { name: objectType, kind: 'freshness',
+      target: { kind: 'object_type', objectType }, config: { maxStalenessSeconds: 60 } });
+  }
+  const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: 'fixture-token-'.repeat(3) });
+  const host = createHostApp(config, db, { ...runtime, projectTaskResult: (value: unknown) => value }, model.document.id, async () => limited);
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(done => server.close(() => done())));
+  const response = await fetch('http://127.0.0.1:' + (server.address() as AddressInfo).port + '/ontology/services/object_view', {
+    method: 'POST', headers: { authorization: 'Bearer reader', 'content-type': 'application/json' }, body: JSON.stringify({ type: 'PrivateRecord' }),
+  });
+  assert.equal(response.status, 403);
+  assert.deepEqual((await engine.listCheckPage(await Access.load(db, limited), model)).items.map(check => check.name), ['TestRecord']);
+});
+
+test('a saved classified function without object reads is private across clients of one owner', async t => {
+  const { db, model } = await catalog(t);
+  const author = await Access.load(db, other);
+  author.function(model, 'PrivateConstant');
+  const saved = JSON.parse(JSON.stringify(await author.finalDataRequirements()));
+  assert.equal(await (await Access.load(db, limited)).canReturn(saved), false);
+  assert.equal(await (await Access.load(db, other)).canReturn(saved), true);
+  await cap(db, high);
+  assert.equal(await (await Access.load(db, limited)).canReturn(saved), true);
+});
+
+test('derived Access refreshes a raised client cap while retaining the inherited model limit', async t => {
+  const { db, close } = await fixture();
+  t.after(close);
+  await db.query(`INSERT INTO ${db.schema}.organizations(id,display_name,created_by) VALUES ('team','Team',$1)`, [principal.owner]);
+  await db.query(`INSERT INTO ${db.schema}.organization_members(organization_id,member_owner,role,added_by) VALUES ('team',$1,'admin',$1)`, [principal.owner]);
+  await cap(db);
+  const access = await Access.load(db, limited);
+  const { result: children } = await access.measureEgress(async () =>
+    [await access.fork(), access.forSharedCatalog(), access.forOrganization('team'), await access.forOrganization('team').asActor()], confidential);
+  await cap(db, high);
+  for (const child of children) {
+    assert.equal(child.canSeeModelData(confidential), false);
+    await child.refresh();
+    assert.equal(child.canSeeModelData(confidential), true);
+    assert.equal(child.canSeeModelData({ ...high, compartments: [] }), false);
+  }
+});
+
+test('default and saved object views hide classified fields', async t => {
+  const { db, model } = await catalog(t);
+  const app = new Applications(db);
+  const read = async (actor: typeof limited) => (await app.view(await Access.load(db, actor), model, 'TestRecord')).properties;
+  assert.ok((await read(other)).includes('note'));
+  assert.ok(!(await read(limited)).includes('note'));
+  await app.saveView(await Access.load(db, other), model, { type: 'TestRecord', title: 'Saved', properties: ['id', 'note'], links: [], actions: [], revision: 0 });
+  assert.deepEqual(await read(limited), ['id']);
+});
+
+test('a classified pipeline output is hidden in both list and get', async t => {
+  const { db, model, close, publisher } = await fixture();
+  t.after(close);
+  const pipelines = new Pipelines(db, { snapshotStorageRoot: tmpdir() });
+  const pipeline = await pipelines.register(publisher, model, { name: 'classified', version: '1.0.0',
+    definition: { inputs: [{ alias: 'source', connectionName: 'input' }], dag: {
+      nodes: [{ kind: 'input', id: 'source', inputAlias: 'source' }, { kind: 'dataset_output', id: 'out', datasetId: randomUUID(), classification: confidential }],
+      edges: [{ from: 'source', to: 'out' }],
+    } } });
+  await cap(db);
+  const reader = await Access.load(db, { ...limited, owner: publisher.actorOwner });
+  assert.equal((await pipelines.list(publisher, model)).length, 1);
+  assert.deepEqual(await pipelines.list(reader, model), []);
+  await assert.rejects(pipelines.get(reader, model, pipeline.id), { name: 'PermissionDenied' });
+});
+
+for (const lane of ['legacy', 'f3', 'f3-secret'] as const) {
+  test('queued health alerts reauthorize the saved client before delivery via ' + lane, async t => {
+    const { db, metadata, model } = await catalog(t);
+    await cap(db, high);
+    await setGrants(db, principal.owner, [...businessGrants(model), { resource: model.document.id, permission: 'manage_definition' }]);
+    const actor = await Access.load(db, limited);
+    let calls = 0;
+    const server = createServer((_req, res) => {
+      calls++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, receiptId: 'test-receipt' }));
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise<void>(done => server.close(() => done())));
+    const dispatcher = new NotificationEgressDispatcher(db, { allowLocalHttp: true, secrets: { async get() { return 'synthetic'; } } });
+    const egressTarget = 'webhook:fixture';
+    await dispatcher.registerTarget(actor, model, { name: egressTarget, egressType: 'webhook',
+      url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/test',
+      ...(lane === 'f3-secret' ? { bearerTokenSecretRef: 'test-ref' } : {}),
+    });
+    const engine = new DataHealthEngine(db, { externalEgressOwner: lane === 'legacy' ? 'legacy' : 'f3' });
+    const check = await engine.registerCheck(actor, model, { name: 'health', kind: 'freshness',
+      target: { kind: 'object_type', objectType: 'PrivateRecord' }, config: { maxStalenessSeconds: 1 }, egressTarget });
+    const result = await engine.evaluateCheck(actor, model, { checkId: check.id }, { now: new Date(Date.now() + 60000) });
+    assert.equal(result.alert.action, 'emitted');
+    if (lane !== 'f3-secret') await cap(db);
+    const sweep = () => lane === 'legacy' ? engine.sweepPendingAlertsForWorker(metadata, {
+      async deliver() { calls++; return { attemptId: randomUUID(), outcome: 'delivered', receiptId: 'test-receipt' }; },
+    }) : dispatcher.sweepPendingDeliveriesForWorker(metadata, { now: new Date(Date.now() + 120000) });
+    await sweep();
+    assert.equal(calls, lane === 'f3-secret' ? 1 : 0);
+    assert.equal((await engine.listAlerts(await Access.load(db, other), model, { checkId: check.id }))[0]!.deliveryState,
+      lane === 'f3-secret' ? 'delivered' : 'rejected');
+    assert.equal((await sweep()).swept, 0);
+    const notification = (await db.query(`SELECT scopes,client_id FROM ${db.schema}.process_notifications WHERE rule_id=$1`, [check.id])).rows[0]!;
+    assert.deepEqual(notification.scopes, limited.scopes);
+    assert.equal(notification.client_id, limited.clientId);
+  });
+}
