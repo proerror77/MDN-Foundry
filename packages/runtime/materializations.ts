@@ -171,10 +171,11 @@ export class Materializations {
         items.push({ref,revision:Number(row.revision),properties,...(provenance?{provenance}:{})});
       }
       await access.refresh(undefined,[model.document.id]);
-      const last=rows[Math.min(rows.length,100)-1];
+      const last = rows.length > pageRows.length ? pageRows.at(-1) : undefined;
+      if (last) access.observeRequestObjectKey(model, last.type, last.properties);
       // The response names the publication even when there are no visible rows.
       access.observeRequestClassification(model.document.classification);
-      return {id,name:header.name,release:header.release,capturedAt:header.captured_at,items,cursor:rows.length>100?Buffer.from(JSON.stringify({id,type:last!.type,key:last!.id})).toString('base64url'):undefined};
+      return {id,name:header.name,release:header.release,capturedAt:header.captured_at,items,cursor:last?Buffer.from(JSON.stringify({id,type:last.type,key:last.id})).toString('base64url'):undefined};
     });
   }
   async links(access:Access,model:PublishedOntology,id:string,after=0) {

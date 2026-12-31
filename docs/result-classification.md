@@ -20,6 +20,9 @@ or cannot be measured. It logs one `classification_unavailable` warning with onl
 ## Coverage
 
 The gateway records queries, SQL, Functions, code mode and filtered discovery.
+Each component callback runs in the request that opened its session.
+An outgoing materialization cursor includes the type and key of the last scanned row.
+The label includes that snapshot row and its primary key even when the row is absent from the page.
 Named definitions contribute to the label, including the ontology, object types, interfaces, links, actions and Functions.
 Discovery includes references in the returned contracts, such as Action results and Function dependencies.
 Resolve typed references only after projection. This includes nested Action rules, SQL relations, pinned value types,
