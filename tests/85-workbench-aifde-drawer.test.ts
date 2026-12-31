@@ -314,6 +314,10 @@ async function startMockMdnAgentsServer(t: import('node:test').TestContext) {
       return json(200, found);
     }
 
+    const detail = /^\/api\/sessions\/([^/]+)$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && detail && sessions.has(detail[1]!)) {
+      return json(200, { id: detail[1], created_by: 'aifde-admin' });
+    }
     if (req.method === 'POST' && parsedUrl.pathname === '/api/sessions') {
       const input = (body ?? {}) as Record<string, unknown>;
       const sid = `sess-${sessionSeq++}`;
@@ -328,7 +332,7 @@ async function startMockMdnAgentsServer(t: import('node:test').TestContext) {
           { id: 'ev-2', session_id: sid, seq: 2, event_type: 'assistant.message', payload: { message: reply } },
         ],
       });
-      return json(200, { id: sid, title: input.title ?? 'AI FDE', reply });
+      return json(200, { id: sid, created_by: req.headers['x-mdn-agents-subject'], title: input.title ?? 'AI FDE', reply });
     }
 
     const sessionMsgMatch = /^\/api\/sessions\/([^/]+)\/messages$/.exec(parsedUrl.pathname);
@@ -382,8 +386,8 @@ async function setupAiFdeHost(
     new Map([['CustomerDealFeed', { async assertCurrent() {}, async apply() { throw new Error('Unexpected direct source write'); } }]]),
   );
   const meta = new Metadata(f.db, doc.id);
-  const admin = { owner: 'user:aifde-admin', scopes: ['ontology:read', 'ontology:write'] };
-  const reviewer = { owner: 'user:aifde-reviewer', scopes: ['ontology:read', 'ontology:write'] };
+  const admin = { owner: 'user:aifde-admin', subject: 'aifde-admin', scopes: ['ontology:read', 'ontology:write'] };
+  const reviewer = { owner: 'user:aifde-reviewer', subject: 'aifde-reviewer', scopes: ['ontology:read', 'ontology:write'] };
   const grants = [
     ...businessGrants(modelDef),
     { resource: resource(doc.id, 'datasource', 'CustomerDealFeed'), permission: 'ingest_source' as const },

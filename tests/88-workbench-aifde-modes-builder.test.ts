@@ -377,6 +377,10 @@ async function startAutonomousMockMdnAgents(
       return json(200, created);
     }
 
+    const detail = /^\/api\/sessions\/([^/]+)$/.exec(parsedUrl.pathname);
+    if (req.method === 'GET' && detail && sessions.has(detail[1]!)) {
+      return json(200, { id: detail[1], created_by: 'modes-admin' });
+    }
     if (req.method === 'POST' && parsedUrl.pathname === '/api/sessions') {
       const input = body ?? {};
       const sid = `sess-mode-${sessionSeq++}`;
@@ -390,7 +394,7 @@ async function startAutonomousMockMdnAgents(
         events: [{ seq: 1, event_type: 'assistant.message', payload: { message: reply } }],
       });
       // Return via /events polling for turn 1 to exercise the real polling path too
-      return json(200, { id: sid, session_id: sid, mode });
+      return json(200, { id: sid, created_by: req.headers['x-mdn-agents-subject'], session_id: sid, mode });
     }
 
     const msgMatch = /^\/api\/sessions\/([^/]+)\/messages$/.exec(parsedUrl.pathname);
@@ -439,7 +443,7 @@ async function setupModesLabHost(
     new Map([['CustomerDealFeed', { async assertCurrent() {}, async apply() { throw new Error('Unexpected direct source write'); } }]]),
   );
   const meta = new Metadata(f.db, doc.id);
-  const adminPrincipal = { owner: 'user:modes-admin', scopes: ['ontology:read', 'ontology:write'] };
+  const adminPrincipal = { owner: 'user:modes-admin', subject: 'modes-admin', scopes: ['ontology:read', 'ontology:write'] };
 
   await setGrants(f.db, adminPrincipal.owner, [
     ...businessGrants(modelDef),

@@ -528,8 +528,8 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
   const f = await fixture();
   t.after(f.close);
 
-  const alice: Principal = { owner: 'user:alice', scopes: ['ontology:read', 'ontology:write'] };
-  const bob: Principal = { owner: 'user:bob', scopes: ['ontology:read', 'ontology:write'] };
+  const alice: Principal = { owner: 'user:alice', subject: 'alice', scopes: ['ontology:read', 'ontology:write'] };
+  const bob: Principal = { owner: 'user:bob', subject: 'bob', scopes: ['ontology:read', 'ontology:write'] };
   const viewer: Principal = { owner: 'user:viewer', scopes: ['ontology:read'] };
 
   await setGrants(f.db, alice.owner, [
@@ -561,17 +561,15 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
     if (req.method === 'POST' && url.pathname === '/api/sessions') {
       const body = await readBodyJson(req);
       recordedBodies.push({ method: 'POST', path: url.pathname, body });
-      const createdBy = typeof (body.metadata as Record<string, unknown> | undefined)?.created_by === 'string'
-        ? String((body.metadata as Record<string, unknown>).created_by)
-        : 'user:alice';
-      const id = createdBy === 'user:bob' ? 'sess-bob' : 'sess-alice';
+      const createdBy = req.headers['x-mdn-agents-subject'];
+      const id = createdBy === 'bob' ? 'sess-bob' : 'sess-alice';
       return json(201, { id, created_by: createdBy, mode: 'exploration' });
     }
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
-      return json(200, { items: [{ id: 'sess-alice', created_by: 'user:alice', mode: 'exploration' }] });
+      return json(200, { items: [{ id: 'sess-alice', created_by: 'alice', mode: 'exploration' }] });
     }
     if (req.method === 'GET' && url.pathname === '/api/sessions/sess-alice') {
-      return json(200, { id: 'sess-alice', created_by: 'user:alice', mode: 'exploration' });
+      return json(200, { id: 'sess-alice', created_by: 'alice', mode: 'exploration' });
     }
     if (req.method === 'GET' && url.pathname === '/api/sessions/sess-alice/events') {
       return json(200, { events: [{ seq: 1, text: 'secret alice message' }] });
@@ -804,7 +802,7 @@ test('P0 #4 — AI FDE Proxy IDOR isolation (outbox, sessions, proposals, evolve
   });
   assert.equal(spoofSessRes.status, 201);
   const forwardedSess = recordedBodies.filter(r => r.path === '/api/sessions').at(-1)?.body;
-  assert.equal((forwardedSess?.metadata as Record<string, unknown>)?.created_by, 'user:bob');
+  assert.equal((forwardedSess?.metadata as Record<string, unknown>)?.created_by, undefined);
   assert.equal((forwardedSess?.metadata as Record<string, unknown>)?.owner, undefined);
   assert.equal((forwardedSess?.metadata as Record<string, unknown>)?.foundry_actor, undefined);
 
