@@ -23,7 +23,7 @@ const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
 const hr: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['HR'] };
 const mixed: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['Finance', 'HR'] };
 
-async function gateway(t: TestContext, idClassification?: Classification) {
+async function gateway(t: TestContext) {
   const { db, metadata, publisher, close } = await fixture();
   t.after(async () => {
     await flushFunctionInvocations(db);
@@ -34,7 +34,7 @@ async function gateway(t: TestContext, idClassification?: Classification) {
     id: 'PlatformFixture', version: '2', interfaceTypes: [], linkTypes: [], dataSources: [], actionTypes: [],
     objectTypes: ['TestRecord', 'Payroll'].map(apiName => ({
       apiName, displayName: apiName, description: 'Record', primaryKey: 'id', titleProperty: 'name', interfaces: {},
-      properties: { id: { ...text, classification: idClassification }, name: text, label: { description: 'Row label', required: false, schema: { type: 'object',
+      properties: { id: text, name: text, label: { description: 'Row label', required: false, schema: { type: 'object',
         properties: { sensitivity: { type: 'string' }, compartments: { type: 'array', items: { type: 'string' } } } } } },
       ...(apiName === 'Payroll' && { classification: hr, classificationProperty: 'label' }),
     })),
@@ -67,7 +67,7 @@ async function gateway(t: TestContext, idClassification?: Classification) {
   }]]));
   const model = await metadata.publish(doc, runtime, publisher);
   await setGrants(db, principal.owner, businessGrants(model));
-  await db.query(`INSERT INTO ${db.schema}.security_memberships VALUES ($1,'marking','HR'),($1,'marking','Finance'),($1,'marking','Identifiers')`, [principal.owner]);
+  await db.query(`INSERT INTO ${db.schema}.security_memberships VALUES ($1,'marking','HR'),($1,'marking','Finance')`, [principal.owner]);
   const graph = new Objects(db, model, await Access.load(db, principal));
   for (const type of ['TestRecord', 'Payroll']) await graph.create({ type, id: 'one' }, { id: 'one', name: 'sample' });
   const token = 'classification-fixture-token-for-tests-01';
@@ -202,17 +202,16 @@ test('component callback sessions label only their own sequential and concurrent
 });
 
 for (const transport of ['HTTP', 'MCP']) {
-  test(transport + ' includes the scanned materialization cursor even after the live rows are gone', async t => {
-    const { graph, model, db, post, call } = await gateway(t, { ...internal, compartments: ['Identifiers'] });
+  test(transport + ' continues past a hidden snapshot row without naming it in the cursor', async t => {
+    const { graph, model, db, post, call } = await gateway(t);
     const type = 'Payroll';
-    await graph.createBatch(Array.from({ length: 100 }, (_, index) => {
+    await graph.createBatch(Array.from({ length: 102 }, (_, index) => {
       const id = String(index).padStart(3, '0');
       return { ref: { type, id }, properties: { id, name: 'record',
         ...(index === 99 && { label: { sensitivity: 'INTERNAL', compartments: ['Finance'] } }) } };
     }));
     const { id } = await new Materializations(db).capture(graph.access, model, { name: 'page', requestId: randomUUID(), types: [type] });
-    await db.query(`DELETE FROM ${db.schema}.objects WHERE owner=$1 AND type=$2`, [principal.owner, type]);
-    await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking'`, [principal.owner]);
+    await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking' AND name='Finance'`, [principal.owner]);
     const read = async (cursor?: string) => {
       if (transport === 'HTTP') {
         const response = await post('/ontology/services/read_materialization', { id, cursor });
@@ -223,15 +222,32 @@ for (const transport of ['HTTP', 'MCP']) {
       assert.ok(!result.isError, result.content[0]!.text);
       return { body: JSON.parse(result.content[0]!.text), label: result._meta?.[key] };
     };
+    const keys = (items: { ref: { id: string } }[]) => items.map(item => item.ref.id);
     const first = await read();
-    assert.deepEqual(first.body.items, []);
-    assert.deepEqual(JSON.parse(Buffer.from(first.body.cursor, 'base64url').toString()), { id, type, key: '099' });
+    assert.deepEqual(keys(first.body.items), Array.from({ length: 99 }, (_, i) => String(i).padStart(3, '0')));
+    assert.deepEqual(JSON.parse(Buffer.from(first.body.cursor, 'base64url').toString()), { id, offset: 100 });
     const last = await read(first.body.cursor);
-    assert.deepEqual(last.body.items, []);
+    assert.deepEqual(keys(last.body.items), ['100', '101', 'one']);
     assert.equal(last.body.cursor, undefined);
-    const access = await Access.load(db, principal);
-    const measured = await access.measureEgress(() => new Materializations(db).read(access, model, id), internal);
-    assert.deepEqual(measured.classification, internal, 'the cursor observation belongs to the request only');
-    assert.deepEqual([first.label, last.label], [{ ...mixed, compartments: ['Finance', 'HR', 'Identifiers'] }, internal]);
+    assert.deepEqual([first.label, last.label], [hr, hr]);
+
+    // A whole page can become invisible after capture. Its position still advances.
+    await db.query(`DELETE FROM ${db.schema}.objects WHERE owner=$1 AND type=$2`, [principal.owner, type]);
+    await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking'`, [principal.owner]);
+    const empty = await read();
+    assert.deepEqual(empty.body.items, []);
+    assert.equal(empty.body.cursor, first.body.cursor);
+    assert.deepEqual(empty.label, internal);
+    const end = await read(empty.body.cursor);
+    assert.deepEqual(end.body.items, []);
+    assert.equal(end.body.cursor, undefined);
+    assert.deepEqual(end.label, internal);
+
+    for (const invalid of [{ id, type, key: '099' }, { id, offset: 0 }, { id, offset: -1 },
+      { id, offset: 1.5 }, { id: randomUUID(), offset: 100 }, { id, offset: 100, key: '099' }]) {
+      const cursor = Buffer.from(JSON.stringify(invalid)).toString('base64url');
+      if (transport === 'HTTP') assert.equal((await post('/ontology/services/read_materialization', { id, cursor })).status, 400);
+      else assert.equal((await call('ontology_read_materialization', { id, cursor })).isError, true);
+    }
   });
 }
