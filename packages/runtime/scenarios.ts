@@ -68,6 +68,23 @@ export interface ScenarioDecisionSupport<Decision extends Record<string,unknown>
   validateApproval(context: ScenarioDecisionContext): Promise<boolean>;
 }
 
+// $1 is the current release and $2 the ontology. Resolve the unique parent first:
+// a flat join can scan and decompress every retired definition at each hop.
+function reviewReleases(schema: string) {
+  return `WITH RECURSIVE compatible_releases AS (
+    SELECT digest, prepared_from, projection FROM ${schema}.releases WHERE digest = $1
+    UNION ALL
+    SELECT prev.digest, prev.prepared_from, prev.projection
+      FROM compatible_releases cur
+      JOIN LATERAL (
+        SELECT digest, prepared_from, projection, state, body
+          FROM ${schema}.releases WHERE digest = cur.prepared_from LIMIT 1
+      ) prev ON prev.state = 'retired'
+            AND prev.projection = cur.projection
+            AND prev.body->>'id' = $2
+  )`;
+}
+
 function recordedDecisionEvidence(raw: unknown) {
   const result = decisionEvidenceSchema.safeParse(raw);
   if (!result.success) throw new Conflict('Workflow decision evidence is unavailable; start a new proposal');
@@ -264,21 +281,9 @@ export class Scenarios<Memory = unknown> {
     if (scenarioRelease === model.release) return true;
     const s = this.db.schema;
     const { rows: [inLineage] } = await this.db.query<{ ok: boolean }>(
-      `WITH RECURSIVE lineage AS (
-         SELECT digest, prepared_from, projection
-           FROM ${s}.releases
-          WHERE digest = $1
-         UNION ALL
-         SELECT prev.digest, prev.prepared_from, prev.projection
-           FROM lineage cur
-           JOIN ${s}.releases prev
-             ON prev.digest = cur.prepared_from
-            AND prev.state = 'retired'
-            AND prev.projection = cur.projection
-            AND prev.body->>'id' = $3
-       )
-       SELECT EXISTS (SELECT 1 FROM lineage WHERE digest = $2 AND projection = $4) AS ok`,
-      [model.release, scenarioRelease, model.document.id, model.projection],
+      `${reviewReleases(s)}
+       SELECT EXISTS (SELECT 1 FROM compatible_releases WHERE digest = $3 AND projection = $4) AS ok`,
+      [model.release, model.document.id, scenarioRelease, model.projection],
       client,
     );
     if (!inLineage?.ok) return false;
@@ -482,30 +487,18 @@ export class Scenarios<Memory = unknown> {
     const scopes = access.readableScopes;
     const limit = 20;
     const candidates = (await this.db.query<{ id: string }>(
-      `WITH RECURSIVE compatible_releases AS (
-        SELECT digest, prepared_from, projection
-          FROM ${this.db.schema}.releases
-         WHERE digest = $1
-        UNION ALL
-        SELECT prev.digest, prev.prepared_from, prev.projection
-          FROM compatible_releases cur
-          JOIN ${this.db.schema}.releases prev
-            ON prev.digest = cur.prepared_from
-           AND prev.state = 'retired'
-           AND prev.projection = cur.projection
-           AND prev.body->>'id' = $6
-      )
+      `${reviewReleases(this.db.schema)}
       SELECT scenario.id FROM ${this.db.schema}.scenarios scenario
         JOIN compatible_releases cr ON cr.digest = scenario.release
-        WHERE scenario.reviewers ? $2
-          AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($5::text[]))
+        WHERE scenario.reviewers ? $3
+          AND (scenario.owner NOT LIKE 'org:%' OR scenario.owner=ANY($4::text[]))
           AND scenario.kind='persisted'
           AND scenario.state='open' AND scenario.expires_at>clock_timestamp()
           AND (scenario.workflow_run_id IS NULL OR EXISTS (
             SELECT 1 FROM ${this.db.schema}.workflow_runs run
             WHERE run.id=scenario.workflow_run_id AND run.state='waiting-approval'))
-        ORDER BY scenario.expires_at,scenario.id LIMIT $3 OFFSET $4`,
-      [model.release, reviewer, limit + 1, (page - 1) * limit, scopes, model.document.id],
+        ORDER BY scenario.expires_at,scenario.id LIMIT $5 OFFSET $6`,
+      [model.release, model.document.id, reviewer, scopes, limit + 1, (page - 1) * limit],
     )).rows;
     const items = [];
     for (const { id } of candidates.slice(0, limit)) {
@@ -633,23 +626,11 @@ export class Scenarios<Memory = unknown> {
     z.uuid().parse(id);
     await access.refresh(client);
     access.require(model.document.id, 'view_definition', model.document.id);
-    const values = [id, model.release, access.actorOwner, access.readableScopes, model.document.id];
-    const lookup = `WITH RECURSIVE compatible_releases AS (
-        SELECT digest, prepared_from, projection
-          FROM ${this.db.schema}.releases
-         WHERE digest = $2
-        UNION ALL
-        SELECT prev.digest, prev.prepared_from, prev.projection
-          FROM compatible_releases cur
-          JOIN ${this.db.schema}.releases prev
-            ON prev.digest = cur.prepared_from
-           AND prev.state = 'retired'
-           AND prev.projection = cur.projection
-           AND prev.body->>'id' = $5
-      )
+    const values = [model.release, model.document.id, access.actorOwner, access.readableScopes, id];
+    const lookup = `${reviewReleases(this.db.schema)}
       SELECT s.id,s.owner,s.release,s.created_by,s.principal,s.name,s.revision,s.reviewers,s.journal_steps,s.workflow_run_id,s.review_status,s.reviewed_revision
         FROM ${this.db.schema}.scenarios s
-       WHERE s.id=$1
+       WHERE s.id=$5
          AND s.release IN (SELECT digest FROM compatible_releases)
          AND s.reviewers ? $3
          AND (s.owner NOT LIKE 'org:%' OR s.owner=ANY($4::text[]))
@@ -836,15 +817,24 @@ export class Scenarios<Memory = unknown> {
             if (!draftKeys.has(key)) refs.set(key, { ref });
           }
         }
-        for (const { ref, revision } of [...refs.values()].sort((a, b) =>
-          a.ref.type.localeCompare(b.ref.type) || a.ref.id.localeCompare(b.ref.id))) {
-          const data = await current(ref);
-          if (!data) {
-            evidenceChanged = true;
-            continue;
+        const ordered = [...refs.values()].sort((a, b) =>
+          a.ref.type.localeCompare(b.ref.type) || a.ref.id.localeCompare(b.ref.id));
+        for (let i = 0; i < ordered.length; i += 100) {
+          const batch = ordered.slice(i, i + 100);
+          const { rows } = await this.db.query<{ revision: string | null; properties: Properties }>(
+            `SELECT o.revision,o.properties FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS k(ref,ord)
+              LEFT JOIN ${this.db.schema}.objects o ON o.projection=$1 AND o.owner=$2
+                AND o.type=k.ref->>'type' AND o.id=k.ref->>'id' ORDER BY k.ord`,
+            [model.projection, row.owner, JSON.stringify(batch.map(item => item.ref))], client);
+          for (const [index, { ref, revision }] of batch.entries()) {
+            const data = rows[index]!;
+            if (data.revision === null) {
+              evidenceChanged = true;
+              continue;
+            }
+            check(ref.type, data.properties);
+            evidence.push({ ref, revision: revision ?? Number(data.revision) });
           }
-          check(ref.type, data.properties);
-          evidence.push({ ref, revision: revision ?? Number(data.revision) });
         }
         await author.refresh(client);
         await approver.refresh(client);
@@ -1300,7 +1290,9 @@ export class Scenarios<Memory = unknown> {
     }
     const check: DecisionCheckpoint = async (prefix, step, offset) => {
       const key = step + ':' + offset;
-      for (const observation of pending.get(key) ?? []) {
+      const group = pending.get(key) ?? [];
+      for (let i = 0; i < group.length; i++) {
+        const observation = group[i]!;
         const read = observation.read;
         if (read.kind === 'pa') {
           const response = (await this.db.query(`SELECT response FROM ${this.db.schema}.pa_requests
@@ -1310,6 +1302,19 @@ export class Scenarios<Memory = unknown> {
           continue;
         }
         const graph = new Objects(this.db, observation.view === 'live' ? model : prefix.model, access, prefix.client);
+        // The journal cannot advance inside a checkpoint. Never prefetch across views or edits.
+        if (read.kind === 'stored') {
+          let end = i + 1;
+          while (end < group.length && end < i + 100) {
+            const next = group[end]!;
+            if (next.view !== observation.view || next.read.kind !== 'stored' || next.read.ref.type !== read.ref.type) break;
+            end++;
+          }
+          if (end > i + 1 && await graph.replayStoredGroup(scenarioId, group.slice(i, end))) {
+            i = end - 1;
+            continue;
+          }
+        }
         await replayRead(graph, { scenarioId }, observation, () => {
           switch (read.kind) {
             case 'object': return graph.read(read.ref);
