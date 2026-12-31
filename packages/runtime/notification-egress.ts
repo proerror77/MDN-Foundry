@@ -9,7 +9,8 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScop
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
 import {
-  agentBinding, agentBindingSchema, agentDestination, agentRunAttemptLimit, agentRunPayload, agentRunReceipt, agentRunTransportFailure,
+  agentBinding, agentBindingSchema, agentDestination, agentRunAttemptLimit, agentRunPayload, agentRunReceipt,
+  agentRunRoute, agentRunTransportFailure, resolveAgentRunAddresses, type AgentRunRoute,
 } from './agent-run-egress.js';
 import { DataHealthEngine } from './data-health.js';
 import { decodeWorkerPrincipal } from './stored-principal.js';
@@ -45,10 +46,9 @@ import {
  * Native External Delivery Egress Dispatcher for `process_notifications` (Wave 1 F3 / P0-2b).
  *
  * Hard Contracts:
- * 1. SSRF PROTECTION: Reuses `validateHttpJsonUrlBase` and `resolveValidatedAddresses` from
- *    `data-connections.ts`. Loopback (`127.0.0.1` / `localhost` / `::1`) is DENIED by default
- *    unless `allowLocalHttp: true` is explicitly configured; RFC1918/link-local/metadata IPs
- *    and HTTP 3xx redirects are ALWAYS rejected.
+ * 1. SSRF PROTECTION: Webhooks use the data connection URL and address checks.
+ *    Only agent_run can use the bridge network policy for its exact origin.
+ *    Requests use the checked addresses and never follow HTTP redirects.
  * 2. STRICT PER-EGRESS RECEIPT CONTRACT:
  *    - Feishu (`feishu_webhook` / `feishu`): HTTP 200 is NOT sufficient; response MUST be valid
  *      JSON with explicit numeric `code === 0` OR `StatusCode === 0` (and no conflicting non-zero
@@ -484,8 +484,7 @@ async function pinnedEgressPost(
   headers: Record<string, string>,
   options: {
     timeoutMs: number;
-    allowLocalHttp: boolean;
-    dnsLookup: typeof defaultDnsLookup;
+    resolveAddresses: typeof defaultDnsLookup;
     signal?: AbortSignal;
   },
 ): Promise<HttpPostResult> {
@@ -493,7 +492,7 @@ async function pinnedEgressPost(
   const transport = url.protocol === 'https:' ? https : http;
   const customLookup: LookupFunction = (hostname, lookupOpts, cb) => {
     const opts = typeof lookupOpts === 'number' ? { family: lookupOpts } : lookupOpts;
-    resolveValidatedAddresses(hostname, options.allowLocalHttp, options.dnsLookup).then(
+    options.resolveAddresses(hostname).then(
       records => {
         const filtered = opts.family && opts.family !== 0
           ? records.filter(r => r.family === opts.family)
@@ -880,6 +879,7 @@ export class NotificationEgressDispatcher {
   private readonly allowedSecretRefs?: readonly string[];
   private readonly configuredClaimLeaseMs?: number;
   private readonly dnsLookup: typeof defaultDnsLookup;
+  private readonly agentRoute: (url: string) => AgentRunRoute;
   private readonly staticTargets: Map<string, NotificationEgressTargetConfig>;
   private readonly excludeDataHealthAlerts: boolean;
   private readonly clock: () => Date;
@@ -893,6 +893,7 @@ export class NotificationEgressDispatcher {
       ? Math.min(300_000, Math.max(500, Math.floor(options.claimLeaseMs)))
       : undefined;
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+    this.agentRoute = url => agentRunRoute(url, env, this.allowLocalHttp);
     this.excludeDataHealthAlerts = Boolean(options.excludeDataHealthAlerts);
     this.clock = options.now ?? (() => new Date());
     this.staticTargets = parseStaticTargetsFromEnv(env, this.allowLocalHttp);
@@ -935,13 +936,8 @@ export class NotificationEgressDispatcher {
     access.requireWriteScope(access.principal.owner);
     const input = registerNotificationEgressTargetSchema.parse(raw);
     const egressType = normalizeNotificationEgressType(input.egressType) ?? 'webhook';
-    validateHttpJsonUrlBase(input.url, this.allowLocalHttp);
-    if (egressType === 'agent_run') {
-      const url = new URL(input.url);
-      if (url.pathname !== '/api/workflow-runs' || url.search || url.hash) {
-        throw new InvalidInput('An agent run target must point to /api/workflow-runs');
-      }
-    }
+    const agentRoute = egressType === 'agent_run' ? this.agentRoute(input.url) : undefined;
+    if (!agentRoute) validateHttpJsonUrlBase(input.url, this.allowLocalHttp);
     const cleanHeaders = assertCleanHeaders(input.headers);
     authorizeNotificationEgressSecretRef(
       access,
@@ -957,6 +953,14 @@ export class NotificationEgressDispatcher {
       input.signingSecretRef,
       this.allowedSecretRefs,
     );
+    if (agentRoute) {
+      try {
+        await resolveAgentRunAddresses(agentRoute, this.dnsLookup);
+      } catch (error) {
+        if (error instanceof InvalidInput) throw error;
+        throw new InvalidInput('Agent run address lookup failed');
+      }
+    }
 
     return this.db.withOwner(access.actorOwner, async () => {
       const { rows: [row] } = await this.db.query<Record<string, unknown>>(
@@ -1487,8 +1491,10 @@ export class NotificationEgressDispatcher {
 
         // Check SSRF URL validity before reserving cap or sending.
         let parsedUrl: URL;
+        let agentRoute: AgentRunRoute | undefined;
         try {
-          parsedUrl = validateHttpJsonUrlBase(target.url, this.allowLocalHttp);
+          if (agent) agentRoute = this.agentRoute(target.url);
+          parsedUrl = agentRoute?.url ?? validateHttpJsonUrlBase(target.url, this.allowLocalHttp);
         } catch (err) {
           const nextAttempt = notification.attemptCount + 1;
           const errMsg = truncateError(err instanceof Error ? err.message : 'SSRF_BLOCKED');
@@ -1588,6 +1594,7 @@ export class NotificationEgressDispatcher {
           target,
           egressType,
           parsedUrl,
+          agentRoute,
           agentBody: agent ? agentRunPayload(notification, target.workflow!, processTriggerSchema.parse(row.trigger).revision) : undefined,
           claimLeaseMs,
           wasUnknown: notification.deliveryState === 'delivery_unknown',
@@ -1988,8 +1995,9 @@ export class NotificationEgressDispatcher {
     try {
       const response = await pinnedEgressPost(parsedUrl, bodyBytes, headers, {
         timeoutMs: target.timeoutMs,
-        allowLocalHttp: this.allowLocalHttp,
-        dnsLookup: this.dnsLookup,
+        resolveAddresses: hostname => claimed.agentRoute
+          ? resolveAgentRunAddresses(claimed.agentRoute, this.dnsLookup)
+          : resolveValidatedAddresses(hostname, this.allowLocalHttp, this.dnsLookup),
         signal: options.signal,
       });
       const evaluated = evaluateEgressReceipt(egressType, response, {

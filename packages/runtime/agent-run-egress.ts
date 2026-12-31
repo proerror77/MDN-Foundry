@@ -1,7 +1,61 @@
+import type { LookupAddress } from 'node:dns';
+import { isIP } from 'node:net';
 import { z } from 'zod';
+import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, digest } from '../core/identity.js';
+import { agentsAddressDenial, agentsEndpoint, agentsNetworkOptions, type AgentsEndpoint } from './agents-network.js';
 import type { Database, Sql } from './database.js';
 import type { ProcessNotificationRecord } from './process-notifications.js';
+
+class AgentRunAddressDenied extends InvalidInput {
+  constructor(bridgeOrigin: boolean, protocol: string) {
+    const settings = bridgeOrigin
+      ? 'FOUNDRY_AGENTS_ALLOWED_HOSTS, FOUNDRY_AGENTS_ALLOWED_CIDRS'
+        + (protocol === 'http:' ? ', FOUNDRY_AGENTS_ALLOW_PRIVATE_HTTP' : '')
+      : 'FOUNDRY_AGENTS_API_URL';
+    super('Agent run address denied by network policy. Check ' + settings);
+  }
+}
+
+export interface AgentRunRoute {
+  url: URL;
+  endpoint: AgentsEndpoint;
+  bridgeOrigin: boolean;
+}
+
+// The configured origin grants only its network policy. The registered URL,
+// run_starter secret, workflow and limits still belong to the saved target.
+export function agentRunRoute(rawUrl: string, env: NodeJS.ProcessEnv, allowLocalHttp: boolean): AgentRunRoute {
+  const url = URL.parse(rawUrl);
+  if (!url || !['https:', 'http:'].includes(url.protocol) || url.href !== url.origin + '/api/workflow-runs') {
+    throw new InvalidInput('An agent run target must point to /api/workflow-runs without credentials, query or fragment');
+  }
+  const base = foundryEnv('AGENTS_API_URL', env)?.trim();
+  const bridgeOrigin = !!base && URL.parse(base)?.origin === url.origin;
+  let endpoint: AgentsEndpoint;
+  try {
+    endpoint = bridgeOrigin ? agentsEndpoint(base, agentsNetworkOptions(env)) : agentsEndpoint(url.origin, {});
+  } catch {
+    throw new AgentRunAddressDenied(bridgeOrigin, url.protocol);
+  }
+  if (!bridgeOrigin && endpoint.isLoopback && !allowLocalHttp) {
+    throw new AgentRunAddressDenied(false, url.protocol);
+  }
+  return { url, endpoint, bridgeOrigin };
+}
+
+export async function resolveAgentRunAddresses(
+  route: AgentRunRoute, lookup: (hostname: string) => Promise<LookupAddress[]>,
+): Promise<LookupAddress[]> {
+  const { endpoint, bridgeOrigin } = route;
+  // Literal addresses are already checked by agentsEndpoint. Node skips lookup for them.
+  const family = isIP(endpoint.hostname);
+  if (family) return [{ address: endpoint.hostname, family }];
+  const addresses = await lookup(endpoint.hostname);
+  if (!addresses.length) throw new InvalidInput('Agent run address did not resolve');
+  if (agentsAddressDenial(endpoint, addresses)) throw new AgentRunAddressDenied(bridgeOrigin, endpoint.protocol);
+  return addresses;
+}
 
 // Agents settles a stranded initialization only once it is older than five minutes.
 // Poll once more past that boundary, but keep transport retries bounded separately.
@@ -62,6 +116,7 @@ const connectionErrors = new Set([
 const transferErrors = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'TIMEOUT', 'ABORT_ERR']);
 
 export function agentRunTransportFailure(error: unknown) {
+  if (error instanceof AgentRunAddressDenied) return { retry: false, afterSend: false, error: error.message };
   const detail = error as (NodeJS.ErrnoException & { afterSend?: boolean }) | undefined;
   const unresolved = error instanceof InvalidInput && error.message.includes('did not resolve');
   if (error instanceof InvalidInput && !unresolved) {
