@@ -3,7 +3,7 @@ import { canonical, digest } from '../../core/identity.js';
 import { foundryEnv } from '../../core/env-compat.js';
 import { recordOperationEvent } from '../../core/operation-timing.js';
 import type { ObjectData } from '../../ontology/schema.js';
-import type { Access } from '../access.js';
+import { Access } from '../access.js';
 import { commitWatermarksSql } from '../commit-watermarks.js';
 import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
@@ -144,7 +144,7 @@ export async function compareWithKernel(db: Database, { registry, mode }: Kernel
       operation, outcome: mismatch ? 'mismatch' : outcome, mismatch, release: model.release, inputDigest: digest(input),
     });
   };
-  const compare = async () => {
+  const compare = () => Access.withoutRequestMeasurement(async () => {
     const client = await registry.kernelFor(db, model, true);
     if (!client) return finish('unavailable');
     const before = await versionStamp(db, model, access);
@@ -165,7 +165,7 @@ export async function compareWithKernel(db: Database, { registry, mode }: Kernel
     }
     countShadow('compared', operation);
     if (mismatch) reportShadow(mismatch, input);
-  };
+  });
   if (sampled) {
     // Reserve before yielding so concurrent requests cannot queue more comparisons.
     routeComparisonRunning = true;
