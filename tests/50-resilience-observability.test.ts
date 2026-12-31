@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
@@ -803,12 +804,14 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
     }, { emitEvents: false, ...(kind === 'component with PostgreSQL permits' && { db: f.db }) });
     const snapshot = () => resilience.snapshotAsync(provider, principal.owner);
     const entered = deferred(), release = deferred();
+    const later = deferred<ReturnType<typeof AsyncLocalStorage.snapshot>>();
     let calls = 0;
     const fetchInventory = async () => {
       const held = await snapshot();
       assert.equal(held.inflight, 1);
       assert.equal(held.ownerInflight, 1);
-      if (++calls === 2) {
+      later.resolve(AsyncLocalStorage.snapshot());
+      if (++calls === 2 && kind !== 'in-process') {
         entered.resolve();
         await release.promise;
       }
@@ -857,7 +860,18 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
     assert.deepEqual(await read(), { status: 200, contentType: 'application/json', body: '{}' });
     assert.equal(calls, 1);
     assert.equal((await snapshot()).inflight, 0);
-    if (kind === 'in-process') return;
+    if (kind === 'in-process') {
+      // Work scheduled in the source scope must use a new permit after the source returns.
+      const resume = await later.promise;
+      const occupied = resilience.acquire(provider, { owner: principal.owner });
+      try {
+        await assert.rejects(resume(() => egress.send(provider, egress.binding(provider), { method: 'GET', path: '/items' }, {
+          mode: 'read', owner: principal.owner, signal: AbortSignal.timeout(5000), authorize: async () => {}, secret: async () => '',
+        })), ProviderBudgetExceeded);
+      } finally { occupied.release(); }
+      assert.equal(calls, 1);
+      return;
+    }
 
     // The component can return a normal result for an HTTP failure. Keep the provider outcome.
     assert.deepEqual(await read(), { status: 503, contentType: 'application/json', body: '{}' });
