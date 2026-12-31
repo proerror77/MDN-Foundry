@@ -1177,7 +1177,7 @@ function getPipelineTargetDatasources(targetDatasource: string, definition?: Pip
   return [...set];
 }
 
-function authorizePipelineAccess(
+export function authorizePipelineAccess(
   access: Access,
   model: PublishedOntology,
   targetDatasource: string,

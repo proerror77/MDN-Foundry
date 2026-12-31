@@ -33,6 +33,7 @@ import { Access } from './access.js';
 import { authorizeDatasourceAccess } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { PublishedOntology } from './metadata.js';
+import { authorizePipelineAccess, pipelineDefinitionBodySchema } from './pipelines.js';
 
 /**
  * Unified Read-Only Resource Catalog & Cross-Layer Workflow Lineage Graph.
@@ -272,9 +273,14 @@ export class ResourceCatalog {
       )).rows;
 
       for (const row of pipeRows) {
-        if (limited && !knownDataSources.has(row.target_datasource)) continue;
         try {
-          authorizeDatasourceAccess(access, model, row.target_datasource, false);
+          if (limited) {
+            // A DAG can specify output datasources and dataset labels on individual nodes.
+            const definition = pipelineDefinitionBodySchema.parse(row.definition);
+            authorizePipelineAccess(access, model, row.target_datasource, definition, false);
+          } else {
+            authorizeDatasourceAccess(access, model, row.target_datasource, false);
+          }
         } catch {
           continue;
         }

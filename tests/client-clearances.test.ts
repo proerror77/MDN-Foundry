@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { digest, NotFound, PermissionDenied } from '../packages/core/identity.js';
-import { foundryObjectTypeRid, foundryPropertyRid } from '../packages/core/rid.js';
+import { foundryDataSourceRid, foundryObjectTypeRid, foundryPipelineRid, foundryPropertyRid } from '../packages/core/rid.js';
 import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
@@ -383,6 +383,53 @@ test('default and saved object views hide classified fields', async t => {
   await app.saveView(await Access.load(db, other), model, { type: 'TestRecord', title: 'Saved', properties: ['id', 'note'], links: [], actions: [], revision: 0 });
   assert.deepEqual(await read(limited), ['id']);
 });
+
+for (const mode of ['dataset', 'node', 'mixed'] as const) {
+  test(`the capped resource catalogue matches pipeline reads for ${mode} outputs`, async t => {
+    const { db, model, close } = await fixture();
+    t.after(close);
+    const target = 'TestInventory';
+    await setGrants(db, principal.owner, [...businessGrants(model),
+      { resource: model.document.id, permission: 'edit_definition' },
+      { resource: `${model.document.id}/datasource/${target}`, permission: 'ingest_source' },
+    ]);
+    await cap(db);
+    const uncapped = await Access.load(db, other);
+    const capped = await Access.load(db, limited);
+    const pipelines = new Pipelines(db, { snapshotStorageRoot: tmpdir() });
+    const outputs = [
+      ...(mode === 'node' ? [] : [{ kind: 'dataset_output', id: 'dataset', datasetId: randomUUID(),
+        classification: mode === 'mixed' ? confidential : internal }]),
+      ...(mode === 'dataset' ? [] : [{ kind: 'ontology_output', id: 'ontology', targetDatasource: target }]),
+    ];
+    const pipeline = await pipelines.register(uncapped, model, {
+      name: 'report-' + mode, version: '1.0.0', ...(mode === 'mixed' && { targetDatasource: target }),
+      definition: { inputs: [{ alias: 'source', connectionName: 'input' }], dag: {
+        nodes: [{ kind: 'input', id: 'source', inputAlias: 'source' }, ...outputs],
+        edges: outputs.map(output => ({ from: 'source', to: output.id })),
+      } },
+    });
+    const resources = new ResourceCatalog(db);
+    const rid = foundryPipelineRid(pipeline.id);
+    const sourceRid = foundryDataSourceRid(model.document.id, target);
+    for (const reader of [uncapped, capped]) {
+      const visible = reader === uncapped || mode !== 'mixed';
+      const listed = (await pipelines.list(reader, model)).map(p => foundryPipelineRid(p.id));
+      assert.deepEqual(listed, visible ? [rid] : []);
+      const { items } = await resources.listResources(reader, model);
+      assert.deepEqual(items.filter(item => item.kind === 'pipeline').map(item => item.rid), listed);
+      if (visible) {
+        assert.equal((await resources.getResourceLineage(reader, model, { rid })).root.rid, rid);
+      } else {
+        await assert.rejects(resources.getResourceLineage(reader, model, { rid }), NotFound);
+        const lineage = await resources.getResourceLineage(reader, model, { rid: sourceRid });
+        const answer = JSON.stringify([items, lineage]);
+        assert.ok(!answer.includes(pipeline.id));
+        assert.ok(!answer.includes(pipeline.name));
+      }
+    }
+  });
+}
 
 test('a classified pipeline output is hidden in list, get and the warmed cache of another client', async t => {
   const { db, model, close, publisher, metadata, capabilities } = await fixture();
