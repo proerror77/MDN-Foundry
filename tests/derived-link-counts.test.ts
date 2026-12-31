@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import test, { type TestContext } from 'node:test';
 import { digest, LimitExceededError, PermissionDenied } from '../packages/core/identity.js';
 import type { ObjectData, ObjectRef, OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { captureProposalReads, decisionEvidenceSchema, replayRead } from '../packages/runtime/decision-evidence.js';
 import { createBoundedReadsScope } from '../packages/runtime/functions.js';
 import { Metadata } from '../packages/runtime/metadata.js';
-import { Objects } from '../packages/runtime/objects.js';
+import { Objects, querySchema } from '../packages/runtime/objects.js';
 import { SHARED_PUBLIC_SCOPE } from '../packages/runtime/organizations.js';
+import { Scenarios } from '../packages/runtime/scenarios.js';
 import { fixture, principal } from './platform-fixture.js';
 
 const count = {
@@ -53,6 +56,10 @@ async function seed(t: TestContext) {
     apiName: 'RootMixed', description: 'Roots of linked sums',
     from: { type: 'Root', name: 'mixed', cardinality: 'many' },
     to: { type: 'Mixed', name: 'roots', cardinality: 'many' },
+  }, {
+    apiName: 'RootMatch', description: 'Single match',
+    from: { type: 'Root', name: 'match', cardinality: 'one' },
+    to: { type: 'Mixed', name: 'matches', cardinality: 'many' },
   });
   await setGrants(db, 'publisher', [{ resource: 'PlatformFixture', permission: 'manage_definition' }, { resource: doc.id, permission: 'manage_definition' }]);
   await publisher.refresh();
@@ -322,6 +329,60 @@ test('projected follow preserves row filtering, empty roots, truncation, source 
   const captured = await g.followBatch(roots, 'children', 'Root', 'Root', options);
   assert.deepEqual(captured.bySource, result.bySource);
   assert.ok(g.access.capturedObjectReadsSnapshot().some(item => item.type === 'Child'));
+});
+
+test('a proposal records and replays projected Scenario rows and single matches without calculating linked sums', async t => {
+  const { db, graph, bind } = await seed(t);
+  const g = await graph(), { release } = g.model, owner = principal.owner;
+  const id = randomUUID(), token = randomUUID(), scenarioId = randomUUID();
+  await db.query(`INSERT INTO ${db.schema}.scenarios(id,owner,request_id,name,release) VALUES ($1,$2,'test','Proposal',$3)`,
+    [scenarioId, owner, release]);
+  await db.query(`INSERT INTO ${db.schema}.tasks(id,owner,request_id,input_digest,input,release,scopes,state,token,lease_until,cognitive_evidence)
+    VALUES ($1,$2,'test','example','{}',$3,'[]','working',$4,now()+interval '1 hour','[]')`, [id, owner, release, token]);
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    SELECT $1,$2,'RootMatch','Root',n::text,'Mixed',n::text,true,false FROM generate_series(1,2) n`, bind);
+  await db.query(`DELETE FROM ${db.schema}.objects WHERE projection=$1 AND owner=$2 AND type='Mixed' AND id::int >= 100`, bind);
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    SELECT projection,$3,type,id,properties || '{"value":42}' FROM ${db.schema}.objects
+    WHERE projection=$1 AND owner=$2 AND type='Mixed' AND id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  await db.query(`UPDATE ${db.schema}.links SET to_scope=$3 WHERE projection=$1 AND owner=$2
+    AND type='RootMatch' AND from_id='2'`, [...bind, SHARED_PUBLIC_SCOPE]);
+  await db.query(`INSERT INTO ${db.schema}.object_policies(ontology,type,policy) VALUES ('LinkedReads','Mixed',$1::jsonb)`,
+    [JSON.stringify({ properties: { value: { all: [{ op: 'equals', property: 'id', value: '2' }] } } })]);
+  const access = await Access.load(db, principal);
+  const view = await new Scenarios(db).view(access, g.model, scenarioId);
+  const objects = new Objects(db, view, access);
+  const reads = t.mock.method(db, 'readQuery');
+  const { rows, matches } = await captureProposalReads(db, { id, owner, release, token }, scenarioId, undefined, async () => ({
+    rows: await objects.queryAll({ type: 'Mixed', select: ['value'] }),
+    matches: await objects.followBatch(refs('Root', 3), 'match', 'Root', 'Root', { targetFields: ['value'] }),
+  }));
+  assert.equal(rows.length, 100);
+  assert.equal(rows.find(row => row.ref.id === '1')!.properties.value, null);
+  assert.equal(rows.find(row => row.ref.id === '2')!.properties.value, 2);
+  assert.deepEqual(matches.bySource.get('1')![0]!.properties, { value: null });
+  assert.deepEqual(matches.bySource.get('2')![0]!.properties, { value: 42 });
+  assert.deepEqual(matches.bySource.get('3'), []);
+  assert.ok(reads.mock.callCount() <= 10, `projected reads: ${reads.mock.callCount()}`);
+  const evidence = decisionEvidenceSchema.parse((await db.query(
+    `SELECT cognitive_evidence FROM ${db.schema}.tasks WHERE id=$1`, [id])).rows[0]!.cognitive_evidence);
+  assert.equal(evidence.length, 4);
+  const replay = async () => {
+    for (const observation of evidence) {
+      const { read } = observation;
+      assert.equal(read.kind, 'query');
+      await replayRead(objects, { scenarioId }, observation, () => objects.query(querySchema.parse(read.input)));
+    }
+  };
+  await replay();
+  await db.query(`INSERT INTO ${db.schema}.links(projection,owner,type,from_type,from_id,to_type,to_id,single_from,single_to)
+    VALUES ($1,$2,'RootMatch','Root','3','Mixed','3',true,false)`, bind);
+  await assert.rejects(replay(), /evidence changed/);
+  await db.query(`DELETE FROM ${db.schema}.links WHERE projection=$1 AND owner=$2 AND type='RootMatch' AND from_id='3'`, bind);
+  await replay();
+  await db.query(`INSERT INTO ${db.schema}.objects(projection,owner,type,id,properties)
+    VALUES ($1,$2,'Mixed','999','{"id":"999","label":"visible","value":999}')`, bind);
+  await assert.rejects(replay(), /evidence changed/);
 });
 
 test('simple stored selections avoid linked enrichment but derived inputs and cursor identity retain it', async t => {
