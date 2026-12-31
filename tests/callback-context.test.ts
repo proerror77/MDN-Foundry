@@ -76,7 +76,9 @@ async function classified(t: TestContext) {
   ]);
   const document: OntologyDocument = {
     ...f.model.document, version: '2', dataSources: [],
-    objectTypes: [{ ...f.model.document.objectTypes[0]!, classification: confidential }],
+    objectTypes: [{ ...f.model.document.objectTypes[0]!, classification: confidential, classificationProperty: 'label',
+      properties: { ...f.model.document.objectTypes[0]!.properties, label: { description: 'Row label', required: false,
+        schema: { type: 'object', properties: { sensitivity: { type: 'string' }, compartments: { type: 'array', items: { type: 'string' } } } } } } }],
     functionTypes: [...handlers.keys()].map(apiName => ({
       apiName, description: 'Fixture', parameters: { type: 'object' }, returns: { type: 'object' },
     })),
@@ -86,7 +88,7 @@ async function classified(t: TestContext) {
   await setGrants(f.db, principal.owner, businessGrants(model));
   const access = await Access.load(f.db, principal);
   const objects = new Objects(f.db, model, access);
-  await objects.create(ref, { id: ref.id, name: 'record' });
+  await objects.create(ref, { id: ref.id, name: 'record', label: confidential });
   const context = { objects, principal, signal: signal() };
   // Start the listener in a separate, completed call outside the next measurement.
   assert.equal((await read(context)).properties.name, 'record');
@@ -111,7 +113,7 @@ test('a callback read joins the current proposal evidence', async t => {
     VALUES ($1,$2,'evidence','fixture','{}',$3,'[]','working',$4,now()+interval '1 hour','[]')`, [id, owner, model.release, token]);
   await captureProposalReads(db, { id, owner, release: model.release, token }, scenario, confidential, read);
   const { rows } = await db.query(`SELECT cognitive_evidence FROM ${db.schema}.tasks WHERE id=$1`, [id]);
-  assert.deepEqual(rows[0]!.cognitive_evidence.map((entry: { read: unknown }) => entry.read), [{ kind: 'read', ref }]);
+  assert.deepEqual(rows[0]!.cognitive_evidence.map((entry: { read: unknown }) => entry.read), [{ kind: 'object', ref }]);
 });
 
 test('a Foundry model with INTERNAL clearance is refused both direct and callback Function reads', async t => {
