@@ -29,6 +29,7 @@ import { ActionSourceWebhooks } from '../packages/runtime/action-webhooks.js';
 import { FunctionHostClient, type FunctionCallback } from '../packages/function-host/client.js';
 import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
+import { withProviderPermit } from '../packages/runtime/external-operations.js';
 import { Database } from '../packages/runtime/database.js';
 import { Functions } from '../packages/runtime/functions.js';
 import { KernelFailed } from '../packages/runtime/kernel/client.js';
@@ -804,6 +805,7 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
       [provider]: { maxConcurrent: 1, maxConcurrentPerOwner: 1, circuitBreaker: { failureThreshold: 1, cooldownMs: 60_000 } },
     }, { emitEvents: false, ...(kind === 'component with PostgreSQL permits' && { db: f.db }) });
     const snapshot = () => resilience.snapshotAsync(provider, principal.owner);
+    const intermediateStatus = route === 'nested' ? 404 : 200;
     const entered = deferred(), release = deferred();
     const later = deferred<ReturnType<typeof AsyncLocalStorage.snapshot>>();
     let calls = 0;
@@ -817,7 +819,7 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
         entered.resolve();
         await release.promise;
       }
-      return { status: calls < 3 ? 200 : 503, contentType: 'application/json', body: '{}' };
+      return { status: calls === 1 ? 200 : calls === 2 ? intermediateStatus : 503, contentType: 'application/json', body: '{}' };
     };
     const egress = new ComponentSourceEgress({ [provider]: { baseUrl: 'https://inventory.example.test/', methods: ['GET'] } },
       fetchInventory, () => {}, undefined, resilience);
@@ -838,7 +840,7 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
           await Promise.race([entered.promise, active]);
           assert.equal((await outgoing()).error?.code, 'unavailable');
         } finally { release.resolve(); }
-        assert.equal((await active).result.status, 200);
+        assert.equal((await active).result.status, intermediateStatus);
       }
       const answer = await outgoing();
       assert.equal((await snapshot()).inflight, route === 'source' || route === 'nested' ? 1 : 0);
@@ -911,6 +913,37 @@ for (const kind of ['in-process', 'component', 'component with PostgreSQL permit
     assert.equal(calls, kind === 'in-process' ? 2 : 3);
   });
 }
+
+test('a borrowed provider slot stays occupied after the host exits until the HTTP read finishes', async () => {
+  const provider = 'Inventory', owner = principal.owner, signal = AbortSignal.timeout(5000);
+  const resilience = new ProviderResilience({ [provider]: { maxConcurrent: 1 } }, { emitEvents: false });
+  const entered = deferred(), finish = deferred();
+  const egress = new ComponentSourceEgress({ [provider]: { baseUrl: 'https://inventory.example.test/', methods: ['GET'] } },
+    async () => {
+      entered.resolve();
+      await finish.promise;
+      return { status: 200, contentType: 'application/json', body: '{}' };
+    }, () => {}, undefined, resilience);
+  let callback: Promise<unknown> | undefined;
+  const host = resilience.execute(provider, { owner }, permit => withProviderPermit(resilience, permit, owner, signal, async () => {
+    callback = egress.send(provider, egress.binding(provider), { method: 'GET', path: '/items' }, {
+      mode: 'read', owner, signal, authorize: async () => {}, secret: async () => '',
+    });
+    await entered.promise;
+    throw new Error('Host deadline');
+  }));
+  const ended = assert.rejects(host, /Host deadline/);
+  try {
+    await entered.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(resilience.snapshot(provider).inflight, 1);
+    assert.throws(() => resilience.acquire(provider, { owner }), ProviderBudgetExceeded);
+  } finally {
+    finish.resolve();
+    await Promise.all([callback, ended]);
+  }
+  assert.equal(resilience.snapshot(provider).inflight, 0);
+});
 
 test('Sources integrates ProviderResilience with read-reconcile exemption and failure rate threshold', async () => {
   const f = await fixture();
