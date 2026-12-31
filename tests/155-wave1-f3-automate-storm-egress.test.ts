@@ -15,6 +15,7 @@ import { Conflict, InvalidInput, PermissionDenied, type Principal } from '../pac
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import { Access, businessGrants, resource, setGrants } from '../packages/runtime/access.js';
+import { agentRunRoute, resolveAgentRunAddresses } from '../packages/runtime/agent-run-egress.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import {
   AUTOMATE_PLATFORM_DEFAULTS,
@@ -2704,7 +2705,7 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
         { now: new Date(Date.now() + minutes * 60_000) });
     } finally { await db.close(); }
   };
-  const network = (env: NodeJS.ProcessEnv, dnsLookup = async () => [privateAddress]) =>
+  const network = (env: NodeJS.ProcessEnv, dnsLookup: (hostname: string) => Promise<typeof privateAddress[]> = async () => [privateAddress]) =>
     new NotificationEgressDispatcher(f.rlsDb, {
       env, allowLocalHttp: false, dnsLookup, allowedSecretRefs: ['run-starter'],
       secrets: { get: async name => { assert.equal(name, 'run-starter'); return token; } },
@@ -3425,6 +3426,72 @@ test('agent_run operator gets fixed transport codes and a terminal explanation f
 const privateRunAddress = '10.23.4.5';
 const privateAddress = { address: privateRunAddress, family: 4 };
 const runPath = '/api/workflow-runs';
+
+test('agent_run network can disable an unchanged registration while DNS is unavailable', async t => {
+  const f = await agentRuleFixture(t);
+  const url = new URL(f.target.url);
+  url.hostname = 'localhost';
+  const env = { FOUNDRY_AGENTS_API_URL: url.origin };
+  let offline = false;
+  const dispatcher = f.network(env, async () => {
+    if (offline) throw new Error('Resolver unavailable');
+    return [{ address: '127.0.0.1', family: 4 }];
+  });
+  const target = { ...f.target, url: url.href };
+  const register = (change = {}) => dispatcher.registerTarget(f.accessA, f.model, { ...target, ...change });
+  await register();
+  await f.save();
+  const item = await f.trigger();
+  offline = true;
+  await assert.rejects(register({ enabled: false, name: 'another' }), /address lookup failed/);
+  await assert.rejects(register({ enabled: false, workflow: randomUUID() }), /address lookup failed/);
+  assert.equal((await register({ enabled: false })).enabled, false);
+  await assert.rejects(register(), /address lookup failed/);
+  await assert.rejects(f.network({}).registerTarget(f.accessA, f.model, target), /FOUNDRY_AGENTS_API_URL/);
+  offline = false;
+  assert.equal((await dispatcher.sweepPendingDeliveriesForWorker(f.metadata)).rejected, 1);
+  assert.match((await item.state()).last_error, /disabled/);
+  assert.equal(f.requests.length, 0);
+  assert.equal((await register()).enabled, true);
+});
+
+test('agent_run network keeps public DNS64 answers outside the bridge origin', async t => {
+  const f = await agentRuleFixture(t);
+  const url = 'https://' + randomUUID() + '.invalid' + runPath;
+  const publicDns64 = { family: 6, address: '64:ff9b::5db8:d822' };
+  for (const env of [{}, { FOUNDRY_AGENTS_API_URL: 'https://' + privateRunAddress }]) {
+    const lookup = async () => [publicDns64];
+    const target = await f.network(env, lookup).registerTarget(f.accessA, f.model, { ...f.target, url });
+    assert.equal(target.url, url);
+    const route = agentRunRoute(url, env, false);
+    assert.deepEqual(await resolveAgentRunAddresses(route, lookup), [publicDns64]);
+    for (const address of ['64:ff9b::a00:1', '64:ff9b::a9fe:a9fe', '64:ff9b::c000:c0', '192.0.0.192']) {
+      const denied = { family: address.includes(':') ? 6 : 4, address };
+      await assert.rejects(resolveAgentRunAddresses(route, async () => [publicDns64, denied]), /FOUNDRY_AGENTS_API_URL/);
+      assert.throws(() => agentRunRoute('https://' + (denied.family === 6 ? '[' + address + ']' : address) + runPath,
+        env, false), /FOUNDRY_AGENTS_API_URL/);
+    }
+  }
+  assert.equal(f.requests.length, 0);
+});
+
+test('agent_run network preserves the absolute DNS name for registration and send', async t => {
+  const f = await agentRuleFixture(t);
+  const host = randomUUID() + '.invalid.';
+  const queries: string[] = [];
+  const dispatcher = f.network({}, async hostname => {
+    queries.push(hostname);
+    if (queries.length > 1) throw Object.assign(new Error('Unavailable'), { code: 'ENOTFOUND' });
+    return [{ address: '93.184.216.34', family: 4 }];
+  });
+  await dispatcher.registerTarget(f.accessA, f.model, { ...f.target, url: 'https://' + host + runPath });
+  await f.save();
+  const item = await f.trigger();
+  const result = await dispatcher.deliverNotification(f.accessA, f.model, { notificationId: item.notificationId });
+  assert.equal(result.error, 'run_transport_error: ENOTFOUND');
+  assert.deepEqual(queries, [host, host]);
+  assert.equal(f.requests.length, 0);
+});
 
 test('agent_run network grants private IP access only to the configured origin and route', async t => {
   const f = await agentRuleFixture(t);
