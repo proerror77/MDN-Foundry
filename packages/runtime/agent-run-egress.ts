@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { Conflict, digest } from '../core/identity.js';
+import { Conflict, InvalidInput, digest } from '../core/identity.js';
 import type { Database, Sql } from './database.js';
 import type { ProcessNotificationRecord } from './process-notifications.js';
 
@@ -50,6 +50,28 @@ export function agentRunPayload(notification: ProcessNotificationRecord, workflo
       sequence: notification.sequence,
     },
   }));
+}
+
+// Only fixed codes leave the transport boundary. Native error messages can include
+// the destination, certificate details or other configuration.
+const connectionErrors = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+]);
+const transferErrors = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'TIMEOUT', 'ABORT_ERR']);
+
+export function agentRunTransportFailure(error: unknown) {
+  const detail = error as (NodeJS.ErrnoException & { afterSend?: boolean }) | undefined;
+  const unresolved = error instanceof InvalidInput && error.message.includes('did not resolve');
+  if (error instanceof InvalidInput && !unresolved) {
+    return { retry: false, afterSend: false, error: 'Agent run address denied by network policy' };
+  }
+  const code = unresolved ? 'ENOTFOUND' : detail?.code ?? '';
+  // Socket bytesWritten can include buffered bytes before TCP connect succeeds.
+  const beforeSend = connectionErrors.has(code);
+  const safeCode = beforeSend || transferErrors.has(code) ? code : 'UNKNOWN';
+  return { retry: true, afterSend: !beforeSend && Boolean(detail?.afterSend), error: 'run_transport_error: ' + safeCode };
 }
 
 const runResponse = z.object({ id: z.uuid(), status: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) });

@@ -20,6 +20,8 @@ When a process transition matches, the owner gets an inbox notification. Its ext
 }
 ```
 
+Registered targets require HTTPS at a public address. For a loopback test endpoint, enable `FOUNDRY_DATA_CONNECTION_ALLOW_LOCAL_HTTP` in both the gateway and the worker. The session bridge has its own network policy. Its private-host settings, including `FOUNDRY_AGENTS_ALLOWED_HOSTS`, do not authorize private addresses for these targets.
+
 Only enabled registrations in this registry can start runs. A static webhook, wildcard or default target cannot authorize one. The daily limit is mandatory. Each POST, including a retry, consumes a target and rule delivery slot for the UTC day.
 
 ## Save the process rule
@@ -41,7 +43,7 @@ Use `save_rule` with a concrete process log from the current ontology.
 }
 ```
 
-Each trigger has its own delivery. Leave out `dedupKey` and `collapseWindowSeconds`. Manual emissions and storm alerts cannot start runs. The process scanner applies the existing owner, scope, client clearance, trigger depth, scan and storm checks. An agent that edits the same object can create a new trigger outside Foundry’s trigger depth tracking. Choose a per-object cooldown, a rule daily limit and a target daily limit that bound the cost of this loop.
+Each trigger has its own delivery. Leave out `dedupKey` and `collapseWindowSeconds`. Manual emissions and storm alerts cannot start runs. You can still save the rule as disabled after removing its target. The process scanner applies the existing owner, scope, client clearance, trigger depth, scan and storm checks. An agent that edits the same object can create a new trigger outside Foundry’s trigger depth tracking. Choose a per-object cooldown, a rule daily limit and a target daily limit that bound the cost of this loop.
 
 ## What leaves Foundry
 
@@ -76,9 +78,12 @@ Use `process_notifications` with the target or delivery state filter. The receip
 | 200 initializing | Check the same key about once a minute, through the receiver’s five-minute recovery window |
 | 200 failed | Rejected with `run_failed` and the run ID. A manual retry is refused |
 | 400, 401, 403, 404, 409 | Stop with the refusal code. A 409 with `idempotency_key_reused` means the request changed |
-| 429, 5xx, connection failure or missing receipt | Retry with backoff, up to five attempts |
+| 429, 5xx, connection failure or missing receipt | Retry with backoff, up to five automatic attempts |
+| Address denied by network policy | Stop immediately and record the refusal |
 
-A retry reuses the original key and bytes. MDN-Agents returns the existing run for that key. Before the first possible send the instance must still satisfy dwell. Once a request may have arrived, leaving that state does not cancel receipt recovery. If a later refusal, changed target, paused rule, access check or limit stops recovery, the outcome stays `delivery_unknown`. Check MDN-Agents and use `reconcile_process_notification` with a verified result. Never issue a fresh key for an uncertain delivery.
+A retry reuses the original key and bytes. MDN-Agents returns the existing run for that key. Before the first possible send the instance must still satisfy dwell. Once a request may have arrived, leaving that state does not cancel receipt recovery. If a later refusal, changed target, paused rule, access check or limit stops recovery, the outcome stays `delivery_unknown`. Transport errors use fixed codes such as `run_transport_error: TIMEOUT` and `run_transport_error: ENOTFOUND`.
+
+To recover a delivery, first call `deliver_process_notification` with the original notification ID. For a rejected delivery, also set `allowRetryRejected` to true. This sends one request even during backoff or after the automatic limit. It still checks the active rule, registration, permissions, claim and daily limits. It cannot restart an exhausted retry schedule or a confirmed failed run. If replay is refused, verify the outcome in MDN-Agents before using `reconcile_process_notification` on an unknown delivery. Never issue a fresh key for an uncertain delivery.
 
 ## Roll back
 

@@ -1004,8 +1004,10 @@ export class Automation {
       const target = 'process' in input ? processTarget(graph, input.process) : undefined;
       if ('notify' in input && input.notify.egressType === 'agent_run') {
         access.requireWriteScope(graph.owner);
-        await this.db.setOwner(client, access.actorOwner);
-        await agentBinding(this.db, graph.owner, model.document.id, input.notify.egressTarget!, client);
+        if (input.enabled) {
+          await this.db.setOwner(client, access.actorOwner);
+          await agentBinding(this.db, graph.owner, model.document.id, input.notify.egressTarget!, client);
+        }
       }
       if ('effect' in input && target) {
         const action = model.action(input.effect.action);

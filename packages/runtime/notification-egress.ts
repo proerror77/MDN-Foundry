@@ -9,7 +9,7 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScop
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
 import {
-  agentBinding, agentBindingSchema, agentDestination, agentRunAttemptLimit, agentRunPayload, agentRunReceipt,
+  agentBinding, agentBindingSchema, agentDestination, agentRunAttemptLimit, agentRunPayload, agentRunReceipt, agentRunTransportFailure,
 } from './agent-run-egress.js';
 import { DataHealthEngine } from './data-health.js';
 import { decodeWorkerPrincipal } from './stored-principal.js';
@@ -604,7 +604,7 @@ async function pinnedEgressPost(
     }
 
     const timer = setTimeout(() => {
-      const err = new Error(`Notification egress timed out after ${options.timeoutMs}ms`);
+      const err = Object.assign(new Error(`Notification egress timed out after ${options.timeoutMs}ms`), { code: 'TIMEOUT' });
       (err as Error & { afterSend?: boolean }).afterSend = didSend();
       finish(err);
       req.destroy(err);
@@ -1236,6 +1236,7 @@ export class NotificationEgressDispatcher {
       {
         callerAccess: access,
         allowRetryRejected: input.allowRetryRejected,
+        manual: true,
         signal: options?.signal,
         now: options?.now,
       },
@@ -1347,7 +1348,7 @@ export class NotificationEgressDispatcher {
     actorOwner: string,
     model: PublishedOntology,
     notificationId: string,
-    options: { callerAccess?: Access; allowRetryRejected?: boolean; signal?: AbortSignal; now?: Date },
+    options: { callerAccess?: Access; manual?: boolean; allowRetryRejected?: boolean; signal?: AbortSignal; now?: Date },
   ): Promise<NotificationDeliveryResult> {
     const s = this.db.schema;
     const ontology = model.document.id;
@@ -1399,8 +1400,9 @@ export class NotificationEgressDispatcher {
           throw new Conflict('Notification delivery is already in flight');
         }
 
-        if (agent && notification.attemptCount && notification.deliveryState !== 'rejected') {
-          // The worker, owner sweep and manual retry must all honor the same persisted schedule.
+        // Only a direct delivery request can override backoff. Both sweeps follow the queue.
+        const automatic = agent && !options.manual;
+        if (automatic && notification.attemptCount && notification.deliveryState !== 'rejected') {
           const scheduled = await this.db.query(
             `SELECT 1 FROM ${s}.process_notification_dispatch
               WHERE notification_id=$1 AND delivery_state='pending' AND available_at <= $2::timestamptz`,
@@ -1414,7 +1416,7 @@ export class NotificationEgressDispatcher {
         // Never reinterpret an ordinary notification as a run, or fall back to a webhook
         // if the registered target is changed or removed. Validate before resolving a secret.
         let denied: string | undefined;
-        const exhausted = agent && notification.attemptCount >=
+        const exhausted = automatic && notification.attemptCount >=
           agentRunAttemptLimit(notification.lastHttpStatus, notification.lastBusinessCode);
         if (exhausted) {
           if (!existingClaim) throw new Conflict('Agent run delivery attempt limit reached');
@@ -2002,13 +2004,12 @@ export class NotificationEgressDispatcher {
       errorMsg = evaluated.error;
       retry = Boolean(evaluated.retry);
     } catch (err) {
-      // Socket bytesWritten can include buffered bytes before TCP connect succeeds.
-      const refused = egressType === 'agent_run' && (err as NodeJS.ErrnoException)?.code === 'ECONNREFUSED';
-      const afterSend = !refused && Boolean((err as { afterSend?: boolean })?.afterSend);
+      const failure = egressType === 'agent_run' ? agentRunTransportFailure(err) : undefined;
+      const afterSend = failure?.afterSend ?? Boolean((err as { afterSend?: boolean })?.afterSend);
       outcome = afterSend ? 'delivery_unknown' : 'transport_rejected';
-      retry = egressType === 'agent_run';
+      retry = Boolean(failure?.retry);
       resultingState = afterSend ? 'delivery_unknown' : retry ? 'pending' : 'rejected';
-      errorMsg = retry ? 'run_transport_error' : truncateError(err instanceof Error ? err.message : 'EGRESS_DELIVERY_ERROR');
+      errorMsg = failure?.error ?? truncateError(err instanceof Error ? err.message : 'EGRESS_DELIVERY_ERROR');
     } finally {
       clearInterval(leaseHeartbeat);
       await renewingLease;
@@ -2025,7 +2026,9 @@ export class NotificationEgressDispatcher {
     // A keyed 200 with a failed run is authoritative even after a lost response.
     const confirmedFailure = egressType === 'agent_run' && httpStatus === 200 && businessCode === 'run_failed' && !!receiptId;
     const resolvedByRetry = wasUnknown && (resultingState === 'delivered' || confirmedFailure);
-    const retryAt = retry && attemptNumber < agentRunAttemptLimit(httpStatus, businessCode)
+    // One manual replay after exhaustion must not restart polling, even on initializing.
+    const alreadyExhausted = notification.attemptCount >= agentRunAttemptLimit(notification.lastHttpStatus, notification.lastBusinessCode);
+    const retryAt = retry && !alreadyExhausted && attemptNumber < agentRunAttemptLimit(httpStatus, businessCode)
       ? new Date(finishedAt.getTime() + 60_000 * (httpStatus === 200 && businessCode === 'initializing' ? 1 : 2 ** (attemptNumber - 1)))
       : undefined;
     if (resultingState === 'pending' && !retryAt) resultingState = 'rejected';
