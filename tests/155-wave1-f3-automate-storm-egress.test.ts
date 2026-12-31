@@ -2999,7 +2999,7 @@ test('agent_run stops when the registered target is removed and refuses an ordin
   assert.equal(f.requests.length, 0);
 });
 
-test('agent_run retries a refused connection without changing the key', async t => {
+test('agent_run operator retries refused connections with the original key after the worker limit', async t => {
   const f = await agentRuleFixture(t);
   const server = createServer((req, res) => {
     assert.equal(req.headers['idempotency-key'], item.deliveryId);
@@ -3013,13 +3013,22 @@ test('agent_run retries a refused connection without changing the key', async t 
   await f.register({ url: 'http://127.0.0.1:' + port + '/api/workflow-runs' });
   await f.save();
   const item = await f.trigger();
-  assert.equal((await item.send()).deliveryState, 'pending');
+  const refused = await item.send();
+  assert.equal(refused.deliveryState, 'pending');
   assert.equal((await f.sweep()).swept, 0);
+  for (const minute of [2, 5, 10, 20]) assert.equal((await f.sweep(minute)).swept, 1);
+  const exhausted = await item.state();
+  assert.equal(exhausted.attempt_count, 5);
+  assert.equal(exhausted.delivery_state, 'rejected');
+  await assert.rejects(item.send(), /allowRetryRejected/);
+  assert.equal((await item.send(true)).deliveryState, 'rejected');
+  assert.equal((await f.sweep(50)).swept, 0);
   server.listen(port, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.close(); });
-  assert.equal((await f.sweep(2)).delivered, 1);
+  assert.equal((await item.send(true)).deliveryState, 'delivered');
   assert.equal((await item.state()).delivery_receipt_id, f.runId);
+  assert.equal(refused.error, 'run_transport_error: ECONNREFUSED');
 });
 
 test('agent_run preserves uncertainty and stops retries after the author client loses access', async t => {
@@ -3066,4 +3075,93 @@ test('agent_run records a missing starter credential without sending or retrying
   assert.match(row.last_error, /credential/i);
   assert.doesNotMatch(row.last_error, /Private/);
   assert.equal(f.requests.length, 0);
+});
+
+test('agent_run operator recovers a run after the automatic 503 limit without restarting the schedule', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  for (let i = 0; i < 5; i++) f.replies.push({ status: 503, body: {} });
+  await item.send();
+  for (const minute of [2, 5, 10, 20]) assert.equal((await f.sweep(minute)).swept, 1);
+  assert.equal((await item.state()).delivery_state, 'delivery_unknown');
+  assert.equal((await f.sweep(90)).swept, 0);
+  const now = new Date(Date.now() + 90 * 60_000);
+  assert.equal((await f.dispatcher().sweepPendingDeliveries(f.accessA, f.model, { includeUnknown: true }, { now })).swept, 0);
+  const recovered = await item.send();
+  assert.equal(recovered.deliveryState, 'delivered');
+  assert.equal(recovered.receiptId, f.runId);
+  assert.equal(f.requests.length, 6);
+  for (const request of f.requests) assert.deepEqual(request, f.requests[0]);
+});
+
+test('agent_run operator may retry during backoff or after reconciliation without bypassing authorization', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  f.replies.push('timeout', 'disconnect');
+  const first = await item.send();
+  assert.equal(first.error, 'run_transport_error: TIMEOUT');
+  assert.equal((await f.sweep()).swept, 0);
+  assert.equal((await item.send()).deliveryState, 'delivery_unknown');
+  await f.dispatcher().reconcileDelivery(f.accessA, f.model, { notificationId: item.notificationId, outcome: 'rejected' });
+  await assert.rejects(item.send(), /allowRetryRejected/);
+  await f.register({ enabled: false });
+  assert.equal((await item.send(true)).deliveryState, 'rejected');
+  assert.equal(f.requests.length, 2);
+  await f.register();
+  assert.equal((await item.send(true)).deliveryState, 'delivered');
+  assert.equal(f.requests.length, 3);
+  for (const request of f.requests) assert.deepEqual(request, f.requests[0]);
+});
+
+test('agent_run operator can disable a rule after target removal without re-enabling it', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  const rule = await f.save();
+  await f.dispatcher().deleteTarget(f.accessA, f.model, { name: f.target.name });
+  const disabled = await f.save({ id: rule.id, revision: rule.revision, enabled: false });
+  assert.equal(disabled.enabled, false);
+  await assert.rejects(f.save({ id: rule.id, revision: disabled.revision }), /target/i);
+});
+
+test('agent_run operator gets fixed transport codes and a terminal explanation for a denied address', async t => {
+  const f = await agentRuleFixture(t);
+  const url = new URL(f.target.url);
+  url.hostname = 'localhost';
+  await f.register({ url: url.href });
+  await f.save();
+  let mode = 'blocked';
+  const dispatcher = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true, allowedSecretRefs: ['run-starter'],
+    secrets: { get: async () => randomUUID() },
+    dnsLookup: async () => {
+      if (mode === 'allowed') return [{ address: '127.0.0.1', family: 4 }];
+      if (mode === 'blocked') return [{ address: '10.0.0.2', family: 4 }];
+      throw Object.assign(new Error('Private diagnostic'), { code: mode });
+    },
+  });
+  const send = (notificationId: string) => dispatcher.deliverNotification(f.accessA, f.model, { notificationId });
+  const blocked = await f.trigger();
+  const stopped = await send(blocked.notificationId);
+  assert.equal(stopped.deliveryState, 'rejected');
+  assert.match(stopped.error ?? '', /address.*(denied|not allowed|refused)/i);
+  assert.equal((await f.sweep(20)).swept, 0);
+  const lost = await f.trigger();
+  mode = 'allowed';
+  f.replies.push('disconnect');
+  assert.equal((await send(lost.notificationId)).deliveryState, 'delivery_unknown');
+  mode = 'blocked';
+  assert.equal((await send(lost.notificationId)).deliveryState, 'delivery_unknown');
+  assert.equal((await f.sweep(20)).swept, 0);
+  assert.equal(f.requests.length, 1);
+  for (const [code, expected] of [['ENOTFOUND', 'ENOTFOUND'], ['CERT_HAS_EXPIRED', 'CERT_HAS_EXPIRED'],
+    ['unsafe-detail', 'UNKNOWN']] as const) {
+    mode = code;
+    const result = await send((await f.trigger()).notificationId);
+    assert.equal(result.error, 'run_transport_error: ' + expected);
+    assert.doesNotMatch(JSON.stringify(result), /Private diagnostic|unsafe-detail/);
+  }
 });
