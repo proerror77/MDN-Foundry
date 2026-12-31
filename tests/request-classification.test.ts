@@ -11,6 +11,9 @@ import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import { functionCallbacks } from '../packages/runtime/function-callbacks.js';
+import type { FunctionHandler } from '../packages/runtime/functions.js';
+import { Materializations } from '../packages/runtime/materializations.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { fixture, principal } from './platform-fixture.js';
@@ -31,14 +34,29 @@ async function gateway(t: TestContext) {
     id: 'PlatformFixture', version: '2', interfaceTypes: [], linkTypes: [], dataSources: [], actionTypes: [],
     objectTypes: ['TestRecord', 'Payroll'].map(apiName => ({
       apiName, displayName: apiName, description: 'Record', primaryKey: 'id', titleProperty: 'name', interfaces: {},
-      properties: { id: text, name: text }, ...(apiName === 'Payroll' && { classification: hr }),
+      properties: { id: text, name: text, label: { description: 'Row label', required: false, schema: { type: 'object',
+        properties: { sensitivity: { type: 'string' }, compartments: { type: 'array', items: { type: 'string' } } } } } },
+      ...(apiName === 'Payroll' && { classification: hr, classificationProperty: 'label' }),
     })),
     functionTypes: [{
       apiName: 'Summarize', description: 'Return a constant after reading several sources',
       parameters: { type: 'object', properties: { fail: { type: 'boolean' } } }, returns: { type: 'object' },
+    }, {
+      apiName: 'CallbackRead', description: 'Read one record through the Function host callback',
+      parameters: { type: 'object', properties: { type: { type: 'string' } }, required: ['type'] }, returns: { type: 'object' },
     }],
   };
-  const runtime = assembleRuntime(db, doc.functionTypes, new Map([['Summarize', async (input, ctx) => {
+  const callbackRead: FunctionHandler = async (input, ctx) => {
+    const session = await functionCallbacks.open(db, ctx);
+    try {
+      const response = await fetch(session.callback.url, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: session.callback.token, operation: 'get', arguments: { type: input.type, id: 'one' } }) });
+      const answer = await response.json();
+      assert.ok(answer.result, JSON.stringify(answer.error));
+      return answer.result;
+    } finally { session.close(); }
+  };
+  const runtime = assembleRuntime(db, doc.functionTypes, new Map<string, FunctionHandler>([['CallbackRead', callbackRead], ['Summarize', async (input, ctx) => {
     const other = await Access.load(db, ctx.principal);
     await other.measureEgress(async () => {
       other.useModelData({ sensitivity: 'INTERNAL', compartments: ['HR', 'Finance'] });
@@ -70,7 +88,7 @@ async function gateway(t: TestContext) {
     assert.ok(result);
     return result;
   };
-  return { post, call, db };
+  return { post, call, db, model, graph };
 }
 
 test('MCP includes labels from nested, independent Access instances on success and error', async t => {
@@ -166,5 +184,51 @@ for (const [name, input] of [
     assert.match(result.content[0]!.text, /Payroll/);
     assert.deepEqual([http.headers.get('mdn-classification'), result._meta?.[key]], [null, undefined]);
     assert.deepEqual(warn.mock.calls.map(c => JSON.parse(c.arguments[0]).operation), [name, 'ontology_' + name]);
+  });
+}
+
+test('component callback sessions label only their own sequential and concurrent MCP reads', async t => {
+  const { call } = await gateway(t);
+  const read = async (type: string) => {
+    const result = await call('evaluate_ontology', { function: 'CallbackRead', input: { type } });
+    const body = result.content[0]!.text;
+    assert.ok(!result.isError, body);
+    assert.equal(JSON.parse(body).ref.type, type);
+    return result._meta?.[key];
+  };
+  assert.equal((await read('TestRecord') as Classification).sensitivity, 'INTERNAL');
+  const labels = [await read('Payroll'), ...await Promise.all([read('Payroll'), read('TestRecord')]), await read('TestRecord')];
+  assert.deepEqual(labels, [hr, hr, internal, internal]);
+});
+
+for (const transport of ['HTTP', 'MCP']) {
+  test(transport + ' includes the scanned materialization cursor even after the live rows are gone', async t => {
+    const { graph, model, db, post, call } = await gateway(t);
+    const type = 'Payroll';
+    await graph.createBatch(Array.from({ length: 100 }, (_, index) => {
+      const id = String(index).padStart(3, '0');
+      return { ref: { type, id }, properties: { id, name: 'record',
+        ...(index === 99 && { label: { sensitivity: 'INTERNAL', compartments: ['Finance'] } }) } };
+    }));
+    const { id } = await new Materializations(db).capture(graph.access, model, { name: 'page', requestId: randomUUID(), types: [type] });
+    await db.query(`DELETE FROM ${db.schema}.objects WHERE owner=$1 AND type=$2`, [principal.owner, type]);
+    await db.query(`DELETE FROM ${db.schema}.security_memberships WHERE subject=$1 AND kind='marking'`, [principal.owner]);
+    const read = async (cursor?: string) => {
+      if (transport === 'HTTP') {
+        const response = await post('/ontology/services/read_materialization', { id, cursor });
+        assert.equal(response.status, 200);
+        return { body: await response.json(), label: JSON.parse(response.headers.get('mdn-classification') ?? 'null') };
+      }
+      const result = await call('ontology_read_materialization', { id, cursor });
+      assert.ok(!result.isError, result.content[0]!.text);
+      return { body: JSON.parse(result.content[0]!.text), label: result._meta?.[key] };
+    };
+    const first = await read();
+    assert.deepEqual(first.body.items, []);
+    assert.deepEqual(JSON.parse(Buffer.from(first.body.cursor, 'base64url').toString()), { id, type, key: '099' });
+    const last = await read(first.body.cursor);
+    assert.deepEqual(last.body.items, []);
+    assert.equal(last.body.cursor, undefined);
+    assert.deepEqual([first.label, last.label], [mixed, internal]);
   });
 }
