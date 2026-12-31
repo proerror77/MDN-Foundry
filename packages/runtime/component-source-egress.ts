@@ -419,7 +419,7 @@ export class ComponentSourceEgress {
         allowReadReconcile: context.mode === 'read' && context.allowReadReconcile === true,
         operation: context.mode,
       };
-      // Only one matching read at a time can use the slot held by Sources.read.
+      // Only one matching read at a time can use the slot held by the enclosing source or Function.
       const scope = activeProviderResilienceScope.getStore();
       const held = context.mode === 'read' && scope?.permitHeld && scope.provider === source
         && scope.resilience === this.resilience ? scope.sourcePermit : undefined;

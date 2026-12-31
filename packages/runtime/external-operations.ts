@@ -17,6 +17,26 @@ export interface ActiveProviderResilienceScope {
 
 export const activeProviderResilienceScope = new AsyncLocalStorage<ActiveProviderResilienceScope>();
 
+export async function withProviderPermit<T>(
+  resilience: ProviderResilience,
+  permit: ProviderResiliencePermit,
+  owner: string,
+  signal: AbortSignal,
+  run: () => Promise<T>,
+): Promise<T> {
+  const scope: ActiveProviderResilienceScope = {
+    provider: permit.provider, resilience, permitHeld: resilience.hasPolicy(permit.provider),
+    sourcePermit: { owner, permit, busy: false }, signal,
+  };
+  try {
+    return await activeProviderResilienceScope.run(scope, run);
+  } finally {
+    // A scheduled continuation may retain the async scope after the call ends.
+    scope.permitHeld = false;
+    delete scope.sourcePermit;
+  }
+}
+
 export interface ExternalOperationsOptions {
   provider?: string;
   resilience?: ProviderResilience;
