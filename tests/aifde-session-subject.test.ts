@@ -67,3 +67,51 @@ for (const token of ['synthetic-operator', undefined]) {
     assert.equal(calls.at(-1)?.subject, 'owner-digest');
   });
 }
+
+test('only explicit reviewers may read another creator’s sessions and neither role may message them', async t => {
+  const calls: { path: string; subject: unknown; creator: string | null }[] = [];
+  const session = { id: 'other', created_by: 'creator', target_ontology: 'Fixture' };
+  let agentsDenied = false;
+  const baseUrl = await listen(t, createServer((req, res) => {
+    const url = new URL(req.url!, 'http://127.0.0.1');
+    calls.push({ path: url.pathname, subject: req.headers['x-mdn-agents-subject'], creator: url.searchParams.get('created_by') });
+    req.resume();
+    res.setHeader('content-type', 'application/json');
+    if (agentsDenied) {
+      res.statusCode = 403;
+      return res.end(JSON.stringify({ error: 'denied' }));
+    }
+    res.end(JSON.stringify(url.pathname === '/api/sessions' ? { sessions: [session] } : { session }));
+  }));
+  for (const subject of ['operator', 'reviewer']) {
+    const reviewer = subject === 'reviewer';
+    const app = express();
+    app.use(express.json());
+    mountWorkbenchAiFdeProxy(app, () => ({ owner: 'owner-' + subject, subject, scopes: ['ontology:read', 'ontology:write'] }), {
+      baseUrl, token: 'synthetic-operator', env: {}, outboxReconcileIntervalMs: 0,
+      invokeOntologyService: async (_req, operation, body) => {
+        assert.equal(operation, 'workbench_access');
+        assert.equal(body._ontology, 'Fixture');
+        return { status: 200, data: { role: 'member', canPublishWorkflows: reviewer } };
+      },
+    });
+    const url = await listen(t, createServer(app)) + '/workbench/aifde/sessions';
+    const get = (path: string, message = false) => fetch(url + path, {
+      headers: { authorization: 'Bearer synthetic', 'content-type': 'application/json' },
+      ...(message && { method: 'POST', body: JSON.stringify({ message: 'hello' }) }),
+    });
+    const first = calls.length;
+    const list = await get('?target_ontology=Fixture&created_by=ignored');
+    assert.equal(list.status, 200);
+    assert.equal(calls.at(-1)?.creator, reviewer ? null : subject);
+    assert.deepEqual((await list.json() as { sessions: unknown[] }).sessions, reviewer ? [session] : []);
+    assert.equal((await get('/other')).status, reviewer ? 200 : 403);
+    assert.equal((await get('/other/events')).status, reviewer ? 200 : 403);
+    assert.equal((await get('/other/messages', true)).status, 403);
+    if (reviewer) {
+      agentsDenied = true;
+      assert.equal((await get('/other')).status, 403);
+    }
+    assert.ok(calls.slice(first).every(call => call.subject === subject && !call.path.endsWith('/messages')));
+  }
+});
