@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { channel as diagnosticsChannel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
@@ -2634,7 +2635,7 @@ test('27. [Round 5 P1] Uppercase rule.id.toUpperCase() in pauseRule canonicalize
   assert.equal(Number(runRow.attempts), 1);
 });
 
-type AgentReply = { status: number; body: unknown } | 'timeout' | 'disconnect';
+type AgentReply = { status: number; body: unknown } | 'timeout' | 'disconnect' | (() => void);
 async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliveryLimit = 100) {
   const doc = buildProcessAlertOntology();
   const type = doc.objectTypes.find(type => type.apiName === 'AlertTicket')!;
@@ -2648,6 +2649,7 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
     requests.push({ key: String(req.headers['idempotency-key']), body, url: req.method + ' ' + req.url,
       auth: req.headers.authorization === 'Bearer ' + token });
     const reply = replies.shift() ?? { status: 200, body: { id: runId, status: 'running' } };
+    if (typeof reply === 'function') return reply();
     if (reply === 'timeout') return;
     if (reply === 'disconnect') { res.destroy(); return; }
     res.writeHead(reply.status, { 'content-type': 'application/json' });
@@ -2701,6 +2703,138 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
     } finally { await db.close(); }
   };
   return { ...f, dispatcher, target, automation, inbox, register, save, change, trigger, requests, replies, runId, sweep, notify, clientId };
+}
+
+for (const code of ['EHOSTUNREACH', 'ENETUNREACH']) {
+  test('agent_run review keeps an uncertain POST after a late ' + code, async t => {
+    const f = await agentRuleFixture(t);
+    await f.register();
+    await f.save();
+    const item = await f.trigger();
+    // Inject the read failure only after the loopback receiver has the full POST.
+    const channel = diagnosticsChannel('http.client.request.start');
+    let client: ClientRequest | undefined;
+    const capture = (event: unknown) => {
+      const { request } = event as { request: ClientRequest };
+      if (request.getHeader('idempotency-key') === item.deliveryId) client = request;
+    };
+    channel.subscribe(capture);
+    t.after(() => { channel.unsubscribe(capture); });
+    f.replies.push(() => {
+      assert.ok(client?.writableFinished);
+      client.destroy(Object.assign(new Error('late read failure'), { code }));
+    });
+    const first = await item.send();
+    assert.equal(first.error, 'run_transport_error: ' + code);
+    assert.equal(f.requests[0]!.key, item.deliveryId);
+    if (code === 'EHOSTUNREACH') await f.change(item.ref.id);
+    else f.replies.push({ status: 403, body: { code: 'forbidden' } });
+    await f.sweep(1);
+    assert.equal(first.deliveryState, 'delivery_unknown');
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(f.requests[1], f.requests[0]);
+    assert.equal((await item.state()).delivery_state, code === 'EHOSTUNREACH' ? 'delivered' : 'delivery_unknown');
+    assert.equal((await f.sweep(30)).swept, 0);
+  });
+}
+
+test('agent_run review gives initialization its full recovery window after four transport retries', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  for (let i = 0; i < 4; i++) f.replies.push({ status: 429, body: {} });
+  for (let i = 0; i < 6; i++) f.replies.push({ status: 200, body: { id: f.runId, status: 'initializing' } });
+  f.replies.push({ status: 200, body: { id: f.runId, status: 'failed' } });
+  for (const minute of [0, 1, 3, 7, 15, 16, 17, 18, 19, 20, 21]) {
+    assert.equal((await f.sweep(minute)).swept, 1, 'minute ' + minute);
+  }
+  const row = await item.state();
+  assert.equal(row.last_business_code, 'run_failed');
+  assert.equal(row.attempt_count, 11);
+  assert.equal((await f.sweep(60)).swept, 0);
+  for (const request of f.requests) assert.deepEqual(request, f.requests[0]);
+});
+
+test('agent_run review counts transport backoff separately and keeps an exhausted series closed', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  const initializing = { status: 200, body: { id: f.runId, status: 'initializing' } };
+  f.replies.push(initializing, initializing);
+  for (let i = 0; i < 5; i++) f.replies.push({ status: 503, body: {} });
+  for (const minute of [0, 1, 2, 3, 5, 9, 17]) assert.equal((await f.sweep(minute)).swept, 1, 'minute ' + minute);
+  assert.equal((await f.sweep(40)).swept, 0);
+  f.replies.push(initializing, initializing);
+  assert.equal((await item.send()).businessCode, 'initializing');
+  assert.equal((await item.send()).businessCode, 'initializing');
+  assert.equal((await f.sweep(60)).swept, 0);
+});
+
+test('agent_run review discards free-form refusal text from results, inbox and history', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  const error = 'private.' + randomUUID();
+  f.replies.push({ status: 403, body: { error } });
+  const result = await item.send();
+  const row = await item.state();
+  assert.equal(result.businessCode, 'HTTP_403');
+  assert.equal(row.last_error, 'HTTP_403');
+  assert.equal(row.last_business_code, 'HTTP_403');
+  assert.equal(result.attempt.businessCode, 'HTTP_403');
+  assert.equal(result.attempt.error, 'HTTP_403');
+  assert.equal(JSON.stringify([result, row]).includes(error), false);
+});
+
+test('agent_run review requires a failed run ID and status on the same 200 response', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  f.replies.push({ status: 200, body: { id: f.runId, status: 'initializing' } },
+    { status: 429, body: { code: 'run_failed' } });
+  await item.send();
+  assert.equal((await f.sweep(1)).swept, 1);
+  assert.equal((await item.state()).delivery_state, 'delivery_unknown');
+  assert.equal((await f.sweep(4)).swept, 1);
+  assert.equal((await item.state()).delivery_state, 'delivered');
+  assert.equal(f.requests.length, 3);
+});
+
+for (const egressType of ['webhook', 'feishu_webhook']) {
+  for (const when of ['before reservation', 'at the final check']) {
+    test('agent_run review preserves ' + egressType + ' retry results ' + when, async t => {
+      const f = await agentRuleFixture(t);
+      await f.dispatcher().registerTarget(f.accessA, f.model, { name: f.target.name, url: f.target.url, egressType });
+      await f.save({ notify: { ...f.notify, egressType } });
+      const item = await f.trigger();
+      f.replies.push('disconnect');
+      assert.equal((await item.send()).deliveryState, 'delivery_unknown');
+      if (when === 'before reservation') {
+        await f.change(item.ref.id);
+      } else {
+        const query = f.rlsDb.query.bind(f.rlsDb);
+        let changed = false;
+        f.rlsDb.query = (async (sql: string, params?: unknown[], client?: unknown) => {
+          const result = await query(sql, params as never, client as never);
+          if (!changed && sql.includes('notification_egress_daily_counters') && sql.includes('delivery_count + 1')) {
+            changed = true;
+            await setGrants(f.adminDb, ownerA.owner, [{ resource: f.model.document.id, permission: 'view_definition' }]);
+          }
+          return result;
+        }) as typeof f.rlsDb.query;
+      }
+      const retried = await item.send();
+      assert.equal(retried.deliveryState, 'rejected');
+      const row = await item.state();
+      assert.equal(row.delivery_state, 'delivery_unknown');
+      assert.equal(row.state, 'dropped');
+      assert.equal(f.requests.length, 1);
+    });
+  }
 }
 
 test('agent_run validates a scoped registered target and refuses collapsed or manual notifications', async t => {
