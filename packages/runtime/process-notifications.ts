@@ -4,6 +4,7 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, requireScope } from
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
+import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
 import { Objects } from './objects.js';
@@ -278,6 +279,8 @@ export type QueuedNotification = {
   object: ObjectRef;
   trigger: z.output<typeof processTriggerSchema>;
   scopes: readonly string[];
+  clientId?: string;
+  memberAccess?: true;
   message: string | undefined;
   availableAt: Date;
   dedupKey?: string | null;
@@ -638,7 +641,7 @@ export async function emitCollapsedNotificationTx(
         item.requestId,
         JSON.stringify(item.object),
         JSON.stringify(item.trigger),
-        JSON.stringify(item.scopes),
+        encodePrincipalScopes(item),
         item.message ?? null,
         inboxState,
         item.availableAt.toISOString(),
@@ -765,7 +768,7 @@ export class ProcessNotifications {
           requestId,
           object: objectRef,
           trigger,
-          scopes: access.principal.scopes,
+          scopes: access.principal.scopes, clientId: access.principal.clientId, memberAccess: access.principal.memberAccess,
           message: input.message,
           availableAt: now,
           dedupKey: input.dedupKey ?? null,
@@ -949,7 +952,7 @@ export class ProcessNotifications {
         const model = await this.metadata.active(row.ontology, client, true);
         const access = await Access.load(
           this.db,
-          { owner: row.owner, ...(claimed.actorOwner !== row.owner ? { actorOwner: claimed.actorOwner } : {}), scopes: z.array(z.string()).parse(row.scopes) },
+          decodePrincipal(row.owner, row.scopes, claimed.actorOwner),
           client,
         );
         const trigger = processTriggerSchema.parse(row.trigger);

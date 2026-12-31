@@ -357,6 +357,7 @@ export async function initializePipelineSyncSchedules(db: Database): Promise<voi
       UNIQUE (owner, ontology, pipeline_id)
     );
     ALTER TABLE ${s}.pipeline_sync_schedules ALTER COLUMN interval_seconds DROP NOT NULL;
+    ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS client_id text;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS daily_at text;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS timezone text;
     ALTER TABLE ${s}.pipeline_sync_schedules ADD COLUMN IF NOT EXISTS checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb;
@@ -519,8 +520,8 @@ export class PipelineSyncScheduler {
     const id = randomUUID();
     const res = await this.db.query(
       `INSERT INTO ${this.db.schema}.pipeline_sync_schedules AS existing
-        (id, owner, ontology, pipeline_id, interval_seconds, daily_at, timezone, mode, enabled, next_run_at, created_by, skip_unchanged, pause_on_fatal_http_statuses, pause_on_fail_closed_header)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,coalesce($12::boolean, false),$13::integer[],$14)
+        (id, owner, ontology, pipeline_id, interval_seconds, daily_at, timezone, mode, enabled, next_run_at, created_by, skip_unchanged, pause_on_fatal_http_statuses, pause_on_fail_closed_header, client_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,coalesce($12::boolean, false),$13::integer[],$14,$15)
        ON CONFLICT (owner, ontology, pipeline_id) DO UPDATE SET
          interval_seconds = excluded.interval_seconds,
          daily_at = excluded.daily_at,
@@ -532,6 +533,7 @@ export class PipelineSyncScheduler {
          enabled = excluded.enabled,
          next_run_at = excluded.next_run_at,
          created_by = excluded.created_by,
+         client_id = excluded.client_id,
          skip_unchanged = coalesce($12::boolean, existing.skip_unchanged),
          pause_on_fatal_http_statuses = excluded.pause_on_fatal_http_statuses,
          pause_on_fail_closed_header = excluded.pause_on_fail_closed_header,
@@ -552,6 +554,7 @@ export class PipelineSyncScheduler {
         input.skipUnchanged ?? null,
         fatalStatuses,
         pauseOnFailClosedHeader,
+        access.principal.clientId ?? null,
       ],
       client,
     );
@@ -738,7 +741,7 @@ export class PipelineSyncScheduler {
         [schedule.id, claimToken, leaseDurationMs],
         client,
       );
-      return schedule;
+      return { ...schedule, clientId: rows[0].client_id == null ? undefined : String(rows[0].client_id) };
     });
     if (!claimed) return null;
 
@@ -780,7 +783,7 @@ export class PipelineSyncScheduler {
       return await this.db.withOwner(claimed.createdBy, async () => {
         const model = await metadata.active(claimed.ontology);
         const baseAccess = await Access.load(this.db, {
-          owner: claimed.createdBy,
+          owner: claimed.createdBy, clientId: claimed.clientId,
           scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
         });
         const access = claimed.owner.startsWith('org:')
@@ -1050,14 +1053,14 @@ export class PipelineSyncScheduler {
 
   private async triggerSchedulePausedHealthChecks(
     metadata: Metadata,
-    claimed: PipelineSyncScheduleRecord,
+    claimed: PipelineSyncScheduleRecord & { clientId?: string },
     now?: Date,
   ): Promise<void> {
     await this.db.withOwner(claimed.createdBy, async () => {
       const model = await metadata.active(claimed.ontology);
       if (model.scenario) return;
       const baseAccess = await Access.load(this.db, {
-        owner: claimed.createdBy,
+        owner: claimed.createdBy, clientId: claimed.clientId,
         scopes: ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
       });
       const access = claimed.owner.startsWith('org:')

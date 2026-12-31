@@ -18,6 +18,22 @@ Successful `main` pushes retain the exact three verified packs and their manifes
 
 To distribute a new platform version, bump the Engine and SDK package versions together and use a fresh version tag on that tested `main` commit. Release operators can then dispatch **Publish verified Foundry release** on `main` with its push run ID and tag. Configure required reviewers on the `foundry-release` GitHub Environment and enable repository release immutability before relying on server-enforced approval or retention. The workflow checks the tag, source, workflow provenance, artifact set and each digest before creating the GitHub Release. Application environments continue to adopt releases explicitly.
 
+## Service client read limits
+
+Run the installation storage upgrade before starting the new runtime. Both online and maintenance upgrades support client clearances.
+Use the verified token's `client_id` or `azp` with the installation admin command.
+
+```sh
+manage-installation client-clearance set reporting '{"sensitivity":"INTERNAL","compartments":["Finance"]}'
+manage-installation client-clearance show reporting
+manage-installation client-clearance remove reporting
+```
+
+A client without a row keeps its existing access. A cap can only narrow it.
+Model and client limits use the lower sensitivity and the compartments they share.
+Changes apply on the next permission refresh, including when a worker resumes saved work.
+Older records without a client identity cannot be attributed retroactively. Re-save those rules and schedules under the intended client.
+
 ## Accepting a local Query Kernel with Object Set bounds
 
 Use this gate for a candidate that includes the `setBounds` contract and its

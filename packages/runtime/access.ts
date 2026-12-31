@@ -6,7 +6,7 @@ import { jcsCanonicalJson, jcsDigest } from '../core/canonical-json.js';
 import { digest, LimitExceededError, PermissionDenied, type Principal } from '../core/identity.js';
 import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
-import { allowsClassification, classificationSchema, combineClassification, internalClassification, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
+import { allowsClassification, classificationSchema, combineClassification, internalClassification, intersectClearances, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
 import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from '../ontology/decision-definition.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import type { Ontology } from '../ontology/model.js';
@@ -160,6 +160,7 @@ const MAX_CAPTURED_OBJECT_READS = 2_000;
 const MAX_CAPTURED_SET_QUERIES = 500;
 
 interface AccessSnapshot {
+  clientClearance?: Classification;
   epoch: string;
   grants: Set<string>;
   properties: Set<string>;
@@ -247,6 +248,7 @@ export class Access {
   private observedClassification: Classification | undefined;
   private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
   private readonly egressKey = Symbol();
+  private clientClearance?: Classification;
   readonly actorOwner: string;
   readonly principal: ScopedPrincipal;
   private constructor(private readonly db: Database, principal: ScopedPrincipal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
@@ -414,6 +416,7 @@ export class Access {
       this.modelClearance(),
       this.ontologyScope ? [...this.ontologyScope] : undefined,
     );
+    scoped.clientClearance = this.clientClearance;
     scoped.grants = this.grants;
     scoped.properties = this.properties;
     scoped.policies = this.policies;
@@ -432,6 +435,7 @@ export class Access {
       this.modelClearance(),
       this.ontologyScope ? [...this.ontologyScope] : undefined,
     );
+    scoped.clientClearance = this.clientClearance;
     scoped.grants = this.grants;
     scoped.properties = this.properties;
     scoped.policies = this.policies;
@@ -460,7 +464,8 @@ export class Access {
     let cached = this.securityDigests.get(ontology);
     if (!cached) {
       const prefix = ontology + '/';
-      cached = digest({ policies: [...this.policies].filter(([key]) => key.startsWith(prefix)).sort(), security: this.security });
+      cached = digest({ policies: [...this.policies].filter(([key]) => key.startsWith(prefix)).sort(), security: this.security,
+        ...(this.clientClearance && { clearance: this.clientClearance }) });
       this.securityDigests.set(ontology, cached);
     }
     return cached;
@@ -472,7 +477,8 @@ export class Access {
     const scope = this.egressScope();
     if (scope) scope.classification = combineClassification(scope.classification, label);
   }
-  async measureEgress<T>(operation: () => Promise<T>, clearance = this.modelClearance()) {
+  async measureEgress<T>(operation: () => Promise<T>, requested?: Classification) {
+    const clearance = intersectClearances(this.modelClearance(), requested);
     const scope = { classification: internalClassification, requirements: new Map<string, Requirement>(), clearance };
     // Shadow only this Access. Other active instances still record their own reads.
     const scopes = new Map(egressScopes.getStore());
@@ -483,7 +489,9 @@ export class Access {
     scope.requirements.clear();
     return { result, classification: scope.classification, requirements };
   }
-  private modelClearance() { return this.egressScope()?.clearance ?? this.inheritedClearance; }
+  private modelClearance() {
+    return intersectClearances(this.clientClearance, this.egressScope()?.clearance ?? this.inheritedClearance);
+  }
   async fork(client?: Sql) {
     const child = new Access(this.db, this.principal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     if (this.capturedObjectReads) {
@@ -798,6 +806,7 @@ export class Access {
         snapshots.set(cacheKey, access);
         continue;
       }
+      access.clientClearance = previous.clientClearance;
       access.grants = previous.grants;
       access.properties = previous.properties;
       access.policies = previous.policies;
@@ -818,6 +827,7 @@ export class Access {
     for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
   }
   private applySnapshot(snapshot: AccessSnapshot) {
+    this.clientClearance = snapshot.clientClearance;
     this.grants = snapshot.grants;
     this.properties = snapshot.properties;
     this.policies = snapshot.policies;
@@ -841,6 +851,7 @@ export class Access {
   }
   private resolveCacheKey(ontologies?: readonly string[]) {
     const { requiredOntologies, explicitScope } = this.resolveScope(ontologies);
+    const identity = JSON.stringify([this.actorOwner, this.principal.clientId ?? null]);
     const scopeKey = explicitScope
       ? 'e:' + JSON.stringify([...explicitScope].sort())
       : 'i:' + JSON.stringify([...requiredOntologies].sort());
@@ -851,14 +862,14 @@ export class Access {
         requiredOntologies,
         explicitScope,
         collabPrefixes,
-        cacheKey: `m:${JSON.stringify(this.actorOwner)}:${scopeKey}:c:${collabKey}`,
+        cacheKey: `m:${identity}:${scopeKey}:c:${collabKey}`,
       };
     }
     return {
       requiredOntologies,
       explicitScope,
       collabPrefixes: undefined,
-      cacheKey: `u:${JSON.stringify(this.actorOwner)}:${scopeKey}`,
+      cacheKey: `u:${identity}:${scopeKey}`,
     };
   }
   private snapshotCacheKey(ontologies?: readonly string[]) {
@@ -929,6 +940,8 @@ export class Access {
     const orgSubquery = isMemberAccess
       ? `CASE WHEN ${activeAccountSql} THEN ${this.db.schema}.active_organizations_for($1) ELSE '[]'::jsonb END AS organizations`
       : `${this.db.schema}.active_organizations_for($1) AS organizations`;
+    subjects.push(this.principal.clientId ?? null);
+    const clearanceQuery = `(SELECT clearance::text FROM ${this.db.schema}.client_clearances WHERE client_id=$${subjects.length}) AS client_clearance`;
     let queryText: string;
     if (explicitScope) {
       subjects.push(explicitScope);
@@ -942,7 +955,7 @@ export class Access {
         (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology=ANY(${scopeParam}::text[])) AS policies,
         ${membershipsSubquery},
         (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology=ANY(${scopeParam}::text[])) AS projects,
-        ${orgSubquery}`;
+        ${orgSubquery}, ${clearanceQuery}`;
     } else {
       subjects.push(requiredOntologies);
       const reqParam = '$' + subjects.length;
@@ -960,7 +973,7 @@ export class Access {
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS policies,
           ${membershipsSubquery},
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS projects,
-          ${orgSubquery}`;
+          ${orgSubquery}, ${clearanceQuery}`;
     }
     const result = await this.db.query(queryText, subjects, client);
     const row = result.rows[0]!;
@@ -1000,6 +1013,7 @@ export class Access {
     const canWriteSharedCatalog = sharedCatalogWriteOntologies.size > 0;
     const snapshot: AccessSnapshot = {
       epoch: String(row.security_epoch ?? ''),
+      clientClearance: row.client_clearance === null ? undefined : classificationSchema.parse(JSON.parse(row.client_clearance)),
       grants: grantSet,
       properties: propertySet,
       policies: policyMap,
@@ -1073,6 +1087,7 @@ export class Access {
       policies: [...this.policies].sort(),
       security: this.security,
       scopes: this.readableScopes,
+      ...(this.clientClearance && { clearance: this.clientClearance }),
     });
   }
   canDefine(model: Ontology, kind: string, name: string): boolean {

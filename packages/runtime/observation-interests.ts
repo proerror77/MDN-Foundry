@@ -4,6 +4,7 @@ import { Conflict, digest, NotFound, PermissionDenied, requireScope } from '../c
 import { ontologyName, objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { validator } from '../ontology/model.js';
 import { Access, type Requirement } from './access.js';
+import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import { latestCommit, objectsOrLinksTouched } from './change-feed.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
@@ -60,7 +61,7 @@ type Row = {
   ontology: string;
   release: string;
   plan: Plan;
-  scopes: string[];
+  scopes: unknown;
   digest: string;
   phase: number;
   state: 'watching' | 'completed' | 'canceled' | 'expired' | 'blocked' | 'stranded';
@@ -243,7 +244,7 @@ export class ObservationInterests {
           plan.requestId,
           digest(plan),
           plan,
-          JSON.stringify(options.scopes ?? access.principal.scopes),
+          encodePrincipalScopes({ ...access.principal, scopes: options.scopes ?? access.principal.scopes }),
           plan.deadline,
           watchCommit,
         ],
@@ -765,7 +766,7 @@ export class ObservationInterests {
       await client.query('SAVEPOINT observation_scan');
       try {
         const model = await this.metadata.active(row.ontology, client, true),
-          access = await Access.load(this.db, { owner: row.owner, scopes: row.scopes }, client);
+          access = await Access.load(this.db, decodePrincipal(row.owner, row.scopes), client);
         const graph = new Objects(this.db, model, access, client);
         await graph.lockWrites();
         await this.validate(graph, row.plan, row.release);
@@ -776,7 +777,7 @@ export class ObservationInterests {
         await client.query('ROLLBACK TO SAVEPOINT observation_scan');
         if (['55P03', '40001', '40P01'].includes((error as { code: string }).code)) return true;
         const model = await this.metadata.active(row.ontology, client);
-        const access = await Access.load(this.db, { owner: row.owner, scopes: row.scopes }, client);
+        const access = await Access.load(this.db, decodePrincipal(row.owner, row.scopes), client);
         await this.stopOwned(row, new Objects(this.db, model, access, client));
         await this.finish(row, 'blocked', 'permissions_or_contract_unavailable', client);
       }

@@ -6,6 +6,7 @@ import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import { Access, type Permission } from './access.js';
+import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects, upsertOnUnchangedSchema, type UpsertObjectInput } from './objects.js';
@@ -784,7 +785,7 @@ export class Indexing {
         await this.db.query(`INSERT INTO ${this.db.schema}.index_streams(owner,ontology,source,stream) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[access.principal.owner,model.document.id,input.source,input.stream],client);
         await this.db.query(`SELECT applied_offset FROM ${this.db.schema}.index_streams WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 FOR UPDATE`,[access.principal.owner,model.document.id,input.source,input.stream],client);
         await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[]) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,access.actorOwner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes),partition.partitionKey,partition.partitionHash,entityKeys],client);
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[]) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,access.actorOwner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,encodePrincipalScopes(access.principal),partition.partitionKey,partition.partitionHash,entityKeys],client);
         row = (await findPrevious()).rows[0]!;
       }
       // Producer identity is the immutable payload at this offset. Its original publication stays pinned across retries.
@@ -895,7 +896,7 @@ export class Indexing {
       await this.db.query(
         `INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[])`,
-        [id, access.principal.owner, access.actorOwner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes), derived.partitionKey, derived.partitionHash, entityKeys],
+        [id, access.principal.owner, access.actorOwner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, encodePrincipalScopes(access.principal), derived.partitionKey, derived.partitionHash, entityKeys],
         client,
       );
       await access.refresh(client);
@@ -1652,9 +1653,7 @@ export class Indexing {
         const actorOwner = row.actor_owner ? String(row.actor_owner) : String(row.owner);
         await this.db.setOwner(client, actorOwner);
         const model=await this.metadata.get(row.release,client);
-        const principalInput = row.actor_owner
-          ? { owner: String(row.owner), actorOwner, scopes: row.scopes }
-          : { owner: String(row.owner), scopes: row.scopes };
+        const principalInput = decodePrincipal(String(row.owner), row.scopes, actorOwner);
         const access=await Access.load(this.db,principalInput,client,[String(row.ontology)]);
         access.requireWriteScope(String(row.owner));
         const input=storedInputSchema.parse(row.input); authorize(access,model,input.source);

@@ -444,14 +444,14 @@ test('Database.readQuery defaults to strong cross-process freshness and supports
   }
 });
 
-test('Access security_epoch versioned cache reduces DB load and immediately invalidates on direct SQL mutations across all 6 tables, cross-process, rollback, and restricted roles', async () => {
+test('Access security_epoch versioned cache reduces DB load and immediately invalidates on direct SQL mutations across all 7 tables, cross-process, rollback, and restricted roles', async () => {
   const f = await fixture();
   const secondDb = new Database(process.env.EIGOS_TEST_DATABASE_URL!, f.schema);
   const role = 'eigos_min_sec_' + f.schema.slice(-24);
   let limitedDb: Database | undefined;
   const notifyClient = new pg.Client({ connectionString: process.env.EIGOS_TEST_DATABASE_URL! });
   try {
-    // 1. Verify eigos_bump_security_epoch trigger is attached to all 6 security tables
+    // 1. Verify eigos_bump_security_epoch trigger is attached to all 7 security tables
     const triggers = (await f.db.query<{ table_name: string }>(`
       SELECT c.relname AS table_name
       FROM pg_trigger t
@@ -461,6 +461,7 @@ test('Access security_epoch versioned cache reduces DB load and immediately inva
       ORDER BY c.relname`, [f.schema])).rows.map(r => r.table_name);
     assert.deepEqual(triggers, [
       'accounts',
+      'client_clearances',
       'object_policies',
       'ontology_resource_projects',
       'property_security',
@@ -596,12 +597,19 @@ test('Access security_epoch versioned cache reduces DB load and immediately inva
     // 6. Minimal-privilege role (no explicit GRANT on security_epoch) can read Access and update accounts safely
     await f.db.query(`CREATE ROLE "${role}";
       GRANT USAGE ON SCHEMA ${f.db.schema} TO "${role}";
-      GRANT SELECT ON ${f.db.schema}.resource_grants,${f.db.schema}.property_security,${f.db.schema}.object_policies,${f.db.schema}.security_memberships,${f.db.schema}.ontology_resource_projects,${f.db.schema}.accounts TO "${role}";
+      GRANT SELECT ON ${f.db.schema}.client_clearances,${f.db.schema}.resource_grants,${f.db.schema}.property_security,${f.db.schema}.object_policies,${f.db.schema}.security_memberships,${f.db.schema}.ontology_resource_projects,${f.db.schema}.accounts TO "${role}";
       GRANT UPDATE (revoked_at) ON ${f.db.schema}.accounts TO "${role}"`);
     const minUrl = new URL(process.env.EIGOS_TEST_DATABASE_URL!);
     minUrl.searchParams.set('options', '-c role=' + role);
     limitedDb = new Database(minUrl.href, f.schema);
     // Restricted role reads Access (hits security_epoch via PUBLIC SELECT + schema USAGE)
+    const remote = { ...memberPrincipal, clientId: 'remote' };
+    const label = { sensitivity: 'CONFIDENTIAL' as const, compartments: [] };
+    assert.ok((await Access.load(limitedDb, remote)).canSeeModelData(label));
+    await f.db.query(`INSERT INTO ${f.db.schema}.client_clearances VALUES ($1,$2)`,
+      [remote.clientId, { sensitivity: 'INTERNAL', compartments: [] }]);
+    assert.equal((await Access.load(limitedDb, remote)).canSeeModelData(label), false);
+    await assert.rejects(limitedDb.query(`DELETE FROM ${f.db.schema}.client_clearances`), { code: '42501' });
     const minAccess = await Access.load(limitedDb, memberPrincipal);
     assert.equal(minAccess.allows({ ontology: 'Eigos', permission: 'view_objects', resource: 'Eigos/object/TestRecord' }), true);
     // Restricted role updates accounts -> SECURITY DEFINER trigger bumps security_epoch without GRANT UPDATE on security_epoch!

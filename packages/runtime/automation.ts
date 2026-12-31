@@ -12,10 +12,11 @@ import { withOperationTiming } from '../core/operation-timing.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import type { QueryResultRow } from 'pg';
 import { z } from 'zod';
-import { Conflict, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict, WorkflowCandidateConflict, digest, requireScope, type Principal } from '../core/identity.js';
+import { Conflict, InvalidInput, LimitExceededError, NotFound, OptimisticLockConflict, WorkflowCandidateConflict, digest, requireScope } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import { collectDerivedWhereFields, ontologyName, objectRefSchema, type DerivedExpression, type ObjectData, type ObjectRef } from '../ontology/schema.js';
-import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
+import { Access, PermissionDenied, type Requirement } from './access.js';
+import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
@@ -93,17 +94,6 @@ function idleRuleHeartbeatSeconds(): number {
   return Math.floor(parsed);
 }
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const storedPrincipalSchema = z.object({ scopes: z.array(z.string()), memberAccess: z.literal(true).optional() });
-const encodePrincipalScopes = (principal: Principal) =>
-  JSON.stringify(principal.memberAccess ? { scopes: principal.scopes, memberAccess: true } : principal.scopes);
-const decodePrincipal = (owner: string, raw: unknown, actorOwner?: string | null): ScopedPrincipal => {
-  const identity = storedPrincipalSchema.parse(Array.isArray(raw) ? { scopes: raw } : raw);
-  return {
-    owner,
-    ...(actorOwner && actorOwner !== owner ? { actorOwner } : {}),
-    ...identity,
-  };
-};
 
 const binding = z.union([
   z.strictObject({ literal: z.unknown() }),
@@ -1378,6 +1368,10 @@ export class Automation {
       await lockEdits(this.db,model,owner,client);
       await access.refresh(client);
       this.authorize(access,model,definition.steps);
+      if (savedIdentity.clientId && savedIdentity.clientId !== access.principal.clientId) {
+        const author = await Access.load(this.db, savedIdentity, client);
+        if (author.visibilityDigest !== access.visibilityDigest) throw new PermissionDenied('Rule visibility mismatch');
+      }
       const runnerPrincipal={...access.principal,scopes:access.principal.scopes.filter(scope=>savedScopes.includes(scope)),
         ...(savedIdentity.memberAccess || access.principal.memberAccess ? { memberAccess: true as const } : {})};
       const clock = 'dueAt' in configuration && configuration.dueAt;
@@ -2833,7 +2827,7 @@ export class Automation {
                     to: 'paused',
                   },
                 },
-                scopes: plan.access.principal.scopes,
+                scopes: plan.access.principal.scopes, clientId: plan.access.principal.clientId, memberAccess: plan.access.principal.memberAccess,
                 message: `[STORM_BREAKER_TRIPPED] Rule "${String(locked.name)}" auto-paused: ${metrics.observedTriggers} triggers in ${metrics.windowSeconds}s (limit ${metrics.maxTriggersInWindow})`,
                 availableAt: new Date(metrics.trippedAt),
                 dedupKey: `automate:storm_breaker:${live.document.id}:${ruleId}`,
@@ -3523,7 +3517,7 @@ export class Automation {
             requestId: 'process-rule:' + fingerprint,
             object,
             trigger,
-            scopes: access.principal.scopes,
+            scopes: access.principal.scopes, clientId: access.principal.clientId, memberAccess: access.principal.memberAccess,
             message: input.notify.message,
             availableAt,
             dedupKey: input.notify.dedupKey ?? null,
@@ -4256,7 +4250,7 @@ export class Automation {
           ...cognitiveManifest(proposal), runId: row.id, scenarioId: scenario.id, object, revision: input.revision,
           ...(row.workflow_llm_digest ? { workflowLlmDigest: row.workflow_llm_digest } : {}),
         });
-        const taskInput = { requestId, message: proposal.goal, ...(access.principal.memberAccess ? { memberAccess: true } : {}) };
+        const taskInput = { requestId, message: proposal.goal, ...(access.principal.clientId ? { paClient: access.principal.clientId } : {}), ...(access.principal.memberAccess ? { memberAccess: true } : {}) };
         await this.db.query(
           `INSERT INTO ${this.db.schema}.tasks(id,owner,request_id,input_digest,input,release,scopes,cognitive_context,cognitive_evidence)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,'[]'::jsonb)`,

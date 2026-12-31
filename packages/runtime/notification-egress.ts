@@ -8,6 +8,7 @@ import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, requireScope } from '../core/identity.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
+import { decodePrincipal } from './stored-principal.js';
 import { configuredComponentSourceSecrets } from './component-source-secrets.js';
 import {
   configuredAllowLocalHttp,
@@ -1247,10 +1248,10 @@ export class NotificationEgressDispatcher {
 
     await this.db.query('SAVEPOINT egress_process_validate', [], tx);
     try {
-      const storedScopes = z.array(z.string()).parse(row.scopes);
+      const principal = decodePrincipal(owner, row.scopes, actorOwner);
       const liveAccess = await Access.load(
         this.db,
-        { owner, ...(actorOwner !== owner ? { actorOwner } : {}), scopes: storedScopes },
+        principal,
         tx,
       );
       const target = processLogTarget(model, trigger.process.type);
@@ -1437,12 +1438,12 @@ export class NotificationEgressDispatcher {
           || (!target.signingSecret && target.signingSecretRef),
         );
         if (usesSecretRef) {
-          const storedScopes = z.array(z.string()).parse(row.scopes);
+          const principal = decodePrincipal(owner, row.scopes, actorOwner);
           const secretAccess = options.callerAccess
             ? (await options.callerAccess.refresh(tx), options.callerAccess)
             : await Access.load(
                 this.db,
-                { owner, ...(actorOwner !== owner ? { actorOwner } : {}), scopes: storedScopes },
+                principal,
                 tx,
               );
           if (!target.bearerToken && target.bearerTokenSecretRef) {

@@ -5,6 +5,7 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, diges
 import { foundryEnv, foundryHeader } from '../core/env-compat.js';
 import { ontologyName } from '../ontology/schema.js';
 import { Access, type Permission } from './access.js';
+import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import { isSharedScopeOwner } from './organizations.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
@@ -87,7 +88,7 @@ interface ListenerRow {
   ontology: string;
   datasource: string;
   stream: string;
-  scopes: string[];
+  scopes: unknown;
   auth_kind: 'hmac_sha256' | 'bearer_token';
   secret_ref: string | null;
   secret_hash: string | null;
@@ -260,11 +261,7 @@ function listenerActorOwner(listener: ListenerRow): string {
 }
 
 function listenerPrincipal(listener: ListenerRow) {
-  return {
-    owner: listener.owner,
-    ...(isSharedScopeOwner(listener.owner) && listener.created_by ? { actorOwner: listener.created_by } : {}),
-    scopes: listener.scopes,
-  };
+  return decodePrincipal(listener.owner, listener.scopes, listenerActorOwner(listener));
 }
 
 function publicListener(row: ListenerRow) {
@@ -352,7 +349,7 @@ export class InboundListeners {
         model.document.id,
         input.datasource,
         input.stream,
-        JSON.stringify(access.principal.scopes),
+        encodePrincipalScopes(access.principal),
         input.authKind,
         input.secretRef ?? null,
         secretHash,

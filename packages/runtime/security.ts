@@ -84,6 +84,12 @@ export type ObjectPolicy = z.infer<typeof objectPolicySchema>;
 type Expression = z.infer<typeof expressionSchema>;
 export type SecurityContext = { subject: string; groups: string[]; markings: string[] };
 
+export async function initializeClientClearances(db: Database) {
+  await db.query(`CREATE TABLE IF NOT EXISTS ${db.schema}.client_clearances (
+    client_id text PRIMARY KEY, clearance jsonb NOT NULL)`);
+  await attachSecurityEpochTrigger(db, 'client_clearances');
+}
+
 export async function initializeSecurity(db: Database) {
   const s = db.schema;
   const seqLiteral = pg.escapeLiteral(`${s}.security_epoch_seq`);
@@ -118,6 +124,7 @@ export async function initializeSecurity(db: Database) {
       RETURN NULL;
     END $sec$;`);
   for (const table of securityEpochTables) await attachSecurityEpochTrigger(db, table);
+  await initializeClientClearances(db);
   await initializeModelEgress(db);
 }
 export function permits(expression: Expression | undefined, properties: Record<string, unknown>, context: SecurityContext): boolean {

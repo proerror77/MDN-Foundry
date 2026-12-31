@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, NotFound, requireScope } from '../core/identity.js';
 import { ontologyName } from '../ontology/schema.js';
-import { Access, PermissionDenied, type ScopedPrincipal } from './access.js';
+import { Access, PermissionDenied } from './access.js';
+import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
 import type { Metadata, PublishedOntology } from './metadata.js';
@@ -58,7 +59,7 @@ export class MachineryReviews {
       if ((await this.metadata.active(model.document.id, client)).release !== model.release)
         throw new Conflict('The process publication changed');
       const body = { machineryReview: definition };
-      const scopes = JSON.stringify(access.principal.scopes);
+      const scopes = encodePrincipalScopes(access.principal);
       const result = id
         ? await this.db.query<Saved>(`UPDATE ${this.db.schema}.object_rules
             SET name=$4,body=$5,enabled=$6,scopes=$7,actor_owner=$9,revision=revision+1,error=NULL,last_scan=NULL
@@ -261,11 +262,7 @@ export class MachineryReviews {
         let releaseAtStart = row.current_release;
         try {
           const actorOwner = row.actor_owner ?? row.owner;
-          const principal: ScopedPrincipal = {
-            owner: row.owner,
-            ...(actorOwner !== row.owner ? { actorOwner } : {}),
-            scopes: z.array(z.string()).parse(row.scopes),
-          };
+          const principal = decodePrincipal(row.owner, row.scopes, actorOwner);
           requireScope(principal, 'ontology:read');
           const model = await this.metadata.active(row.ontology);
           releaseAtStart = model.release;

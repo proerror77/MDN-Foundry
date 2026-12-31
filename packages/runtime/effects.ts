@@ -2,7 +2,8 @@ import { ResourceReservations } from './resource-reservations.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, digest, type Principal } from '../core/identity.js';
-import { Access, PermissionDenied, type Requirement, type ScopedPrincipal } from './access.js';
+import { Access, PermissionDenied, type Requirement } from './access.js';
+import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { isWebhookHandler, type ActionSourceWebhooks } from './action-webhooks.js';
@@ -112,7 +113,7 @@ export class Effects {
       const id = digest([access.principal.owner, requestId, effect.name]);
       await this.db.query(`INSERT INTO ${this.db.schema}.action_effects(id,owner,actor_owner,request_id,release,ontology,action,name,handler,payload,requirements,scopes,confirms_reservation)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, [id, access.principal.owner, access.actorOwner, requestId, model.release, model.document.id, action, effect.name, effect.handler, effect.payload, JSON.stringify(requirements),
-        JSON.stringify(access.principal.memberAccess ? { scopes: access.principal.scopes, memberAccess: true } : access.principal.scopes), model.action(action).reservation?.confirmationEffect===effect.name], client);
+        encodePrincipalScopes(access.principal), model.action(action).reservation?.confirmationEffect===effect.name], client);
     }
     await this.db.query("SELECT pg_notify('eigos_automation','effect')", [], client);
   }
@@ -201,13 +202,7 @@ export class Effects {
             AND committed.action=effect.action AND committed.release=effect.release
           WHERE effect.id=$1 AND effect.owner=$2 AND effect.token=$3 AND effect.state='working' AND effect.lease_until>now()`, lease)).rows[0];
         if (!row) throw new Conflict('Effect lease is unavailable');
-        const identity = z.object({ scopes: z.array(z.string()), memberAccess: z.literal(true).optional() })
-          .parse(Array.isArray(row.scopes) ? { scopes: row.scopes } : row.scopes);
-        const principal: ScopedPrincipal = {
-          owner: claim.owner,
-          ...(actorOwner !== claim.owner ? { actorOwner } : {}),
-          ...identity,
-        };
+        const principal = decodePrincipal(claim.owner, row.scopes, actorOwner);
         const access = await Access.load(this.db, principal);
         if (!await access.canReturn(row.requirements)) throw new Error('Effect data permissions changed');
         for (const requirement of row.requirements as Requirement[]) access.require(requirement.ontology, requirement.permission, requirement.resource);
