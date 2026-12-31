@@ -21,7 +21,7 @@ import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import type { PublishedOntology } from '../packages/runtime/metadata.js';
 import { Datasets } from '../packages/runtime/datasets.js';
 import { Materializations } from '../packages/runtime/materializations.js';
-import { MediaSets } from '../packages/runtime/media-sets.js';
+import { MEDIA_ITEM_RID_PREFIX, MEDIA_SET_RID_PREFIX, MediaSets } from '../packages/runtime/media-sets.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -102,7 +102,7 @@ for (const [defect, actual] of [
   });
 }
 
-test('measured responses on HTTP and MCP', async t => {
+for (const populated of [true, false]) test('measured responses on HTTP and MCP, ' + (populated ? 'with data' : 'empty publication'), async t => {
   const root = await mkdtemp(join(tmpdir(), 'measured-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const binary = ['release', 'debug'].map(dir => resolve('kernel/target', dir, 'eigos-kernel')).find(path => existsSync(path));
@@ -120,7 +120,7 @@ test('measured responses on HTTP and MCP', async t => {
   const type = 'SampleEntity', link = 'connectedSamples';
   const text = { description: 'Text', schema: { type: 'string' }, required: true };
   const document: OntologyDocument = {
-    id: 'PlatformFixture', version: 'DistinctCatalogueVersion', classification: label('PlatformFixture'), dataSources: [],
+    id: 'PlatformFixture', version: populated ? 'DistinctCatalogueVersion' : 'EmptyCatalogueVersion', classification: label('PlatformFixture'), dataSources: [],
     interfaceTypes: [{ apiName: 'SampleIdentity', description: 'Entity identifiers', optionalProperties: [], links: {}, actions: {},
       properties: { maskedAlias: { ...text, classification: confidential('alias') } } }],
     objectTypes: [{ apiName: type, displayName: 'Entity', description: 'Sample', primaryKey: 'id', titleProperty: 'id',
@@ -140,32 +140,43 @@ test('measured responses on HTTP and MCP', async t => {
   const runtime = assembleRuntime(db, document.functionTypes, new Map([['SampleCalculation', async () => ({ name: 'SampleCalculation' })]]));
   const model = await metadata.publish(document, runtime, publisher);
   await db.query(`INSERT INTO ${db.schema}.security_memberships SELECT $1,'marking',name FROM unnest($2::text[]) AS name`,
-    [principal.owner, [...new Set(Object.values(names)), ...stored]]);
+    [principal.owner, [...new Set(Object.values(names)), ...stored, ...(populated ? [] : ['alias'])]]);
   await setGrants(db, principal.owner, [...businessGrants(model), { permission: 'edit_definition', resource: document.id }]);
-  const writer = await Access.load(db, principal);
-  const graph = new Objects(db, model, writer);
-  const empty = await new Materializations(db).capture(writer, model, { name: 'empty', requestId: randomUUID(), types: [type] });
-  const object = { type, id: 'one' }, other = { type, id: 'two' };
-  for (const ref of [object, other]) {
-    await graph.create(ref, { id: ref.id, specialField: 'sample-OnlyWithFieldMark', coordinates: { lat: 1, lng: 2 } });
-  }
-  await graph.link({ type: 'SampleRelation', from: object, to: other });
-  await new Applications(db).saveView(writer, model, { type, title: 'Sample', properties: ['specialField'], links: [link], actions: ['SampleCommand'], revision: 0 });
-  const query = { type }, set = { op: 'query', query }, asOf = { knowledgeAt: new Date().toISOString() };
-  const { id } = await new Materializations(db).capture(writer, model, { name: 'snapshot', requestId: randomUUID(), types: [type] });
-  const saved = await new ObjectSets(db).save(writer, model, { name: 'set', mode: 'dynamic', requestId: randomUUID(), set });
-  const datasets = new Datasets(db);
-  const { id: datasetId } = await datasets.createDataset(writer, model, {
-    name: 'SampleDataset', classification: label('SampleDataset'), schema: { columns: [{ name: 'id', type: 'string', nullable: false }] },
-  });
-  await datasets.commitTransaction(writer, model, { datasetId, kind: 'SNAPSHOT', rows: [{ id: 'SampleDataset' }] });
-  const media = new MediaSets(db);
-  const { rid: mediaSetRid } = await media.createMediaSet(writer, model, { apiName: 'FixtureMedia' });
-  const { item: { rid: mediaItemRid } } = await media.uploadMediaItem(writer, model, {
-    mediaSetRid, mimeType: 'text/plain', contentBase64: Buffer.from('fixture').toString('base64'), commit: true,
-  });
-  const { dataConnections, snapshotId, buildId, quarantineId, endpointId, invocationId, trainingRunId, artifactId } =
-    await storedReads(db, model, writer, root);
+  const object = { type, id: populated ? 'one' : randomUUID() };
+  const query = { type }, set = { op: 'query', query };
+  const seed = async () => {
+    const writer = await Access.load(db, principal);
+    const graph = new Objects(db, model, writer);
+    const empty = await new Materializations(db).capture(writer, model, { name: 'empty', requestId: randomUUID(), types: [type] });
+    const other = { type, id: 'two' };
+    for (const ref of [object, other]) {
+      await graph.create(ref, { id: ref.id, specialField: 'sample-OnlyWithFieldMark', coordinates: { lat: 1, lng: 2 } });
+    }
+    await graph.link({ type: 'SampleRelation', from: object, to: other });
+    await new Applications(db).saveView(writer, model, { type, title: 'Sample', properties: ['specialField'], links: [link], actions: ['SampleCommand'], revision: 0 });
+    const { id } = await new Materializations(db).capture(writer, model, { name: 'snapshot', requestId: randomUUID(), types: [type] });
+    const saved = await new ObjectSets(db).save(writer, model, { name: 'set', mode: 'dynamic', requestId: randomUUID(), set });
+    const datasets = new Datasets(db);
+    const { id: datasetId } = await datasets.createDataset(writer, model, {
+      name: 'SampleDataset', classification: label('SampleDataset'), schema: { columns: [{ name: 'id', type: 'string', nullable: false }] },
+    });
+    await datasets.commitTransaction(writer, model, { datasetId, kind: 'SNAPSHOT', rows: [{ id: 'SampleDataset' }] });
+    const media = new MediaSets(db);
+    const { rid: mediaSetRid } = await media.createMediaSet(writer, model, { apiName: 'FixtureMedia' });
+    const { item: { rid: mediaItemRid } } = await media.uploadMediaItem(writer, model, {
+      mediaSetRid, mimeType: 'text/plain', contentBase64: Buffer.from('fixture').toString('base64'), commit: true,
+    });
+    return { id, empty, saved, datasetId, mediaSetRid, mediaItemRid, ...await storedReads(db, model, writer, root) };
+  };
+  const { id, empty, saved, datasetId, mediaSetRid, mediaItemRid, dataConnections, snapshotId, buildId, quarantineId,
+    endpointId, invocationId, trainingRunId, artifactId } = populated ? await seed() : {
+    id: randomUUID(), empty: { id: randomUUID() }, saved: { id: randomUUID() }, datasetId: randomUUID(),
+    mediaSetRid: MEDIA_SET_RID_PREFIX + randomUUID(), mediaItemRid: MEDIA_ITEM_RID_PREFIX + randomUUID(),
+    dataConnections: { allowedInputRoots: [root], snapshotStorageRoot: root },
+    snapshotId: randomUUID(), buildId: randomUUID(), quarantineId: randomUUID(), endpointId: randomUUID(),
+    invocationId: randomUUID(), trainingRunId: randomUUID(), artifactId: randomUUID(),
+  };
+  const asOf = { knowledgeAt: new Date().toISOString() };
   await setGrants(db, principal.owner, businessGrants(model));
   const token = 'synthetic-classification-gateway-test-token';
   const host = gateway.createHostApp(readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
@@ -203,6 +214,51 @@ test('measured responses on HTTP and MCP', async t => {
     execute_ontology: { code: 'async ({query}) => query({type:"SampleEntity"})' }, describe_ontology: {},
     ...Object.fromEntries(Object.entries(services).map(([name, input]) => ['ontology_' + name, input])),
   };
+  const callTool = async (name: string, input: unknown) => {
+    const response = await post('/mcp/admin', { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: input, ...(name === 'stream_ontology_function' && { _meta: { progressToken: 1 } }) } });
+    const text = await response.text();
+    const envelope = response.headers.get('content-type')?.includes('text/event-stream')
+      ? text.split('\n').filter(line => line.startsWith('data:')).at(-1)?.slice(5) : text;
+    const { result } = JSON.parse(envelope!) as { result: { content: unknown; _meta?: Record<string, Classification>; isError?: boolean } };
+    assert.ok(result, name);
+    return result;
+  };
+  const classifiedNames = { ...names, [document.version]: 'catalogue', [model.digest]: 'catalogue', [model.release]: 'catalogue' };
+  const sweep = async (verify: (operation: string, body: string, classification?: Classification) => void) => {
+    assert.deepEqual(new Set(Object.keys(services)), gateway.measuredServices);
+    assert.deepEqual(new Set(Object.keys(tools)), gateway.measuredTools);
+    for (const [name, input] of Object.entries(services)) {
+      const response = await post('/ontology/services/' + name, input);
+      const body = await response.text();
+      assert.doesNotMatch(body, /Ontology service is unavailable/);
+      verify(name, body, JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
+    }
+    for (const [name, input] of Object.entries(tools)) {
+      const result = await callTool(name, input);
+      verify(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
+    }
+  };
+  if (!populated) {
+    delete services.ocpm_mine;
+    delete tools.ontology_ocpm_mine;
+    for (const catalogue of [true, false]) {
+      await t.test('empty publication, catalogue marking=' + catalogue, async () => {
+        if (!catalogue) await db.query(`DELETE FROM ${db.schema}.security_memberships
+          WHERE subject=$1 AND kind='marking' AND name='catalogue'`, [principal.owner]);
+        const missed: string[] = [];
+        await sweep((operation, body, classification) => {
+          if (!classification) return;
+          for (const [name, compartment] of Object.entries(classifiedNames)) {
+            // Empty projections may contain a masked column name without a value.
+            if (!catalogue && name === 'specialField') continue;
+            if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
+          }
+        });
+        assert.deepEqual(missed, []);
+      });
+    }
+    return;
+  }
   // A subset deliberately exercises failures (including classified error text).
   // Never let a route disappearing or a success becoming an error pass silently.
   const errors = new Set(['read_time_series', 'semantic_search', 'preview_pipeline', 'ocpm_mine', 'compare_canary_outcomes',
@@ -264,15 +320,6 @@ test('measured responses on HTTP and MCP', async t => {
     assert.doesNotMatch(body, /Ontology service is unavailable/);
     check(name, body, JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
   }
-  const callTool = async (name: string, input: unknown) => {
-    const response = await post('/mcp/admin', { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: input, ...(name === 'stream_ontology_function' && { _meta: { progressToken: 1 } }) } });
-    const text = await response.text();
-    const envelope = response.headers.get('content-type')?.includes('text/event-stream')
-      ? text.split('\n').filter(line => line.startsWith('data:')).at(-1)?.slice(5) : text;
-    const { result } = JSON.parse(envelope!) as { result: { content: unknown; _meta?: Record<string, Classification>; isError?: boolean } };
-    assert.ok(result, name);
-    return result;
-  };
   for (const [name, input] of Object.entries(tools)) {
     const result = await callTool(name, input);
     assert.equal(Boolean(result.isError), errors.has(name.replace(/^ontology_/, '')), name + ' ' + JSON.stringify(result.content).slice(0, 125));
@@ -286,7 +333,6 @@ test('measured responses on HTTP and MCP', async t => {
       checkLabel(classification, expected[operation.replace(/^ontology_/, '')]!, operation);
     }
   });
-  const classifiedNames = { ...names, [document.version]: 'catalogue', [model.digest]: 'catalogue', [model.release]: 'catalogue' };
   await t.test('every classified name in a response contributes its compartment', () => {
     const seen = new Set<string>();
     for (const { operation, body, classification } of responses) {
@@ -376,14 +422,7 @@ test('measured responses on HTTP and MCP', async t => {
           if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
         }
       };
-      for (const [name, input] of Object.entries(services)) {
-        const response = await post('/ontology/services/' + name, input);
-        verify(name, await response.text(), JSON.parse(response.headers.get('mdn-classification') ?? 'null'));
-      }
-      for (const [name, input] of Object.entries(tools)) {
-        const result = await callTool(name, input);
-        verify(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
-      }
+      await sweep(verify);
       if (onlyFieldHidden) {
         const both = ['read_object', 'follow_links', 'follow_links_batch', 'explore_graph', 'map_objects', 'evaluate_set',
           'read_time_series', 'read_as_of', 'follow_as_of', 'read_materialization'];
