@@ -315,6 +315,34 @@ test('task and Action trace roots, correlations and shared run IDs respect the d
   }
 });
 
+test('standalone Action traces stay readable and legacy edits retain the task restriction', async t => {
+  const { db, model, metadata, services } = await decisionFixture(t);
+  const tasks = new Tasks(db, metadata);
+  const direct = { ...person, clientId: 'personal' };
+  const restored = decodePrincipal(person.owner, JSON.parse(encodePrincipalScopes(person)));
+  for (const actor of [person.owner, serviceOwner]) {
+    await setGrants(db, actor, [...businessGrants(model), { resource: model.document.id + '/action/TraceRecord', permission: 'apply_action' }]);
+  }
+  for (const client of [undefined, clientId, 'other']) {
+    const requestId = randomUUID(), externalRunId = randomUUID();
+    await db.query(`INSERT INTO ${db.schema}.actions(owner,request_id,digest,action,release,result)
+      VALUES ($1,$2,$3,'TraceRecord',$4,'{}')`, [person.owner, requestId, digest(requestId), model.release]);
+    if (client) {
+      const task = await tasks.submit({ ...person, clientId: client }, { requestId: randomUUID(), message: 'Review record' });
+      await db.query(`INSERT INTO ${db.schema}.edit_history(projection,release,owner,type,id,operation,actor,request_id,task_id)
+        VALUES ($1,$2,$3,'TestRecord','one','update',$3,$4,$5)`, [model.projection, model.release, person.owner, requestId, task.id]);
+    }
+    const correlate = services.get('record_trace_correlation')!, trace = services.get('execution_trace')!;
+    await correlate.invoke(direct, { requestId, externalRunId });
+    for (const anchor of [{ requestId }, { externalRunId }]) {
+      await trace.invoke(direct, anchor);
+      if (client === 'other') await assert.rejects(trace.invoke(restored, anchor), NotFound);
+      else await trace.invoke(restored, anchor);
+    }
+    if (client === 'other') await assert.rejects(correlate.invoke(restored, { requestId, externalRunId }), NotFound);
+  }
+});
+
 test('delegated access keeps the task binding on the person and derived readers', async t => {
   const { db, metadata, services } = await decisionFixture(t);
   const delegated = { ...person, onBehalfOf: true as const };
@@ -360,6 +388,7 @@ test('a delegated task reader, responder and canceller must have started the tas
       continue;
     }
     assert.deepEqual(inbox.items, []);
+    await assert.rejects(pa.pending(delegated, { cursor: requestId }), NotFound);
     await assert.rejects(tasks.get(delegated, task.id), NotFound);
     await assert.rejects(pa.respond(delegated, task.id, { requestId, response: {} }), { name: 'Error', message: 'Task is unavailable' });
     await assert.rejects(tasks.cancel(delegated, task.id), NotFound);
