@@ -20,7 +20,7 @@ When a process transition matches, the owner gets an inbox notification. Its ext
 }
 ```
 
-Only enabled registrations in this registry can start runs. A static webhook, wildcard or default target cannot authorize one. The daily limit is mandatory. Each POST, including a retry, consumes a target and rule delivery slot for the UTC day.
+Only enabled registrations in this registry can start runs. A static webhook, wildcard or default target cannot authorize one. The daily limit is mandatory. Each POST, including a retry, consumes one slot against each limit on the UTC day the worker reserves it, even if the request leaves just after midnight.
 
 ## Allow a private Agents endpoint
 
@@ -89,16 +89,20 @@ This run has no person. Use a Foundry server record with its own client or confi
 
 ## Check the outcome
 
-Use `process_notifications` with the target or delivery state filter. The receipt ID identifies the remote run. Use `list_notification_delivery_attempts` with the notification ID for the ordered history. Foundry stores a short code and discards the response body.
+Use `process_notifications` with the target or delivery state filter. The receipt ID identifies the remote run. Use `list_notification_delivery_attempts` with the notification ID for the ordered history. For a refusal, Foundry stores the explicit `code` field or `HTTP_<status>` and discards the response body.
 
 | Answer | Delivery |
 | --- | --- |
 | 200 with run ID and status | Delivered unless the run is initializing or failed |
-| 200 initializing | Check the same key about once a minute, through the receiver’s five-minute recovery window |
+| 200 initializing | Check the same key once a minute for up to seven initializing receipts, through the receiver’s five-minute recovery window |
 | 200 failed | Rejected with `run_failed` and the run ID. A manual retry is refused |
 | 400, 401, 403, 404, 409 | Stop with the refusal code. A 409 with `idempotency_key_reused` means the request changed |
-| 429, 5xx, connection failure or missing receipt | Retry with backoff, up to five automatic attempts |
+| 429, 5xx, connection failure or missing receipt | Retry with backoff, up to five attempts without a run receipt |
 | Address denied by network policy | Stop immediately and record the refusal |
+
+The two limits are independent. For example, after four 429s, the first initializing receipt still starts a full six-minute recovery window. Reaching either limit ends automatic retries. Only a 200 response with a run ID and a failed status confirms a failed run.
+
+A failed TCP connection or TLS handshake means no POST was sent. After the connection is ready, a network error leaves the outcome unknown, regardless of its error code.
 
 A retry reuses the original key and bytes. MDN-Agents returns the existing run for that key. Before the first possible send the instance must still satisfy dwell. Once a request may have arrived, leaving that state does not cancel receipt recovery. If a later refusal, changed target, paused rule, access check or limit stops recovery, the outcome stays `delivery_unknown`. Transport errors use fixed codes such as `run_transport_error: TIMEOUT` and `run_transport_error: ENOTFOUND`.
 
@@ -106,4 +110,17 @@ To recover a delivery, first call `deliver_process_notification` with the origin
 
 ## Roll back
 
-Pause or disable these rules first. Keep the current workers running to settle pending deliveries. Check unknown outcomes in MDN-Agents and reconcile them before removing the targets. Verify that no open agent deliveries remain. Delete the registrations and keep the rules disabled before starting the previous version. Its rule parser rejects the type and its dispatcher treats such targets as generic webhooks. The extra nullable columns can remain.
+Pause or disable these rules first. Keep the current workers running to settle pending deliveries. Check unknown outcomes in MDN-Agents and reconcile them. Verify that no open agent deliveries remain. Keep the rules disabled because the previous version rejects this rule type.
+
+Before downgrading, replace **each** agent target in its original owner and ontology with a disabled ordinary webhook. Keep the exact name. Call `register_notification_egress_target` with these arguments for the example above.
+
+```json
+{
+  "name": "ticket-review",
+  "egressType": "webhook",
+  "enabled": false,
+  "url": "https://disabled.invalid/"
+}
+```
+
+Omit the workflow, headers and all secret references. Verify that the replacement is disabled and has no credentials. Keep this registration in place throughout the downgrade, even for closed deliveries. Deleting it allows the previous worker to route a manual retry of a rejected delivery to a default webhook. A disabled registration blocks fallback. The extra nullable columns can remain.
