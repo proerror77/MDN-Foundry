@@ -19,7 +19,7 @@ import {
 import { compareValues, nestedValue, orderSchema, predicateSchema, type Predicate } from './query-filter.js';
 import { Objects, querySchema } from './objects.js';
 import { projectView } from './object-view.js';
-import { aggregateWithKernel, evaluateWithKernel, type KernelClient } from './kernel/client.js';
+import { aggregateWithKernel, evaluateWithKernel } from './kernel/client.js';
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, ontologyValues, referenceOffset, type KernelCursor,
   type KernelUse } from './kernel/routing.js';
 
@@ -623,18 +623,21 @@ export class ObjectSets {
     // A reference cursor continues on the reference.
     if (input.cursor && !cursor) {
       const page = await this.referenceEvaluate(access, model, input, existing);
-      if (this.kernels.mode === 'shadow') await this.shadowEvaluate(access, model, input);
+      if (this.kernels.mode === 'shadow') await this.compareEvaluate(access, model, input);
       return page;
     }
     if (this.kernels.mode === 'route') {
       const routed = await this.routedEvaluate(access, model, input, cursor);
-      if (routed) return routed;
+      if (routed) {
+        if (input.cursor === undefined) void this.compareEvaluate(access, model, input);
+        return routed;
+      }
       // A kernel cursor continues only on the kernel, as a reference cursor does only on the reference.
       if (cursor) throw new InvalidInput('Object set cursor expired; evaluate the set again from its first page');
       return this.referenceEvaluate(access, model, input, existing);
     }
     const page = await this.referenceEvaluate(access, model, input, existing);
-    await this.shadowEvaluate(access, model, input);
+    await this.compareEvaluate(access, model, input);
     return page;
   }
   /** One page from the kernel, or undefined when the reference evaluates it. */
@@ -653,13 +656,9 @@ export class ObjectSets {
     return { items: result.items, total: result.total,
       cursor: end < result.total && result.membership ? encodeKernelCursor({ identity, offset: end, membership: result.membership }) : undefined };
   }
-  private shadow(access: Access, model: PublishedOntology, operation: 'evaluate' | 'aggregate', input: unknown, reference: (fork: Access) => Promise<unknown>,
-    kernel: (client: KernelClient, fork: Access) => Promise<unknown | undefined>) {
-    return compareWithKernel(this.db, this.kernels.registry, access, model, operation, input, reference, kernel);
-  }
-  private shadowEvaluate(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>) {
+  private compareEvaluate(access: Access, model: PublishedOntology, input: z.output<typeof evaluateSetSchema>) {
     const offset = input.cursor ? referenceOffset(input.cursor) : 0;
-    return this.shadow(access, model, 'evaluate', input, async fork => {
+    return compareWithKernel(this.db, this.kernels, access, model, 'evaluate', input, async fork => {
       const page = await this.referenceEvaluate(fork, model, input);
       return { items: ontologyValues(page.items), total: page.total };
     }, async (client, fork) => {
@@ -737,16 +736,22 @@ export class ObjectSets {
       if (kernel) {
         await access.refresh();
         const result = await this.kernelAnswer(model, () => aggregateWithKernel(kernel, model, access, new Objects(this.db, model, access), input));
-        if (result) return { count: result.count, items: result.items };
+        if (result) {
+          void this.compareAggregate(access, model, input);
+          return { count: result.count, items: result.items };
+        }
       }
       return this.referenceAggregate(access, model, input, existing);
     }
     const result = await this.referenceAggregate(access, model, input, existing);
-    await this.shadow(access, model, 'aggregate', input, fork => this.referenceAggregate(fork, model, input), async (client, fork) => {
+    await this.compareAggregate(access, model, input);
+    return result;
+  }
+  private compareAggregate(access: Access, model: PublishedOntology, input: z.output<typeof aggregateSetSchema>) {
+    return compareWithKernel(this.db, this.kernels, access, model, 'aggregate', input, fork => this.referenceAggregate(fork, model, input), async (client, fork) => {
       const answer = await aggregateWithKernel(client, model, fork, new Objects(this.db, model, fork), input);
       return answer && { count: answer.count, items: answer.items };
     });
-    return result;
   }
   private collectSetTargetTypes(
     model: PublishedOntology,

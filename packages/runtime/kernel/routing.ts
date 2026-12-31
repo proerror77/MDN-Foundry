@@ -1,5 +1,5 @@
 import { unprofiled } from '../../core/database-profile.js';
-import { canonical } from '../../core/identity.js';
+import { canonical, digest } from '../../core/identity.js';
 import { foundryEnv } from '../../core/env-compat.js';
 import { recordOperationEvent } from '../../core/operation-timing.js';
 import type { ObjectData } from '../../ontology/schema.js';
@@ -9,7 +9,7 @@ import type { Database } from '../database.js';
 import type { PublishedOntology } from '../metadata.js';
 import { recordQueryUsageRoute } from '../query-usage.js';
 import { KernelFailed, type KernelClient } from './client.js';
-import { defaultKernels, kernelMode, type KernelMode, type KernelRegistry } from './registry.js';
+import { defaultKernels, kernelMode, kernelRouteSample, type KernelMode, type KernelRegistry } from './registry.js';
 
 /**
  * How Object Sets and queries use the query kernel: routing, shadow comparisons and kernel cursors, shared by
@@ -124,23 +124,38 @@ async function versionStamp(db: Database, model: PublishedOntology, access: Acce
   return `${row?.commits ?? ''}|${row?.revision ?? ''}`;
 }
 
+let routeComparisonRunning = false;
+
 /**
- * Compares the kernel's answer with the reference's, each on a fork of the principal's access, outside every database
- * profile. With EIGOS_KERNEL_SHADOW_STRICT=true the comparison finishes before the request answers, so a mismatch
- * fails it; otherwise it runs after the request answers, adding no latency.
+ * Replay both paths on independent access forks outside request profiling. Only strict shadow
+ * comparisons can fail the request. Route samples always start on a later event loop turn.
  */
-export async function compareWithKernel(db: Database, registry: KernelSource, access: Access, model: PublishedOntology, operation: KernelOperation, input: unknown,
+export async function compareWithKernel(db: Database, { registry, mode }: KernelUse, access: Access, model: PublishedOntology, operation: KernelOperation, input: unknown,
   reference: (fork: Access) => Promise<unknown>, kernel: (client: KernelClient, fork: Access) => Promise<unknown | undefined>) {
+  const sampled = mode === 'route';
+  if (sampled) {
+    if (routeComparisonRunning) return;
+    const rate = kernelRouteSample();
+    if (!rate || Math.random() >= rate) return;
+  }
+  const finish = (outcome: keyof typeof shadowCounts, mismatch?: string) => {
+    if (!sampled) return countShadow(outcome, operation);
+    recordOperationEvent('kernel_route_sample', {
+      operation, outcome: mismatch ? 'mismatch' : outcome, mismatch, release: model.release, inputDigest: digest(input),
+    });
+  };
   const compare = async () => {
     const client = await registry.kernelFor(db, model, true);
-    if (!client) return countShadow('unavailable', operation);
+    if (!client) return finish('unavailable');
     const before = await versionStamp(db, model, access);
     const expected = await isolated(access, reference);
     const viaKernel = () => isolated(access, fork => kernel(client, fork));
     let actual = await viaKernel();
-    if (actual.result === undefined) return countShadow('declined', operation);
-    if (await versionStamp(db, model, access) !== before) return countShadow('skipped', operation);
+    if (actual.result === undefined) return finish('declined');
+    if (await versionStamp(db, model, access) !== before) return finish('skipped');
     let mismatch = shadowMismatch(expected, actual);
+    // Reloading here would replace the projection serving live requests. Only shadow may do that.
+    if (sampled) return finish('compared', mismatch);
     if (mismatch && registry.reload) {
       // Writes outside the commit log are invisible to the kernel until it loads the projection again.
       await registry.reload(db, model);
@@ -151,6 +166,16 @@ export async function compareWithKernel(db: Database, registry: KernelSource, ac
     countShadow('compared', operation);
     if (mismatch) reportShadow(mismatch, input);
   };
+  if (sampled) {
+    // Reserve before yielding so concurrent requests cannot queue more comparisons.
+    routeComparisonRunning = true;
+    setImmediate(async () => {
+      try { await unprofiled(compare); }
+      catch { finish('aborted'); }
+      finally { routeComparisonRunning = false; }
+    });
+    return;
+  }
   if (foundryEnv('KERNEL_SHADOW_STRICT') === 'true') {
     const counted = db.queries;
     try { await unprofiled(compare); } finally { db.queries = counted; }

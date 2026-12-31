@@ -18,6 +18,14 @@ Foundry 的原生回归使用两个安装无关的合成类型比较成员、差
 
 历史遍历读取 PostgreSQL 中的关系事件。分页模式最多扫描 250,000 条，数组模式和要求完整结果的模式最多扫描 50,000 条。显式排序最多处理 10,000 个可见目标。超过这些上限时返回 `LIMIT_EXCEEDED`。批量重建保留每个目标 50,000 条 PostgreSQL 对象历史记录的上限。
 
+## 抽样核对内核查询
+
+在 `FOUNDRY_KERNEL=route` 下，`FOUNDRY_KERNEL_ROUTE_SAMPLE` 控制抽样比例，兼容 `EIGOS_KERNEL_ROUTE_SAMPLE`。默认值为 `0`，例如设为 `0.01` 可抽取约 1% 的候选请求。配置必须是 0 到 1 之间的数，含两端。无效值会使内核配置检查失败。
+
+只抽取内核已返回结果、没有携带游标的 `query`、`follow`、`evaluate` 和 `aggregate` 请求。每个进程同时最多核对一次，忙时跳过，不排队。请求不等核对完成。后台以独立的权限上下文重跑 PostgreSQL 和内核查询，比较结果与读取依赖。两次读取之间若检测到数据变更，本次记为 `skipped`。重跑无法检出只在原请求中出现一次的偏差。
+
+`kernel_route_sample` 事件记录操作、结果、差异类别、发布版本及输入摘要，不记录筛选值、行内容或异常正文。发现差异时只报告，不自动重载正在服务的投影。严格核对和重载行为仍由 `shadow` 模式提供。
+
 ## 内核架构、Ontology SQL 与资源治理
 
 Rust Query Kernel（`eigos-kernel`，位于 `kernel/src/`，按职责拆分为 `types`、`arrow_util`、`pg`、`store`、`funnel`、`checkpoint`、`overlay`、`predicate`、`derived`、`query`、`sql`、`server`、`tests` 模块，并保留 `eigos-archive`）采用按 owner 分区的 Arrow 内存表结构：
