@@ -524,3 +524,13 @@ test('uncapped object views retain the property names shown by describe for secu
   await app.saveView(reader, model, { type: 'TestRecord', title: 'Saved', properties: columns, links: [], actions: [], revision: 0 });
   assert.deepEqual((await app.view(reader, model, 'TestRecord')).properties, columns);
 });
+
+test('function_versions excludes functions above the caller cap', async t => {
+  const { db, metadata, runtime, model } = await catalog(t);
+  const versions = ontologyServices(db, metadata, { ...runtime, projectTaskResult: value => value },
+    runtime.functions, runtime.effects, runtime.actions, model.document.id).get('function_versions')!;
+  assert.match(JSON.stringify(await versions.invoke(other, {})), /PrivateConstant/);
+  const list = JSON.stringify(await versions.invoke(limited, {}));
+  assert.match(list, /ListRecords/);
+  assert.doesNotMatch(list, /PrivateConstant/);
+});
