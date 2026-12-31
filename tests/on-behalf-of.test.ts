@@ -386,3 +386,19 @@ test('a delegated task requires both model grants and keeps the person as the ac
     await flushFunctionInvocations(db);
   }
 });
+
+test('a scheduled service can run an ordinary publish-named Action that a delegated call cannot', async t => {
+  const { db, model, add } = await setup(t);
+  await add();
+  const name = 'PublishReport';
+  const definition = new Ontology({ ...model.document, actionTypes: [{
+    apiName: name, description: 'Store an ordinary report', parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+    objectParameters: {}, submissionCriteria: [],
+    rules: [{ op: 'createObject', object: { type: 'TestRecord', id: { parameter: 'id' } }, properties: { id: { parameter: 'id' }, name: { literal: 'report' } } }],
+    result: { type: 'TestRecord', id: { parameter: 'id' } },
+  }] });
+  for (const actor of [person.owner, serviceOwner]) await setGrants(db, actor, businessGrants(definition));
+  (await Access.load(db, service)).action(definition, name);
+  const delegated = await Access.load(db, person);
+  assert.throws(() => delegated.action(definition, name), PermissionDenied);
+});

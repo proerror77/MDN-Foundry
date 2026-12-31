@@ -905,7 +905,7 @@ for (const missing of ['person', 'service', undefined] as const) {
     await t.test('service discovery and joint workflow choices', async () => {
       const decision = await delegated('check_model_clearance', { ...model, targetType });
       assert.equal(decision.cleared, missing !== 'service');
-      assert.equal(decision.clearedModels.length, missing === 'service' ? 0 : 1);
+      assert.deepEqual(decision.clearedModels, missing === 'service' ? [] : before.clearedModels);
       assert.equal(decision.allowed, allowed);
       assert.deepEqual(decision.allowedModels, allowed ? [model] : []);
       if (missing) {
