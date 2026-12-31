@@ -1309,7 +1309,7 @@ export class NotificationEgressDispatcher {
           [owner, model.document.id, trigger.ruleId, trigger.revision, notification.egressTarget], tx,
         );
         if (!rule.rowCount) throw new Conflict('Agent run rule is disabled, paused or has changed revision');
-        const live = await agentBinding(this.db, owner, model.document.id, registration.name, tx);
+        const live = await agentBinding(this.db, owner, model.document.id, registration.name, tx, registration.dailyDeliveryLimit);
         const bound = agentBindingSchema.safeParse(row.agent_binding);
         if (!bound.success || live.workflow !== bound.data.workflow || live.destination !== bound.data.destination
           || registration.workflow !== live.workflow || !registration.bearerTokenSecretRef
@@ -1405,7 +1405,8 @@ export class NotificationEgressDispatcher {
         // Never reinterpret an ordinary notification as a run, or fall back to a webhook
         // if the registered target is changed or removed. Validate before resolving a secret.
         let denied: string | undefined;
-        const exhausted = agent && notification.attemptCount >= agentRunAttemptLimit;
+        const exhausted = agent && notification.attemptCount >=
+          agentRunAttemptLimit(notification.lastHttpStatus, notification.lastBusinessCode);
         if (exhausted) {
           if (!existingClaim) throw new Conflict('Agent run delivery attempt limit reached');
           // A worker exited during its last allowed attempt. Settle the expired claim without another POST.
@@ -1994,7 +1995,9 @@ export class NotificationEgressDispatcher {
       errorMsg = evaluated.error;
       retry = Boolean(evaluated.retry);
     } catch (err) {
-      const afterSend = Boolean((err as { afterSend?: boolean })?.afterSend);
+      // Socket bytesWritten can include buffered bytes before TCP connect succeeds.
+      const refused = egressType === 'agent_run' && (err as NodeJS.ErrnoException)?.code === 'ECONNREFUSED';
+      const afterSend = !refused && Boolean((err as { afterSend?: boolean })?.afterSend);
       outcome = afterSend ? 'delivery_unknown' : 'transport_rejected';
       retry = egressType === 'agent_run';
       resultingState = afterSend ? 'delivery_unknown' : retry ? 'pending' : 'rejected';
@@ -2015,8 +2018,8 @@ export class NotificationEgressDispatcher {
     // A keyed 200 with a failed run is authoritative even after a lost response.
     const confirmedFailure = egressType === 'agent_run' && httpStatus === 200 && businessCode === 'run_failed' && !!receiptId;
     const resolvedByRetry = wasUnknown && (resultingState === 'delivered' || confirmedFailure);
-    const retryAt = retry && attemptNumber < agentRunAttemptLimit
-      ? new Date(finishedAt.getTime() + 60_000 * (businessCode === 'initializing' ? 1 : 2 ** (attemptNumber - 1)))
+    const retryAt = retry && attemptNumber < agentRunAttemptLimit(httpStatus, businessCode)
+      ? new Date(finishedAt.getTime() + 60_000 * (httpStatus === 200 && businessCode === 'initializing' ? 1 : 2 ** (attemptNumber - 1)))
       : undefined;
     if (resultingState === 'pending' && !retryAt) resultingState = 'rejected';
     const effectiveState = wasUnknown && !resolvedByRetry ? 'delivery_unknown' : resultingState;

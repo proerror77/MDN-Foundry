@@ -38,7 +38,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
 import { processStart, readCommittedTransitions, readProcessTransitions, type ProcessPosition } from './process-logs.js';
-import { agentBinding } from './agent-run-egress.js';
+import { AgentTargetUnavailable, agentBinding } from './agent-run-egress.js';
 import { emitCollapsedNotificationTx, notifySchema, queueNotifications, type QueuedNotification } from './process-notifications.js';
 import {
   AUTOMATE_GUARDRAILS_INDEXES,
@@ -2405,7 +2405,8 @@ export class Automation {
     if (retryableConflict) return { retryableConflict: true, updated: false };
     const permanent = error instanceof PermissionDenied || error instanceof Conflict || error instanceof NotFound
       || error instanceof InvalidInput || error instanceof z.ZodError;
-    const storedError = `Rule scan failed; review permissions, publication and trigger before enabling it again [${diag.summary}]`;
+    const storedError = error instanceof AgentTargetUnavailable ? error.message
+      : `Rule scan failed; review permissions, publication and trigger before enabling it again [${diag.summary}]`;
     const updated = await this.db.transaction(async (tx) => {
       const casWhere = cas.process
         ? `AND to_char(last_scan AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') IS NOT DISTINCT FROM $5

@@ -3,7 +3,16 @@ import { Conflict, digest } from '../core/identity.js';
 import type { Database, Sql } from './database.js';
 import type { ProcessNotificationRecord } from './process-notifications.js';
 
-export const agentRunAttemptLimit = 5;
+// Agents settles a stranded initialization only once it is older than five minutes.
+// Poll once more past that boundary, but keep transport retries bounded separately.
+export function agentRunAttemptLimit(httpStatus: number | null, code: string | null) {
+  return httpStatus === 200 && code === 'initializing' ? 7 : 5;
+}
+
+export class AgentTargetUnavailable extends Conflict {
+  constructor() { super('Agent run target is missing, disabled or of the wrong type'); }
+}
+
 export const agentBindingSchema = z.strictObject({ workflow: z.uuid(), destination: z.string().length(64) });
 export type AgentBinding = z.output<typeof agentBindingSchema>;
 
@@ -13,13 +22,18 @@ export function agentDestination(url: string, secretRef: string) {
 
 // Only an explicit registration in this owner and ontology can start a run.
 // Keep the workflow and destination fixed even if the target name is reused.
-export async function agentBinding(db: Database, owner: string, ontology: string, name: string, client?: Sql): Promise<AgentBinding> {
-  const row = (await db.query<{ workflow: string; url: string; bearer_token_secret_ref: string }>(
-    `SELECT workflow, url, bearer_token_secret_ref FROM ${db.schema}.notification_egress_targets
+export async function agentBinding(
+  db: Database, owner: string, ontology: string, name: string, client: Sql, claimedLimit?: number,
+): Promise<AgentBinding> {
+  const row = (await db.query<{ workflow: string; url: string; bearer_token_secret_ref: string; daily_delivery_limit: number }>(
+    `SELECT workflow, url, bearer_token_secret_ref, daily_delivery_limit FROM ${db.schema}.notification_egress_targets
       WHERE owner=$1 AND ontology=$2 AND name=$3 AND enabled AND egress_type='agent_run'`,
     [owner, ontology, name], client,
   )).rows[0];
-  if (!row?.workflow || !row.bearer_token_secret_ref) throw new Conflict('Agent run target is missing, disabled or of the wrong type');
+  if (!row?.workflow || !row.bearer_token_secret_ref) throw new AgentTargetUnavailable();
+  if (claimedLimit !== undefined && row.daily_delivery_limit < claimedLimit) {
+    throw new Conflict('Agent run target daily limit was lowered during delivery');
+  }
   return { workflow: row.workflow, destination: agentDestination(row.url, row.bearer_token_secret_ref) };
 }
 
