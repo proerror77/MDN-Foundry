@@ -841,12 +841,15 @@ export class Objects {
   private derivedProperties() {
     return new DerivedProperties(this, (sources, link) => this.linkedCounts(sources, link));
   }
+  private ordinaryType(type: string) {
+    return this.model.objects.has(type) && ![scenarioMetadataType, documentType, documentChunkType].includes(type)
+      && !processLogTarget(this.model, type);
+  }
   private canBatchDerived(sources: readonly ObjectRef[], target: string) {
     return sources.length > 0 && sources.length <= maxDerivedBatch && !this.change && !this.overriddenOwner
       && !this.model.scenario && !this.model.evaluation && !capturingDecisionReads() && !this.access.capturingObjectReads
       && !this.db.objectScoped(this.client) && !HotEditBuffer.for(this.client, this.model, this.owner)
-      && [sources[0]!.type, target].every(type => this.model.objects.has(type)
-        && ![scenarioMetadataType, documentType, documentChunkType].includes(type) && !processLogTarget(this.model, type)
+      && [sources[0]!.type, target].every(type => this.ordinaryType(type)
         && this.scopesForType(type)[0] === this.owner && this.access.canRead(this.model, type)
         && this.access.canSeeModelData(combineClassification(this.model.document.classification, this.model.object(type).classification)));
   }
@@ -1358,18 +1361,24 @@ export class Objects {
     // Extended cursors bind the full enriched result, including unselected derived values.
     // Only skip enrichment when authorization and ordering are complete and no cursor is involved.
     const selected = args.select;
-    if (derived && selected && pushed?.ordered && !args.cursor && (complete || pushed.objects.length <= args.limit)
-      && !among && !args.from && !args.asOf && !this.model.scenario && !this.model.evaluation
+    const singlePage = pushed && pushed.objects.length <= args.limit;
+    if (derived && selected && pushed?.ordered && !args.cursor && (complete || singlePage)
+      && !among && !args.asOf && !this.model.evaluation
+      && (this.model.scenario ? singlePage : !args.from)
       && !this.change && !this.overriddenOwner && !this.db.objectScoped(this.client)
-      && !this.model.interfaces.has(args.type) && !processLogTarget(this.model, args.type)
-      && ![scenarioMetadataType, documentType, documentChunkType].includes(args.type)
-      && !this.access.capturingObjectReads && !capturingDecisionReads()
+      && !this.model.interfaces.has(args.type) && this.ordinaryType(args.type)
+      && !this.access.capturingObjectReads && (!capturingDecisionReads() || (this.model.scenario && complete && !args.from))
       && fields.every(field => !field.includes('.') && Object.hasOwn(definitions, field) && !definitions[field]?.derived)) {
-      return { items: pushed.objects.map(object => ({
+      const page = { items: pushed.objects.map(object => ({
         ...object,
         properties: Object.fromEntries(selected.map(field =>
           [field, this.visibleViewField(args.type, field) ? object.properties[field] ?? null : null])),
       })), cursor: undefined };
+      // queryAll bypasses query(). A complete single page can use the same replayable
+      // observation, including membership, order, masked cells and object revisions.
+      return capturingDecisionReads()
+        ? observeDecisionRead(this, { kind: 'query', input: args }, async () => page, observedPage)
+        : page;
     }
     let matching: ObjectData[];
     if (pushed) {
@@ -2706,10 +2715,24 @@ export class Objects {
       || !this.canBatchDerived(sources, projectedNav.target)
       || (this.client !== this.db.pool && !await this.localDerivedBatch(sources, projectedNav))));
     if (individual) {
+      // For a to-one link, a projected query records both the match and its absence.
+      // Optional cells must keep follow's distinction between absent and null.
+      // A derived target keeps the same repeatable-read snapshot and permission recheck as follow.
+      const match = capturingDecisionReads() && this.model.scenario && !this.model.evaluation
+        && !this.change && !this.overriddenOwner && !this.access.capturingObjectReads && !this.db.objectScoped(this.client)
+        && effectiveView === sourceType && projectedNav?.cardinality === 'one'
+        && this.ordinaryType(sourceType) && this.ordinaryType(projectedNav.target)
+        && Object.values(this.model.object(projectedNav.target).properties).some(property => property.derived)
+        && targetFields?.every(field => this.model.object(projectedNav.target).properties[field]?.required)
+        ? projectedNav : undefined;
       let truncated = false;
       for (const id of uniqueIds) {
         const ref = { type: sourceType, id };
         try {
+          if (match) {
+            const page = await this.query({ type: match.target, from: { object: ref, link }, select: targetFields, limit: 1 });
+            if (!page.cursor) { bySource.set(id, page.items); continue; }
+          }
           bySource.set(id, await this.follow(ref, link, effectiveView, maximum));
         } catch (error) {
           if (!options.truncate || !(error instanceof Conflict) || !/complete read limit/i.test(error.message)) throw error;
