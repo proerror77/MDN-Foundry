@@ -294,8 +294,8 @@ test('1. Compiled dist/engine parity, uniqueKeys schema validation, and MCP agen
   assert.equal(typeof distQuarantine.QuarantineService, 'function');
   assert.equal(typeof distIndexing.computeIndexPartition, 'function');
 
-  // 17 base tools, 4 OSv2 tools and a scoped Function read.
-  assert.equal(MCP_AGENT_CORE_TOOLS.size, 22);
+  // 17 base tools, 4 OSv2 tools, a scoped Function read and the model clearance check.
+  assert.equal(MCP_AGENT_CORE_TOOLS.size, 23);
   assert.ok(MCP_AGENT_CORE_TOOLS.has('evaluate_ontology'));
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_upsert_object'), false);
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_upsert_objects'), false);

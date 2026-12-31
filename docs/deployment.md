@@ -26,6 +26,31 @@ Successful `main` pushes retain the exact three verified packs and their manifes
 
 To distribute a new platform version, bump the Engine and SDK package versions together and use a fresh version tag on that tested `main` commit. Release operators can then dispatch **Publish verified Foundry release** on `main` with its push run ID and tag. Configure required reviewers on the `foundry-release` GitHub Environment and enable repository release immutability before relying on server-enforced approval or retention. The workflow checks the tag, source, workflow provenance, artifact set and each digest before creating the GitHub Release. Application environments continue to adopt releases explicitly.
 
+## Service client read limits
+
+Run the installation storage upgrade before starting the new runtime. Both online and maintenance upgrades support client clearances.
+Use the verified token's `client_id` or `azp` with the installation admin command.
+
+```sh
+manage-installation client-clearance set reporting '{"sensitivity":"INTERNAL","compartments":["Finance"]}'
+manage-installation client-clearance show reporting
+manage-installation client-clearance remove reporting
+```
+
+A client without a row keeps its existing access. Object views keep the column names that an uncapped caller can see in the definition. Property permissions still protect the values.
+A cap can only narrow access. Compartment order and repeated names have no effect.
+Model and client limits use the lower sensitivity and the compartments they share.
+For limited clients, `list_resources` and `resource_lineage` use the definitions visible through `describe_ontology`.
+This filters definition names, property counts and lineage references. It does not classify user-supplied names of saved sets or rules.
+Raw definitions, branch bodies, proposal differences and package exports must be safe to return in full. A cap that excludes a required label blocks the entire response. Package checks cover the selected resources and their dependencies.
+Two kinds of operational metadata have no stored classification. `effect_status` can include an Action name and error text. Process notifications can include an object type, ID and message written by the author. Keep these operations out of a limited client’s profile when this metadata is sensitive.
+Changes apply on the next permission refresh, including when a worker resumes saved work.
+Older records without a client identity cannot be attributed retroactively. Re-save those rules and schedules under the intended client.
+
+The policy digest in a saved object requirement stays compatible with 0.20.3. New engines record the authoring cap separately. They reject a saved read if the current cap is stricter or the previous read had no cap. Cache keys and saved query snapshots include the cap. Recreate a query snapshot after a change of visibility.
+
+Version 0.20.3 can complete queued effects and read saved task results. It ignores the cap and does not record the client on new work. Before a rollback, pause capped clients and drain their queues on the new workers if the cap must remain in force. Retain the additive columns. Re-save rules and schedules created by the previous engine after upgrading again.
+
 ## Accepting a local Query Kernel with Object Set bounds
 
 Use this gate for a candidate that includes the `setBounds` contract and its

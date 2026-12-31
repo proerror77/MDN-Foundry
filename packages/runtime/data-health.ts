@@ -1457,6 +1457,8 @@ export async function initializeDataHealth(db: Database): Promise<void> {
   const rawSchema = s.replace(/^"|"$/g, '').replaceAll('""', '"');
   const statements = [
     ...dataHealthTableStatements(s),
+    `ALTER TABLE ${s}.data_health_checks ADD COLUMN IF NOT EXISTS client_id text`,
+    `ALTER TABLE ${s}.data_health_alerts ADD COLUMN IF NOT EXISTS client_id text`,
     ...dataHealthSchedulerExpandColumns().map(
       col => `ALTER TABLE ${s}.data_health_checks ADD COLUMN IF NOT EXISTS ${col.column} ${col.definition}`,
     ),
@@ -2270,10 +2272,11 @@ export class DataHealthEngine {
     actorOwner: string,
     scopes: string[],
     ontology: string,
+    clientId?: string,
   ): Promise<Access> {
     const baseAccess = await Access.load(
       this.db,
-      { owner: actorOwner, scopes },
+      { owner: actorOwner, scopes, clientId },
       undefined,
       [ontology],
     );
@@ -2520,6 +2523,28 @@ export class DataHealthEngine {
     }
   }
 
+  /** Check both the evidence at emission and the current check before either delivery adapter sends. */
+  async authorizeAlertDelivery(access: Access, model: PublishedOntology, notificationId: string, client: Sql) {
+    const owner = access.principal.owner;
+    access.requireReadScope(owner);
+    access.require(model.document.id, 'view_definition', model.document.id);
+    const { rows: [row] } = await this.db.query(
+      `SELECT a.client_id, c.kind, c.target, e.check_kind, e.check_target
+         FROM ${this.db.schema}.data_health_alerts a
+         JOIN ${this.db.schema}.data_health_checks c ON c.id=a.check_id AND c.owner=a.owner AND c.ontology=a.ontology
+         JOIN ${this.db.schema}.data_health_evaluations e ON e.id=a.evaluation_id AND e.owner=a.owner AND e.ontology=a.ontology
+        WHERE a.owner=$1 AND a.ontology=$2 AND a.notification_id=$3`,
+      [owner, model.document.id, notificationId], client,
+    );
+    if (!row || (row.client_id ?? undefined) !== access.principal.clientId) {
+      throw new PermissionDenied('Data health alert authorization is unavailable');
+    }
+    await this.authorizeCheckTarget(access, model, owner, row.kind, row.target, client);
+    if (row.check_kind !== row.kind || digest(row.check_target) !== digest(row.target)) {
+      await this.authorizeCheckTarget(access, model, owner, row.check_kind, row.check_target, client);
+    }
+  }
+
   private async canAccessCheckTarget(
     access: Access,
     model: PublishedOntology,
@@ -2612,11 +2637,12 @@ export class DataHealthEngine {
         const res = await this.db.query<Record<string, unknown>>(
           `INSERT INTO ${this.db.schema}.data_health_checks AS existing (
              id, owner, ontology, name, description, kind, target, config, cooldown_seconds,
-             eval_interval_seconds, next_eval_at, enabled, egress_target, created_by
+             eval_interval_seconds, next_eval_at, enabled, egress_target, created_by, client_id
            )
-           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,COALESCE($11::timestamptz, clock_timestamp()),$12,$13,$14)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,COALESCE($11::timestamptz, clock_timestamp()),$12,$13,$14,$16)
            ON CONFLICT (owner, ontology, name) DO UPDATE SET
              description = excluded.description,
+             client_id = excluded.client_id,
              kind = excluded.kind,
              target = excluded.target,
              config = excluded.config,
@@ -2677,6 +2703,7 @@ export class DataHealthEngine {
             input.egressTarget ?? null,
             access.actorOwner,
             explicitEvalInterval,
+            access.principal.clientId ?? null,
           ],
           client,
         );
@@ -3489,7 +3516,18 @@ export class DataHealthEngine {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
+    return this.persistAlertDeliveryOutcome(access, model, raw, options);
+  }
 
+  // Public callers must pass the checks above. The worker must also be able to
+  // close a claimed alert when revocation itself prevents delivery.
+  private async persistAlertDeliveryOutcome(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    options?: EvaluateDataHealthOptions,
+  ): Promise<DataHealthDeliveryRecordResult> {
+    const scopeOwner = access.principal.owner;
     const parsed = recordAlertDeliveryServiceSchema.safeParse(raw);
     if (!parsed.success) {
       const detail = parsed.error.issues.map(i => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ');
@@ -3948,13 +3986,7 @@ export class DataHealthEngine {
       }
       try {
         const model = await metadata.active(item.ontology);
-        const access = await this.loadScopedWorkerAccess(
-          item.owner,
-          item.actorOwner,
-          ['ontology:read', 'ontology:write', 'data:read', 'data:write', DATA_HEALTH_DELIVERY_WRITE_SCOPE],
-          item.ontology,
-        );
-        const alertRow = await this.db.withOwner(access.actorOwner, async () => {
+        const alertRow = await this.db.withOwner(item.actorOwner, async () => {
           const { rows } = await this.db.query<Record<string, unknown>>(
             `SELECT a.*, coalesce(c.name, a.check_name, '') AS check_name
              FROM ${s}.data_health_alerts a
@@ -3968,6 +4000,13 @@ export class DataHealthEngine {
           await releaseClaim(item, true);
           continue;
         }
+        const access = await this.loadScopedWorkerAccess(
+          item.owner,
+          item.actorOwner,
+          ['ontology:read', 'ontology:write', 'data:read', 'data:write', DATA_HEALTH_DELIVERY_WRITE_SCOPE],
+          item.ontology,
+          alertRow.client_id == null ? undefined : String(alertRow.client_id),
+        );
         const liveState = String(alertRow.delivery_state) as DataHealthDeliveryState;
         if (liveState === 'delivered' || liveState === 'rejected') {
           await releaseClaim(item, true);
@@ -4076,7 +4115,17 @@ export class DataHealthEngine {
 
         let attempt: DataHealthAlertDeliveryAttemptResult;
         try {
-          attempt = await deliverer.deliver(alert, options?.signal);
+          const allowed = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async tx => {
+            await access.refresh(tx);
+            access.requireWriteScope(access.principal.owner);
+            await this.authorizeAlertDelivery(access, model, alert.notificationId, tx);
+          })).then(() => true, error => {
+            if (error instanceof PermissionDenied || error instanceof NotFound) return false;
+            throw error;
+          });
+          attempt = allowed ? await deliverer.deliver(alert, options?.signal) : {
+            attemptId: randomUUID(), outcome: 'transport_rejected', errorCode: 'ALERT_ACCESS_DENIED',
+          };
         } catch (deliverErr) {
           clearInterval(leaseHeartbeat);
           await renewingLease;
@@ -4098,7 +4147,7 @@ export class DataHealthEngine {
           clearInterval(leaseHeartbeat);
           await renewingLease;
         }
-        const recorded = await this.recordAlertDeliveryOutcome(
+        const recorded = await this.persistAlertDeliveryOutcome(
           access,
           model,
           {
@@ -4435,7 +4484,7 @@ export class DataHealthEngine {
            dedup_key, collapse_window_seconds, collapse_window_until,
            occurrence_count, first_seen_at, last_seen_at,
            delivery_id, delivery_state, attempt_count,
-           egress_target, egress_type, delivery_semantics
+           egress_target, egress_type, delivery_semantics, client_id, member_access
          )
          VALUES (
            $1,$2,$3,$4,$5,$6,$7,
@@ -4444,7 +4493,7 @@ export class DataHealthEngine {
            $13,$14,$15::timestamptz,
            1,$12::timestamptz,$12::timestamptz,
            $16,$17,0,
-           $18,$19,$20
+           $18,$19,$20,$21,$22
          )
          ON CONFLICT (owner, request_id) DO NOTHING`,
         [
@@ -4468,6 +4517,8 @@ export class DataHealthEngine {
           enqueueToF3 ? egressTarget : null,
           inferredEgressType,
           DATA_HEALTH_DELIVERY_SEMANTICS,
+          access.principal.clientId ?? null,
+          access.principal.memberAccess ?? null,
         ],
         client,
       );
@@ -4496,7 +4547,7 @@ export class DataHealthEngine {
            last_delivery_attempt_at, delivered_at,
            dedup_key, alert_sequence,
            status, previous_status, reason_code, measured_value, threshold, message,
-           suppressed_count, cooldown_until, details, emitted_at, last_seen_at
+           suppressed_count, cooldown_until, details, emitted_at, last_seen_at, client_id
          )
          VALUES (
            $1,$2,$3,$4,$5,$6,$7,
@@ -4504,7 +4555,7 @@ export class DataHealthEngine {
            $12::timestamptz,$13::timestamptz,
            $14,$15,
            $16,$17,$18,$19,$20,$21,
-           0,$22::timestamptz,$23::jsonb,$24::timestamptz,$24::timestamptz
+           0,$22::timestamptz,$23::jsonb,$24::timestamptz,$24::timestamptz,$25
          )`,
         [
           alertId,
@@ -4531,6 +4582,7 @@ export class DataHealthEngine {
           nextCooldownUntil.toISOString(),
           JSON.stringify(outcome.details),
           tsIso,
+          access.principal.clientId ?? null,
         ],
         client,
       );
@@ -6376,10 +6428,11 @@ export class DataHealthScheduler {
     actorOwner: string,
     scopes: string[],
     ontology: string,
+    clientId?: string,
   ): Promise<Access> {
     const baseAccess = await Access.load(
       this.db,
-      { owner: actorOwner, scopes },
+      { owner: actorOwner, scopes, clientId },
       undefined,
       [ontology],
     );
@@ -6740,11 +6793,18 @@ export class DataHealthScheduler {
 
     try {
       const model = await metadata.active(claimed.ontology);
+      const { checkId, actorOwner, owner } = claimed;
+      const saved = await this.db.withOwner(actorOwner, async () =>
+        (await this.db.query<{ client_id: string | null }>(
+          `SELECT client_id FROM ${s}.data_health_checks WHERE id=$1 AND owner=$2`, [checkId, owner],
+        )).rows[0]);
+      if (!saved) throw new Conflict('Scheduled check is unavailable');
       const access = await this.loadScopedWorkerAccess(
         claimed.owner,
         claimed.actorOwner,
         ['ontology:read', 'ontology:write', 'data:read', 'data:write'],
         claimed.ontology,
+        saved.client_id ?? undefined,
       );
       const evaluation = await this.engine.evaluateCheck(
         access,

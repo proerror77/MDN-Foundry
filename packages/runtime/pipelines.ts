@@ -1177,7 +1177,7 @@ function getPipelineTargetDatasources(targetDatasource: string, definition?: Pip
   return [...set];
 }
 
-function authorizePipelineAccess(
+export function authorizePipelineAccess(
   access: Access,
   model: PublishedOntology,
   targetDatasource: string,
@@ -1185,6 +1185,20 @@ function authorizePipelineAccess(
   write: boolean,
 ): void {
   const datasources = getPipelineTargetDatasources(targetDatasource, definition);
+  if (!write) {
+    access.useModelData(model.document.classification);
+    for (const node of definition?.dag?.nodes ?? []) {
+      if (node.kind === 'dataset_output') access.useModelData(node.classification);
+    }
+    for (const name of datasources) {
+      const source = model.sources.get(name);
+      if (!source) throw new NotFound('Datasource mapping is unavailable');
+      const type = model.objects.get(source.objectType);
+      access.useModelData(combineClassification(source.classification, type?.classification,
+        model.functions.get(source.function)?.classification,
+        ...Object.keys(source.properties).map(key => type?.properties[key]?.classification)));
+    }
+  }
   const hasDatasetOutput = Boolean(definition?.dag?.nodes.some(n => n.kind === 'dataset_output'));
   if (datasources.length > 0) {
     for (const ds of datasources) {

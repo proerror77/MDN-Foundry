@@ -6,11 +6,14 @@ import { jcsCanonicalJson, jcsDigest } from '../core/canonical-json.js';
 import { digest, LimitExceededError, PermissionDenied, type Principal } from '../core/identity.js';
 import { recordOperationEvent } from '../core/operation-timing.js';
 import { betaQueries } from '../ontology/beta-queries.js';
-import { allowsClassification, classificationSchema, combineClassification, internalClassification, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
+import { allowsClassification, classificationSchema, combineClassification, internalClassification, intersectClearances, marksClassification, sensitivityRank, type Classification } from '../ontology/classification.js';
 import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } from '../ontology/decision-definition.js';
+import { discoveryClassification, type DiscoveryDefinitions } from '../ontology/discovery-classification.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import type { Ontology } from '../ontology/model.js';
+import { ontologySchema, type OntologyDocument } from '../ontology/schema.js';
 import { processLogTarget } from '../ontology/process-definition.js';
+import { requestClassification } from '../ontology/request-classification.js';
 import { isSandboxResource } from '../ontology/sandbox.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
@@ -102,7 +105,7 @@ function summarizePolicyExpression(expression: ObjectPolicy['read'], usesMarking
   };
 }
 type ScenarioRequirement = { id: string; release: string; merged?: true };
-export type Requirement = Grant & { ontology: string; security?: string; row?: RowRequirement; scenario?: ScenarioRequirement };
+export type Requirement = Grant & { ontology: string; classification?: Classification; security?: string; clientClearance?: Classification; row?: RowRequirement; scenario?: ScenarioRequirement };
 export type ScopedPrincipal = Principal & { readonly actorOwner?: string };
 export class TaskResult {
   constructor(readonly value: unknown, readonly permissions: Requirement[]) {}
@@ -160,6 +163,7 @@ const MAX_CAPTURED_OBJECT_READS = 2_000;
 const MAX_CAPTURED_SET_QUERIES = 500;
 
 interface AccessSnapshot {
+  clientClearance?: Classification;
   epoch: string;
   grants: Set<string>;
   properties: Set<string>;
@@ -221,9 +225,20 @@ interface EgressScope {
   clearance?: Classification;
 }
 
+interface RequestReads {
+  clientId?: string;
+  capLoaded: boolean;
+  cap?: Classification;
+  observed?: Classification;
+  measurable: boolean;
+}
+
 // Node 22 propagates each enabled storage instance to every async resource.
 // Keep one registration. Keys identify Access instances without retaining them.
-const egressScopes = new AsyncLocalStorage<ReadonlyMap<symbol, EgressScope>>();
+const egressScopes = new AsyncLocalStorage<{
+  instances?: ReadonlyMap<symbol, EgressScope>;
+  request?: RequestReads;
+}>();
 
 /** Resource grants and object/property visibility, independent of OAuth transport scopes. */
 export class Access {
@@ -247,6 +262,7 @@ export class Access {
   private observedClassification: Classification | undefined;
   private lastTxRefresh?: { txId: number; cacheKey: string; generation: number; securityVersion: number };
   private readonly egressKey = Symbol();
+  private clientClearance?: Classification;
   readonly actorOwner: string;
   readonly principal: ScopedPrincipal;
   private constructor(private readonly db: Database, principal: ScopedPrincipal, private readonly inheritedClearance?: Classification, ontologies?: readonly string[]) {
@@ -411,9 +427,10 @@ export class Access {
     const scoped = new Access(
       this.db,
       { ...this.principal, owner: orgScopeOwner(id), actorOwner: this.actorOwner },
-      this.modelClearance(),
+      this.modelLimit(),
       this.ontologyScope ? [...this.ontologyScope] : undefined,
     );
+    scoped.clientClearance = this.clientClearance;
     scoped.grants = this.grants;
     scoped.properties = this.properties;
     scoped.policies = this.policies;
@@ -429,9 +446,10 @@ export class Access {
     const scoped = new Access(
       this.db,
       { ...this.principal, owner: SHARED_PUBLIC_SCOPE, actorOwner: this.actorOwner },
-      this.modelClearance(),
+      this.modelLimit(),
       this.ontologyScope ? [...this.ontologyScope] : undefined,
     );
+    scoped.clientClearance = this.clientClearance;
     scoped.grants = this.grants;
     scoped.properties = this.properties;
     scoped.policies = this.policies;
@@ -452,7 +470,7 @@ export class Access {
       ...(this.principal.memberAudience ? { memberAudience: this.principal.memberAudience } : {}),
       ...(this.principal.memberAccess ? { memberAccess: true } : {}),
     };
-    const child = new Access(this.db, actorPrincipal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
+    const child = new Access(this.db, actorPrincipal, this.modelLimit(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     await child.refresh(client);
     return child;
   }
@@ -460,32 +478,47 @@ export class Access {
     let cached = this.securityDigests.get(ontology);
     if (!cached) {
       const prefix = ontology + '/';
+      // This policy digest is persisted and must also be understood by the previous engine.
       cached = digest({ policies: [...this.policies].filter(([key]) => key.startsWith(prefix)).sort(), security: this.security });
       this.securityDigests.set(ontology, cached);
     }
     return cached;
   }
-  private egressScope() { return egressScopes.getStore()?.get(this.egressKey); }
+  private egressScope() { return egressScopes.getStore()?.instances?.get(this.egressKey); }
+  /** Metadata added to a gateway response must not alter Foundry's own model admission. */
+  observeRequestClassification(label?: Classification) {
+    const request = egressScopes.getStore()?.request;
+    if (request && label) request.observed = combineClassification(request.observed, label);
+  }
   observeClassification(label?: Classification) {
     if (!label) return;
+    this.observeRequestClassification(label);
     this.observedClassification = combineClassification(this.observedClassification, label);
     const scope = this.egressScope();
     if (scope) scope.classification = combineClassification(scope.classification, label);
   }
-  async measureEgress<T>(operation: () => Promise<T>, clearance = this.modelClearance()) {
+  async measureEgress<T>(operation: () => Promise<T>, requested?: Classification) {
+    // Uncapped clients retain independent nested model measurements.
+    const current = this.modelLimit();
+    const clearance = this.clientClearance ? intersectClearances(current, requested) : requested ?? current;
     const scope = { classification: internalClassification, requirements: new Map<string, Requirement>(), clearance };
     // Shadow only this Access. Other active instances still record their own reads.
-    const scopes = new Map(egressScopes.getStore());
+    const scopes = new Map(egressScopes.getStore()?.instances);
     scopes.set(this.egressKey, scope);
-    const result = await egressScopes.run(scopes, operation);
+    const result = await egressScopes.run({ ...egressScopes.getStore(), instances: scopes }, operation);
     const requirements = [...scope.requirements.values()];
     // Late work can still hold the async context. Detach its row accumulators.
     scope.requirements.clear();
     return { result, classification: scope.classification, requirements };
   }
-  private modelClearance() { return this.egressScope()?.clearance ?? this.inheritedClearance; }
+  private modelLimit() {
+    return this.egressScope()?.clearance ?? this.inheritedClearance;
+  }
+  private modelClearance() {
+    return intersectClearances(this.clientClearance, this.modelLimit());
+  }
   async fork(client?: Sql) {
-    const child = new Access(this.db, this.principal, this.modelClearance(), this.ontologyScope ? [...this.ontologyScope] : undefined);
+    const child = new Access(this.db, this.principal, this.modelLimit(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     if (this.capturedObjectReads) {
       child.capturedObjectReads = new Map();
       child.capturedReadByRef = new WeakMap();
@@ -610,6 +643,24 @@ export class Access {
       entry.fields.sort();
     }
   }
+  hasClearanceLimit(): boolean {
+    return Boolean(this.modelClearance());
+  }
+  /** Editing and export require an intact document. Omitting a field could delete it on the next save. */
+  requireDefinitionDocument(document: OntologyDocument) {
+    if (!this.hasClearanceLimit()) return;
+    const labels: (Classification | undefined)[] = [document.classification];
+    for (const type of [...document.objectTypes, ...document.interfaceTypes, ...document.linkTypes]) {
+      labels.push(type.classification);
+      for (const property of Object.values(type.properties ?? {})) labels.push(property.classification);
+    }
+    for (const item of [...document.actionTypes, ...document.functionTypes, ...document.dataSources,
+      ...(document.sharedProperties ?? []), ...(document.valueTypes ?? []), ...(document.structTypes ?? [])]) {
+      labels.push(item.classification);
+    }
+    this.useModelData(combineClassification(...labels));
+    for (const dependency of document.imports ?? []) this.requireDefinitionDocument(ontologySchema.parse(dependency.document));
+  }
   hasClassificationCompartments(label?: Classification): boolean {
     return !label || label.compartments.every(tag => this.security.markings.includes(tag));
   }
@@ -624,7 +675,10 @@ export class Access {
     if (!this.hasClassificationCompartments(label)) {
       throw new PermissionDenied('Required data classification markings are unavailable');
     }
-    const clearance = this.modelClearance();
+    if (this.clientClearance && !allowsClassification(this.clientClearance, label)) {
+      throw new PermissionDenied('Client clearance does not permit this data');
+    }
+    const clearance = this.modelLimit();
     if (clearance && !allowsClassification(clearance, label)) throw new ModelEgressDenied();
     this.observeClassification(label);
   }
@@ -754,7 +808,48 @@ export class Access {
   runtimeIdForOntology(ontologyId?: string) { return resolveRuntimeId(this.db, ontologyId); }
   static async load(db: Database, principal: Principal, client?: Sql, ontologies?: readonly string[]) {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
-    const access = new Access(db, principal as ScopedPrincipal, undefined, ontologies); await access.refresh(client, ontologies); return access;
+    const access = new Access(db, principal as ScopedPrincipal, undefined, ontologies);
+    await access.refresh(client, ontologies);
+    const request = egressScopes.getStore()?.request;
+    if (request && !request.capLoaded && principal.clientId === request.clientId) {
+      // A fresh Access has no nested model scope. Use the initiating client's snapshot.
+      request.cap = access.modelClearance();
+      request.capLoaded = true;
+    }
+    return access;
+  }
+
+  /** Accumulate all reads in a call, including failed operations and independent Access instances. */
+  static measureRequest<T>(db: Database, principal: Principal, operation: () => Promise<T>, finish: (label?: Classification) => void) {
+    const request: RequestReads = { clientId: principal.clientId, capLoaded: !principal.clientId, measurable: true };
+    return egressScopes.run({ ...egressScopes.getStore(), request }, async () => {
+      try {
+        return await operation();
+      } finally {
+        // Validation can fail before the first read. Never replace the original error.
+        if (!request.capLoaded) {
+          try { await Access.load(db, principal); }
+          catch { request.measurable = false; }
+        }
+        finish(requestClassification(request.observed ? [request.observed] : [], request.cap, request.measurable));
+      }
+    });
+  }
+
+  /** References in the returned projection change only the gateway label. */
+  static observeDiscovery(model: Ontology, definitions: DiscoveryDefinitions, names?: ReadonlySet<string>) {
+    const request = egressScopes.getStore()?.request;
+    if (!request?.measurable) return;
+    try {
+      request.observed = combineClassification(request.observed, discoveryClassification(model, definitions, names));
+    } catch {
+      request.measurable = false;
+    }
+  }
+
+  static unmeasuredRead() {
+    const request = egressScopes.getStore()?.request;
+    if (request) request.measurable = false;
   }
   /** Cache hit/miss statistics for this Database instance's epoch-versioned permission snapshot cache. */
   static cacheStats(db: Database) {
@@ -798,6 +893,7 @@ export class Access {
         snapshots.set(cacheKey, access);
         continue;
       }
+      access.clientClearance = previous.clientClearance;
       access.grants = previous.grants;
       access.properties = previous.properties;
       access.policies = previous.policies;
@@ -818,6 +914,7 @@ export class Access {
     for (const requirement of this.required.values()) if (!this.allows(requirement)) throw new PermissionDenied('Permission changed during execution');
   }
   private applySnapshot(snapshot: AccessSnapshot) {
+    this.clientClearance = snapshot.clientClearance;
     this.grants = snapshot.grants;
     this.properties = snapshot.properties;
     this.policies = snapshot.policies;
@@ -841,6 +938,7 @@ export class Access {
   }
   private resolveCacheKey(ontologies?: readonly string[]) {
     const { requiredOntologies, explicitScope } = this.resolveScope(ontologies);
+    const identity = JSON.stringify([this.actorOwner, this.principal.clientId ?? null]);
     const scopeKey = explicitScope
       ? 'e:' + JSON.stringify([...explicitScope].sort())
       : 'i:' + JSON.stringify([...requiredOntologies].sort());
@@ -851,14 +949,14 @@ export class Access {
         requiredOntologies,
         explicitScope,
         collabPrefixes,
-        cacheKey: `m:${JSON.stringify(this.actorOwner)}:${scopeKey}:c:${collabKey}`,
+        cacheKey: `m:${identity}:${scopeKey}:c:${collabKey}`,
       };
     }
     return {
       requiredOntologies,
       explicitScope,
       collabPrefixes: undefined,
-      cacheKey: `u:${JSON.stringify(this.actorOwner)}:${scopeKey}`,
+      cacheKey: `u:${identity}:${scopeKey}`,
     };
   }
   private snapshotCacheKey(ontologies?: readonly string[]) {
@@ -929,6 +1027,8 @@ export class Access {
     const orgSubquery = isMemberAccess
       ? `CASE WHEN ${activeAccountSql} THEN ${this.db.schema}.active_organizations_for($1) ELSE '[]'::jsonb END AS organizations`
       : `${this.db.schema}.active_organizations_for($1) AS organizations`;
+    subjects.push(this.principal.clientId ?? null);
+    const clearanceQuery = `(SELECT clearance::text FROM ${this.db.schema}.client_clearances WHERE client_id=$${subjects.length}) AS client_clearance`;
     let queryText: string;
     if (explicitScope) {
       subjects.push(explicitScope);
@@ -942,7 +1042,7 @@ export class Access {
         (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology=ANY(${scopeParam}::text[])) AS policies,
         ${membershipsSubquery},
         (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology=ANY(${scopeParam}::text[])) AS projects,
-        ${orgSubquery}`;
+        ${orgSubquery}, ${clearanceQuery}`;
     } else {
       subjects.push(requiredOntologies);
       const reqParam = '$' + subjects.length;
@@ -960,7 +1060,7 @@ export class Access {
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'type',type,'policy',policy)),'[]') FROM ${this.db.schema}.object_policies WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS policies,
           ${membershipsSubquery},
           (SELECT coalesce(jsonb_agg(jsonb_build_object('ontology',ontology,'resource',resource,'project',project)),'[]') FROM ${this.db.schema}.ontology_resource_projects WHERE ontology IN (SELECT ontology FROM relevant_ontologies)) AS projects,
-          ${orgSubquery}`;
+          ${orgSubquery}, ${clearanceQuery}`;
     }
     const result = await this.db.query(queryText, subjects, client);
     const row = result.rows[0]!;
@@ -1000,6 +1100,7 @@ export class Access {
     const canWriteSharedCatalog = sharedCatalogWriteOntologies.size > 0;
     const snapshot: AccessSnapshot = {
       epoch: String(row.security_epoch ?? ''),
+      clientClearance: row.client_clearance === null ? undefined : combineClassification(classificationSchema.parse(JSON.parse(row.client_clearance))),
       grants: grantSet,
       properties: propertySet,
       policies: policyMap,
@@ -1022,8 +1123,11 @@ export class Access {
       ? { txId: txSnapshot.id, cacheKey, generation, securityVersion: txSnapshot.securityVersion }
       : undefined;
   }
-  allows({ permission, resource: target, ontology, security }: Requirement): boolean {
+  allows({ permission, resource: target, ontology, security, clientClearance }: Requirement): boolean {
     if (security && security !== this.securityDigestFor(ontology)) return false;
+    // A saved object read without a cap may contain data at any level. A new or
+    // narrower cap cannot safely reuse those observations, even on the same owner.
+    if (security && this.clientClearance && (!clientClearance || !allowsClassification(this.clientClearance, clientClearance))) return false;
     if (permission === 'view_property') {
       const sharedPrefix = `${ontology}/sharedProperty/`;
       const isSharedProp = target.startsWith(sharedPrefix);
@@ -1064,7 +1168,8 @@ export class Access {
   }
   /**
    * Everything this principal's object and property visibility depends on besides the objects themselves: resource
-   * grants, property security, object policies, security memberships and readable scopes.
+   * grants, property security, object policies, security memberships, readable scopes and client cap.
+   * Unlike the saved policy digest, cache keys and query snapshots must distinguish different caps.
    */
   get visibilityDigest() {
     return digest({
@@ -1073,6 +1178,7 @@ export class Access {
       policies: [...this.policies].sort(),
       security: this.security,
       scopes: this.readableScopes,
+      ...(this.clientClearance && { clearance: this.clientClearance }),
     });
   }
   canDefine(model: Ontology, kind: string, name: string): boolean {
@@ -1465,7 +1571,11 @@ export class Access {
     if (markings.length) this.observeClassification(marksClassification(markings));
   }
   private trackSecurity(model: Ontology, type: string) {
-    const r: Requirement = { ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id,'object',type), security: this.securityDigestFor(model.document.id) };
+    const r: Requirement = {
+      ontology: model.document.id, permission: 'view_objects', resource: resource(model.document.id, 'object', type),
+      security: this.securityDigestFor(model.document.id),
+      ...(this.clientClearance && { clientClearance: this.clientClearance }),
+    };
     this.required.set('security:'+r.resource,r); this.recordData('security:'+r.resource,r);
   }
   private trackRow(model: Ontology, type: string, properties: Record<string, unknown>, field?: string, force = false) {
@@ -1714,9 +1824,19 @@ export class Access {
   }
   function(model: Ontology, name: string) {
     this.requireAvailable(model, 'function', name);
-    this.useModelData(combineClassification(model.document.classification, model.functions.get(name)?.classification));
+    const ontology = model.document.id;
+    const target = resource(ontology, 'function', name);
+    const classification = combineClassification(model.document.classification, model.functions.get(name)?.classification);
+    this.useModelData(classification);
     this.definition(model, 'function', name);
-    this.require(model.document.id, 'execute_function', resource(model.document.id, 'function', name));
+    this.require(ontology, 'execute_function', target);
+    // Even a constant result depends on the function label. Older readers still
+    // understand the execute_function grant and ignore the additive field.
+    if (classification.sensitivity !== 'PUBLIC' || classification.compartments.length) {
+      this.recordData('function:' + target + ':' + digest(classification), {
+        ontology, resource: target, permission: 'execute_function', classification,
+      });
+    }
   }
   source(model: Ontology, name: string) { this.require(model.document.id, 'read_source', resource(model.document.id, 'source', name), true); }
   dispatchSource(model: Ontology, name: string) { this.require(model.document.id, 'dispatch_source', resource(model.document.id, 'source', name), true); }
@@ -1769,7 +1889,7 @@ export class Access {
   async checkReturnRequirements(requirements: Requirement[], client?: Sql): Promise<boolean> {
     const evidencedResources = new Set(requirements.filter(requirement => requirement.security === this.securityDigestFor(requirement.ontology)).map(requirement => requirement.resource));
     const grantsAllowed = requirements.every(requirement => {
-      if (!this.allows(requirement)) return false;
+      if (!this.allows(requirement) || !this.canSeeModelData(requirement.classification)) return false;
       if (requirement.permission !== 'view_objects') return true;
       if (!this.allows({ ...requirement, permission: 'view_definition' })) return false;
       const prefix = requirement.ontology + '/object/';
@@ -1835,12 +1955,17 @@ export class Access {
       definitionAdministration || this.available(model, kind, name);
     const limited = Boolean(this.modelClearance());
     const enforceCbac = !definitionAdministration || limited;
+    // Full definition administration bypasses property projection.
+    if (!enforceCbac) Access.unmeasuredRead();
     const modelVisible = (item: { classification?: Classification }) => {
       if (!enforceCbac) return true;
       if (!this.canSeeModelData(item.classification)) return false;
       if (limited) this.observeClassification(item.classification);
+      else this.observeRequestClassification(item.classification);
       return true;
     };
+    // The ID, version and definition digest survive even an empty catalogue.
+    this.observeRequestClassification(model.document.classification);
     const ontologyVisible = modelVisible({ classification: model.document.classification });
     document.objectTypes = ontologyVisible ? document.objectTypes.filter(type => include('object', type.apiName) && visibleInCatalogue('object', type.apiName) &&
       this.canDefine(model, 'object', type.apiName) && (!this.principal.memberAccess || !executable || this.canRead(model, type.apiName)) && modelVisible(type)) : [];

@@ -312,6 +312,7 @@ async function startGateway(
     driver?: WorkflowLlmDriver;
     modelEgress?: ModelEgressGateway;
     aiFde?: import('../apps/gateway/workbench-aifde-proxy.js').WorkbenchAiFdeProxyOptions;
+    mcpProfile?: 'agent-core' | 'admin';
     extraTokens?: Record<string, { owner: string; scopes: string[] }>;
   },
 ) {
@@ -364,7 +365,7 @@ async function startGateway(
   };
 
   const callMcp = async <T = any>(method: string, params: Record<string, unknown> = {}, cred = token): Promise<T> => {
-    const res = await fetch(`${origin}/mcp/admin`, {
+    const res = await fetch(`${origin}/mcp/${options?.mcpProfile ?? 'admin'}`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${cred}`,
@@ -397,6 +398,23 @@ async function startGateway(
 
   return { origin, callService, callMcp, callMcpTool };
 }
+
+test('agent-core returns the matching model clearance to an ontology:read client', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  const clearance = { sensitivity: 'CONFIDENTIAL' as const, compartments: ['evolve-suite'] };
+  await f.grantClearance(baselineModel, true, principal.owner, clearance);
+  const gw = await startGateway(t, f, {
+    mcpProfile: 'agent-core', extraTokens: { reader: { owner: principal.owner, scopes: ['ontology:read'] } },
+  });
+  const request = { provider: baselineModel.provider, model: baselineModel.name };
+  const result = await gw.callMcpTool('ontology_check_model_clearance', request, 'reader');
+  assert.equal(result.isError, undefined);
+  assert.equal(result.data.cleared, true);
+  const match = result.data.clearedModels.find((item: typeof request) =>
+    item.provider === request.provider && item.model === request.model);
+  assert.deepEqual(match?.clearance, clearance);
+});
 
 test('check_model_clearance & list_cleared_models fail closed across HTTP and MCP and keep publish_workflow_candidate httpOnly', async t => {
   setPublishedMode(t);

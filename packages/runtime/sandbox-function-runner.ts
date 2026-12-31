@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { stripTypeScriptTypes } from 'node:module';
 import { Worker } from 'node:worker_threads';
@@ -1224,7 +1225,8 @@ class SandboxFunctionWorkerPool {
           }
         };
 
-        const onMessage = (message: SandboxWorkerOutgoing) => {
+        // The worker can outlive its first invocation. Keep compute calls in this run's scope.
+        const onMessage = AsyncResource.bind((message: SandboxWorkerOutgoing) => {
           if (!open || message.runId !== runId || message.kind === 'cancelled') return;
 
           if (message.kind === 'started') {
@@ -1349,7 +1351,7 @@ class SandboxFunctionWorkerPool {
             inFlightTasks.add(task);
             void task.finally(() => inFlightTasks.delete(task));
           }
-        };
+        });
 
         worker.on('error', onWorkerError);
         worker.once('exit', onWorkerExit);

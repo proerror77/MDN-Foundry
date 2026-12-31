@@ -13,6 +13,7 @@ export const MCP_AGENT_CORE_TOOLS: ReadonlySet<string> = new Set([
   'describe_ontology',
   'query_ontology',
   'evaluate_ontology',
+  'ontology_check_model_clearance',
   'query_ontology_sql',
   'apply_ontology_action',
   'execute_ontology',

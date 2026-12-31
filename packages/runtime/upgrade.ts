@@ -1,3 +1,4 @@
+import { initializeClientClearances } from './security.js';
 import { workflowRevisionSourceCheck } from './workflow-records.js';
 import { workflowGraphTrialDdl } from './workflow-graph-trial-storage.js';
 import { workflowMonitorIndex, workflowMonitorTables } from './workflow-monitors.js';
@@ -2150,6 +2151,24 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
       }, opts);
     },
   },
+  {
+    id: '0.20.3-client-clearances',
+    phase: 'expand',
+    description: 'Store per-client read clearances and invalidate permission snapshots on changes',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await initializeClientClearances(db);
+      const workerTables = ['index_transactions', 'inbound_listeners', 'observation_interests', 'process_notifications', 'object_rules'];
+      for (const table of ['pipeline_sync_schedules', 'data_health_checks', 'data_health_alerts', ...workerTables]) {
+        if (!(await db.query('SELECT to_regclass($1) AS reg', [`${db.schema}.${table}`])).rows[0]?.reg) continue;
+        await ensureColumnOnline(db, { table, column: 'client_id', definition: 'text' }, opts);
+        if (workerTables.includes(table)) {
+          await ensureColumnOnline(db, { table, column: 'member_access', definition: 'boolean' }, opts);
+        }
+      }
+      await propagateTableGrantsOnline(db, 'client_clearances', ['resource_grants'], ['SELECT'], opts);
+    },
+  },
 ];
 
 async function revisionProvenancePlan(db: Database) {
@@ -2396,6 +2415,7 @@ export async function upgradePublicationStorage(
   await db.initialize();
   // IF NOT EXISTS cannot verify columns or resume a pending check before the ledger is sealed.
   await expandWorkflowRevisionProvenance(db, maintenanceOpts);
+  await propagateTableGrantsOnline(db, 'client_clearances', ['resource_grants'], ['SELECT'], maintenanceOpts);
   await configureScheduleDeletionAccess(db, maintenanceOpts);
   await propagateAifdeOutboxGrantsOnline(db, maintenanceOpts);
   await propagateMlLifecycleRlsAndGrantsOnline(db, maintenanceOpts);

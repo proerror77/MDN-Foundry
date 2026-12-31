@@ -849,6 +849,7 @@ export function ontologyServices(
     emptyObjectSchema.extend({ solutionEvaluation: z.literal(true).optional() }),false,async (a,input)=>{
       const model=await active(), ontology=model.document.id;
       a.require(ontology,'view_definition',ontology);
+      a.observeRequestClassification(model.document.classification);
       const role=a.workbenchRole(ontology), writable=a.principal.scopes.includes('ontology:write');
       const result = {role,ontology,version:model.document.version,release:model.release,
         canAuthorWorkflows:writable && a.allows({ontology,resource:ontology,permission:'edit_definition'}),
@@ -1374,7 +1375,8 @@ export function ontologyServices(
       const model = await active();
       return functions
         .versions()
-        .filter((fn) => model.functions.has(fn.name) && a.canDefine(model, 'function', fn.name));
+        .filter((fn) => model.functions.has(fn.name) && a.canDefine(model, 'function', fn.name)
+          && (!a.hasClearanceLimit() || a.canSeeModelData(model.document.classification) && a.canSeeModelData(model.functions.get(fn.name)?.classification)));
     },
   );
   register(
@@ -1400,6 +1402,7 @@ export function ontologyServices(
       const model = await active();
       a.require(model.document.id, 'view_definition', model.document.id);
       if (a.workbenchRole(model.document.id)==='member') throw new PermissionDenied('Ontology management requires service team access');
+      a.requireDefinitionDocument(model.document);
       return model.document;
     },
   );
@@ -1451,7 +1454,21 @@ export function ontologyServices(
     'Read the configured object view.',
     objectViewInputSchema,
     false,
-    async (a, input) => applications.view(a, await active(), input.type),
+    async (a, input) => {
+      const model = await active();
+      const view = await applications.view(a, model, input.type);
+      for (const field of view.properties) {
+        const label = model.object(input.type).properties[field]?.classification;
+        if (a.canSeeModelData(label)) a.observeRequestClassification(label);
+      }
+      for (const name of view.links) {
+        const navigation = model.navigation(input.type, name);
+        a.observeRequestClassification(model.links.get(navigation.link)?.classification);
+        a.observeRequestClassification(model.objects.get(navigation.target)?.classification);
+      }
+      for (const action of view.actions) a.observeRequestClassification(model.actions.get(action)?.classification);
+      return view;
+    },
   );
   register(
     'save_object_view',
@@ -1952,6 +1969,7 @@ export function ontologyServices(
   );
   register('proposal_diff','Compare a definition proposal to its base.',idSchema,false,async(a,input)=>{
     const branch=await governance.read(a,input.id),base=await metadata.get(branch.base_release),changes=[];
+    a.requireDefinitionDocument(base.document);
     for(const [kind,field] of Object.entries(resourceGroups)){
       const key=(item:{apiName:string;version?:unknown})=>item.apiName+(item.version?'@'+item.version:'');
       const before=new Map(((base.document as any)[field] as any[]??[]).map(item=>[key(item),item]));

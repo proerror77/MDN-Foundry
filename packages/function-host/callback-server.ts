@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -22,7 +23,9 @@ export class FunctionCallbackServer {
   async open(dispatch: Dispatch, maxResponseBytes: number) {
     const { url } = await this.listen();
     const token = randomBytes(24).toString('base64url');
-    this.sessions.set(token, { dispatch, maxResponseBytes });
+    // The shared HTTP listener belongs to its first call. Each callback must
+    // run in the async context that opened this particular session.
+    this.sessions.set(token, { dispatch: AsyncResource.bind(dispatch), maxResponseBytes });
     return { callback: { url, token }, close: () => { this.sessions.delete(token); } };
   }
 

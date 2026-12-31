@@ -10,6 +10,14 @@ export const classificationSchema = z.strictObject({
 export type Classification = z.output<typeof classificationSchema>;
 export const internalClassification: Classification = { sensitivity: 'INTERNAL', compartments: [] };
 
+export function intersectClearances(a?: Classification, b?: Classification): Classification | undefined {
+  if (!a || !b) return a ?? b;
+  return {
+    sensitivity: sensitivityRank[a.sensitivity] <= sensitivityRank[b.sensitivity] ? a.sensitivity : b.sensitivity,
+    compartments: a.compartments.filter(tag => b.compartments.includes(tag)),
+  };
+}
+
 export function combineClassification(...labels: (Classification | undefined)[]): Classification {
   let sensitivity: Classification['sensitivity'] = 'PUBLIC';
   const compartments = new Set<string>();

@@ -6,6 +6,7 @@ import { foundryEnv } from '../core/env-compat.js';
 import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/database-profile.js';
 import { Access, type Permission } from './access.js';
+import { decodeWorkerPrincipal } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import { Metadata, type PublishedOntology } from './metadata.js';
 import { Objects, upsertOnUnchangedSchema, type UpsertObjectInput } from './objects.js';
@@ -369,6 +370,7 @@ export async function initializeIndexing(db: Database) {
     ALTER TABLE ${db.schema}.index_transactions DROP CONSTRAINT IF EXISTS index_transactions_state_check;
     ALTER TABLE ${db.schema}.index_transactions ADD CONSTRAINT index_transactions_state_check CHECK(state IN('pending','applied','failed','canceled'));
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS actor_owner text;
+    ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS client_id text, ADD COLUMN IF NOT EXISTS member_access boolean;
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS applied_to_projection boolean;
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS retry_at timestamptz;
     ALTER TABLE ${db.schema}.index_transactions ADD COLUMN IF NOT EXISTS partition_key text;
@@ -783,8 +785,8 @@ export class Indexing {
         const entityKeys = [...entityKeySet].sort();
         await this.db.query(`INSERT INTO ${this.db.schema}.index_streams(owner,ontology,source,stream) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[access.principal.owner,model.document.id,input.source,input.stream],client);
         await this.db.query(`SELECT applied_offset FROM ${this.db.schema}.index_streams WHERE owner=$1 AND ontology=$2 AND source=$3 AND stream=$4 FOR UPDATE`,[access.principal.owner,model.document.id,input.source,input.stream],client);
-        await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[]) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,access.actorOwner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes),partition.partitionKey,partition.partitionHash,entityKeys],client);
+        await this.db.query(`INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys,client_id,member_access)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[],$16,$17) ON CONFLICT(owner,ontology,source,stream,offset_value) DO NOTHING`,[randomUUID(),access.principal.owner,access.actorOwner,model.document.id,model.release,input.source,input.stream,input.offset,input.mode,fingerprint,input,JSON.stringify(access.principal.scopes),partition.partitionKey,partition.partitionHash,entityKeys,access.principal.clientId ?? null,access.principal.memberAccess ?? null],client);
         row = (await findPrevious()).rows[0]!;
       }
       // Producer identity is the immutable payload at this offset. Its original publication stays pinned across retries.
@@ -893,9 +895,9 @@ export class Indexing {
       const id = randomUUID();
       const fingerprint = digest({ input, release: model.release });
       await this.db.query(
-        `INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[])`,
-        [id, access.principal.owner, access.actorOwner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes), derived.partitionKey, derived.partitionHash, entityKeys],
+        `INSERT INTO ${this.db.schema}.index_transactions(id,owner,actor_owner,ontology,release,source,stream,offset_value,mode,digest,input,scopes,partition_key,partition_hash,entity_keys,client_id,member_access)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::text[],$16,$17)`,
+        [id, access.principal.owner, access.actorOwner, model.document.id, model.release, input.source, input.stream, offset, input.mode, fingerprint, input, JSON.stringify(access.principal.scopes), derived.partitionKey, derived.partitionHash, entityKeys, access.principal.clientId ?? null, access.principal.memberAccess ?? null],
         client,
       );
       await access.refresh(client);
@@ -1652,9 +1654,7 @@ export class Indexing {
         const actorOwner = row.actor_owner ? String(row.actor_owner) : String(row.owner);
         await this.db.setOwner(client, actorOwner);
         const model=await this.metadata.get(row.release,client);
-        const principalInput = row.actor_owner
-          ? { owner: String(row.owner), actorOwner, scopes: row.scopes }
-          : { owner: String(row.owner), scopes: row.scopes };
+        const principalInput = decodeWorkerPrincipal(String(row.owner), row, actorOwner);
         const access=await Access.load(this.db,principalInput,client,[String(row.ontology)]);
         access.requireWriteScope(String(row.owner));
         const input=storedInputSchema.parse(row.input); authorize(access,model,input.source);
@@ -1706,6 +1706,7 @@ export class Indexing {
           for (const extra of extraRows) {
             const extraOffset = Number(extra.offset_value);
             if (extraOffset !== expectedNext) break;
+            if (extra.client_id !== row.client_id || extra.member_access !== row.member_access) break;
             if (JSON.stringify(extra.scopes) !== headScopesJson) break;
             const parsedExtra = storedInputSchema.safeParse(extra.input);
             if (
