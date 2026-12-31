@@ -34,6 +34,9 @@ const batchWindowMs = 2000;
 const maxBatchMessages = 16;
 const maxBatchLength = 16000;
 const claimContended = Symbol('claim contended');
+const scheduled = "t.input ? 'scheduledAction'";
+const runningInteractive = (table: string, owner: string) => `(SELECT count(*) FROM ${table} w
+  WHERE w.owner=${owner} AND w.state='working' AND w.lease_until>=clock_timestamp() AND NOT (w.input ? 'scheduledAction'))`;
 const headOfConversation = (table: string) => `NOT EXISTS (
   SELECT 1 FROM ${table} sibling WHERE sibling.owner=t.owner AND sibling.ontology=t.ontology AND sibling.conversation_id=t.conversation_id
     AND sibling.id<>t.id AND sibling.state IN('submitted','working','input-required')
@@ -45,6 +48,9 @@ const headOfConversation = (table: string) => `NOT EXISTS (
         sibling.state='input-required' AND sibling.input#>>'{placeContinuation,waitingFor}' IS DISTINCT FROM 'retry-source'
       ))
     )))`;
+
+const atHead = (table: string) => `(t.conversation_id IS NULL OR ${headOfConversation(table)})`;
+const withinShare = (table: string) => `((${scheduled}) OR ${runningInteractive(table, 't.owner')}<$1)`;
 
 export const taskPrincipal = (task: Task): Principal =>
   ({ owner: task.owner, scopes: task.scopes, memberAccess: task.input.memberAccess, clientId: task.input.paClient });
@@ -110,7 +116,6 @@ export class Tasks {
   async reapDeadLetters(lane?: 'scheduled' | 'interactive'): Promise<number> {
     if (this.activeReap && !lane) return this.activeReap;
     const run = (async () => {
-      const scheduled = "t.input ? 'scheduledAction'";
       const kind = lane === 'scheduled' ? ` AND ${scheduled}` : lane === 'interactive' ? ` AND NOT (${scheduled})` : '';
       const table = `${this.db.schema}.tasks`;
       const deadLettered = await this.db.query<{ id: string; owner: string; conversation_id: string | null }>(
@@ -350,19 +355,20 @@ export class Tasks {
       if (!['submitted', 'working', 'input-required'].includes(existing.state)) {
         throw new Conflict('Task is unavailable or already terminal');
       }
-      const result = await this.db.query<Task>(
-        `UPDATE ${table} SET state='canceled',token=NULL,lease_until=NULL,updated_at=now() WHERE owner=$1 AND id=$2 AND state IN('submitted','working','input-required') RETURNING *`,
+      const result = await this.db.query<Task & { wake: unknown }>(
+        `UPDATE ${table} SET state='canceled',token=NULL,lease_until=NULL,updated_at=now()
+          WHERE owner=$1 AND id=$2 AND state IN('submitted','working','input-required')
+          RETURNING *, ${this.slotReleaseWake(existing)} AS wake`,
         [principal.owner, id],
         client,
       );
-      const canceled = result.rows[0];
-      if (!canceled) throw new Conflict('Task is unavailable or already terminal');
+      if (!result.rows[0]) throw new Conflict('Task is unavailable or already terminal');
+      const { wake: _, ...canceled } = result.rows[0];
       const continuation = canceled.input.placeContinuation;
       if (continuation) {
         const model = await this.metadata.get(canceled.release, client);
         await recordActionConfirmation(this.db, model, await Access.load(this.db, principal, client), canceled, client, continuation, 'canceled');
       }
-      if (canceled.conversation_id) await this.db.query("SELECT pg_notify('eigos_tasks','ready')", [], client);
       return canceled;
     });
     return this.visible(principal, task);
@@ -439,14 +445,10 @@ export class Tasks {
     lane?: 'scheduled' | 'interactive',
     skippedIds?: Set<string>,
   ): Promise<Task | typeof claimContended | undefined> {
-    const scheduled = "t.input ? 'scheduledAction'";
     const kind = lane === 'scheduled' ? ` AND ${scheduled}` : lane === 'interactive' ? ` AND NOT (${scheduled})` : '';
     const table = `${this.db.schema}.tasks`;
-    const atHead = `(t.conversation_id IS NULL OR ${headOfConversation(table)})`;
-    const running = (owner: string) => `(SELECT count(*) FROM ${table} w WHERE w.owner=${owner} AND w.state='working'
-      AND w.lease_until>=clock_timestamp() AND NOT (w.input ? 'scheduledAction'))`;
     const params: unknown[] = lane === 'scheduled' ? [] : [this.ownerSlots];
-    const withinShare = lane === 'scheduled' ? '' : ` AND ((${scheduled}) OR ${running('t.owner')}<$1)`;
+    const share = lane === 'scheduled' ? '' : ` AND ${withinShare(table)}`;
     let skipClause = '';
     if (skippedIds && skippedIds.size > 0) {
       params.push([...skippedIds]);
@@ -467,7 +469,7 @@ export class Tasks {
         `SELECT t.id,t.owner,t.conversation_id,(${scheduled}) AS scheduled,turn.served_at::text AS turn_served_at
         FROM ${table} t LEFT JOIN ${this.db.schema}.task_turns turn ON turn.owner=t.owner
         WHERE ((t.state='submitted' AND t.available_at<=now()) OR (t.state='working' AND t.lease_until<now() AND t.attempts<t.max_attempts))
-          AND ${atHead}${kind}${withinShare}${skipClause}
+          AND ${atHead(table)}${kind}${share}${skipClause}
         ORDER BY coalesce(turn.served_at,'-infinity'::timestamptz),t.available_at,t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
         params, client)).rows[0];
       if (!candidate) return undefined;
@@ -475,7 +477,7 @@ export class Tasks {
         // Serialize interactive claims for the same owner across Workers, then recheck its share.
         await this.db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [this.db.lockKey('task-owner-claim', candidate.owner)], client);
         const { rows: [current] } = await this.db.query<{ n: string; turn_served_at: string | null }>(
-          `SELECT ${running('$1')}::text AS n, (SELECT served_at::text FROM ${this.db.schema}.task_turns
+          `SELECT ${runningInteractive(table, '$1')}::text AS n, (SELECT served_at::text FROM ${this.db.schema}.task_turns
             WHERE owner=$1) AS turn_served_at`, [candidate.owner], client);
         // A concurrent claim may have filled this owner's share or moved it behind other waiting owners.
         if (Number(current!.n) >= this.ownerSlots || current!.turn_served_at !== candidate.turn_served_at) return claimContended;
@@ -494,7 +496,7 @@ export class Tasks {
       const result = await this.db.query<Task>(`UPDATE ${table} t SET state='working',token=$2,
         lease_until=clock_timestamp()+interval '30 seconds',attempts=attempts+1,
         first_claimed_at=COALESCE(first_claimed_at,clock_timestamp()),updated_at=clock_timestamp()
-        WHERE t.id=$1 AND ${atHead} RETURNING t.*`, [candidate.id, randomUUID()], client);
+        WHERE t.id=$1 AND ${atHead(table)} RETURNING t.*`, [candidate.id, randomUUID()], client);
       if (result.rows[0]) await this.db.query(`INSERT INTO ${this.db.schema}.task_turns(owner,served_at) VALUES($1,clock_timestamp())
         ON CONFLICT (owner) DO UPDATE SET served_at=excluded.served_at`, [candidate.owner], client);
       return result.rows[0];
@@ -502,10 +504,32 @@ export class Tasks {
   }
   async nextInboxDelay() {
     const table = `${this.db.schema}.tasks`;
-    const result = await this.db.query<{ delay_ms: number }>(`SELECT GREATEST(10,LEAST(5000,
-      COALESCE(CEIL(EXTRACT(EPOCH FROM (MIN(t.available_at)-now()))*1000),5000)))::int AS delay_ms
-      FROM ${table} t WHERE t.conversation_id IS NOT NULL AND t.state='submitted' AND ${headOfConversation(table)}`);
+    // A full owner's ready inbox cannot run. Slot releases notify us, but lease expiry has no writer.
+    const result = await this.db.query<{ delay_ms: number }>(`
+      SELECT GREATEST(10, LEAST(5000, CEIL(EXTRACT(EPOCH FROM (MIN(due)-now()))*1000)))::int AS delay_ms
+      FROM (
+        SELECT MIN(t.available_at) AS due FROM ${table} t
+        WHERE t.state='submitted' AND t.conversation_id IS NOT NULL
+          AND ${headOfConversation(table)} AND ${withinShare(table)}
+        UNION ALL
+        SELECT MIN(t.lease_until) FROM ${table} t
+        WHERE t.state='working' AND NOT (${scheduled})
+          AND (t.lease_until>=now() OR (t.attempts<t.max_attempts AND ${atHead(table)} AND ${withinShare(table)}))
+      ) deadlines`, [this.ownerSlots]);
     return result.rows[0]!.delay_ms;
+  }
+  // Run in the releasing UPDATE. PostgreSQL delivers the wake only on commit.
+  private slotReleaseWake(task: Task, advanceConversation = true) {
+    const wake = "pg_notify('eigos_tasks','ready')";
+    if (task.input.scheduledAction) return 'NULL';
+    if (task.conversation_id && advanceConversation) return wake;
+    if (task.state !== 'working') return 'NULL';
+    // A regular task can hold the last slot. Avoid waking every worker when nobody is waiting.
+    return `(SELECT ${wake} FROM ${this.db.schema}.tasks pending
+      WHERE pending.owner=tasks.owner AND pending.id<>tasks.id
+        AND ((pending.state='submitted' AND pending.conversation_id IS NOT NULL)
+          OR (pending.state='working' AND pending.lease_until<now() AND pending.attempts<pending.max_attempts))
+      LIMIT 1)`;
   }
   private leaseRow() {
     return `SELECT id, lease_until FROM ${this.db.schema}.tasks
@@ -568,12 +592,13 @@ export class Tasks {
                token=NULL,
                lease_until=NULL,
                updated_at=now()
-           WHERE id=$1`,
+           WHERE id=$1 RETURNING ${this.slotReleaseWake(task, false)}`,
           [task.id, until, refundCap], client,
         );
       } else {
         await this.db.query(
-          `UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+          `UPDATE ${this.db.schema}.tasks SET state='submitted',available_at=$2,token=NULL,lease_until=NULL,updated_at=now()
+           WHERE id=$1 RETURNING ${this.slotReleaseWake(task, false)}`,
           [task.id, until], client,
         );
       }
@@ -604,12 +629,10 @@ export class Tasks {
       await this.db.query(`UPDATE ${this.db.schema}.tasks SET state=$2,result=$3,error=$4,result_permissions=$5,token=NULL,
         lease_until=NULL,updated_at=clock_timestamp(),
         input=CASE WHEN $6::jsonb IS NULL THEN input-'placeContinuation'
-          ELSE jsonb_set(input,'{placeContinuation}',$6::jsonb) END WHERE id=$1`,
+          ELSE jsonb_set(input,'{placeContinuation}',$6::jsonb) END WHERE id=$1
+          RETURNING ${this.slotReleaseWake(task, state !== 'input-required' || pending?.waitingFor === 'retry-source')}`,
         [task.id, state, result ?? null, error ?? null, JSON.stringify(permissions),
           pending ? JSON.stringify(actionContinuationSchema.parse(pending)) : null], client);
-      if (task.conversation_id && (state !== 'input-required' || pending?.waitingFor === 'retry-source')) {
-        await this.db.query("SELECT pg_notify('eigos_tasks','ready')", [], client);
-      }
     });
   }
   async readSource<T>(task: Task, name: string, input: unknown, invoke: () => Promise<T>): Promise<T> {
