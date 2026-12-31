@@ -116,26 +116,30 @@ test('a callback read joins the current proposal evidence', async t => {
   assert.deepEqual(rows[0]!.cognitive_evidence.map((entry: { read: unknown }) => entry.read), [{ kind: 'object', ref }]);
 });
 
-test('a Foundry model with INTERNAL clearance is refused both direct and callback Function reads', async t => {
-  const { db, metadata, runtime } = await classified(t);
-  const tasks = new Tasks(db, metadata);
-  await tasks.submit(principal, { requestId: 'model-call', message: 'Read CallbackName and DirectName' });
-  const task = await tasks.claim();
-  assert.ok(task);
-  const outcomes: string[] = [];
-  const agent = new OntologyAgent(db, metadata, tasks, runtime, {
-    model: 'fixture-local',
-    async run(_prompt, tools) {
-      for (const name of ['DirectName', 'CallbackName']) {
-        const [outcome] = await Promise.allSettled([tools.get('evaluate_function')!.invoke({ function: name, input: {} })]);
-        outcomes.push(outcome.status);
-      }
-      await tools.get('complete_with_function')!.invoke({ function: 'Finish', input: {} });
-    },
+for (const clearance of [internalClassification, confidential]) {
+  test(`a Foundry model with ${clearance.sensitivity} clearance checks both direct and callback Function reads`, async t => {
+    const { db, metadata, runtime } = await classified(t);
+    const tasks = new Tasks(db, metadata);
+    await tasks.submit(principal, { requestId: 'model-call', message: 'Read CallbackName and DirectName' });
+    const task = await tasks.claim();
+    assert.ok(task);
+    const outcomes: unknown[] = [];
+    const agent = new OntologyAgent(db, metadata, tasks, runtime, {
+      model: 'fixture-local',
+      async run(_prompt, tools) {
+        for (const name of ['DirectName', 'CallbackName']) {
+          const [outcome] = await Promise.allSettled([tools.get('evaluate_function')!.invoke({ function: name, input: {} })]);
+          outcomes.push(outcome.status === 'fulfilled' ? outcome.value : 'rejected');
+        }
+        await tools.get('complete_with_function')!.invoke({ function: 'Finish', input: {} });
+      },
+    });
+    await agent.run(task, signal());
+    assert.deepEqual(outcomes, clearance === confidential
+      ? [{ name: 'record' }, { name: 'record' }]
+      : ['rejected', 'rejected']);
   });
-  await agent.run(task, signal());
-  assert.deepEqual(outcomes, ['rejected', 'rejected']);
-});
+}
 
 test('a reused sandbox worker keeps compute detachment, provider scope and timing with the call', async t => {
   const { runtime, context, model } = await classified(t);
