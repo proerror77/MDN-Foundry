@@ -217,6 +217,7 @@ export function processNotificationAuxiliaryTableStatements(schema: string): str
       http_status integer,
       business_code text,
       receipt_id text,
+      operator_reconciliation boolean,
       error text,
       delivery_semantics text NOT NULL DEFAULT 'at_least_once',
       recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -380,6 +381,7 @@ type Row = {
   attempt_count?: number;
   egress_target?: string | null;
   egress_type?: string | null;
+  agent_binding?: unknown;
   last_http_status?: number | null;
   last_business_code?: string | null;
   last_error?: string | null;
@@ -424,7 +426,8 @@ export function mapProcessNotificationRow(row: Row): ProcessNotificationRecord {
     deliveryState: (row.delivery_state as NotificationDeliveryState) ?? 'local_only',
     attemptCount: Number(row.attempt_count ?? 0),
     egressTarget: row.egress_target ?? null,
-    egressType: normalizeNotificationEgressType(row.egress_type),
+    // An older dispatcher may rewrite the type on a refused retry. The saved binding survives.
+    egressType: row.agent_binding != null ? 'agent_run' : normalizeNotificationEgressType(row.egress_type),
     lastHttpStatus: row.last_http_status == null ? null : Number(row.last_http_status),
     lastBusinessCode: row.last_business_code ?? null,
     lastError: row.last_error ?? null,

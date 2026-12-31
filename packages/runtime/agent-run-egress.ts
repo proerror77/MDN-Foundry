@@ -4,29 +4,37 @@ import type { Database, Sql } from './database.js';
 import type { ProcessNotificationRecord } from './process-notifications.js';
 
 const TRANSPORT_LIMIT = 5;
-// Seven one-minute polls reach beyond the receiver's five-minute recovery window.
-const INITIALIZING_LIMIT = 7;
+const MINUTE = 60_000;
+const INITIALIZATION_WINDOW = 6 * MINUTE;
 
 export async function agentRunAttempts(db: Database, notification: ProcessNotificationRecord, tx: Sql) {
-  // The inbox retains a prior run ID across later errors. Only a single receipt
-  // in the attempt history can establish an initialization or a failed run.
-  let initializing = 0;
-  if (notification.attemptCount) {
-    const { rows: [history] } = await db.query<{ initializing: number; failed: boolean }>(
-      `SELECT count(*) FILTER (WHERE business_code = 'initializing')::int AS initializing,
-              bool_or(business_code = 'run_failed') AS failed
-         FROM ${db.schema}.process_notification_delivery_attempts
-        WHERE notification_id = $1 AND egress_type = 'agent_run'
-          AND http_status = 200 AND receipt_id IS NOT NULL`,
-      [notification.id], tx,
-    );
-    if (history!.failed) throw new Conflict('The agent run failed. Retrying this delivery would return the same failed run');
-    initializing = history!.initializing;
-  }
-  // A worker can exit after reserving an attempt but before recording a receipt.
-  // Such gaps still count against the transport limit.
-  const transport = notification.attemptCount - initializing;
-  return { initializing, transport, exhausted: initializing >= INITIALIZING_LIMIT || transport >= TRANSPORT_LIMIT };
+  if (!notification.attemptCount) return { transport: 0, pollUntil: undefined, exhausted: false };
+  // Operator decisions share the audit sequence but are neither attempts nor receiver receipts.
+  const history = (await db.query<{
+    decisions: number; initializing: number; first_init: Date | null; last_init: Date | null; failed: boolean | null;
+  }>(
+    `SELECT count(*) FILTER (WHERE operator_reconciliation)::int AS decisions,
+            count(*) FILTER (WHERE receipt = 'initializing')::int AS initializing,
+            min(recorded_at) FILTER (WHERE receipt = 'initializing') AS first_init,
+            max(recorded_at) FILTER (WHERE receipt = 'initializing') AS last_init,
+            bool_or(receipt = 'run_failed') AS failed
+       FROM (
+         SELECT recorded_at, operator_reconciliation,
+                CASE WHEN operator_reconciliation IS NOT TRUE AND egress_type = 'agent_run'
+                       AND http_status = 200 AND receipt_id IS NOT NULL THEN business_code END AS receipt
+           FROM ${db.schema}.process_notification_delivery_attempts
+          WHERE notification_id = $1
+       ) attempts`,
+    [notification.id], tx,
+  )).rows[0]!;
+  if (history.failed) throw new Conflict('The agent run failed. Retrying this delivery would return the same failed run');
+
+  // Missing records after reservation still consume a transport attempt. Only an actual
+  // initializing receipt at or beyond the deadline ends polling, even after worker downtime.
+  const transport = notification.attemptCount - history.decisions - history.initializing;
+  const pollUntil = history.first_init ? history.first_init.getTime() + INITIALIZATION_WINDOW : undefined;
+  const ended = pollUntil !== undefined && history.last_init!.getTime() >= pollUntil;
+  return { transport, pollUntil, exhausted: ended || transport >= TRANSPORT_LIMIT };
 }
 
 export function agentRunRetryAt(
@@ -34,9 +42,12 @@ export function agentRunRetryAt(
 ): Date | undefined {
   // Even a manual call that switches categories cannot reopen an exhausted series.
   if (attempts.exhausted) return;
-  if (initializing ? attempts.initializing + 1 >= INITIALIZING_LIMIT : attempts.transport + 1 >= TRANSPORT_LIMIT) return;
-  const minutes = initializing ? 1 : 2 ** attempts.transport;
-  return new Date(now.getTime() + minutes * 60_000);
+  if (initializing) {
+    if (attempts.pollUntil !== undefined && now.getTime() >= attempts.pollUntil) return;
+    return new Date(now.getTime() + MINUTE);
+  }
+  if (attempts.transport + 1 >= TRANSPORT_LIMIT) return;
+  return new Date(now.getTime() + 2 ** attempts.transport * MINUTE);
 }
 
 export class AgentTargetUnavailable extends Conflict {

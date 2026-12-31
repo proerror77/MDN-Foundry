@@ -75,13 +75,13 @@ Use `process_notifications` with the target or delivery state filter. The receip
 | Answer | Delivery |
 | --- | --- |
 | 200 with run ID and status | Delivered unless the run is initializing or failed |
-| 200 initializing | Check the same key once a minute for up to seven initializing receipts, through the receiver’s five-minute recovery window |
+| 200 initializing | Check the same key once a minute until a receipt still says `initializing` at least six minutes after the first one. Manual checks do not shorten this window |
 | 200 failed | Rejected with `run_failed` and the run ID. A manual retry is refused |
 | 400, 401, 403, 404, 409 | Stop with the refusal code. A 409 with `idempotency_key_reused` means the request changed |
 | 429, 5xx, connection failure or missing receipt | Retry with backoff, up to five attempts without a run receipt |
 | Address denied by network policy | Stop immediately and record the refusal |
 
-The two limits are independent. For example, after four 429s, the first initializing receipt still starts a full six-minute recovery window. Reaching either limit ends automatic retries. Only a 200 response with a run ID and a failed status confirms a failed run.
+The two limits are independent. For example, after four 429s, the first initializing receipt still starts a full six-minute recovery window. Reaching either limit ends automatic retries. Only a 200 response with a run ID and a failed status confirms a failed run. An operator’s reconciliation stays in the history without counting as an attempt or a receipt.
 
 A failed TCP connection or TLS handshake means no POST was sent. After the connection is ready, a network error leaves the outcome unknown, regardless of its error code.
 
@@ -104,4 +104,4 @@ Before downgrading, replace **each** agent target in its original owner and onto
 }
 ```
 
-Omit the workflow, headers and all secret references. Verify that the replacement is disabled and has no credentials. Keep this registration in place throughout the downgrade, even for closed deliveries. Deleting it allows the previous worker to route a manual retry of a rejected delivery to a default webhook. A disabled registration blocks fallback. The extra nullable columns can remain.
+Omit the workflow, headers and all secret references. Verify that the replacement is disabled and has no credentials. Keep this registration in place throughout the downgrade, even for closed deliveries. Deleting it allows the previous worker to route a manual retry of a rejected delivery to a default webhook. A disabled registration blocks fallback. Remove it only after all gateways and workers run the new version again. The extra nullable columns can remain.
