@@ -15,3 +15,15 @@ test('the shared on-behalf-of fixture has a deterministic Ed25519 assertion boun
   assert.deepEqual(Object.keys(v.invalid).sort(), ['empty_sub', 'expired', 'future_iat', 'hs256', 'lifetime_too_long',
     'none', 'unknown_kid', 'wrong_ath', 'wrong_typ']);
 });
+
+test('the Foundry verifier accepts only the shared valid assertion with the bound token and time', async () => {
+  const v = JSON.parse(readFileSync('contracts/on-behalf-of/mdn-on-behalf-of-v1.json', 'utf8'));
+  const { verifyOnBehalfOf } = await import('../apps/gateway/on-behalf-of.js');
+  const keys = { [v.keyId]: v.publicKeyPem };
+  assert.equal(await verifyOnBehalfOf(v.valid, v.token, keys, v.now), v.subject);
+  for (const [name, value] of Object.entries<string>(v.invalid)) {
+    await assert.rejects(verifyOnBehalfOf(value, v.token, keys, v.now), name);
+  }
+  await assert.rejects(verifyOnBehalfOf(v.valid, v.token, keys, v.now + 66));
+  await assert.rejects(verifyOnBehalfOf(v.valid, 'other', keys, v.now));
+});
