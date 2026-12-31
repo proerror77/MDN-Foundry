@@ -308,8 +308,8 @@ test('1. Compiled dist/engine parity, Automate platform safe defaults, extreme c
   assert.equal(saved.dailyRunLimit, AUTOMATE_PLATFORM_LIMITS.dailyRunLimit.max);
   assert.equal(saved.maxInFlightRuns, AUTOMATE_PLATFORM_LIMITS.maxInFlightRuns.max);
 
-  // 17 base tools, 4 OSv2 tools and a scoped Function read.
-  assert.equal(MCP_AGENT_CORE_TOOLS.size, 22);
+  // 17 base tools, 4 OSv2 tools, a scoped Function read and the model clearance check.
+  assert.equal(MCP_AGENT_CORE_TOOLS.size, 23);
   assert.ok(MCP_AGENT_CORE_TOOLS.has('evaluate_ontology'));
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_resume_rule'), false);
   assert.equal(MCP_AGENT_CORE_TOOLS.has('ontology_sweep_process_notifications'), false);

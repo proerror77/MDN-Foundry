@@ -1840,7 +1840,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         assert.equal(client.getServerVersion()?.version, PACKAGE_VERSION);
         const listed = await client.listTools();
         const names = new Set(listed.tools.map(tool => tool.name));
-        for (const name of ['query_ontology', 'evaluate_ontology']) {
+        for (const name of ['query_ontology', 'evaluate_ontology', 'ontology_check_model_clearance']) {
           const annotations = listed.tools.find(tool => tool.name === name)?.annotations;
           assert.equal(annotations?.readOnlyHint, true, name);
           assert.equal(annotations?.openWorldHint, false, name);
@@ -1851,6 +1851,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         }
         assert.equal(names.has('ontology_migrate_data'), false);
         assert.equal(names.has('ontology_register_compute_endpoint'), false);
+        assert.equal(names.has('ontology_list_cleared_models'), false);
 
         // Calling allowed tool (ontology_follow_links) on agent-core succeeds with 200 paginated result!
         const allowedCall = await client.callTool({
@@ -1865,7 +1866,7 @@ test('Part A + B + C: follow_links 175-link pagination, orderBy, cursor validati
         assert.equal(typeof parsedPage.cursor, 'string');
 
         // CRITICAL SECURITY: Calling admin-only tools on agent-core MUST fail closed with FORBIDDEN (code: 'FORBIDDEN', retryable: false)!
-        for (const forbiddenTool of ['ontology_migrate_data', 'ontology_register_compute_endpoint', 'ontology_save_rule']) {
+        for (const forbiddenTool of ['ontology_migrate_data', 'ontology_register_compute_endpoint', 'ontology_save_rule', 'ontology_list_cleared_models']) {
           const blocked = await client.callTool({ name: forbiddenTool, arguments: {} });
           assert.equal(blocked.isError, true, `${forbiddenTool} must fail on agent-core`);
           const sc = blocked.structuredContent as Record<string, unknown>;
