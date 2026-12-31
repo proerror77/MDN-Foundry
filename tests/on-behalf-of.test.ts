@@ -14,6 +14,9 @@ import { Ontology } from '../packages/ontology/model.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { checkModelClearance, setModelClearance } from '../packages/runtime/model-egress.js';
+import { Governance } from '../packages/runtime/governance.js';
+import { Organizations } from '../packages/runtime/organizations.js';
+import { ontologyServices } from '../packages/runtime/services.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { PARequests } from '../packages/runtime/pa.js';
 import { Tasks } from '../packages/runtime/tasks.js';
@@ -173,13 +176,17 @@ test('a deferred Action cannot decide a review under an application-specific nam
   for (const actor of [person.owner, serviceOwner]) await setGrants(db, actor, businessGrants(reviewModel));
   await command('remove', clientId, v.keyId);
   const view = await Access.load(db, person);
+  const service = await Access.load(db, { ...person, owner: serviceOwner });
   const personal = await Access.load(db, { ...person, clientId: 'direct' });
   for (const a of reviewModel.actions.values()) {
     const rule = a.rules![0]!;
     assert.ok(rule.op === 'reviewScenario');
     personal.action(reviewModel, a.apiName);
     if (rule.review.kind === 'submit' && !rule.review.authorizeMerge) view.action(reviewModel, a.apiName);
-    else assert.throws(() => view.action(reviewModel, a.apiName), PermissionDenied);
+    else {
+      assert.throws(() => view.action(reviewModel, a.apiName), PermissionDenied);
+      assert.throws(() => service.action(reviewModel, a.apiName), PermissionDenied);
+    }
   }
 });
 
@@ -224,3 +231,119 @@ for (const mode of ['online', 'maintenance'] as const) {
     await db.query(`SELECT person_owner FROM ${db.schema}.on_behalf_of_audit LIMIT 0`);
   });
 }
+test('delegated shared fields accept different grant paths and recheck both on saved results', async t => {
+  const { db, model, add } = await setup(t);
+  await add();
+  const doc = structuredClone(model.document);
+  const props = doc.objectTypes.find(type => type.apiName === 'TestRecord')!.properties;
+  doc.sharedProperties = [{ ...props.name!, apiName: 'DisplayName' }];
+  props.name!.sharedProperty = 'DisplayName';
+  const shared = new Ontology(doc);
+  const ontology = doc.id;
+  await db.query(`INSERT INTO ${db.schema}.property_security(ontology,type,property) VALUES($1,'sharedProperty','DisplayName')`, [ontology]);
+  const grants = businessGrants(model);
+  const grant = (subject: string, path: string) => setGrants(db, subject, [...grants, {
+    resource: ontology + '/' + path, permission: 'view_property',
+  }]);
+  for (const [inherited, concrete] of [[person.owner, serviceOwner], [serviceOwner, person.owner]] as const) {
+    await grant(inherited, 'sharedProperty/DisplayName');
+    await grant(concrete, 'property/TestRecord/name');
+    const view = await Access.load(db, person);
+    assert.equal(view.property(shared, 'TestRecord', 'name'), true);
+    const requirements = await view.finalDataRequirements();
+    assert.equal(await view.canReturn(requirements), true);
+    for (const actor of [inherited, concrete]) {
+      await setGrants(db, actor, grants);
+      const refreshed = await Access.load(db, person);
+      assert.equal(refreshed.property(shared, 'TestRecord', 'name'), false);
+      assert.equal(await refreshed.canReturn(requirements), false);
+      await grant(actor, actor === inherited ? 'sharedProperty/DisplayName' : 'property/TestRecord/name');
+    }
+  }
+});
+
+test('organization services use the weaker role and require both memberships, even to leave', async t => {
+  const { db, add } = await setup(t);
+  await add();
+  const orgs = new Organizations(db);
+  const direct = await Access.load(db, { ...person, clientId: 'personal' });
+  const team = { organizationId: 'team' };
+  const other = owner('second');
+  await db.query(`INSERT INTO ${db.schema}.organizations(id,display_name,created_by) VALUES ('team','Team',$1)`, [person.owner]);
+  await db.query(`INSERT INTO ${db.schema}.organization_members(organization_id,member_owner,role,added_by)
+    VALUES ('team',$1,'admin',$1), ('team',$2,'admin',$1), ('team',$3,'viewer',$1)`, [person.owner, other, serviceOwner]);
+  const delegated = await Access.load(db, person);
+  assert.equal((await orgs.get(delegated, team)).role, 'viewer');
+  assert.deepEqual((await orgs.list(delegated)).map(o => o.role), ['viewer']);
+  assert.equal((await orgs.listMembers(delegated, team)).length, 3);
+  const change = { ...team, memberOwner: other, role: 'viewer' };
+  await assert.rejects(orgs.setMember(delegated, change), PermissionDenied);
+  await assert.rejects(orgs.removeMember(delegated, { ...team, memberOwner: other }), PermissionDenied);
+  await assert.rejects(orgs.removeMember(delegated, { ...team, memberOwner: person.owner }), PermissionDenied);
+  await assert.rejects(orgs.setStatus(delegated, { ...team, status: 'suspended' }), PermissionDenied);
+
+  assert.equal((await orgs.get(direct, team)).role, 'admin');
+  await orgs.removeMember(direct, { ...team, memberOwner: serviceOwner });
+  await assert.rejects(orgs.get(delegated, team), PermissionDenied);
+  await assert.rejects(orgs.listMembers(delegated, team), PermissionDenied);
+  assert.deepEqual(await orgs.list(delegated), []);
+  await orgs.setMember(direct, { ...team, memberOwner: serviceOwner, role: 'admin' });
+  assert.equal((await orgs.setMember(delegated, change)).role, 'viewer');
+  assert.equal((await orgs.removeMember(delegated, { ...team, memberOwner: other })).removed, true);
+  assert.equal((await orgs.setStatus(delegated, { ...team, status: 'suspended' })).status, 'suspended');
+  assert.equal((await orgs.setStatus(direct, { ...team, status: 'active' })).status, 'active');
+});
+
+const service = { ...person, owner: serviceOwner };
+const independent = { ...service, clientId: 'independent' };
+async function decisionFixture(t: TestContext) {
+  const f = await setup(t);
+  await f.add();
+  const { db, model, metadata, capabilities } = f;
+  for (const actor of [person.owner, serviceOwner]) {
+    await setGrants(db, actor, [...businessGrants(model), { resource: model.document.id, permission: 'manage_definition' }]);
+  }
+  const services = ontologyServices(db, metadata, { ...capabilities, projectTaskResult: value => value },
+    capabilities.functions, capabilities.effects, capabilities.actions, model.document.id);
+  return { ...f, services };
+}
+
+test('a registered client cannot decide through either identity, even with no active signing key', async t => {
+  const { services, command } = await decisionFixture(t);
+  await command('remove', clientId, v.keyId);
+  for (const op of [
+    'approve_scenario_review', 'reject_scenario_review', 'review_branch', 'merge_branch', 'confirm_decision_outcome',
+    'publish_workflow', 'publish_workflow_candidate', 'rollback_workflow', 'withdraw_workflow',
+    'adjudicate_published_workflow_run', 'adjudicate_workflow_outcome', 'promote_workflow_graph',
+    'install_solution_package', 'activate_solution_upgrade', 'apply_component', 'bind_endpoint_model', 'rollback_endpoint_model',
+    'register_function_component', 'set_endpoint_traffic_split',
+  ]) {
+    const entry = services.get(op);
+    assert.ok(entry, op);
+    for (const caller of [person, service]) await assert.rejects(entry.invoke(caller, {}), PermissionDenied, op);
+  }
+});
+
+test('only human sign-off is refused before looking up a bundle', async t => {
+  const { services } = await decisionFixture(t);
+  const evaluation = services.get('record_bundle_evaluation')!;
+  const input = { bundleDigest: 'a'.repeat(64), policy: 'fixture', passed: true, checks: [{ name: 'fixture', passed: true }] };
+  for (const actor of [person, service]) {
+    await assert.rejects(evaluation.invoke(actor, { ...input, evaluatorKind: 'human_signoff' }), PermissionDenied);
+    for (const evaluatorKind of ['static_check', 'pipeline_diff', 'agent_eval']) {
+      await assert.rejects(evaluation.invoke(actor, { ...input, evaluatorKind }), NotFound);
+    }
+  }
+  await assert.rejects(evaluation.invoke(independent, { ...input, evaluatorKind: 'human_signoff' }), NotFound);
+});
+
+test('a registered service cannot review the branch it submitted for a person', async t => {
+  const { db, model, metadata, capabilities, services } = await decisionFixture(t);
+  const governance = new Governance(db, metadata, capabilities);
+  const submitter = await Access.load(db, person);
+  const branch = await governance.create(submitter, { ontology: model.document.id, name: 'Proposal', body: { ...model.document, version: '2' } });
+  const { id, revision, release } = await governance.prepare(submitter, { id: branch.id, revision: branch.revision });
+  const review = services.get('review_branch')!;
+  await assert.rejects(review.invoke(service, { id, revision, release }), PermissionDenied);
+  assert.equal((await review.invoke(independent, { id, revision, release }) as { state: string }).state, 'approved');
+});
