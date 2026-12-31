@@ -8,8 +8,7 @@ import { Tasks, type Task } from './tasks.js';
 import { Access } from './access.js';
 import type { PublishedOntology } from './metadata.js';
 import { appendTrace } from './execution-trace.js';
-import { activeProviderResilienceScope } from './external-operations.js';
-import { ProviderResilience } from './provider-budgets.js';
+import { ProviderResilience, withProviderPermit } from './provider-budgets.js';
 
 export interface SourceReadOptions {
   /** Allows read-only reconciliation of an existing operation even when the provider circuit is open. */
@@ -66,21 +65,14 @@ export class Sources {
     const invoke = () => this.resilience.execute(
       provider,
       { owner: principal.owner, allowReadReconcile: options?.allowReadReconcile, operation: mapping.function },
-      () => activeProviderResilienceScope.run(
-        {
-          provider,
-          resilience: this.resilience,
-          permitHeld: this.resilience.hasPolicy(provider),
-          signal,
-        },
-        () => this.functions.invoke(model, mapping.function, input, {
+      permit => withProviderPermit(this.resilience, permit, principal.owner, signal, () =>
+        this.functions.invoke(model, mapping.function, input, {
           principal,
           objects: new Objects(this.db, model, access),
           signal,
           taskId: task?.id,
           ...(task && tasks ? { execution: { task, tasks } } : {}),
-        }),
-      ),
+        })),
       signal,
     );
     // A new execution step can request a fresh read when a saved observation no longer qualifies.
