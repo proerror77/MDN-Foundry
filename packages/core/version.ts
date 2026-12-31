@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const FALLBACK_ENGINE_VERSION = '0.20.2';
+export const FALLBACK_ENGINE_VERSION = '0.20.3';
 let cachedVersion: string | undefined;
 
 /**
