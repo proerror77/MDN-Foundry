@@ -391,7 +391,7 @@ test('a classified pipeline output is hidden in both list and get', async t => {
   await assert.rejects(pipelines.get(reader, model, pipeline.id), PermissionDenied);
 });
 
-for (const lane of ['legacy', 'f3', 'f3-secret'] as const) {
+for (const lane of ['legacy', 'legacy-revoked', 'f3', 'f3-secret'] as const) {
   test('queued health alerts reauthorize the saved client before delivery via ' + lane, async t => {
     const { db, metadata, model } = await catalog(t);
     await cap(db, high);
@@ -411,17 +411,23 @@ for (const lane of ['legacy', 'f3', 'f3-secret'] as const) {
       url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/test',
       ...(lane === 'f3-secret' ? { bearerTokenSecretRef: 'test-ref' } : {}),
     });
-    const engine = new DataHealthEngine(db, { externalEgressOwner: lane === 'legacy' ? 'legacy' : 'f3' });
+    const engine = new DataHealthEngine(db, { externalEgressOwner: lane.startsWith('legacy') ? 'legacy' : 'f3' });
     const check = await engine.registerCheck(actor, model, { name: 'health', kind: 'freshness',
       target: { kind: 'object_type', objectType: 'PrivateRecord' }, config: { maxStalenessSeconds: 1 }, egressTarget });
     const result = await engine.evaluateCheck(actor, model, { checkId: check.id }, { now: new Date(Date.now() + 60000) });
     assert.equal(result.alert.action, 'emitted');
-    if (lane !== 'f3-secret') await cap(db);
-    const sweep = () => lane === 'legacy' ? engine.sweepPendingAlertsForWorker(metadata, {
+    if (lane === 'legacy-revoked') await setGrants(db, principal.owner, []);
+    else if (lane !== 'f3-secret') await cap(db);
+    const sweep = () => lane.startsWith('legacy') ? engine.sweepPendingAlertsForWorker(metadata, {
       async deliver() { calls++; return { attemptId: randomUUID(), outcome: 'delivered', receiptId: 'test-receipt' }; },
     }) : dispatcher.sweepPendingDeliveriesForWorker(metadata, { now: new Date(Date.now() + 120000) });
-    await sweep();
+    const outcome = await sweep();
     assert.equal(calls, lane === 'f3-secret' ? 1 : 0);
+    if (lane === 'legacy-revoked') {
+      assert.equal(outcome.rejected, 1);
+      assert.equal((await sweep()).swept, 0);
+      await setGrants(db, principal.owner, businessGrants(model));
+    }
     assert.equal((await engine.listAlerts(await Access.load(db, other), model, { checkId: check.id }))[0]!.deliveryState,
       lane === 'f3-secret' ? 'delivered' : 'rejected');
     assert.equal((await sweep()).swept, 0);
