@@ -481,7 +481,7 @@ test('HTTP Integration: workbench-aifde-proxy enforces MCP-server & ontology sco
 
   const rawSessions: Array<Record<string, unknown>> = [
     {
-      id: 'sess-personal-1',
+      id: 'sess-personal-1', created_by: 'personal-owner',
       title: 'PersonalLife · 本体业务助手',
       mcp_server_id: 'mcp-personal',
       target_ontology: 'PersonalLife',
@@ -535,7 +535,7 @@ test('HTTP Integration: workbench-aifde-proxy enforces MCP-server & ontology sco
       return send(200, { items: rawSessions });
     }
     if (req.method === 'POST' && parsedUrl.pathname === '/api/sessions') {
-      return send(200, { id: 'sess-new-1', status: 'requires_action', reason: '需要确认人物关系更新', ...body });
+      return send(200, { id: 'sess-new-1', created_by: 'personal-owner', status: 'requires_action', reason: '需要确认人物关系更新', ...body });
     }
     return send(404, { error: 'Not found' });
   });
@@ -549,7 +549,7 @@ test('HTTP Integration: workbench-aifde-proxy enforces MCP-server & ontology sco
   const doc = personalLifeOntology();
   const modelDef = new Ontology(doc);
   const capabilities = assembleRuntime(f.db, doc.functionTypes, new Map(), new Map());
-  const admin = { owner: 'user:personal-owner', scopes: ['ontology:read', 'ontology:write'] };
+  const admin = { owner: 'user:personal-owner', subject: 'personal-owner', scopes: ['ontology:read', 'ontology:write'] };
   await setGrants(f.db, admin.owner, [
     ...businessGrants(modelDef),
     { resource: doc.id, permission: 'edit_definition' as const },
@@ -774,7 +774,10 @@ test('Playwright Chrome E2E: ontology_assistant smart default, rich Person conte
     if (req.method === 'GET' && url.pathname === '/api/fde/proposals') return send(200, mockProposals);
     if (req.method === 'POST' && url.pathname === '/api/sessions') {
       sessionPosts.push(body ?? {});
-      return send(200, { id: 'sess-e2e-req-action', status: 'requires_action' });
+      return send(200, { id: 'sess-e2e-req-action', created_by: 'personal-e2e', status: 'requires_action' });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/sessions/sess-e2e-req-action') {
+      return send(200, { id: 'sess-e2e-req-action', created_by: 'personal-e2e' });
     }
     if (req.method === 'GET' && url.pathname === '/api/sessions/sess-e2e-req-action/events') {
       eventsPollCount += 1;
@@ -807,7 +810,7 @@ test('Playwright Chrome E2E: ontology_assistant smart default, rich Person conte
   const doc = personalLifeOntology();
   const modelDef = new Ontology(doc);
   const capabilities = assembleRuntime(f.db, doc.functionTypes, new Map(), new Map());
-  const admin = { owner: 'user:personal-e2e', scopes: ['ontology:read', 'ontology:write'] };
+  const admin = { owner: 'user:personal-e2e', subject: 'personal-e2e', scopes: ['ontology:read', 'ontology:write'] };
   await setGrants(f.db, admin.owner, [
     ...businessGrants(modelDef),
     { resource: doc.id, permission: 'edit_definition' as const },
