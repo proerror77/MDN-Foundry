@@ -271,7 +271,7 @@ export class Access {
   private registeredClient = false;
   get serviceOwner(): string | undefined { return this.service?.actorOwner; }
   requirePersonalDecision() {
-    if (this.registeredClient) throw new PermissionDenied('Delegated clients cannot approve, reject or publish for a person');
+    if (this.registeredClient) throw new PermissionDenied('Clients registered for delegated calls cannot make this decision');
   }
   readonly actorOwner: string;
   readonly principal: ScopedPrincipal;

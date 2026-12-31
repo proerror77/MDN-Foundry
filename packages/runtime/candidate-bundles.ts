@@ -2486,10 +2486,14 @@ export class CandidateBundles {
       };
 
       // Fail-closed four-eyes check (distinct from bundle creator)
-      if (requiresDistinctFromCreator(policySpec, input.evaluatorKind, policyConfig) && access.actorOwner === bundle.createdBy) {
-        throw new PermissionDenied(
-          `Four-eyes separation violation: ${input.evaluatorKind} for policy "${input.policy}" cannot be recorded by bundle creator "${bundle.createdBy}"`,
-        );
+      if (requiresDistinctFromCreator(policySpec, input.evaluatorKind, policyConfig)) {
+        // A registered client can act as the service or a person under different owners.
+        access.requirePersonalDecision();
+        if (access.actorOwner === bundle.createdBy) {
+          throw new PermissionDenied(
+            `Four-eyes separation violation: ${input.evaluatorKind} for policy "${input.policy}" cannot be recorded by bundle creator "${bundle.createdBy}"`,
+          );
+        }
       }
 
       // Fail-closed trusted evaluator allowlist check (per evaluatorKind and/or per policy)

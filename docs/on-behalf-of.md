@@ -11,7 +11,7 @@ Foundry records each accepted request in `on_behalf_of_audit` with the time, cli
 2. Use a dedicated service client with a JWT Bearer token. Confirm its client ID and owner digest from Foundry's authenticated identity. Personal account and member tokens cannot delegate.
 3. Grant each person access in Foundry. A person without grants gets nothing. Grants must allow each operation for both the person and the service. Both need each marking. Organization access uses the weaker of their two roles. Groups and row policies use the person's identity.
 4. Move required data from the service's private scope into an organization both can read or into the shared scope. A delegated call can use the person's private scope. It cannot read the service's private rows.
-5. Move automation that approves, publishes, registers callable components or changes model traffic to a separate client before registration. Keep that client unregistered for delegation.
+5. Move automation that approves, publishes, registers callable components or changes model traffic to a separate client before registration. Use that separate client to set bundle policies and to record evaluations that require an evaluator other than the creator. Keep it unregistered for delegation.
 6. Create an Ed25519 key pair. Keep the PKCS#8 private key in the MDN-Agents secret store. Anyone holding it and the service token can act for any person within the service limits. Give Foundry only the public key in SPKI PEM format.
 
 Run the following with the installation administration role. Replace the variables with the verified client ID and owner digest.
@@ -29,7 +29,7 @@ MDN-Agents sends a fresh compact JWS in `X-Foundry-On-Behalf-Of` on each MCP req
 
 A header on a non-MCP route returns 400. Invalid assertions return 401 with `invalid_on_behalf_of`. An ineligible client, owner or token returns 403 with `on_behalf_of_not_allowed`. An unsuccessful check never falls back to the service. Use personal sign-in for approval, rejection and publication. An agent may read, answer or cancel only its own client's tasks for that person. Tasks without a client binding stay inaccessible to delegated calls.
 
-A registered client cannot approve, reject, publish or record human sign-off, even when it calls as the service without the header. This restriction remains after key retirement. The same rule covers decisions made by a Scenario review Action, whatever its name. Automated evaluation kinds remain available.
+A registered client cannot approve, reject, publish or record human sign-off, even when it calls as the service without the header. This restriction remains after key retirement. The same rule covers decisions made by a Scenario review Action, whatever its name. Registered clients cannot set bundle policy or record any evaluation that requires an evaluator other than the creator. Other automated evaluations remain available.
 
 When naming Actions, reserve the prefixes `Approve`, `Reject` and `Publish` for decisions. Delegated calls refuse these prefixes with either case for the first letter, followed by an uppercase letter, an underscore or the end of the name. This name check applies only to calls for a person. A scheduled service can still run an ordinary Action such as `PublishReport`.
 
