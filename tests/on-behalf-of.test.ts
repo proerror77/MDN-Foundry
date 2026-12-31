@@ -21,6 +21,7 @@ import { Organizations } from '../packages/runtime/organizations.js';
 import { ontologyServices } from '../packages/runtime/services.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { PARequests } from '../packages/runtime/pa.js';
+import { decodePrincipal, decodeWorkerPrincipal, encodePrincipalScopes } from '../packages/runtime/stored-principal.js';
 import { Tasks } from '../packages/runtime/tasks.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { manageInstallation } from '../scripts/manage-installation.js';
@@ -60,14 +61,15 @@ async function setup(t: TestContext) {
   return { ...f, command, add };
 }
 
-test('only the verified service can use a signed MCP request, with person-specific rows and audit', async t => {
-  const { db, model, capabilities, add, command } = await setup(t);
+async function signedGateway(t: TestContext) {
+  const f = await setup(t);
+  const { db, model, capabilities } = f;
   for (const [actor, name] of [[person.owner, 'person-row'], [serviceOwner, 'service-row']] as const) {
     const graph = new Objects(db, model, await Access.load(db, { ...principal, owner: actor }));
     await graph.create({ type: 'TestRecord', id: 'one' }, { id: 'one', name });
   }
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  const tokenFor = (sub: string, aud = 'api') => new SignJWT({ tenant_id: tenant, client_id: clientId, scope: principal.scopes.join(' '), mcp_profile: 'admin' })
+  const tokenFor = (sub: string, aud = 'api', client = clientId) => new SignJWT({ tenant_id: tenant, client_id: client, scope: principal.scopes.join(' '), mcp_profile: 'admin' })
     .setProtectedHeader({ alg: 'EdDSA' }).setIssuer(issuer).setSubject(sub).setAudience(aud).setIssuedAt().setExpirationTime('5m').sign(privateKey);
   const token = await tokenFor('service');
   const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: 'fixture-token-'.repeat(3) });
@@ -76,14 +78,21 @@ test('only the verified service can use a signed MCP request, with person-specif
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>(done => server.close(() => done())));
-  const post = async (header?: string, bearer = token, path = '/mcp/admin', name = 'query_ontology', args: unknown = { query: { type: 'TestRecord' } }) => {
+  const rpc = async (method: string, params: unknown, header?: string, bearer = token, path = '/mcp/admin') => {
     const response = await fetch('http://127.0.0.1:' + (server.address() as AddressInfo).port + path, {
       method: 'POST', headers: { authorization: 'Bearer ' + bearer, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
         ...(header === undefined ? {} : { 'X-Foundry-On-Behalf-Of': header }) },
-      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
     });
     return { status: response.status, text: await response.text() };
   };
+  const post = (header?: string, bearer = token, path = '/mcp/admin', name = 'query_ontology', args: unknown = { query: { type: 'TestRecord' } }) =>
+    rpc('tools/call', { name, arguments: args }, header, bearer, path);
+  return { ...f, tasks: host.tasks, post, rpc, token, tokenFor };
+}
+
+test('only the verified service can use a signed MCP request, with person-specific rows and audit', async t => {
+  const { db, add, command, tokenFor, token, post } = await signedGateway(t);
   const refused = async (status: number, header: string, bearer = token, path?: string) => {
     const response = await post(header, bearer, path);
     assert.equal(response.status, status, response.text.slice(0, 160));
@@ -105,20 +114,6 @@ test('only the verified service can use a signed MCP request, with person-specif
   assert.doesNotMatch(second.text, /person-row|service-row|isError":true/);
   assert.deepEqual((await db.query(`SELECT person_owner,client_id,service_owner FROM ${db.schema}.on_behalf_of_audit ORDER BY person_owner`)).rows,
     [person.owner, owner('second')].sort().map(person_owner => ({ person_owner, client_id: clientId, service_owner: serviceOwner })));
-  const submitted = [];
-  for (const client of [clientId, 'other', undefined]) {
-    const task = await host.tasks.submit({ ...person, clientId: client }, { requestId: randomUUID(), message: 'Review record' });
-    submitted.push(task.id);
-  }
-  const list = async () => (await post(assertion(token), token, '/mcp/admin', 'ontology_tasks', {})).text;
-  const recent = await list();
-  assert.ok(recent.includes(submitted[0]!));
-  assert.ok(!recent.includes(submitted[1]!) && !recent.includes(submitted[2]!));
-  // The owner has a full page of newer tasks for another client.
-  await db.query(`INSERT INTO ${db.schema}.tasks(id,owner,request_id,input_digest,input,release,scopes)
-    SELECT gen_random_uuid(),owner,gen_random_uuid()::text,input_digest,input,release,scopes
-    FROM ${db.schema}.tasks CROSS JOIN generate_series(1,100) WHERE id=$1`, [submitted[1]]);
-  assert.ok((await list()).includes(submitted[0]!));
   for (const name of ['approve_scenario_review', 'reject_scenario_review', 'publish_workflow']) {
     const result = await post(assertion(token), token, '/mcp/admin', 'ontology_' + name, {
       id: randomUUID(), revision: 1, ...(name === 'publish_workflow' ? { targetType: 'TestRecord' } : { snapshot: 'a'.repeat(64) }),
@@ -207,6 +202,119 @@ test('a deferred Action cannot decide a review under an application-specific nam
   }
 });
 
+test('signed task methods, queries and Function calls only use tasks from the requesting client', async t => {
+  const { db, add, tasks, token, tokenFor, rpc } = await signedGateway(t);
+  await add();
+  const personal = await tokenFor('first', 'api', 'personal');
+  const submit = async (actor: typeof principal & { clientId?: string }) =>
+    (await tasks.submit(actor, { requestId: randomUUID(), message: 'Review record' })).id;
+  const own = await submit(person);
+  const others = [await submit({ ...person, clientId: 'other' }), await submit({ ...person, clientId: undefined })];
+  const serviceTask = await submit(service);
+  const call = async (method: string, params: unknown, direct?: string) => {
+    const response = await rpc(method, params, direct ? undefined : assertion(token), direct ?? token);
+    assert.equal(response.status, 200);
+    return JSON.parse(response.text);
+  };
+  const tool = async (name: string, args: unknown, direct?: string) =>
+    (await call('tools/call', { name, arguments: args }, direct)).result;
+  for (const [direct, ids] of [[undefined, [own]], [personal, [own, ...others]], [token, [serviceTask]]] as const) {
+    const recent = await tool('ontology_tasks', {}, direct);
+    assert.deepEqual(JSON.parse(recent.content[0].text).items.map((item: { id: string }) => item.id).sort(), [...ids].sort());
+    const list = await call('tasks/list', {}, direct);
+    assert.deepEqual(list.result.tasks.map((task: { taskId: string }) => task.taskId).sort(), [...ids].sort());
+    for (const taskId of ids) {
+      assert.equal(JSON.parse((await tool('get_task', { taskId }, direct)).content[0].text).id, taskId);
+      assert.equal((await call('tasks/get', { taskId }, direct)).result.taskId, taskId);
+      assert.equal((await call('tasks/result', { taskId }, direct)).result.structuredContent.id, taskId);
+    }
+  }
+  for (const [name, input] of [
+    ['get_task', {}], ['query_ontology', { query: { type: 'TestRecord' } }],
+    ['evaluate_ontology', { function: 'ReadInventory', input: {} }],
+  ] as const) {
+    const read = (taskId: string) => tool(name, { ...input, taskId });
+    const visible = await read(own);
+    assert.ok(!visible.isError, JSON.stringify(visible));
+    const missing = (await read(randomUUID())).structuredContent;
+    assert.equal(missing.code, 'NOT_FOUND');
+    for (const id of others) assert.deepEqual((await read(id)).structuredContent, missing);
+  }
+  // The owner has a full page of newer tasks for another client.
+  await db.query(`INSERT INTO ${db.schema}.tasks(id,owner,request_id,input_digest,input,release,scopes)
+    SELECT gen_random_uuid(),owner,gen_random_uuid()::text,input_digest,input,release,scopes
+    FROM ${db.schema}.tasks CROSS JOIN generate_series(1,100) WHERE id=$1`, [others[0]]);
+  assert.deepEqual(JSON.parse((await tool('ontology_tasks', {})).content[0].text).items.map((item: { id: string }) => item.id), [own]);
+  for (const method of ['tasks/get', 'tasks/result', 'tasks/cancel']) {
+    const missing = (await call(method, { taskId: randomUUID() })).error;
+    assert.equal(missing.data.status, 404);
+    for (const taskId of others) assert.deepEqual((await call(method, { taskId })).error, missing);
+  }
+  assert.equal((await call('tasks/cancel', { taskId: own })).result.status, 'cancelled');
+});
+
+test('saved and worker principals recover the same task binding after key retirement', async t => {
+  const { db, add, command, metadata } = await setup(t);
+  await add();
+  const tasks = new Tasks(db, metadata);
+  const own = await tasks.submit(person, { requestId: randomUUID(), message: 'Review record' });
+  const unbound = await tasks.submit({ ...person, clientId: undefined }, { requestId: randomUUID(), message: 'Review record' });
+  const stored = JSON.parse(encodePrincipalScopes(person));
+  await command('remove', clientId, v.keyId);
+  for (const restored of [decodePrincipal(person.owner, stored), decodeWorkerPrincipal(person.owner, { scopes: person.scopes, client_id: clientId })]) {
+    assert.equal((await tasks.get(restored, own.id)).id, own.id);
+    await assert.rejects(tasks.get(restored, unbound.id), NotFound);
+    const access = await Access.load(db, restored);
+    assert.equal(access.serviceOwner, serviceOwner);
+    assert.equal(access.principal.onBehalfOf, true);
+    await assert.rejects(tasks.get(access.principal, unbound.id), NotFound);
+  }
+});
+
+test('task and Action trace roots, correlations and shared run IDs respect the delegated client', async t => {
+  const { db, model, metadata, services } = await decisionFixture(t);
+  const tasks = new Tasks(db, metadata);
+  const personal = { ...person, clientId: 'personal' };
+  const delegated = { ...person, onBehalfOf: true as const };
+  const read = (actor: typeof person, anchor: object) => services.get('execution_trace')!.invoke(actor, anchor);
+  const link = (actor: typeof person, anchor: object, externalRunId: string) =>
+    services.get('record_trace_correlation')!.invoke(actor, { ...anchor, externalRunId });
+  const run = randomUUID(), scenario = randomUUID();
+  for (const actor of [person.owner, serviceOwner]) {
+    await setGrants(db, actor, [...businessGrants(model), { resource: model.document.id + '/action/TraceRecord', permission: 'apply_action' }]);
+  }
+  const cases = [];
+  for (const client of [clientId, 'other', undefined]) {
+    const task = await tasks.submit({ ...person, clientId: client }, { requestId: randomUUID(), message: 'Review record' });
+    const requestId = randomUUID(), externalRunId = randomUUID();
+    await db.query(`INSERT INTO ${db.schema}.actions(owner,request_id,digest,action,release,result,task_id)
+      VALUES ($1,$2,$3,'TraceRecord',$4,'{}',$5)`, [person.owner, requestId, digest(requestId), model.release, task.id]);
+    await link(personal, { taskId: task.id }, run);
+    await link(personal, { requestId }, externalRunId);
+    await db.query(`INSERT INTO ${db.schema}.execution_trace(owner,release,projection,task_id,scenario_id,request_id,event,requirements)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,'[]')`, [person.owner, model.release, model.projection, task.id, scenario, requestId, { kind: 'proposal' }]);
+    cases.push({ taskId: task.id, requestId, externalRunId });
+  }
+  const own = cases[0]!;
+  for (const { taskId, requestId, externalRunId } of cases) {
+    for (const anchor of [{ taskId }, { requestId }, { externalRunId }]) {
+      await read(personal, anchor);
+      await assert.rejects(read(service, anchor), NotFound);
+      if (taskId === own.taskId) await read(delegated, anchor);
+      else await assert.rejects(read(delegated, anchor), NotFound);
+    }
+    for (const anchor of [{ taskId }, { requestId }]) {
+      if (taskId === own.taskId) await link(delegated, anchor, randomUUID());
+      else await assert.rejects(link(delegated, anchor, randomUUID()), NotFound);
+    }
+  }
+  const related = await read(delegated, { externalRunId: run }) as { events: { taskId?: string }[] };
+  assert.ok(related.events.some(e => e.taskId === own.taskId));
+  for (const hidden of cases.slice(1)) {
+    for (const id of Object.values(hidden)) assert.ok(!JSON.stringify(related).includes(id));
+  }
+});
+
 test('delegated access keeps the task binding on the person and derived readers', async t => {
   const { db, metadata, services } = await decisionFixture(t);
   const delegated = { ...person, onBehalfOf: true as const };
@@ -218,7 +326,7 @@ test('delegated access keeps the task binding on the person and derived readers'
     const result = await services.get('tasks')!.invoke(actor, {}) as { items: { id: string }[] };
     return result.items.map(item => item.id).sort();
   };
-  assert.deepEqual(await list(person), [own.id, unbound.id, foreign.id].sort());
+  assert.deepEqual(await list({ ...person, clientId: 'personal' }), [own.id, unbound.id, foreign.id].sort());
   const view = await Access.load(db, delegated);
   const catalog = view.forSharedCatalog();
   for (const access of [view, await view.fork(), await catalog.asActor()]) {
@@ -253,9 +361,9 @@ test('a delegated task reader, responder and canceller must have started the tas
     }
     assert.deepEqual(inbox.items, []);
     await assert.rejects(tasks.get(delegated, task.id), NotFound);
-    await assert.rejects(pa.respond(delegated, task.id, { requestId, response: {} }), /original client/);
+    await assert.rejects(pa.respond(delegated, task.id, { requestId, response: {} }), { name: 'Error', message: 'Task is unavailable' });
     await assert.rejects(tasks.cancel(delegated, task.id), NotFound);
-    assert.equal((await tasks.get(person, task.id)).state, 'input-required');
+    assert.equal((await tasks.get({ ...person, clientId: 'personal' }, task.id)).state, 'input-required');
   }
 });
 
