@@ -4438,13 +4438,17 @@ export function mountWorkbenchAiFdeProxy(
   });
 
   const sessionRecord = (data: unknown) => isPlainObject(data) && isPlainObject(data.session) ? data.session : data;
-  const verifySessionOwnership = async (
-    config: ResolvedAiFdeConfig, id: string, actor: Principal, authHeader?: string,
+  const verifySessionAccess = async (
+    req: Request, config: ResolvedAiFdeConfig, id: string, actor: Principal, authHeader?: string,
   ) => {
     const read = await fetchUpstreamJson(config, { method: 'GET', apiPath: `/api/sessions/${id}`, authHeader, actor });
     if (!read.ok) return read;
     const session = sessionRecord(read.data);
-    if (!isPlainObject(session) || session.id !== id || session.created_by !== actor.subject) {
+    if (!isPlainObject(session) || session.id !== id) {
+      return { ok: false as const, status: 403, error: '会话身份无效。', code: 'forbidden' };
+    }
+    if (session.created_by !== actor.subject &&
+        !(req.method === 'GET' && await hasExplicitReviewerRole(req, config, extractRecordScopeMetadata(session).ontology))) {
       return { ok: false as const, status: 403, error: '仅会话发起人可访问或操作该会话。', code: 'forbidden' };
     }
     return read;
@@ -4481,7 +4485,8 @@ export function mountWorkbenchAiFdeProxy(
       search.set('status', status);
     }
     const actor = principal(req);
-    search.set('created_by', actor.subject!);
+    const isReviewer = await hasExplicitReviewerRole(req, config, scope.ontology);
+    if (!isReviewer) search.set('created_by', actor.subject!);
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: '/api/sessions',
@@ -4493,6 +4498,7 @@ export function mountWorkbenchAiFdeProxy(
           'items',
           'sessions',
         ]);
+        if (isReviewer) return scoped;
         const own = (item: unknown) => isPlainObject(item) && item.created_by === actor.subject;
         if (Array.isArray(scoped)) return scoped.filter(own);
         if (!isPlainObject(scoped)) return [];
@@ -4514,7 +4520,7 @@ export function mountWorkbenchAiFdeProxy(
     }
     const actor = principal(req);
     const authHeader = resolveOperatorAuthHeader(req, config);
-    const check = await verifySessionOwnership(config, id, actor, authHeader);
+    const check = await verifySessionAccess(req, config, id, actor, authHeader);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error, code: check.code });
       return;
@@ -4582,7 +4588,7 @@ export function mountWorkbenchAiFdeProxy(
     }
     const actor = principal(req);
     const authHeader = resolveOperatorAuthHeader(req, config);
-    const check = await verifySessionOwnership(config, id, actor, authHeader);
+    const check = await verifySessionAccess(req, config, id, actor, authHeader);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error, code: check.code });
       return;
@@ -4609,7 +4615,7 @@ export function mountWorkbenchAiFdeProxy(
     }
     const actor = principal(req);
     const authHeader = resolveOperatorAuthHeader(req, config);
-    const check = await verifySessionOwnership(config, id, actor, authHeader);
+    const check = await verifySessionAccess(req, config, id, actor, authHeader);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error, code: check.code });
       return;

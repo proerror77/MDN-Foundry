@@ -9,7 +9,7 @@ Starting with **MDN Foundry `0.12.0`**, `@mdn-foundry/engine` packages only the 
 
 ## Release note for AI FDE sessions
 
-Upgrade MDN-Agents with [session creators in PR 206](https://github.com/proerror77/MDN-Agents/pull/206) before this Foundry release. Configure trusted ingress for the subject header. The Workbench proxy sends the signed-in subject on each session request and checks the creator stored by Agents. A new sign-in is required for sessions without a verified subject. Older Agents sessions without a creator stay unavailable through the proxy. Evolve continues to use the existing Foundry owner for team membership.
+Upgrade MDN-Agents with [session creators in PR 206](https://github.com/proerror77/MDN-Agents/pull/206) before this Foundry release. Configure trusted ingress for the subject header. The Workbench proxy sends the signed-in subject on each session request and checks the creator stored by Agents. A new sign-in is required for sessions without a verified subject. Operators can only read their own sessions. Explicit Workbench reviewers can also list and read other sessions and their events when Agents permits it. Only a matching creator can send messages. Sessions without a stored creator cannot receive messages. Evolve continues to use the existing Foundry owner for team membership.
 
 To roll back, revert the proxy before reverting Agents. The older proxy can lose access to a session after a restart.
 
