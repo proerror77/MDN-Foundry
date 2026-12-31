@@ -563,3 +563,37 @@ for (const transport of ['HTTP', 'MCP']) {
     }
   });
 }
+
+test('discovery withholds labels above the client cap on cache hits and selected contracts', async t => {
+  const { db, model, runtime } = await catalog(t);
+  const host = createHostApp(readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
+    EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: 'fixture-token-'.repeat(3) }), db,
+    { ...runtime, projectTaskResult: value => value }, model.document.id,
+    async token => token === limited.clientId ? limited : other);
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(done => server.close(() => done())));
+  const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const read = async (clientId: string, capped: boolean) => {
+    const headers = { authorization: 'Bearer ' + clientId, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    const response = await fetch(url + '/ontology', { headers });
+    assert.equal(response.status, 200);
+    const definition = await response.json() as OntologyDocument;
+    assert.equal(definition.objectTypes.some(item => item.apiName === 'PrivateRecord'), !capped);
+    assert.deepEqual(definition.functionTypes.find(fn => fn.apiName === 'ListPrivate')?.dependencies?.objectTypes, ['PrivateRecord']);
+    assert.deepEqual(JSON.parse(response.headers.get('mdn-classification') ?? 'null'), capped ? null : confidential);
+    for (const contract of ['ListRecords', 'ListPrivate']) {
+      const response = await fetch(url + '/mcp/admin', { method: 'POST', headers, body: JSON.stringify({
+        jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name: 'describe_ontology', arguments: { names: [contract] } },
+      }) });
+      const { result } = await response.json();
+      assert.equal(JSON.parse(result.content[0].text).resources[0].apiName, contract);
+      assert.deepEqual(result._meta?.['mdn.foundry/classification'], !capped ? confidential : contract === 'ListPrivate' ? undefined : internal);
+    }
+  };
+  await read(other.clientId, false);
+  await read(limited.clientId, true);
+  await read(limited.clientId, true);
+  await cap(db, confidential);
+  await read(limited.clientId, false);
+});
