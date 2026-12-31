@@ -1326,7 +1326,7 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
   });
   app.post('/ontology/functions', async (req, res) => {
     if (req.accepts(['application/json','text/event-stream']) !== 'text/event-stream')
-      return res.json(await evaluate(principal(req),req.body));
+      return res.json(await measuredHttpRead(req, res, 'evaluate_ontology', () => evaluate(principal(req), req.body)));
     const closed=new AbortController(), signal=AbortSignal.any([closed.signal,AbortSignal.timeout(30000)]);
     res.once('close',()=>closed.abort());
     res.set({'Content-Type':'text/event-stream','Cache-Control':'no-store','X-Accel-Buffering':'no'});

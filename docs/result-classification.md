@@ -1,7 +1,7 @@
 # Classification of gateway reads
 
 MCP `tools/call` places the label in `result._meta["mdn.foundry/classification"]`.
-HTTP reads of `GET /ontology`, `/ontology/services/*` and `/api/v2/ontologies/:ontology/sql/query` send the same JSON in `mdn-classification`.
+HTTP reads of `GET /ontology`, JSON calls to `POST /ontology/functions`, `/ontology/services/*` and `/api/v2/ontologies/:ontology/sql/query` send the same JSON in `mdn-classification`.
 Both include errors returned by the operation. An error can contain data from an earlier read.
 
 ```json
