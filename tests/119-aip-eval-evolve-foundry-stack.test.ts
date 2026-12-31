@@ -327,7 +327,7 @@ async function startGateway(
     f.capabilities,
     f.model.document.id,
     async credential => {
-      if (credential === token) return principal;
+      if (credential === token) return { ...principal, subject: 'test-operator' };
       if (credential === 'editor-token') return { ...principal, owner: 'editor-only' };
       if (credential === 'viewer-token') return { ...principal, owner: 'plain-viewer' };
       if (credential === 'trial-runner-token') {
@@ -708,7 +708,7 @@ test('workflow_revision candidate creation, draft isolation, four-eyes gateway a
     if (req.method === 'GET' && url.pathname === '/api/fde/modes') return send(200, { modes: [...AIFDE_MODES] });
     if (req.method === 'POST' && url.pathname === '/api/sessions') {
       evolveRequests.push({ method: 'POST', url: url.pathname, body: jsonBody, auth: req.headers.authorization });
-      return send(200, { id: 'sess-evolve-1', mode: jsonBody?.mode ?? 'evolve', status: 'active' });
+      return send(200, { id: 'sess-evolve-1', created_by: 'test-operator', mode: jsonBody?.mode ?? 'evolve', status: 'active' });
     }
     if (
       url.pathname.startsWith('/api/evolve/') ||
