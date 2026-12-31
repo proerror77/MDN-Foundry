@@ -1,16 +1,24 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import * as gateway from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
+import { foundryEnv } from '../packages/core/env-compat.js';
 import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Applications } from '../packages/runtime/applications.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
+import type { Database } from '../packages/runtime/database.js';
+import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
+import { defaultKernels } from '../packages/runtime/kernel/registry.js';
+import type { PublishedOntology } from '../packages/runtime/metadata.js';
 import { Datasets } from '../packages/runtime/datasets.js';
 import { Materializations } from '../packages/runtime/materializations.js';
 import { MediaSets } from '../packages/runtime/media-sets.js';
@@ -25,10 +33,62 @@ const names = {
 };
 const label = (name: keyof typeof names): Classification => ({ sensitivity: 'CONFIDENTIAL', compartments: [names[name]] });
 
-function checkLabel(body: string, actual: Classification | undefined, _expected: Classification) {
-  for (const [name, compartment] of Object.entries(names)) {
-    if (body.includes(name)) assert.ok(actual?.compartments.includes(compartment), 'missed ' + name);
-  }
+const confidential = (...compartments: string[]): Classification => ({ sensitivity: 'CONFIDENTIAL', compartments: compartments.sort() });
+
+const stored = ['connection', 'snapshot', 'build', 'quarantine', 'invocation', 'training', 'artifact', 'endpoint', 'outcome'];
+
+async function storedReads(db: Database, model: PublishedOntology, writer: Access, root: string) {
+  const dataConnections = { allowedInputRoots: [root], snapshotStorageRoot: root };
+  await writeFile(join(root, 'input.csv'), 'id\none\n');
+  await new DataConnections(db, dataConnections).register(writer, model, {
+    name: 'fixture', kind: 'file_csv', config: { path: 'input.csv' }, classification: confidential('connection'),
+  });
+  const { id: snapshotId } = await new InputSnapshots(db, dataConnections).capture(writer, model, {
+    connectionName: 'fixture', classification: confidential('snapshot'),
+  });
+  const s = db.schema, scope = [principal.owner, model.document.id];
+  // Stored classifications include the ontology marking, as on the write path.
+  const pipelineId = randomUUID(), buildId = randomUUID(), quarantineId = randomUUID();
+  await db.query(`INSERT INTO ${s}.pipeline_definitions
+    (owner, ontology, id, name, version, definition_digest, definition, target_datasource, created_by)
+    VALUES ($1,$2,$3,'fixture','1','fixture','{}','',$1)`, [...scope, pipelineId]);
+  await db.query(`INSERT INTO ${s}.pipeline_builds
+    (owner, ontology, id, release, pipeline_id, input_snapshot_ids, mode, state, expectation_report, output_classification, started_by)
+    VALUES ($1,$2,$3,$4,$5,ARRAY[$6::uuid],'full','succeeded','{}',$7,$1)`,
+    [...scope, buildId, model.release, pipelineId, snapshotId, confidential('catalogue', 'build')]);
+  await db.query(`INSERT INTO ${s}.quarantined_rows
+    (owner, ontology, id, build_id, datasource, input_snapshot_id, row_locator, raw_row, reason_code, reason_detail, classification)
+    VALUES ($1,$2,$3,$4,'dataset',$5,'1','{}','invalid','missing value',$6)`,
+    [...scope, quarantineId, buildId, snapshotId, confidential('catalogue', 'quarantine')]);
+
+  const endpointId = randomUUID(), invocationId = randomUUID(), trainingRunId = randomUUID(), artifactId = randomUUID();
+  const digest = 'a'.repeat(64);
+  await db.query(`INSERT INTO ${s}.compute_endpoints
+    (owner, ontology, id, name, version, kind, execution_mode, endpoint_url, classification, config_digest, created_by)
+    VALUES ($1,$2,$3,'predict','1','ml_model','sync','https://example.invalid',$4,$5,$1)`,
+    [...scope, endpointId, confidential('catalogue', 'endpoint'), digest]);
+  await db.query(`INSERT INTO ${s}.compute_invocations
+    (owner, ontology, id, endpoint_id, endpoint_rid, status, input_digest, actor, classification)
+    VALUES ($1,$2,$3,$4,'predict','succeeded',$5,$1,$6)`, [...scope, invocationId, endpointId, digest, confidential('catalogue', 'invocation')]);
+  await db.query(`INSERT INTO ${s}.ml_training_runs
+    (owner, ontology, id, model_name, target_version, created_by, classification)
+    VALUES ($1,$2,$3,'predictor','1',$1,$4)`, [...scope, trainingRunId, confidential('catalogue', 'training')]);
+  await db.query(`INSERT INTO ${s}.ml_model_artifacts
+    (owner, ontology, id, artifact_digest, model_name, model_version, artifact_kind, artifact_uri, training_run_id, payload_digest, created_by, classification)
+    VALUES ($1,$2,$3,$4,'predictor','1','onnx_model','file:///fixture.onnx',$5,$4,$1,$6)`,
+    [...scope, artifactId, digest, trainingRunId, confidential('catalogue', 'artifact')]);
+  // Bindings carry no independent label. Both the endpoint and its artifact must be observed.
+  await db.query(`INSERT INTO ${s}.ml_endpoint_model_bindings
+    (owner, ontology, id, endpoint_id, endpoint_name, endpoint_version, model_artifact_id, artifact_digest, model_name, model_version, bound_by)
+    VALUES ($1,$2,$3,$4,'predict','1',$5,$6,'predictor','1',$1)`, [...scope, randomUUID(), endpointId, artifactId, digest]);
+  await db.query(`INSERT INTO ${s}.ml_prediction_outcomes
+    (owner, ontology, id, invocation_id, endpoint_id, endpoint_name, endpoint_version, input_digest, classification, recorded_by)
+    VALUES ($1,$2,$3,$4,$5,'predict','1',$6,$7,$1)`, [...scope, randomUUID(), invocationId, endpointId, digest, confidential('catalogue', 'outcome')]);
+  return { dataConnections, snapshotId, buildId, quarantineId, endpointId, invocationId, trainingRunId, artifactId };
+}
+
+function checkLabel(actual: Classification | undefined, expected: Classification, operation: string) {
+  assert.deepEqual(actual, expected, operation);
 }
 
 const aggregate: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['catalogue', 'entity'] };
@@ -38,13 +98,22 @@ for (const [defect, actual] of [
   ['wrong sensitivity', { ...aggregate, sensitivity: 'INTERNAL' }],
 ] as const) {
   test('reject an aggregate count with a ' + defect, () => {
-    assert.throws(() => checkLabel('{"count":2}', actual, aggregate), assert.AssertionError);
+    assert.throws(() => checkLabel(actual, aggregate, 'aggregate_set'), assert.AssertionError);
   });
 }
 
-test('every measured operation covers each classified name it returns on both transports', async t => {
+test('measured responses on HTTP and MCP', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'measured-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binary = ['release', 'debug'].map(dir => resolve('kernel/target', dir, 'eigos-kernel')).find(path => existsSync(path));
+  if (binary && !foundryEnv('KERNEL_BIN')) {
+    process.env.EIGOS_KERNEL_BIN = binary;
+    t.after(() => { delete process.env.EIGOS_KERNEL_BIN; });
+  }
+  const kernel = Boolean(foundryEnv('KERNEL_BIN') || foundryEnv('KERNEL_URL'));
   const { db, metadata, publisher, close } = await fixture();
   t.after(async () => {
+    await defaultKernels().stop();
     await flushFunctionInvocations(db);
     await close();
   });
@@ -68,7 +137,7 @@ test('every measured operation covers each classified name it returns on both tr
   const runtime = assembleRuntime(db, document.functionTypes, new Map([['SampleCalculation', async () => ({ name: 'SampleCalculation' })]]));
   const model = await metadata.publish(document, runtime, publisher);
   await db.query(`INSERT INTO ${db.schema}.security_memberships SELECT $1,'marking',name FROM unnest($2::text[]) AS name`,
-    [principal.owner, [...new Set(Object.values(names))]]);
+    [principal.owner, [...new Set(Object.values(names)), ...stored]]);
   await setGrants(db, principal.owner, [...businessGrants(model), { permission: 'edit_definition', resource: document.id }]);
   const writer = await Access.load(db, principal);
   const graph = new Objects(db, model, writer);
@@ -91,11 +160,13 @@ test('every measured operation covers each classified name it returns on both tr
   const { item: { rid: mediaItemRid } } = await media.uploadMediaItem(writer, model, {
     mediaSetRid, mimeType: 'text/plain', contentBase64: Buffer.from('fixture').toString('base64'), commit: true,
   });
+  const { dataConnections, snapshotId, buildId, quarantineId, endpointId, invocationId, trainingRunId, artifactId } =
+    await storedReads(db, model, writer, root);
   await setGrants(db, principal.owner, businessGrants(model));
   const token = 'synthetic-classification-gateway-test-token';
   const host = gateway.createHostApp(readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
     EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: token }), db, { ...runtime, projectTaskResult: value => value },
-    document.id, async () => principal, undefined, { dataConnections: { snapshotStorageRoot: tmpdir() } });
+    document.id, async () => principal, undefined, { dataConnections });
   const server = host.app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>(done => server.close(() => done())));
@@ -115,12 +186,12 @@ test('every measured operation covers each classified name it returns on both tr
     list_datasets: {}, get_dataset: { datasetId }, list_dataset_branches: { datasetId }, list_dataset_transactions: { datasetId },
     read_dataset_view: { datasetId }, preview_dataset_rows: { datasetId }, diff_dataset_schemas: { datasetId, fromBranch: 'master', toBranch: 'master' },
     list_media_sets: {}, get_media_set: { mediaSetRid }, get_media_item: { mediaSetRid, mediaItemRid }, list_media_items: { mediaSetRid },
-    list_data_connections: {}, list_input_snapshots: {}, preview_input_snapshot: { snapshotId: randomUUID() }, preview_pipeline: { pipelineId: randomUUID() },
-    get_pipeline_build: { buildId: randomUUID() }, list_pipeline_builds: {}, get_quarantined_row: { id: randomUUID() }, list_quarantined_rows: {},
+    list_data_connections: {}, list_input_snapshots: {}, preview_input_snapshot: { snapshotId }, preview_pipeline: { pipelineId: randomUUID() },
+    get_pipeline_build: { buildId }, list_pipeline_builds: {}, get_quarantined_row: { id: quarantineId }, list_quarantined_rows: {},
     ocpm_mine: { objectTypes: [type], from: new Date(Date.now() - 60000).toISOString(), to: new Date().toISOString() },
-    get_compute_invocation: { invocationId: randomUUID() }, list_compute_invocations: {}, get_training_run: { trainingRunId: randomUUID() },
-    list_training_runs: {}, get_model_artifact: { artifactId: randomUUID() }, list_model_artifacts: {}, list_endpoint_model_bindings: {},
-    list_compute_outcomes: {}, summarize_compute_outcomes: { endpointId: randomUUID() }, compare_canary_outcomes: { endpointId: randomUUID() },
+    get_compute_invocation: { invocationId }, list_compute_invocations: {}, get_training_run: { trainingRunId },
+    list_training_runs: {}, get_model_artifact: { artifactId }, list_model_artifacts: {}, list_endpoint_model_bindings: {},
+    list_compute_outcomes: {}, summarize_compute_outcomes: { endpointId }, compare_canary_outcomes: { endpointId },
   };
   const tools: Record<string, unknown> = {
     query_ontology: { query }, query_ontology_sql: { query: 'SELECT * FROM "SampleEntity"' },
@@ -130,22 +201,51 @@ test('every measured operation covers each classified name it returns on both tr
   };
   // A subset deliberately exercises failures (including classified error text).
   // Never let a route disappearing or a success becoming an error pass silently.
-  const errors = new Set(['read_time_series', 'semantic_search', 'preview_input_snapshot', 'preview_pipeline',
-    'get_pipeline_build', 'get_quarantined_row', 'ocpm_mine', 'get_compute_invocation', 'get_training_run',
-    'get_model_artifact', 'summarize_compute_outcomes', 'compare_canary_outcomes']);
-  const failures: string[] = [];
-  const seen = new Set<string>();
+  const errors = new Set(['read_time_series', 'semantic_search', 'preview_pipeline', 'ocpm_mine', 'compare_canary_outcomes',
+    'stream_ontology_function']);
+  if (!kernel) errors.add('query_ontology_sql');
+  const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
+  const catalogue = confidential('catalogue');
+  const fields = confidential('catalogue', 'entity', 'field');
+  const links = confidential('catalogue', 'entity', 'field', 'relation');
+  const dataset = confidential('catalogue', 'dataset');
+  const snapshot = confidential('catalogue', 'connection', 'snapshot');
+  const build = confidential('catalogue', 'build'), quarantine = confidential('catalogue', 'quarantine');
+  const invocation = confidential('catalogue', 'invocation'), training = confidential('catalogue', 'training');
+  const artifact = confidential('catalogue', 'artifact'), binding = confidential('catalogue', 'artifact', 'endpoint');
+  const calculation = confidential('catalogue', 'calculation');
+  const expected: Record<string, Classification> = {
+    workbench_access: catalogue, check_model_clearance: catalogue, list_cleared_models: catalogue,
+    read_object: fields, follow_links: links, follow_links_batch: links,
+    object_view: confidential('catalogue', 'entity', 'field', 'relation', 'command'),
+    explore_graph: links, map_objects: fields, evaluate_set: fields, aggregate_set: aggregate, read_time_series: fields,
+    read_as_of: fields, follow_as_of: links, read_materialization: fields, materialized_links: links,
+    evaluation_cases_from_set: fields, semantic_search: internal, full_text_search: fields,
+    list_datasets: dataset, get_dataset: dataset, list_dataset_branches: dataset, list_dataset_transactions: dataset,
+    read_dataset_view: dataset, preview_dataset_rows: dataset, diff_dataset_schemas: dataset,
+    list_media_sets: catalogue, get_media_set: catalogue, get_media_item: catalogue, list_media_items: catalogue,
+    list_data_connections: confidential('catalogue', 'connection'), list_input_snapshots: snapshot, preview_input_snapshot: snapshot,
+    preview_pipeline: internal, get_pipeline_build: build, list_pipeline_builds: build,
+    get_quarantined_row: quarantine, list_quarantined_rows: quarantine,
+    get_compute_invocation: invocation, list_compute_invocations: invocation, get_training_run: training, list_training_runs: training,
+    get_model_artifact: artifact, list_model_artifacts: artifact, list_endpoint_model_bindings: binding,
+    list_compute_outcomes: confidential('catalogue', 'outcome'),
+    summarize_compute_outcomes: confidential('catalogue', 'artifact', 'endpoint', 'invocation', 'outcome'),
+    compare_canary_outcomes: binding,
+    query_ontology: fields, query_ontology_sql: kernel ? fields : internal, evaluate_ontology: calculation,
+    stream_ontology_function: calculation, execute_ontology: fields,
+    describe_ontology: confidential('catalogue', 'entity', 'field', 'relation', 'command', 'calculation'),
+  };
+  const responses: { operation: string; body: string; classification?: Classification }[] = [];
   const check = (operation: string, body: string, classification?: Classification) => {
-    if (operation === 'ocpm_mine' || operation === 'ontology_ocpm_mine') {
+    const name = operation.replace(/^ontology_/, '');
+    if (name === 'ocpm_mine') {
       assert.match(body, /SampleEntity/);
       assert.equal(classification ?? null, null);
       return;
     }
-    for (const [name, compartment] of Object.entries(names)) {
-      if (!body.includes(name)) continue;
-      seen.add(compartment);
-      if (!classification?.compartments.includes(compartment)) failures.push(operation + ' missed ' + name);
-    }
+    assert.ok(Object.hasOwn(expected, name), 'No expected label for ' + operation);
+    responses.push({ operation, body, classification });
   };
   for (const [name, input] of Object.entries(services)) {
     const response = await post('/ontology/services/' + name, input);
@@ -161,12 +261,29 @@ test('every measured operation covers each classified name it returns on both tr
       ? text.split('\n').filter(line => line.startsWith('data:')).at(-1)?.slice(5) : text;
     const { result } = JSON.parse(envelope!) as { result: { content: unknown; _meta?: Record<string, Classification>; isError?: boolean } };
     assert.ok(result, name);
-    if (name !== 'query_ontology_sql') assert.equal(Boolean(result.isError), name === 'stream_ontology_function' ||
-      errors.has(name.replace(/^ontology_/, '')), name + ' ' + JSON.stringify(result.content).slice(0, 125));
+    assert.equal(Boolean(result.isError), errors.has(name.replace(/^ontology_/, '')), name + ' ' + JSON.stringify(result.content).slice(0, 125));
+    if (name === 'query_ontology_sql') {
+      assert.match(JSON.stringify(result.content), kernel ? /specialField/ : /requires the native DataFusion Query Kernel/);
+    }
     check(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
   }
-  assert.deepEqual(failures, []);
-  assert.deepEqual(seen, new Set(Object.values(names)));
+  await t.test('every success and error has exactly its expected sensitivity and compartments', () => {
+    for (const { operation, classification } of responses) {
+      checkLabel(classification, expected[operation.replace(/^ontology_/, '')]!, operation);
+    }
+  });
+  await t.test('every classified name in a response contributes its compartment', () => {
+    const seen = new Set<string>();
+    for (const { operation, body, classification } of responses) {
+      for (const [name, compartment] of Object.entries(names)) {
+        if (!body.includes(name)) continue;
+        seen.add(compartment);
+        assert.ok(classification?.compartments.includes(compartment), operation + ' missed ' + name);
+      }
+    }
+    assert.deepEqual(seen, new Set(Object.values(names)));
+  });
+  assert.deepEqual(new Set(Object.keys(expected)), new Set(responses.map(({ operation }) => operation.replace(/^ontology_/, ''))));
   delete services.ocpm_mine;
   delete tools.ontology_ocpm_mine;
   assert.deepEqual(new Set(Object.keys(services)), gateway.measuredServices);
