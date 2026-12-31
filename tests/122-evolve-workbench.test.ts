@@ -719,6 +719,11 @@ test('A dedicated Evolve MCP binds requests and stored targets without changing 
     const path = req.url!;
     calls.push({ path, body: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {} });
     res.writeHead(200, { 'content-type': 'application/json' });
+    if (path === '/api/sessions') {
+      assert.equal(req.headers['x-mdn-agents-subject'], 'operator-subject');
+      res.end(JSON.stringify({ id, created_by: 'operator-subject' }));
+      return;
+    }
     res.end(JSON.stringify(path.startsWith('/api/evolve/runs?') ? [
       run, { ...run, target: { ...scoped, mcp_server_id: chat } }, { ...run, target: {} },
       { ...run, target: { ...scoped, target_ontology: 'Other' } },
@@ -726,7 +731,7 @@ test('A dedicated Evolve MCP binds requests and stored targets without changing 
   }));
   const app = express();
   app.use(express.json());
-  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'operator', scopes: ['ontology:read'] }), {
+  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'operator', subject: 'operator-subject', scopes: ['ontology:read'] }), {
     baseUrl, env, token: 'fixture-upstream', defaultMcpServerId: chat, defaultOntology: target.target_ontology,
     outboxReconcileIntervalMs: 0, invokeOntologyService: async () => ({ status: 403, data: {} }),
   });
@@ -806,6 +811,10 @@ test('Evolve bearer is confined to the configured client and Fleet routes, even 
     calls.push({ path, auth: req.headers.authorization, actor: req.headers['x-foundry-actor'], subject: req.headers['x-mdn-agents-subject'] });
     req.resume();
     res.writeHead(200, { 'content-type': 'application/json' });
+    if (path === '/api/sessions' || path.startsWith('/api/sessions?')) {
+      res.end(JSON.stringify(req.method === 'POST' ? { id, created_by: 'session-subject' } : []));
+      return;
+    }
     res.end(JSON.stringify(path === '/api/evolve/catalog' ? {
       datasets: [{ id, name: 'Team set', private: true }],
       packs: [{ pack_id: 'aip-evolve', status: 'staged', manifest: {} }], internal: 'workbench-operator',
@@ -814,7 +823,7 @@ test('Evolve bearer is confined to the configured client and Fleet routes, even 
   const app = express();
   app.use(express.json());
   let clientId: string | undefined = binding.FOUNDRY_AIFDE_EVOLVE_CLIENT_ID;
-  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'same-owner', clientId, scopes: ['ontology:read'] }), {
+  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'same-owner', subject: 'session-subject', clientId, scopes: ['ontology:read'] }), {
     baseUrl, env, token: 'ordinary-token', reviewerToken: 'reviewer-token',
     defaultMcpServerId: randomUUID(), defaultOntology: target.target_ontology,
     outboxReconcileIntervalMs: 0, invokeOntologyService: async () => ({ status: 403, data: {} }),
@@ -866,6 +875,8 @@ test('Evolve bearer is confined to the configured client and Fleet routes, even 
     assert.equal(calls.length, before);
     await assertRawCatalogDenied();
     for (const path of ['/proposals', '/sessions']) await request(path, 200);
+    assert.equal(calls.at(-1)?.subject, 'session-subject');
+    assert.match(calls.at(-1)!.path, /created_by=session-subject/);
   }
   assert.ok(calls.every(c => c.path === '/healthz' ? !c.auth : c.auth === 'Bearer ordinary-token'));
   clientId = binding.FOUNDRY_AIFDE_EVOLVE_CLIENT_ID;

@@ -5,9 +5,11 @@ import { existsSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
 import { InvalidInput, ServiceUnavailable, type Principal } from '../packages/core/identity.js';
+import type { Classification } from '../packages/ontology/classification.js';
 import { Ontology, parseOntologySql } from '../packages/ontology/model.js';
 import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from '../packages/ontology/scenario-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
@@ -16,6 +18,7 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
 import { KernelClient, KernelFailed } from '../packages/runtime/kernel/client.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { executeOntologySql } from '../packages/runtime/ontology-sql.js';
@@ -38,6 +41,12 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
   interfaceTypes: [
     scenarioInterface,
     {
+      apiName: 'DeniedInterface', description: 'Classified interface',
+      classification: { sensitivity: 'CONFIDENTIAL', compartments: ['CONTRACT'] },
+      properties: { id: { description: 'Identifier', schema: { type: 'string' }, required: true } },
+      optionalProperties: [], links: {}, actions: {},
+    },
+    {
       apiName: 'Auditable',
       description: 'Common auditable interface across Order and Item',
       properties: {
@@ -56,7 +65,10 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
     },
   ],
   dataSources: [],
-  functionTypes: [],
+  functionTypes: [{
+    apiName: 'ListItems', version: '1.0.0', description: 'Items with SQL column metadata', parameters: { type: 'object' }, returns: { type: 'object' },
+    implementation: { kind: 'ontology_sql', sql: 'SELECT * FROM "Item"' },
+  }],
   objectTypes: [
     {
       apiName: 'Order',
@@ -93,6 +105,7 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
       primaryKey: 'id',
       titleProperty: 'title',
       interfaces: {
+        DeniedInterface: { properties: { id: 'id' }, links: {}, actions: {} },
         Auditable: {
           properties: { id: 'id', label: 'title' },
           links: {},
@@ -102,12 +115,29 @@ const sqlSuiteDoc: OntologyDocument = new Ontology({
       properties: {
         id: { description: 'Item ID', schema: { type: 'string' }, required: true },
         title: { description: 'Item title', schema: { type: 'string' }, required: true },
+        restrictedCost: { description: 'Hidden cost', schema: { type: 'number' }, required: false,
+          classification: { sensitivity: 'CONFIDENTIAL', compartments: ['COST'] } },
         price: { description: 'Item price', schema: { type: 'number' }, required: true },
+      },
+    },
+    {
+      apiName: 'DeniedSummary', displayName: 'Summary', description: 'Classified type', primaryKey: 'id', titleProperty: 'id',
+      classification: { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] }, interfaces: {},
+      properties: {
+        id: { description: 'ID', schema: { type: 'string' }, required: true },
+        detail: { description: 'Detail', schema: { type: 'string' }, required: false,
+          classification: { sensitivity: 'RESTRICTED', compartments: ['DETAIL'] } },
       },
     },
     scenarioObjectType,
   ],
   linkTypes: [
+    {
+      apiName: 'DeniedLink', description: 'Classified relation',
+      classification: { sensitivity: 'CONFIDENTIAL', compartments: ['RELATION'] },
+      from: { type: 'Order', name: 'relatedItems', cardinality: 'many' },
+      to: { type: 'Item', name: 'relatedOrders', cardinality: 'many' },
+    },
     {
       apiName: 'HasItem',
       description: 'Order contains Item',
@@ -180,7 +210,10 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   const schema = 'eigos_sql_' + randomUUID().replaceAll('-', '');
   const db = new Database(url, schema);
   t.after(async () => {
-    try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
+    try {
+      await flushFunctionInvocations(db);
+      await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`);
+    } finally { await db.close(); }
   });
   await db.initialize();
 
@@ -194,6 +227,8 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   // - Order.secretCode requires view_property (alice does NOT have it; admin DOES)
   // - Order.tier has conditional cell policy: visible only when region == 'US'
   const baseGrants = [
+    { resource: sqlSuiteDoc.id + '/object/DeniedSummary', permission: 'view_objects' as const },
+    { resource: sqlSuiteDoc.id + '/function/ListItems', permission: 'execute_function' as const },
     { resource: sqlSuiteDoc.id, permission: 'view_definition' as const },
     { resource: `${sqlSuiteDoc.id}/object/Order`, permission: 'view_objects' as const },
     { resource: `${sqlSuiteDoc.id}/object/Item`, permission: 'view_objects' as const },
@@ -287,6 +322,27 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.equal(health.protocol, 4);
   assert.equal(health.sql, true);
   await kernel.load(db, model, url);
+
+  // Request metadata must not change admission to a model running inside Foundry.
+  for (const relation of ['Item', 'DeniedSummary']) {
+    await t.test('preserve model egress for ' + relation, async () => {
+      const access = await Access.load(db, alicePrincipal, undefined, [sqlSuiteDoc.id]);
+      const clearance: Classification = { sensitivity: 'INTERNAL', compartments: [] };
+      let requestLabel: Classification | undefined;
+      const measured = await Access.measureRequest(db, alicePrincipal, () => access.measureEgress(() => executeOntologySql({
+        db, model, access, graph: new Objects(db, model, access), kernel,
+        query: 'SELECT * FROM "' + relation + '"',
+      }), clearance), label => { requestLabel = label; });
+      if (relation === 'Item') {
+        assert.equal(measured.result.rows.length, 2);
+        assert.ok(measured.result.rows.every(row => row.restrictedCost === null));
+      } else {
+        assert.deepEqual(measured.result.rows, []);
+      }
+      assert.deepEqual(measured.classification, clearance);
+      assert.deepEqual(requestLabel, relation === 'Item' ? clearance : { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] });
+    });
+  }
 
   // 2. ObjectType + backtick normalization + GROUP BY + window function
   const aggRes = await executeOntologySql({
@@ -445,6 +501,9 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
 
 
   const devToken = 'sql-suite-token-'.repeat(2);
+  const cappedToken = devToken + '-limited';
+  const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
+  await db.query(`INSERT INTO ${db.schema}.client_clearances(client_id,clearance) VALUES('sql-limited',$1)`, [internal]);
   const config = readConfig({
     DATABASE_URL: url,
     EIGOS_AUTH_MODE: 'development',
@@ -457,6 +516,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     sqlSuiteDoc.id,
     async token => {
       if (token === devToken) return alicePrincipal;
+      if (token === cappedToken) return { ...alicePrincipal, clientId: 'sql-limited' };
       throw new Error('Unauthorized');
     },
   );
@@ -475,18 +535,18 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.equal(sdkRes.readEvidence.ontology, sqlSuiteDoc.id);
 
   // MCP tools/list + query_ontology_sql + describe_ontology SQL hints
-  const mcpCall = async (method: string, params: Record<string, unknown>) => {
-    const r = await fetch(`${baseUrl}/mcp`, {
+  const mcpCall = async (method: string, params: Record<string, unknown>, path = '/mcp', bearer = devToken) => {
+    const r = await fetch(baseUrl + path, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${devToken}`,
+        authorization: `Bearer ${bearer}`,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
     });
     assert.equal(r.status, 200);
-    return await r.json() as { result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean } };
+    return await r.json() as { result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean; _meta?: Record<string, Classification> } };
   };
 
   const tools = new Set((await mcpCall('tools/list', {})).result?.tools?.map(x => x.name));
@@ -501,5 +561,85 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     name: 'query_ontology_sql',
     arguments: { ontology: sqlSuiteDoc.id, query: 'SELECT COUNT(*) AS total FROM "Order"' },
   })).result!.content![0]!.text);
+  const failures: string[] = [];
+  for (const [type, field] of [['Order', 'classifiedTag'], ['Auditable', 'secretBadge']] as const) {
+    const { result } = await mcpCall('tools/call', {
+      name: 'query_ontology_sql', arguments: { ontology: sqlSuiteDoc.id, query: 'SELECT * FROM "' + type + '"' },
+    });
+    assert.ok(result && !result.isError, result?.content?.[0]?.text);
+    const { columns, rows } = JSON.parse(result.content![0]!.text);
+    assert.ok(columns.some((column: { name: string }) => column.name === field), field);
+    assert.ok(rows.length > 0 && rows.every((row: Record<string, unknown>) => row[field] === null), field);
+    const label = result._meta?.['mdn.foundry/classification'];
+    if (!label || label.compartments.includes('SEC')) failures.push(field);
+  }
+  const denied = (await mcpCall('tools/call', {
+    name: 'query_ontology_sql', arguments: { query: 'SELECT * FROM "DeniedSummary"' },
+  })).result!;
+  assert.ok(!denied.isError, denied.content?.[0]?.text);
+  const empty = JSON.parse(denied.content![0]!.text);
+  assert.deepEqual(empty.rows, []);
+  assert.ok(empty.columns.some((column: { name: string }) => column.name === 'detail'));
+  if (!isDeepStrictEqual(denied._meta?.['mdn.foundry/classification'],
+    { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] })) failures.push('denied type');
   assert.equal(mcpSqlPayload.rows[0]?.total, 3);
+  const counts = [
+    ['objectTypes', 'Item', internal],
+    ['objectTypes', 'DeniedSummary', { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] }],
+    ['interfaces', 'DeniedInterface', { sensitivity: 'CONFIDENTIAL', compartments: ['CONTRACT'] }],
+    ['linkTypes', 'DeniedLink', { sensitivity: 'CONFIDENTIAL', compartments: ['RELATION'] }],
+  ] as const;
+  for (const bearer of [devToken, cappedToken]) for (const transport of ['HTTP', 'MCP']) {
+    const sql = async (args: { query: string; explain?: boolean }, error = false) => {
+      let content: string, label: Classification | undefined;
+      if (transport === 'HTTP') {
+        const response = await fetch(baseUrl + '/api/v2/ontologies/' + sqlSuiteDoc.id + '/sql/query', {
+          method: 'POST', headers: { authorization: 'Bearer ' + bearer, 'content-type': 'application/json' },
+          body: JSON.stringify(args),
+        });
+        content = await response.text();
+        assert.equal(response.status, error ? 400 : 200, content.slice(0, 200));
+        label = JSON.parse(response.headers.get('mdn-classification') ?? 'null') ?? undefined;
+      } else {
+        const { result } = await mcpCall('tools/call', { name: 'query_ontology_sql', arguments: args }, '/mcp', bearer);
+        assert.ok(result);
+        assert.equal(Boolean(result.isError), error, result.content?.[0]?.text);
+        content = result.content![0]!.text;
+        label = result._meta?.['mdn.foundry/classification'];
+      }
+      return { content, label };
+    };
+    for (const [field, name, classification] of counts) {
+      const relation = (field === 'linkTypes' ? '"links".' : '') + '"' + name + '"';
+      const { content, label } = await sql({ query: 'SELECT COUNT(*) AS total FROM ' + relation });
+      const { readEvidence, rows } = JSON.parse(content);
+      assert.deepEqual(readEvidence[field], [name]);
+      assert.equal(rows[0].total, name === 'Item' ? 2 : 0);
+      const expected = bearer === cappedToken && name !== 'Item' ? undefined : classification;
+      if (!isDeepStrictEqual(label, expected)) failures.push(transport + (bearer === cappedToken ? ' capped count ' : ' count ') + name + ' ' + JSON.stringify(label));
+    }
+    for (const [kind, args] of Object.entries({
+      star: { query: 'SELECT * FROM "Item"' },
+      visible: { query: 'SELECT "id" FROM "Item"' },
+      plan: { query: 'SELECT "restrictedCost" AS "amount" FROM "Item"', explain: true },
+      error: { query: 'SELECT "unknownField" FROM "Item"' },
+    })) {
+      const { content, label } = await sql(args, kind === 'error');
+      if (kind === 'visible') assert.doesNotMatch(content, /restrictedCost/);
+      else assert.match(content, /restrictedCost/);
+      if (kind === 'plan') assert.match(JSON.parse(content).explainPlan, /restrictedCost/);
+      // A null cell, plan or error can include a masked property name without its value.
+      const expected = internal;
+      if (!isDeepStrictEqual(label, expected)) failures.push(transport + (bearer === cappedToken ? ' capped ' : ' uncapped ') + kind + ' ' + JSON.stringify(label));
+    }
+  }
+  const fn = (await mcpCall('tools/call', { name: 'evaluate_ontology', arguments: { function: 'ListItems', input: {} } }, '/mcp/admin')).result!;
+  assert.ok(!fn.isError, fn.content?.[0]?.text);
+  assert.match(fn.content![0]!.text, /restrictedCost/);
+  if (!isDeepStrictEqual(fn._meta?.['mdn.foundry/classification'], internal)) failures.push('SQL Function');
+  const masked = (await mcpCall('tools/call', { name: 'evaluate_ontology', arguments: { function: 'ListItems', input: {} } }, '/mcp/admin', cappedToken)).result!;
+  assert.ok(!masked.isError, masked.content?.[0]?.text);
+  assert.match(masked.content![0]!.text, /restrictedCost/);
+  assert.deepEqual(masked._meta?.['mdn.foundry/classification'], internal);
+  assert.deepEqual(failures, []);
 });

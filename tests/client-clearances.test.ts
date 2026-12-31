@@ -524,3 +524,76 @@ test('uncapped object views retain the property names shown by describe for secu
   await app.saveView(reader, model, { type: 'TestRecord', title: 'Saved', properties: columns, links: [], actions: [], revision: 0 });
   assert.deepEqual((await app.view(reader, model, 'TestRecord')).properties, columns);
 });
+
+test('function_versions excludes functions above the caller cap', async t => {
+  const { db, metadata, runtime, model } = await catalog(t);
+  const versions = ontologyServices(db, metadata, { ...runtime, projectTaskResult: value => value },
+    runtime.functions, runtime.effects, runtime.actions, model.document.id).get('function_versions')!;
+  assert.match(JSON.stringify(await versions.invoke(other, {})), /PrivateConstant/);
+  const list = JSON.stringify(await versions.invoke(limited, {}));
+  assert.match(list, /ListRecords/);
+  assert.doesNotMatch(list, /PrivateConstant/);
+});
+
+for (const transport of ['HTTP', 'MCP']) {
+  test(transport + ' keeps the label of a capped object with a masked null property', async t => {
+    const { db, model, runtime } = await catalog(t);
+    const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: 'fixture-token-'.repeat(3) });
+    const host = createHostApp(config, db, { ...runtime, projectTaskResult: value => value },
+      model.document.id, async token => token === limited.clientId ? limited : other);
+    const server = host.app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise<void>(done => server.close(() => done())));
+    const input = { object: { type: 'TestRecord', id: 'one' } };
+    const mcp = transport === 'MCP';
+    const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + (mcp ? '/mcp/admin' : '/ontology/services/read_object');
+    for (const client of [limited, other]) {
+      const response = await fetch(url, {
+        method: 'POST', headers: { authorization: 'Bearer ' + client.clientId, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify(mcp ? { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call',
+          params: { name: 'ontology_read_object', arguments: input } } : input),
+      });
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      const data = mcp ? JSON.parse(body.result.content[0].text) : body;
+      const label = mcp ? body.result._meta?.['mdn.foundry/classification'] : JSON.parse(response.headers.get('mdn-classification') ?? 'null');
+      assert.equal(data.properties.name, 'visible');
+      assert.equal(data.properties.note, client === limited ? null : 'classified-field');
+      assert.deepEqual(label, client === limited ? internal : confidential);
+    }
+  });
+}
+
+test('discovery withholds labels above the client cap on cache hits and selected contracts', async t => {
+  const { db, model, runtime } = await catalog(t);
+  const host = createHostApp(readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!,
+    EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: 'fixture-token-'.repeat(3) }), db,
+    { ...runtime, projectTaskResult: value => value }, model.document.id,
+    async token => token === limited.clientId ? limited : other);
+  const server = host.app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(done => server.close(() => done())));
+  const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const read = async (clientId: string, capped: boolean) => {
+    const headers = { authorization: 'Bearer ' + clientId, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    const response = await fetch(url + '/ontology', { headers });
+    assert.equal(response.status, 200);
+    const definition = await response.json() as OntologyDocument;
+    assert.equal(definition.objectTypes.some(item => item.apiName === 'PrivateRecord'), !capped);
+    assert.deepEqual(definition.functionTypes.find(fn => fn.apiName === 'ListPrivate')?.dependencies?.objectTypes, ['PrivateRecord']);
+    assert.deepEqual(JSON.parse(response.headers.get('mdn-classification') ?? 'null'), capped ? null : confidential);
+    for (const contract of ['ListRecords', 'ListPrivate']) {
+      const response = await fetch(url + '/mcp/admin', { method: 'POST', headers, body: JSON.stringify({
+        jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name: 'describe_ontology', arguments: { names: [contract] } },
+      }) });
+      const { result } = await response.json();
+      assert.equal(JSON.parse(result.content[0].text).resources[0].apiName, contract);
+      assert.deepEqual(result._meta?.['mdn.foundry/classification'], !capped ? confidential : contract === 'ListPrivate' ? undefined : internal);
+    }
+  };
+  await read(other.clientId, false);
+  await read(limited.clientId, true);
+  await read(limited.clientId, true);
+  await cap(db, confidential);
+  await read(limited.clientId, false);
+});

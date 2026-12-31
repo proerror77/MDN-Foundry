@@ -1755,7 +1755,6 @@ export function mountWorkbenchAiFdeProxy(
 ) {
   const router = express.Router();
   const proposalCreators = new Map<string, string>();
-  const sessionCreators = new Map<string, string>();
   const evolveRunCreators = new Map<string, string>();
   const inFlightApplies = new Set<string>();
   const reconcilingKeys = new Set<string>();
@@ -1776,8 +1775,6 @@ export function mountWorkbenchAiFdeProxy(
 
   const recordProposalCreator = (proposalId: string, owner: string) =>
     recordBoundedCreator(proposalCreators, proposalId, owner);
-  const recordSessionCreator = (sessionId: string, owner: string) =>
-    recordBoundedCreator(sessionCreators, sessionId, owner);
   const recordEvolveRunCreator = (runId: string, owner: string) =>
     recordBoundedCreator(evolveRunCreators, runId, owner);
 
@@ -2030,8 +2027,13 @@ export function mountWorkbenchAiFdeProxy(
 
   // Agents authenticates the ingress peer and resolves membership from this subject.
   // Never pass browser-supplied identity or roles through the shared operator bridge.
-  const evolveSubject = (path: string, actor: Principal): Record<string, string> =>
-    path.startsWith('/api/evolve/') ? { 'X-Mdn-Agents-Subject': actor.owner } : {};
+  const agentsSubject = (path: string, actor: Principal): Record<string, string> => {
+    if (path.startsWith('/api/evolve/')) return { 'X-Mdn-Agents-Subject': actor.owner };
+    if (path === '/api/sessions' || path.startsWith('/api/sessions/')) {
+      return { 'X-Mdn-Agents-Subject': actor.subject! };
+    }
+    return {};
+  };
 
   const forwardUpstream = async (
     req: Request,
@@ -2066,7 +2068,7 @@ export function mountWorkbenchAiFdeProxy(
     const headers: Record<string, string> = {
       Accept: 'application/json',
       'X-Foundry-Actor': opts.actor.owner,
-      ...evolveSubject(opts.apiPath, opts.actor),
+      ...agentsSubject(opts.apiPath, opts.actor),
     };
     if (opts.authHeader) {
       headers.Authorization = opts.authHeader;
@@ -2665,7 +2667,7 @@ export function mountWorkbenchAiFdeProxy(
       Accept: 'application/json',
       'X-Foundry-Actor': opts.actor.owner,
       ...(opts.extraHeaders ?? {}),
-      ...evolveSubject(opts.apiPath, opts.actor),
+      ...agentsSubject(opts.apiPath, opts.actor),
     };
     if (opts.authHeader) {
       headers.Authorization = opts.authHeader;
@@ -4425,52 +4427,31 @@ export function mountWorkbenchAiFdeProxy(
     });
   });
 
-  const verifySessionOwnership = async (
-    req: Request,
-    config: ResolvedAiFdeConfig,
-    id: string,
-    actor: Principal,
-    authHeader: string | undefined,
-    allowReviewerRead = false,
-  ): Promise<
-    | { ok: true; data?: unknown; status?: number }
-    | { ok: false; status: number; error: string; code: string }
-  > => {
-    if (!config.operatorToken) {
-      return { ok: true };
+  router.use('/sessions', (req, res, next) => {
+    const { subject } = principal(req);
+    // Only send an identity that survives HTTP header serialization unchanged.
+    if (!subject || subject !== subject.trim() || !/^[ -~]+$/.test(subject)) {
+      res.status(401).json({ code: 'sign_in_required', error: '请重新登录以获取会话身份。' });
+      return;
     }
-    const trackedOwner = sessionCreators.get(id);
-    if (trackedOwner !== undefined) {
-      if (trackedOwner === actor.owner) {
-        return { ok: true };
-      }
-      if (allowReviewerRead && (await hasExplicitReviewerRole(req, config))) {
-        return { ok: true };
-      }
-      return { ok: false, status: 403, error: '仅会话发起人可访问或操作该会话。', code: 'forbidden' };
+    next();
+  });
+
+  const sessionRecord = (data: unknown) => isPlainObject(data) && isPlainObject(data.session) ? data.session : data;
+  const verifySessionAccess = async (
+    req: Request, config: ResolvedAiFdeConfig, id: string, actor: Principal, authHeader?: string,
+  ) => {
+    const read = await fetchUpstreamJson(config, { method: 'GET', apiPath: `/api/sessions/${id}`, authHeader, actor });
+    if (!read.ok) return read;
+    const session = sessionRecord(read.data);
+    if (!isPlainObject(session) || session.id !== id) {
+      return { ok: false as const, status: 403, error: '会话身份无效。', code: 'forbidden' };
     }
-    const read = await fetchUpstreamJson(config, {
-      method: 'GET',
-      apiPath: `/api/sessions/${id}`,
-      authHeader,
-      actor,
-    });
-    if (!read.ok) {
-      return { ok: false, status: read.status, error: read.error, code: read.code };
+    if (session.created_by !== actor.subject &&
+        !(req.method === 'GET' && await hasExplicitReviewerRole(req, config, extractRecordScopeMetadata(session).ontology))) {
+      return { ok: false as const, status: 403, error: '仅会话发起人可访问或操作该会话。', code: 'forbidden' };
     }
-    const sessionObj = isPlainObject(read.data) && isPlainObject(read.data.session)
-      ? read.data.session
-      : read.data;
-    const owner = extractResourceCreator(sessionObj);
-    const scopeMeta = extractRecordScopeMetadata(sessionObj);
-    if (owner && owner === actor.owner) {
-      recordSessionCreator(id, actor.owner);
-      return { ok: true, data: read.data, status: read.status };
-    }
-    if (allowReviewerRead && (await hasExplicitReviewerRole(req, config, scopeMeta.ontology))) {
-      return { ok: true, data: read.data, status: read.status };
-    }
-    return { ok: false, status: 403, error: '仅会话发起人可访问或操作该会话。', code: 'forbidden' };
+    return read;
   };
 
   router.get('/sessions', async (req, res) => {
@@ -4504,7 +4485,8 @@ export function mountWorkbenchAiFdeProxy(
       search.set('status', status);
     }
     const actor = principal(req);
-    const isReviewer = config.operatorToken ? await hasExplicitReviewerRole(req, config, scope.ontology) : true;
+    const isReviewer = await hasExplicitReviewerRole(req, config, scope.ontology);
+    if (!isReviewer) search.set('created_by', actor.subject!);
     await forwardUpstream(req, res, config, {
       method: 'GET',
       apiPath: '/api/sessions',
@@ -4516,10 +4498,15 @@ export function mountWorkbenchAiFdeProxy(
           'items',
           'sessions',
         ]);
-        if (config.operatorToken && !isReviewer) {
-          return filterOwnedItems(scoped, actor.owner, ['items', 'sessions'], sessionCreators);
+        if (isReviewer) return scoped;
+        const own = (item: unknown) => isPlainObject(item) && item.created_by === actor.subject;
+        if (Array.isArray(scoped)) return scoped.filter(own);
+        if (!isPlainObject(scoped)) return [];
+        const result = { ...scoped };
+        for (const key of ['items', 'sessions']) {
+          if (Array.isArray(scoped[key])) result[key] = scoped[key].filter(own);
         }
-        return scoped;
+        return result;
       },
     });
   });
@@ -4533,21 +4520,12 @@ export function mountWorkbenchAiFdeProxy(
     }
     const actor = principal(req);
     const authHeader = resolveOperatorAuthHeader(req, config);
-    const check = await verifySessionOwnership(req, config, id, actor, authHeader, true);
+    const check = await verifySessionAccess(req, config, id, actor, authHeader);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error, code: check.code });
       return;
     }
-    if (check.data !== undefined) {
-      res.status(check.status ?? 200).json(check.data);
-      return;
-    }
-    await forwardUpstream(req, res, config, {
-      method: 'GET',
-      apiPath: `/api/sessions/${id}`,
-      authHeader,
-      actor,
-    });
+    res.status(check.status).json(check.data);
   });
 
   router.post('/sessions', async (req, res) => {
@@ -4574,13 +4552,9 @@ export function mountWorkbenchAiFdeProxy(
       if (!payload.ontology) payload.ontology = resolvedOntology;
     }
     const actor = principal(req);
-    if (config.operatorToken) {
-      sanitizeSpoofableCreatorFields(payload);
-    }
-    if (resolvedOntology || payload.mcp_server_id || config.operatorToken) {
-      const existingMeta = config.operatorToken
-        ? sanitizeSpoofableCreatorMetadata(payload.metadata)
-        : (isPlainObject(payload.metadata) ? payload.metadata : {});
+    sanitizeSpoofableCreatorFields(payload);
+    if (resolvedOntology || payload.mcp_server_id || payload.metadata) {
+      const existingMeta = sanitizeSpoofableCreatorMetadata(payload.metadata);
       payload.metadata = {
         ...existingMeta,
         ...(resolvedOntology && !existingMeta.target_ontology ? { target_ontology: resolvedOntology } : {}),
@@ -4588,31 +4562,21 @@ export function mountWorkbenchAiFdeProxy(
         ...(typeof payload.mcp_server_id === 'string' && !existingMeta.mcp_server_id
           ? { mcp_server_id: payload.mcp_server_id }
           : {}),
-        ...(config.operatorToken ? { created_by: actor.owner } : {}),
       };
     }
-    await forwardUpstream(req, res, config, {
-      method: 'POST',
-      apiPath: '/api/sessions',
-      body: payload,
-      authHeader: resolveOperatorAuthHeader(req, config),
-      actor,
-      onSuccessJson: (data) => {
-        if (isPlainObject(data)) {
-          const createdId =
-            typeof data.id === 'string'
-              ? data.id
-              : typeof data.session_id === 'string'
-                ? data.session_id
-                : isPlainObject(data.session) && typeof data.session.id === 'string'
-                  ? data.session.id
-                  : undefined;
-          if (createdId) {
-            recordSessionCreator(createdId, actor.owner);
-          }
-        }
-      },
+    const created = await fetchUpstreamJson(config, {
+      method: 'POST', apiPath: '/api/sessions', body: payload, authHeader: resolveOperatorAuthHeader(req, config), actor,
     });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error, code: created.code });
+      return;
+    }
+    const session = sessionRecord(created.data);
+    if (!isPlainObject(session) || session.created_by !== actor.subject) {
+      res.status(502).json({ code: 'session_creator_unverified', error: '无法验证会话发起人。' });
+      return;
+    }
+    res.status(created.status).json(created.data);
   });
 
   router.get('/sessions/:id/events', async (req, res) => {
@@ -4624,7 +4588,7 @@ export function mountWorkbenchAiFdeProxy(
     }
     const actor = principal(req);
     const authHeader = resolveOperatorAuthHeader(req, config);
-    const check = await verifySessionOwnership(req, config, id, actor, authHeader, true);
+    const check = await verifySessionAccess(req, config, id, actor, authHeader);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error, code: check.code });
       return;
@@ -4651,7 +4615,7 @@ export function mountWorkbenchAiFdeProxy(
     }
     const actor = principal(req);
     const authHeader = resolveOperatorAuthHeader(req, config);
-    const check = await verifySessionOwnership(req, config, id, actor, authHeader, false);
+    const check = await verifySessionAccess(req, config, id, actor, authHeader);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error, code: check.code });
       return;

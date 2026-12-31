@@ -7,6 +7,12 @@ The deployment controller (`deploy.mjs`), multi-customer Fleet Registry (`fleet.
 
 Starting with **MDN Foundry `0.12.0`**, `@mdn-foundry/engine` packages only the data-plane runtime, Operate Workbench, SDK, and native executor sources. Across the three-repository MDN Platform — **[MDN-Foundry](https://github.com/proerror77/MDN-Foundry)** (data-plane engine & workbench), **[MDN-Apollo](https://github.com/proerror77/MDN-Apollo)** (fleet control plane), and **[MDN-Agents](https://github.com/proerror77/MDN-Agents)** (governed AIP / Agent runtime) — independent business Solution repositories such as `Forge`, [monday-foundry-solution](https://github.com/proerror77/monday-foundry-solution), and [EIGOS](https://github.com/proerror77/eigos) pin verified releases by digest so operator control-plane code never enters runtime containers or customer VM bundles. As of **`v0.17.1`**, first-class upstream `FOUNDRY_*` / `MDN_FOUNDRY_*` / `EIGOS_*` environment compatibility and native `foundry_*` / `eigos_*` PostgreSQL schemas let Solutions consume Foundry directly with zero out-of-tree engine patches.
 
+## Release note for AI FDE sessions
+
+Upgrade MDN-Agents with [session creators in PR 206](https://github.com/proerror77/MDN-Agents/pull/206) before this Foundry release. Configure trusted ingress for the subject header. The Workbench proxy sends the signed-in subject on each session request and checks the creator stored by Agents. A new sign-in is required for sessions without a verified subject. Operators can only read their own sessions. Explicit Workbench reviewers can also list and read other sessions and their events when Agents permits it. Only a matching creator can send messages. Sessions without a stored creator cannot receive messages. Evolve continues to use the existing Foundry owner for team membership.
+
+To roll back, revert the proxy before reverting Agents. The older proxy can lose access to a session after a restart.
+
 ## Foundry distribution
 
 Raise the patch version for every release sent to the Apollo Hub. Build metadata does not change SemVer precedence.
@@ -40,6 +46,8 @@ A cap can only narrow access. Compartment order and repeated names have no effec
 Model and client limits use the lower sensitivity and the compartments they share.
 For limited clients, `list_resources` and `resource_lineage` use the definitions visible through `describe_ontology`.
 This filters definition names, property counts and lineage references. It does not classify user-supplied names of saved sets or rules.
+Raw definitions, branch bodies, proposal differences and package exports must be safe to return in full. A cap that excludes a required label blocks the entire response. Package checks cover the selected resources and their dependencies.
+Two kinds of operational metadata have no stored classification. `effect_status` can include an Action name and error text. Process notifications can include an object type, ID and message written by the author. Keep these operations out of a limited client’s profile when this metadata is sensitive.
 Changes apply on the next permission refresh, including when a worker resumes saved work.
 Older records without a client identity cannot be attributed retroactively. Re-save those rules and schedules under the intended client.
 

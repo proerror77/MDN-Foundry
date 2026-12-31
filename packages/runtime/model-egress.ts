@@ -338,6 +338,7 @@ export async function checkModelClearance(
   const policy = await modelPolicies(db, access);
   const owner = policy.owner;
   const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
+  access.observeRequestClassification(requiredClassification);
   const activeGrants = policy.candidates;
   const matchingGrant = activeGrants.find(item => item.provider === input.provider && item.model === input.model);
   const cleared = Boolean(matchingGrant && allowsClassification(matchingGrant.clearance, requiredClassification));
@@ -418,6 +419,7 @@ export async function listClearedModels(
   const policy = await modelPolicies(db, access);
   const owner = policy.owner;
   const requiredClassification = requiredClassificationForOntology(ontologyModel, input.classification, input.targetType);
+  access.observeRequestClassification(requiredClassification);
   const activeGrants = policy.candidates;
   const driverModels = listedDriverModels(driver);
   const driverConfigured = Boolean(configuredDriver(driver));
