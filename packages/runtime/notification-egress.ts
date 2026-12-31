@@ -1399,6 +1399,15 @@ export class NotificationEgressDispatcher {
           throw new Conflict('Notification delivery is already in flight');
         }
 
+        if (agent && notification.attemptCount && notification.deliveryState !== 'rejected') {
+          // The worker, owner sweep and manual retry must all honor the same persisted schedule.
+          const scheduled = await this.db.query(
+            `SELECT 1 FROM ${s}.process_notification_dispatch
+              WHERE notification_id=$1 AND delivery_state='pending' AND available_at <= $2::timestamptz`,
+            [notification.id, claimStartNow.toISOString()], tx,
+          );
+          if (!scheduled.rowCount) throw new Conflict('Agent run delivery is waiting for backoff or requires reconciliation');
+        }
         const deliveryId = notification.deliveryId
           ?? notificationDeliveryId(notification.owner, notification.tenantId, notification.id, notification.dedupKey);
         const resolved = await this.resolveTargetConfig(owner, ontology, notification.egressTarget, tx);
@@ -1595,6 +1604,7 @@ export class NotificationEgressDispatcher {
     // secret-store errors NEVER burn daily delivery quota or leave stale locks.
     let bearerToken = target.bearerToken;
     let signingSecret = target.signingSecret;
+    let missingStarterCredential = false;
     try {
       if (!bearerToken && target.bearerTokenSecretRef) {
         if (!this.secrets) throw new PermissionDenied('Notification egress secret store is unavailable');
@@ -1605,8 +1615,11 @@ export class NotificationEgressDispatcher {
         signingSecret = await this.secrets.get(target.signingSecretRef);
       }
     } catch (err) {
-      await this.releaseDeliveryClaim(actorOwner, notification.id, claimToken);
-      throw err;
+      if (egressType !== 'agent_run') {
+        await this.releaseDeliveryClaim(actorOwner, notification.id, claimToken);
+        throw err;
+      }
+      missingStarterCredential = true;
     }
 
     // Phase 1c: Verify our exclusive claim lease is STILL live using fresh millisecond-accurate
@@ -1641,18 +1654,12 @@ export class NotificationEgressDispatcher {
         }
 
         // Re-validate object-read authorization & current dwell state before touching daily cap.
-        const validation = await this.validateProcessNotificationForEgressTx(
-          tx,
-          model,
-          owner,
-          actorOwner,
-          row,
-          current,
-          target,
-        );
+        const validation = egressType === 'agent_run' && (missingStarterCredential || !bearerToken)
+          ? { ok: false as const, reason: 'Agent run starter credential is unavailable' }
+          : await this.validateProcessNotificationForEgressTx(tx, model, owner, actorOwner, row, current, target);
         if (!validation.ok) {
           const nextAttempt = current.attemptCount + 1;
-          await this.db.query(
+          if (egressType !== 'agent_run') await this.db.query(
             `UPDATE ${s}.process_notifications
                 SET state = 'dropped',
                     reason = $2
@@ -1660,9 +1667,9 @@ export class NotificationEgressDispatcher {
             [current.id, validation.reason, claimToken],
             tx,
           );
-          const droppedNotif: ProcessNotificationRecord = { ...current, state: 'dropped' };
+          const inbox: ProcessNotificationRecord = egressType === 'agent_run' ? current : { ...current, state: 'dropped' };
           const attemptRow = await this.recordAttemptTx(tx, {
-            notification: droppedNotif,
+            notification: inbox,
             actorOwner,
             deliveryId,
             attemptNumber: nextAttempt,
@@ -1836,7 +1843,7 @@ export class NotificationEgressDispatcher {
         if (!finalValidation.ok) {
           const dropNow = freshNow();
           await this.refundDailyDeliveryCapTx(tx, capReservation, dropNow);
-          await this.db.query(
+          if (egressType !== 'agent_run') await this.db.query(
             `UPDATE ${s}.process_notifications
                 SET state = 'dropped',
                     reason = $2
@@ -1844,9 +1851,9 @@ export class NotificationEgressDispatcher {
             [current.id, finalValidation.reason, claimToken],
             tx,
           );
-          const droppedNotif: ProcessNotificationRecord = { ...current, state: 'dropped' };
+          const inbox: ProcessNotificationRecord = egressType === 'agent_run' ? current : { ...current, state: 'dropped' };
           const attemptRow = await this.recordAttemptTx(tx, {
-            notification: droppedNotif,
+            notification: inbox,
             actorOwner,
             deliveryId,
             attemptNumber,
@@ -2219,6 +2226,7 @@ export class NotificationEgressDispatcher {
       availableAt: params.retryAt ?? params.notification.dueAt,
       inboxState: params.notification.state,
       deliveryState: params.retryAt ? 'pending' : effectiveState,
+      stopRetries: params.egressType === 'agent_run' && !params.retryAt,
     });
 
     await this.syncLinkedDataHealthAlertTx(tx, {
@@ -2546,6 +2554,11 @@ export class NotificationEgressDispatcher {
         'available_at <= $4::timestamptz',
         `state = 'delivered'`,
         `(delivery_claim_token IS NULL OR delivery_claim_expires_at <= $4::timestamptz)`,
+        `(egress_type IS DISTINCT FROM 'agent_run' OR EXISTS (
+            SELECT 1 FROM ${this.db.schema}.process_notification_dispatch d
+             WHERE d.notification_id = process_notifications.id AND d.delivery_state = 'pending'
+               AND d.available_at <= $4::timestamptz
+          ))`,
       ];
       const values: unknown[] = [access.principal.owner, model.document.id, states, nowIso];
       if (input.tenantId) {

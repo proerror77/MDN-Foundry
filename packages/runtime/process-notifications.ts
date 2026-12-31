@@ -485,13 +485,14 @@ export async function syncProcessNotificationDispatchTx(
     availableAt: Date | string;
     inboxState: string;
     deliveryState: NotificationDeliveryState;
+    stopRetries?: boolean;
   },
 ): Promise<void> {
   if (!(await hasDispatchTable(db, client))) return;
   const needsDispatch =
     params.inboxState === 'pending'
     || params.deliveryState === 'pending'
-    || params.deliveryState === 'delivery_unknown';
+    || (params.deliveryState === 'delivery_unknown' && !params.stopRetries);
   if (!needsDispatch) {
     await db.query(
       `DELETE FROM ${db.schema}.process_notification_dispatch WHERE notification_id = $1`,
