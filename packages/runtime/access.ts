@@ -297,6 +297,7 @@ export class Access {
       owner: principal.owner,
       scopes: Object.freeze([...principal.scopes]),
       clientId: principal.clientId,
+      ...(principal.onBehalfOf && { onBehalfOf: true as const }),
       ...(principal.issuedAt !== undefined ? { issuedAt: principal.issuedAt } : {}),
       ...(principal.memberAudience ? { memberAudience: principal.memberAudience } : {}),
       memberAccess: principal.memberAccess,
@@ -481,14 +482,7 @@ export class Access {
   }
   /** Forks this Access bound to its verified `actorOwner` while preserving `memberAccess`, `memberAudience`, and `modelClearance`. */
   async asActor(client?: Sql): Promise<Access> {
-    const actorPrincipal: ScopedPrincipal = {
-      owner: this.actorOwner,
-      scopes: [...this.principal.scopes],
-      ...(this.principal.clientId ? { clientId: this.principal.clientId } : {}),
-      ...(this.principal.issuedAt !== undefined ? { issuedAt: this.principal.issuedAt } : {}),
-      ...(this.principal.memberAudience ? { memberAudience: this.principal.memberAudience } : {}),
-      ...(this.principal.memberAccess ? { memberAccess: true } : {}),
-    };
+    const actorPrincipal = { ...this.principal, owner: this.actorOwner };
     const child = new Access(this.db, actorPrincipal, this.modelLimit(), this.ontologyScope ? [...this.ontologyScope] : undefined);
     await child.refresh(client);
     return child;

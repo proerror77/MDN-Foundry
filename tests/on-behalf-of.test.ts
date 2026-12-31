@@ -165,11 +165,12 @@ test('the service bounds grants, organization roles and markings while groups st
   const ontology = model.document.id, resource = ontology + '/object/TestRecord';
   await setGrants(db, person.owner, [...businessGrants(model), { resource, permission: 'edit_definition' }]);
   await setGrants(db, serviceOwner, [{ resource: ontology, permission: 'view_definition' }]);
-  const view = await Access.load(db, person);
+  const view = await Access.load(db, { ...person, onBehalfOf: true });
   assert.deepEqual([...view.organizations], [['team','viewer']]);
   assert.deepEqual(view.securityMarkings, ['both']);
   assert.deepEqual(view.securityGroups, ['people']);
   for (const a of [view, await view.fork(), view.forOrganization('team'), view.forSharedCatalog()]) {
+    assert.equal(a.principal.onBehalfOf, true);
     assert.equal(a.allows({ ontology, resource, permission: 'view_definition' }), true);
     assert.equal(a.allows({ ontology, resource, permission: 'edit_definition' }), false);
     assert.throws(() => a.read(model, 'TestRecord'), PermissionDenied);
