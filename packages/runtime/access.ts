@@ -11,6 +11,7 @@ import { decisionOutcomeObservationInterfaceName, decisionRecordInterfaceName } 
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import type { Ontology } from '../ontology/model.js';
 import { processLogTarget } from '../ontology/process-definition.js';
+import { requestClassification } from '../ontology/request-classification.js';
 import { isSandboxResource } from '../ontology/sandbox.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
@@ -221,9 +222,20 @@ interface EgressScope {
   clearance?: Classification;
 }
 
+interface RequestReads {
+  clientId?: string;
+  capLoaded: boolean;
+  cap?: Classification;
+  observed?: Classification;
+  measurable: boolean;
+}
+
 // Node 22 propagates each enabled storage instance to every async resource.
 // Keep one registration. Keys identify Access instances without retaining them.
-const egressScopes = new AsyncLocalStorage<ReadonlyMap<symbol, EgressScope>>();
+const egressScopes = new AsyncLocalStorage<{
+  instances?: ReadonlyMap<symbol, EgressScope>;
+  request?: RequestReads;
+}>();
 
 /** Resource grants and object/property visibility, independent of OAuth transport scopes. */
 export class Access {
@@ -465,9 +477,11 @@ export class Access {
     }
     return cached;
   }
-  private egressScope() { return egressScopes.getStore()?.get(this.egressKey); }
+  private egressScope() { return egressScopes.getStore()?.instances?.get(this.egressKey); }
   observeClassification(label?: Classification) {
     if (!label) return;
+    const request = egressScopes.getStore()?.request;
+    if (request) request.observed = combineClassification(request.observed, label);
     this.observedClassification = combineClassification(this.observedClassification, label);
     const scope = this.egressScope();
     if (scope) scope.classification = combineClassification(scope.classification, label);
@@ -475,9 +489,9 @@ export class Access {
   async measureEgress<T>(operation: () => Promise<T>, clearance = this.modelClearance()) {
     const scope = { classification: internalClassification, requirements: new Map<string, Requirement>(), clearance };
     // Shadow only this Access. Other active instances still record their own reads.
-    const scopes = new Map(egressScopes.getStore());
+    const scopes = new Map(egressScopes.getStore()?.instances);
     scopes.set(this.egressKey, scope);
-    const result = await egressScopes.run(scopes, operation);
+    const result = await egressScopes.run({ ...egressScopes.getStore(), instances: scopes }, operation);
     const requirements = [...scope.requirements.values()];
     // Late work can still hold the async context. Detach its row accumulators.
     scope.requirements.clear();
@@ -754,7 +768,37 @@ export class Access {
   runtimeIdForOntology(ontologyId?: string) { return resolveRuntimeId(this.db, ontologyId); }
   static async load(db: Database, principal: Principal, client?: Sql, ontologies?: readonly string[]) {
     if (!principal.owner) throw new PermissionDenied('Authenticated owner is required');
-    const access = new Access(db, principal as ScopedPrincipal, undefined, ontologies); await access.refresh(client, ontologies); return access;
+    const access = new Access(db, principal as ScopedPrincipal, undefined, ontologies);
+    await access.refresh(client, ontologies);
+    const request = egressScopes.getStore()?.request;
+    if (request && !request.capLoaded && principal.clientId === request.clientId) {
+      // A fresh Access has no nested model scope. Use the initiating client's snapshot.
+      request.cap = access.modelClearance();
+      request.capLoaded = true;
+    }
+    return access;
+  }
+
+  /** Accumulate all reads in a call, including failed operations and independent Access instances. */
+  static measureRequest<T>(db: Database, principal: Principal, operation: () => Promise<T>, finish: (label?: Classification) => void) {
+    const request: RequestReads = { clientId: principal.clientId, capLoaded: !principal.clientId, measurable: true };
+    return egressScopes.run({ ...egressScopes.getStore(), request }, async () => {
+      try {
+        return await operation();
+      } finally {
+        // Validation can fail before the first read. Never replace the original error.
+        if (!request.capLoaded) {
+          try { await Access.load(db, principal); }
+          catch { request.measurable = false; }
+        }
+        finish(requestClassification(request.observed ? [request.observed] : [], request.cap, request.measurable));
+      }
+    });
+  }
+
+  static unmeasuredRead() {
+    const request = egressScopes.getStore()?.request;
+    if (request) request.measurable = false;
   }
   /** Cache hit/miss statistics for this Database instance's epoch-versioned permission snapshot cache. */
   static cacheStats(db: Database) {
@@ -1835,10 +1879,12 @@ export class Access {
       definitionAdministration || this.available(model, kind, name);
     const limited = Boolean(this.modelClearance());
     const enforceCbac = !definitionAdministration || limited;
+    // Full definition administration bypasses property projection.
+    if (!enforceCbac) Access.unmeasuredRead();
     const modelVisible = (item: { classification?: Classification }) => {
       if (!enforceCbac) return true;
       if (!this.canSeeModelData(item.classification)) return false;
-      if (limited) this.observeClassification(item.classification);
+      if (limited || egressScopes.getStore()?.request) this.observeClassification(item.classification);
       return true;
     };
     const ontologyVisible = modelVisible({ classification: model.document.classification });
