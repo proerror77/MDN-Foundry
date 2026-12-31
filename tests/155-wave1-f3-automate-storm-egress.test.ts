@@ -2691,8 +2691,9 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
     assert.equal(await inbox.deliverOne(), true);
     const notificationId = String(queued[0]!.id);
     return { ref, notificationId, deliveryId: queued[0]!.delivery_id, trigger: queued[0]!.trigger,
-      state: () => row(notificationId), send: (allowRetryRejected = false) =>
-        dispatcher().deliverNotification(f.accessA, f.model, { notificationId, allowRetryRejected }) };
+      state: () => row(notificationId), send: (allowRetryRejected = false, minute?: number) =>
+        dispatcher().deliverNotification(f.accessA, f.model, { notificationId, allowRetryRejected },
+          { now: minute === undefined ? undefined : new Date(Date.now() + minute * 60_000) }) };
   };
   // Each sweep starts with a fresh worker connection. Use the worker clock to advance backoff.
   const sweep = async (minutes = 0) => {
@@ -2704,6 +2705,104 @@ async function agentRuleFixture(t: import('node:test').TestContext, dailyDeliver
   };
   return { ...f, dispatcher, target, automation, inbox, register, save, change, trigger, requests, replies, runId, sweep, notify, clientId };
 }
+
+test('agent_run history keeps a failed run closed when a previous dispatcher recorded a webhook refusal', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  const rule = await f.save();
+  const item = await f.trigger();
+  f.replies.push({ status: 200, body: { id: f.runId, status: 'failed' } });
+  assert.equal((await item.send()).businessCode, 'run_failed');
+  await f.automation.pauseRule(f.accessA, f.model, { id: rule.id });
+  await f.dispatcher().registerTarget(f.accessA, f.model, {
+    name: f.target.name, egressType: 'webhook', url: 'https://disabled.invalid/', enabled: false,
+  });
+  // The previous dispatcher refuses the disabled target but rewrites the type on the inbox row.
+  await f.adminDb.query(`UPDATE ${f.schema}.process_notifications
+    SET egress_type='webhook', attempt_count=attempt_count+1, last_http_status=NULL,
+        last_business_code=NULL, last_error='Target is disabled' WHERE id=$1`, [item.notificationId]);
+  assert.ok((await item.state()).agent_binding);
+  await f.dispatcher().deleteTarget(f.accessA, f.model, { name: f.target.name });
+  const current = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true, staticTargets: { default: { url: f.target.url, egressType: 'webhook', enabled: true } },
+  });
+  await assert.rejects(current.deliverNotification(f.accessA, f.model,
+    { notificationId: item.notificationId, allowRetryRejected: true }), /agent run failed/i);
+  assert.equal(f.requests.length, 1);
+  assert.equal((await item.state()).delivery_state, 'rejected');
+});
+
+test('agent_run history keeps the recovery window open through early manual checks', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  for (let i = 0; i < 4; i++) f.replies.push({ status: 429, body: { code: 'run_failed' } });
+  for (let i = 0; i < 7; i++) f.replies.push({ status: 200, body: { id: f.runId, status: 'initializing' } });
+  f.replies.push({ status: 200, body: { id: f.runId, status: 'failed' } });
+  for (const minute of [0, 1, 3, 7, 15]) assert.equal((await f.sweep(minute)).swept, 1);
+  for (const minute of [15.1, 15.2]) assert.equal((await item.send(false, minute)).businessCode, 'initializing');
+  assert.equal((await f.sweep(16)).swept, 0);
+  for (const minute of [16.21, 17.22, 18.23, 19.24, 20.25]) {
+    assert.equal((await f.sweep(minute)).swept, 1, 'minute ' + minute);
+  }
+  assert.equal((await item.state()).last_business_code, 'run_failed');
+  assert.equal((await f.sweep(21.26)).swept, 0);
+  for (const request of f.requests) assert.deepEqual(request, f.requests[0]);
+});
+
+test('agent_run history closes on an initializing receipt six minutes after the first even after a long pause', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  const initializing = { status: 200, body: { id: f.runId, status: 'initializing' } };
+  f.replies.push(initializing, initializing, initializing, { status: 429, body: {} });
+  for (const minute of [0, 4, 6]) assert.equal((await f.sweep(minute)).swept, 1);
+  assert.equal((await f.sweep(7)).swept, 0);
+  assert.equal((await item.send(false, 8)).httpStatus, 429);
+  assert.equal((await f.sweep(20)).swept, 0);
+  assert.equal(f.requests.length, 4);
+});
+
+test('agent_run history distinguishes operator references from a failed receipt', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  for (const receiptId of ['ticket-42', randomUUID(), f.runId]) {
+    const item = await f.trigger();
+    f.replies.push({ status: 200, body: { id: f.runId, status: 'initializing' } },
+      { status: 200, body: { id: f.runId, status: 'failed' } });
+    assert.equal((await item.send()).receiptId, f.runId);
+    await f.dispatcher().reconcileDelivery(f.accessA, f.model, {
+      notificationId: item.notificationId, outcome: 'rejected', httpStatus: 200, businessCode: 'run_failed', receiptId,
+    });
+    const retry = await item.send(true);
+    assert.equal(retry.receiptId, f.runId);
+    assert.equal(retry.businessCode, 'run_failed');
+    await assert.rejects(item.send(true), /agent run failed/i);
+    assert.deepEqual(f.requests.at(-1), f.requests.at(-2));
+  }
+  assert.equal(f.requests.length, 6);
+});
+
+test('agent_run history gives an operator decision no transport slot', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  for (let i = 0; i < 3; i++) f.replies.push({ status: 429, body: {} });
+  f.replies.push({ status: 503, body: {} }, { status: 200, body: { id: f.runId, status: 'initializing' } });
+  for (const minute of [0, 1, 3, 7]) assert.equal((await f.sweep(minute)).swept, 1);
+  await f.dispatcher().reconcileDelivery(f.accessA, f.model, { notificationId: item.notificationId, outcome: 'rejected' },
+    { now: new Date(Date.now() + 8 * 60_000) });
+  assert.equal((await item.send(true, 9)).businessCode, 'initializing');
+  assert.equal((await f.sweep(10.01)).delivered, 1);
+  assert.equal(f.requests.length, 6);
+  const history = await f.inbox.listDeliveryAttempts(f.accessA, { notificationId: item.notificationId });
+  assert.equal(history.length, 7);
+  for (const request of f.requests) assert.deepEqual(request, f.requests[0]);
+});
 
 for (const code of ['EHOSTUNREACH', 'ENETUNREACH']) {
   test('agent_run review keeps an uncertain POST after a late ' + code, async t => {
@@ -3072,11 +3171,13 @@ for (const mode of ['online', 'maintenance'] as const) {
       DROP COLUMN IF EXISTS workflow,
       ADD CHECK (egress_type IN ('webhook','feishu_webhook'));
       ALTER TABLE ${s}.process_notifications DROP COLUMN IF EXISTS agent_binding;
+      ALTER TABLE ${s}.process_notification_delivery_attempts DROP COLUMN IF EXISTS operator_reconciliation;
       DELETE FROM ${s}.schema_migrations WHERE id='0.20.3-agent-run-egress'`);
     await upgradePublicationStorage(f.adminDb, { mode });
     await upgradePublicationStorage(f.adminDb, { mode });
     await assertOwnerIsolation(f.rlsDb);
     await f.adminDb.query(`SELECT agent_binding FROM ${s}.process_notifications LIMIT 0`);
+    await f.adminDb.query(`SELECT operator_reconciliation FROM ${s}.process_notification_delivery_attempts LIMIT 0`);
     await f.register();
     assert.equal((await f.dispatcher().listTargets(f.accessA, f.model))[0]!.workflow, f.target.workflow);
   });
