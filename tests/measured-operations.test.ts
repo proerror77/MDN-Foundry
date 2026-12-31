@@ -146,7 +146,7 @@ test('measured responses on HTTP and MCP', async t => {
   const graph = new Objects(db, model, writer);
   const object = { type, id: 'one' }, other = { type, id: 'two' };
   for (const ref of [object, other]) {
-    await graph.create(ref, { id: ref.id, specialField: 'sample', coordinates: { lat: 1, lng: 2 } });
+    await graph.create(ref, { id: ref.id, specialField: 'sample-OnlyWithFieldMark', coordinates: { lat: 1, lng: 2 } });
   }
   await graph.link({ type: 'SampleRelation', from: object, to: other });
   await new Applications(db).saveView(writer, model, { type, title: 'Sample', properties: ['specialField'], links: [link], actions: ['SampleCommand'], revision: 0 });
@@ -311,6 +311,16 @@ test('measured responses on HTTP and MCP', async t => {
       [principal.owner, missing]);
   };
   await hide(['catalogue']);
+  await t.test('request-only publication metadata leaves internal model egress unchanged', async () => {
+    const access = await Access.load(db, principal);
+    let requestLabel: Classification | undefined;
+    const measured = await Access.measureRequest(db, principal, () =>
+      access.measureEgress(async () => access.describe(model), internal), value => { requestLabel = value; });
+    assert.equal(measured.result.id, document.id);
+    assert.deepEqual(measured.result.objectTypes, []);
+    checkLabel(requestLabel, catalogue, 'publication identity');
+    checkLabel(measured.classification, internal, 'internal model');
+  });
   for (const [mode, input] of Object.entries({ index: {}, search: { query: type }, exact: { names: [type] } })) {
     await t.test('filtered discovery still names its ontology in ' + mode, async () => {
       const result = await callTool('describe_ontology', input);
@@ -328,12 +338,21 @@ test('measured responses on HTTP and MCP', async t => {
     await t.test('classified names in results and errors without ' + missing.join(', '), async () => {
       await hide(missing);
       const missed: string[] = [];
+      const onlyFieldHidden = missing.length === 1 && missing[0] === 'field';
+      const masked = new Set<string>();
       const verify = (operation: string, body: string, classification?: Classification) => {
+        if (onlyFieldHidden) {
+          assert.doesNotMatch(body, /sample-OnlyWithFieldMark/, operation);
+          if (body.includes('specialField')) {
+            masked.add(operation);
+            if (!classification || classification.compartments.includes('field')) missed.push(operation + ' raised a masked field');
+          }
+        }
         if (!classification) return; // Unknown labels already prevent model forwarding.
         for (const [name, compartment] of Object.entries(classifiedNames)) {
-          // An invalid time series reference echoes the input field even if it
-          // does not exist. The control below checks both responses and labels.
-          if (name === 'specialField' && operation.replace(/^ontology_/, '') === 'read_time_series') continue;
+          // A masked key has no value. Time series errors also echo unknown
+          // names, which the control below checks on both transports.
+          if (name === 'specialField' && missing.includes('field')) continue;
           if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
         }
       };
@@ -344,6 +363,13 @@ test('measured responses on HTTP and MCP', async t => {
       for (const [name, input] of Object.entries(tools)) {
         const result = await callTool(name, input);
         verify(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
+      }
+      if (onlyFieldHidden) {
+        const both = ['read_object', 'follow_links', 'follow_links_batch', 'explore_graph', 'map_objects', 'evaluate_set',
+          'read_time_series', 'read_as_of', 'follow_as_of', 'read_materialization'];
+        for (const name of [...both, ...both.map(service => 'ontology_' + service), 'query_ontology', 'execute_ontology']) {
+          assert.ok(masked.has(name), name + ' must exercise a masked key or property error');
+        }
       }
       assert.deepEqual(missed, []);
     });
@@ -376,14 +402,14 @@ test('measured responses on HTTP and MCP', async t => {
     checkLabel(result._meta?.['mdn.foundry/classification'], aggregate, 'select id');
   });
   for (const at of [undefined, asOf]) {
-    await t.test('masked interface column names contribute their own label' + (at ? ' in history' : ''), async () => {
+    await t.test('masked interface column names alone do not change the label' + (at ? ' in history' : ''), async () => {
       await hide(['field']);
       const result = await callTool('query_ontology', { query: { type: 'SampleIdentity', asOf: at } });
       assert.ok(!result.isError, JSON.stringify(result.content));
       const page = JSON.parse((result.content as { text: string }[])[0]!.text);
       assert.ok(page.items.length > 0);
       assert.equal(page.items[0].properties.maskedAlias, null);
-      assert.ok(result._meta?.['mdn.foundry/classification']?.compartments.includes('alias'));
+      checkLabel(result._meta?.['mdn.foundry/classification'], aggregate, 'masked interface field');
     });
   }
 });

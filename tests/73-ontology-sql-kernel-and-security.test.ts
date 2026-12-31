@@ -325,10 +325,11 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     await t.test('preserve model egress for ' + relation, async () => {
       const access = await Access.load(db, alicePrincipal, undefined, [sqlSuiteDoc.id]);
       const clearance: Classification = { sensitivity: 'INTERNAL', compartments: [] };
-      const measured = await access.measureEgress(() => executeOntologySql({
+      let requestLabel: Classification | undefined;
+      const measured = await Access.measureRequest(db, alicePrincipal, () => access.measureEgress(() => executeOntologySql({
         db, model, access, graph: new Objects(db, model, access), kernel,
         query: 'SELECT * FROM "' + relation + '"',
-      }), clearance);
+      }), clearance), label => { requestLabel = label; });
       if (relation === 'Item') {
         assert.equal(measured.result.rows.length, 2);
         assert.ok(measured.result.rows.every(row => row.restrictedCost === null));
@@ -336,6 +337,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
         assert.deepEqual(measured.result.rows, []);
       }
       assert.deepEqual(measured.classification, clearance);
+      assert.deepEqual(requestLabel, relation === 'Item' ? clearance : { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] });
     });
   }
 
@@ -562,7 +564,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
     assert.ok(columns.some((column: { name: string }) => column.name === field), field);
     assert.ok(rows.length > 0 && rows.every((row: Record<string, unknown>) => row[field] === null), field);
     const label = result._meta?.['mdn.foundry/classification'];
-    if (label?.sensitivity !== 'CONFIDENTIAL' || !label.compartments.includes('SEC')) failures.push(field);
+    if (!label || label.compartments.includes('SEC')) failures.push(field);
   }
   const denied = (await mcpCall('tools/call', {
     name: 'query_ontology_sql', arguments: { query: 'SELECT * FROM "DeniedSummary"' },
@@ -572,10 +574,9 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
   assert.deepEqual(empty.rows, []);
   assert.ok(empty.columns.some((column: { name: string }) => column.name === 'detail'));
   if (!isDeepStrictEqual(denied._meta?.['mdn.foundry/classification'],
-    { sensitivity: 'RESTRICTED', compartments: ['DETAIL', 'SUMMARY'] })) failures.push('denied type');
+    { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] })) failures.push('denied type');
   assert.equal(mcpSqlPayload.rows[0]?.total, 3);
   const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
-  const sensitive: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['COST'] };
   const counts = [
     ['objectTypes', 'Item', internal],
     ['objectTypes', 'DeniedSummary', { sensitivity: 'CONFIDENTIAL', compartments: ['SUMMARY'] }],
@@ -620,14 +621,15 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
       if (kind === 'visible') assert.doesNotMatch(content, /restrictedCost/);
       else assert.match(content, /restrictedCost/);
       if (kind === 'plan') assert.match(JSON.parse(content).explainPlan, /restrictedCost/);
-      const expected = kind === 'visible' ? internal : sensitive;
+      // A null cell, plan or error can include a masked property name without its value.
+      const expected = internal;
       if (!isDeepStrictEqual(label, expected)) failures.push(transport + ' ' + kind + ' ' + JSON.stringify(label));
-      if (label && !isDeepStrictEqual(requestClassification([label], internal), kind === 'visible' ? internal : undefined)) failures.push(transport + ' cap ' + kind);
+      if (label && !isDeepStrictEqual(requestClassification([label], internal), internal)) failures.push(transport + ' cap ' + kind);
     }
   }
   const fn = (await mcpCall('tools/call', { name: 'evaluate_ontology', arguments: { function: 'ListItems', input: {} } }, '/mcp/admin')).result!;
   assert.ok(!fn.isError, fn.content?.[0]?.text);
   assert.match(fn.content![0]!.text, /restrictedCost/);
-  if (!isDeepStrictEqual(fn._meta?.['mdn.foundry/classification'], sensitive)) failures.push('SQL Function');
+  if (!isDeepStrictEqual(fn._meta?.['mdn.foundry/classification'], internal)) failures.push('SQL Function');
   assert.deepEqual(failures, []);
 });
