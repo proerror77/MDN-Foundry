@@ -9,6 +9,8 @@ Starting with **MDN Foundry `0.12.0`**, `@mdn-foundry/engine` packages only the 
 
 ## Foundry distribution
 
+Raise the patch version for every release sent to the Apollo Hub. Build metadata does not change SemVer precedence.
+
 Successful `main` pushes retain the exact three verified packs and their manifest as the `foundry-release-packs` workflow artifact:
 
 - `mdn-foundry-engine-<version>.tgz`
