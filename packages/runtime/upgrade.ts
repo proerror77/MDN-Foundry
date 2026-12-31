@@ -58,6 +58,7 @@ import {
 } from './quarantine.js';
 import { Ontology } from '../ontology/model.js';
 import { Database } from './database.js';
+import { initializeDatabase } from './schema.js';
 import { ownerIsolationPolicyForTable } from './owner-isolation.js';
 import { queryUsageDdl } from './query-usage.js';
 import { resource, type Requirement } from './access.js';
@@ -92,7 +93,7 @@ export interface StorageUpgradeClassification {
 export interface StorageUpgradeOptions extends OnlineMigrationOptions {
   /**
    * - `maintenance` (default): permits offline legacy table rewrites (`ACCESS EXCLUSIVE` locks and backfill)
-   *   and runs `db.initialize()` to apply any pending DDL.
+   *   and runs `initializeDatabase(db)` to apply any pending DDL.
    * - `online`: zero-locking verification & expand-only migration path for modern schemas serving live traffic.
    *   Verifies via read-only `pg_attribute` catalog queries that all required core tables/columns exist and
    *   zero legacy rewrites or backfills are pending, runs only lock-bounded additive expand migrations
@@ -2389,7 +2390,7 @@ export async function classifyPublicationStorageUpgrade(db: Database): Promise<S
 /**
  * Upgrades publication storage in place.
  *
- * - Default (`mode: 'maintenance'`): preserves offline legacy table rewrites, full `db.initialize()`, and release backfill.
+ * - Default (`mode: 'maintenance'`): preserves offline legacy table rewrites, full `initializeDatabase(db)`, and release backfill.
  * - Zero-downtime (`mode: 'online'`): verifies via read-only `pg_attribute` catalog inspection that all required core
  *   tables/columns exist and no legacy rewrite/backfill is pending, applies only lock-bounded additive expand migrations
  *   without touching active core tables, and fails closed with `Conflict` if maintenance DDL is needed.
@@ -2418,7 +2419,7 @@ export async function upgradePublicationStorage(
 
   const maintenanceOpts = resolveOnlineMigrationOptions(options);
   if (classification.freshDatabase) {
-    await db.initialize();
+    await initializeDatabase(db);
     await expandWorkflowRevisionProvenance(db, maintenanceOpts);
     for (const step of CURRENT_ONLINE_SCHEMA_STEPS) await recordSchemaMigration(db, step);
     return {
@@ -2449,7 +2450,7 @@ export async function upgradePublicationStorage(
       DROP INDEX IF EXISTS ${db.schema}.links_single_from;
       DROP INDEX IF EXISTS ${db.schema}.links_single_to;`, [], client);
   });
-  await db.initialize();
+  await initializeDatabase(db);
   // IF NOT EXISTS cannot verify columns or resume a pending check before the ledger is sealed.
   await expandWorkflowRevisionProvenance(db, maintenanceOpts);
   await expandAgentRunEgress(db, maintenanceOpts);

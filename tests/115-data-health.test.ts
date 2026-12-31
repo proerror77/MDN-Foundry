@@ -29,6 +29,7 @@ import {
   dataHealthSeriesId,
 } from '../packages/runtime/data-health.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { MachineryExecution } from '../packages/runtime/machinery-execution.js';
 import { MachineryWatchPlanner } from '../packages/runtime/machinery-watch.js';
@@ -184,7 +185,7 @@ async function setupEnv() {
   };
 
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const capabilities = {
       ...assembleRuntime(
         db,

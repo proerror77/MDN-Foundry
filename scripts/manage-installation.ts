@@ -9,6 +9,7 @@ import type { Installation } from '../packages/runtime/installation.js';
 import { configuredDataConnectionOptions } from '../packages/runtime/data-connections.js';
 import { loadCustomerSolution, SolutionInstaller } from '../packages/runtime/solution-packages.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { upgradePublicationStorage, type StorageUpgradeMode } from '../packages/runtime/upgrade.js';
@@ -83,7 +84,7 @@ export async function manageInstallation(installation: Installation, [command, a
           if (mode === 'online') {
             console.log(JSON.stringify({ mode, applied: upgradeResult.applied, skipped: upgradeResult.skipped, lockRetries: upgradeResult.lockRetries }));
           }
-        } else await adminOrPrimary.initialize();
+        } else await initializeDatabase(adminOrPrimary);
         await setGrants(adminOrPrimary, publisher.owner, [{ resource: model.document.id, permission: 'manage_definition' }]);
       } else if (command === 'enable-owner-isolation') {
         console.log(JSON.stringify(await installOwnerIsolation(adminOrPrimary)));

@@ -18,6 +18,7 @@ import {
 } from '../packages/runtime/agent-catalogue.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -310,7 +311,7 @@ test('154.1: OSv2 Derived Properties (linked.where, coalesce, compare, case, sca
   assert.ok(connection, 'EIGOS_TEST_DATABASE_URL is required');
   const schema = 'eigos_154_1_' + randomUUID().replaceAll('-', '');
   const db = new Database(connection, schema);
-  await db.initialize();
+  await initializeDatabase(db);
 
   try {
     const doc = buildRiskOntologyDoc();
@@ -498,7 +499,7 @@ test('154.2: Cross-release HITL Scenario review/approval/merge continuity & zero
   assert.ok(connection, 'EIGOS_TEST_DATABASE_URL is required');
   const schema = 'eigos_154_2_' + randomUUID().replaceAll('-', '');
   const db = new Database(connection, schema);
-  await db.initialize();
+  await initializeDatabase(db);
 
   try {
     const docV1 = buildRiskOntologyDoc('1.0.0');
@@ -875,7 +876,7 @@ test('154.3: Hybrid Lexical + Bilingual Concept + Vector RRF Ontology Discovery 
   assert.ok(connection);
   const schema = 'eigos_154_3_' + randomUUID().replaceAll('-', '');
   const db = new Database(connection, schema);
-  await db.initialize();
+  await initializeDatabase(db);
   try {
     const metadata = new Metadata(db, doc.id);
     const runtime = assembleRuntime(

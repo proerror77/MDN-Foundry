@@ -16,6 +16,7 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { DataHealthEngine } from '../packages/runtime/data-health.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import {
   DATASET_TABLES,
   Datasets,
@@ -148,7 +149,7 @@ async function createEnv(owner = 'ds-owner-a', extraOwners: string[] = []) {
   };
 
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     await initializeDatasets(db);
     const metadata = new Metadata(db, testOntology.id);
     const capabilities = assembleRuntime(

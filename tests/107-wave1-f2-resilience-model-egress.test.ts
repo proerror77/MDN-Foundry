@@ -2356,6 +2356,7 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
   const distCompute = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/compute-registry.js')).href);
   const distComponentModels = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/component-models.js')).href);
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
   const distObjects = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/objects.js')).href);
@@ -2366,7 +2367,7 @@ test('6. Compiled dist/engine runtime verification: PG17 + loopback HTTP mock Ag
   t.after(async () => {
     try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const ledger = await startMockAgentsLedger(t);
   const provider = await startMockModelProvider(t);
@@ -3001,6 +3002,7 @@ test('9. Two-service compatible FOUNDRY_AGENTS_BUDGET_URL harness (supports both
   const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
   const distCompute = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/compute-registry.js')).href);
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
   const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
@@ -3024,7 +3026,7 @@ test('9. Two-service compatible FOUNDRY_AGENTS_BUDGET_URL harness (supports both
   t.after(async () => {
     try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const gateway = distModelEgress.configuredModelEgress(db, { env: envCopy });
   const runtime = distAssembly.assembleRuntime(db, [], new Map(), new Map(), { modelEgress: gateway });
@@ -3208,6 +3210,7 @@ test('10. Fix Round 1 audit regressions over compiled dist/engine + PG17: Worker
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
   const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
@@ -3239,7 +3242,7 @@ test('10. Fix Round 1 audit regressions over compiled dist/engine + PG17: Worker
   t.after(async () => {
     try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const ledger = await startMockAgentsLedger(t);
   const provider = await startMockModelProvider(t);
@@ -3453,7 +3456,7 @@ test('10. Fix Round 1 audit regressions over compiled dist/engine + PG17: Worker
   t.after(async () => {
     try { await freshDb.query(`DROP SCHEMA IF EXISTS ${freshDb.schema} CASCADE`); } finally { await freshDb.close(); }
   });
-  await freshDb.initialize();
+  await initializeDatabase(freshDb);
   const replayFreshDb = await runNodeChild(egressChildScript, [freshSchema, ledger.baseUrl, provider.baseUrl, JSON.stringify(restartReq), 'retry']);
   assert.equal(replayFreshDb.code, 0, replayFreshDb.stderr);
   const replayFreshJson = JSON.parse(replayFreshDb.stdout.trim()) as Record<string, unknown>;
@@ -3748,6 +3751,7 @@ test('11. Fix Round 2 audit regressions over compiled dist/engine + PG17: truste
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
   const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
@@ -3763,7 +3767,7 @@ test('11. Fix Round 2 audit regressions over compiled dist/engine + PG17: truste
   t.after(async () => {
     try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const ledger = await startMockAgentsLedger(t);
   const provider = await startMockModelProvider(t);
@@ -4259,6 +4263,7 @@ test('12. Fix Round 3 audit regressions over compiled dist/engine + PG17: immuta
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
   const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
@@ -4287,7 +4292,7 @@ test('12. Fix Round 3 audit regressions over compiled dist/engine + PG17: immuta
     t.after(async () => {
       try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
     });
-    await db.initialize();
+    await initializeDatabase(db);
     const def = {
       id: 'AuditR3Fixture',
       version: '1',
@@ -4617,6 +4622,7 @@ test('13. Fix Round 4 audit regressions over compiled dist/engine + PG17: atomic
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
   const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
@@ -4630,7 +4636,7 @@ test('13. Fix Round 4 audit regressions over compiled dist/engine + PG17: atomic
     t.after(async () => {
       try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
     });
-    await db.initialize();
+    await initializeDatabase(db);
     const def = {
       id: 'AuditR4Fixture',
       version: '1',
@@ -5045,6 +5051,7 @@ test('14. Round-5 Audit Regressions (compiled dist/engine + PG17): atomic 3-stat
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distMetadata = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/metadata.js')).href);
   const distAccess = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/access.js')).href);
   const distAssembly = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/assembly.js')).href);
@@ -5057,7 +5064,7 @@ test('14. Round-5 Audit Regressions (compiled dist/engine + PG17): atomic 3-stat
   t.after(async () => {
     try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const ledger = await startMockAgentsLedger(t);
   const provider = await startMockModelProvider(t);
@@ -5349,6 +5356,7 @@ test('15. Round-6 Audit Regressions (compiled dist/engine + PG17): independent o
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
   const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
 
@@ -5360,7 +5368,7 @@ test('15. Round-6 Audit Regressions (compiled dist/engine + PG17): independent o
     try { await db.query(`DROP ROLE IF EXISTS ${restrictedRole}`); } catch {}
     await db.close();
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const ledger = await startMockAgentsLedger(t);
   const provider = await startMockModelProvider(t);
@@ -5643,12 +5651,13 @@ test('16. Round-7 double-fault recovery on unconfirmed tentative claims, >200-en
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
   const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
 
   const schema = `eigos_f2_r7_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   const extraDbsR7: Array<{ close: () => Promise<void> }> = [];
   let restrictedRoleToDrop: string | null = null;
   t.after(async () => {
@@ -6135,12 +6144,13 @@ test('17. Round-8 P1 regressions (compiled dist/engine + PG17): claim-version re
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
   const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
 
   const schema = `eigos_f2_r8_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
   const extraDbsR8: Array<{ close: () => Promise<void> }> = [];
   t.after(async () => {
@@ -6641,12 +6651,13 @@ test('18. Round-9 P1/P2 regressions (compiled dist/engine + PG17): reservation-f
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
   const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
 
   const schema = `eigos_f2_r9_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
   const extraDbsR9: Array<{ close: () => Promise<void> }> = [];
   t.after(async () => {
@@ -7209,12 +7220,13 @@ test('19. Round-10 P1/P2 regressions (compiled dist/engine + PG17): omitted prov
   }
 
   const distDatabase = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href);
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href);
   const distUpgrade = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href);
   const distModelEgress = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href);
 
   const schema = `eigos_f2_r10_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const adminDb = new distDatabase.Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   await distUpgrade.upgradePublicationStorage(adminDb, { mode: 'online' });
   const extraDbsR10: Array<{ close: () => Promise<void> }> = [];
   t.after(async () => {
@@ -7635,6 +7647,7 @@ test('19. Round-10 P1/P2 regressions (compiled dist/engine + PG17): omitted prov
 test('20. Round-11 P1/P2 regressions (compiled dist/engine + PG17): affirmative exact tenant_id on authoritative GETs, wrong-tenant/mixed/contradictory ledger entries fail closed, no .trim() on IDs across all 4 paths, and strict POST /reconcile outcome & usage equality', async t => {
   const distRoot = resolve('dist/engine');
   const distDbMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href) as typeof import('../packages/runtime/database.js');
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href) as typeof import('../packages/runtime/schema.js');
   const distUpgradeMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href) as typeof import('../packages/runtime/upgrade.js');
   const distLedgerMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/agents-budget-ledger.js')).href) as typeof import('../packages/runtime/agents-budget-ledger.js');
   const distEgressMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href) as typeof import('../packages/runtime/model-egress.js');
@@ -7652,7 +7665,7 @@ test('20. Round-11 P1/P2 regressions (compiled dist/engine + PG17): affirmative 
       await adminDb.close();
     }
   });
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   await distUpgradeMod.upgradePublicationStorage(adminDb, { mode: 'online' });
 
   const ledger = await startMockAgentsLedger(t);
@@ -8210,6 +8223,7 @@ test('21. Round-12 P1/P2 regressions (compiled dist/engine + PG17): full-page le
     return;
   }
   const distDbMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href) as typeof import('../packages/runtime/database.js');
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href) as typeof import('../packages/runtime/schema.js');
   const distUpgradeMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href) as typeof import('../packages/runtime/upgrade.js');
   const distLedgerMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/agents-budget-ledger.js')).href) as typeof import('../packages/runtime/agents-budget-ledger.js');
   const distEgressMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href) as typeof import('../packages/runtime/model-egress.js');
@@ -8227,7 +8241,7 @@ test('21. Round-12 P1/P2 regressions (compiled dist/engine + PG17): full-page le
       await adminDb.close();
     }
   });
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   await distUpgradeMod.upgradePublicationStorage(adminDb, { mode: 'online' });
 
   const ledger = await startMockAgentsLedger(t);
@@ -8839,6 +8853,7 @@ test('22. Round-13 P1/P2 regressions (compiled dist/engine + PG17): authoritativ
     return;
   }
   const distDbMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href) as typeof import('../packages/runtime/database.js');
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href) as typeof import('../packages/runtime/schema.js');
   const distUpgradeMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href) as typeof import('../packages/runtime/upgrade.js');
   const distLedgerMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/agents-budget-ledger.js')).href) as typeof import('../packages/runtime/agents-budget-ledger.js');
   const distEgressMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href) as typeof import('../packages/runtime/model-egress.js');
@@ -8856,7 +8871,7 @@ test('22. Round-13 P1/P2 regressions (compiled dist/engine + PG17): authoritativ
       await adminDb.close();
     }
   });
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   await distUpgradeMod.upgradePublicationStorage(adminDb, { mode: 'online' });
 
   const ledger = await startMockAgentsLedger(t);
@@ -9285,7 +9300,7 @@ test('22. Round-13 P1/P2 regressions (compiled dist/engine + PG17): authoritativ
         await mirrorDb.close();
       }
     });
-    await mirrorDb.initialize();
+    await initializeDatabase(mirrorDb);
     await distUpgradeMod.upgradePublicationStorage(mirrorDb, { mode: 'online' });
 
     await assert.rejects(
@@ -9657,6 +9672,7 @@ test('22. Round-13 P1/P2 regressions (compiled dist/engine + PG17): authoritativ
 test('23. Round-14 P1/P2 regressions (compiled dist/engine + PG17): unified session.fail/cancel authoritative GET gate, atomic terminal CAS under concurrent session.succeed vs refresh GET, pre-forward & commit provider_request_id enforcement, parent & fresh incomplete mirror hydration without premature NULL sealing, duplicate ledger released/held validation, PG CHECK metadata fallback stays pending & repairable, and incomplete mirror CHECK no-op fails closed', async t => {
   const distRoot = resolve('dist/engine');
   const distDbMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/database.js')).href) as typeof import('../packages/runtime/database.js');
+  const { initializeDatabase } = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/schema.js')).href) as typeof import('../packages/runtime/schema.js');
   const distUpgradeMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/upgrade.js')).href) as typeof import('../packages/runtime/upgrade.js');
   const distLedgerMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/agents-budget-ledger.js')).href) as typeof import('../packages/runtime/agents-budget-ledger.js');
   const distEgressMod = await import(pathToFileURL(resolve(distRoot, 'packages/runtime/model-egress.js')).href) as typeof import('../packages/runtime/model-egress.js');
@@ -9674,7 +9690,7 @@ test('23. Round-14 P1/P2 regressions (compiled dist/engine + PG17): unified sess
       await adminDb.close();
     }
   });
-  await adminDb.initialize();
+  await initializeDatabase(adminDb);
   await distUpgradeMod.upgradePublicationStorage(adminDb, { mode: 'online' });
 
   const ledger = await startMockAgentsLedger(t);
@@ -10007,7 +10023,7 @@ test('23. Round-14 P1/P2 regressions (compiled dist/engine + PG17): unified sess
         await parentMirrorDb.close();
       }
     });
-    await parentMirrorDb.initialize();
+    await initializeDatabase(parentMirrorDb);
     await distUpgradeMod.upgradePublicationStorage(parentMirrorDb, { mode: 'online' });
     await parentMirrorDb.query(
       `INSERT INTO ${parentMirrorDb.schema}.model_egress_reconciliations
@@ -10059,7 +10075,7 @@ test('23. Round-14 P1/P2 regressions (compiled dist/engine + PG17): unified sess
         await omitMirrorDb.close();
       }
     });
-    await omitMirrorDb.initialize();
+    await initializeDatabase(omitMirrorDb);
     await distUpgradeMod.upgradePublicationStorage(omitMirrorDb, { mode: 'online' });
     await assert.rejects(
       makeFreshGw(omitMirrorDb).gw.begin({
@@ -10270,7 +10286,7 @@ test('23. Round-14 P1/P2 regressions (compiled dist/engine + PG17): unified sess
         await mDb.close();
       }
     });
-    await mDb.initialize();
+    await initializeDatabase(mDb);
     await distUpgradeMod.upgradePublicationStorage(mDb, { mode: 'online' });
     await assert.rejects(
       makeFreshGw(mDb).gw.begin({

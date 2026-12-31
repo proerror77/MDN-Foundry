@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { Conflict, NotFound, PermissionDenied, digest, type Principal } from '../../../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../../../packages/runtime/access.js';
 import { Database } from '../../../packages/runtime/database.js';
+import { initializeDatabase } from '../../../packages/runtime/schema.js';
 import { PublishedOntology } from '../../../packages/runtime/metadata.js';
 import { objectPolicySchema } from '../../../packages/runtime/security.js';
 import {
@@ -49,7 +50,7 @@ test('publishes only the authorized results of the pinned Ballista staged job', 
   const schema = 'eigos_ballista_' + randomUUID().replaceAll('-', '');
   const db = new Database(connection, schema);
   t.after(() => db.close());
-  await db.initialize();
+  await initializeDatabase(db);
   await initializeQueryExecution(db);
   const installation = { tenantId: randomUUID(), installationId: 'isolated-p5' };
   const principal: Principal = { owner: 'user:fixture-owner', clientId: 'fixture-client', scopes: ['ontology:read'] };

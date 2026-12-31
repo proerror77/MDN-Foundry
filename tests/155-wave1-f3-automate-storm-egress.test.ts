@@ -25,6 +25,7 @@ import {
 } from '../packages/runtime/automate-guardrails.js';
 import { Automation } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ModelEgress } from '../packages/runtime/model-egress.js';
 import {
@@ -170,7 +171,7 @@ async function createRlsFixture(doc: OntologyDocument = testOntology) {
   };
 
   try {
-    await adminDb.initialize();
+    await initializeDatabase(adminDb);
     const { tables } = await installOwnerIsolation(adminDb);
     for (const table of tables) {
       await adminDb.query(`ALTER TABLE ${adminDb.schema}.${table} FORCE ROW LEVEL SECURITY`);

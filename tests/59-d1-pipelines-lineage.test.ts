@@ -9,6 +9,7 @@ import { Access, businessGrants, resource, setGrants } from '../packages/runtime
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { DataConnections, InputSnapshots, parseCsvRecordsWithLines } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { EntityResolution } from '../packages/runtime/entity-resolution.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -127,7 +128,7 @@ async function classifiedFixture() {
     finally { await db.close(); }
   };
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const metadata = new Metadata(db, classifiedDefinition.id);
     const capabilities = assembleRuntime(
       db,

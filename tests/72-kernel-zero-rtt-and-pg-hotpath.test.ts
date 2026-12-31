@@ -14,6 +14,7 @@ import { timeSeriesRefJsonSchema } from '../packages/ontology/time-series.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import {
   aggregateWithKernel,
   evaluateWithKernel,
@@ -273,7 +274,7 @@ async function setupSuiteFixture() {
     }
   };
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const metadata = new Metadata(db, suiteDocument.id);
     const runtime = assembleRuntime(db, new Ontology(suiteDocument).resolvedDocument.functionTypes, new Map(), new Map());
     await setGrants(db, 'zrtt-publisher', [{ resource: suiteDocument.id, permission: 'manage_definition' }]);
@@ -1007,7 +1008,7 @@ test('ProcessLog queries push down target objectType into edit_history_process_c
   const db = new Database(url, schema);
   let rlsDb: Database | undefined;
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const doc: OntologyDocument = {
       id: 'ProcessLogPerfSuite',
       version: '1',

@@ -16,6 +16,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { evaluateWithKernel, KernelClient } from '../packages/runtime/kernel/client.js';
 import { compileSet } from '../packages/runtime/kernel/plan.js';
 import { KernelRegistry } from '../packages/runtime/kernel/registry.js';
@@ -257,7 +258,7 @@ test('122b: plan.ts CBAC alignment emits $compartments subset without modelClear
   t.after(async () => {
     try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const doc = makeDoc('CbacOps', '1');
   const metadata = new Metadata(db, doc.id);
@@ -459,7 +460,7 @@ test('122c: Rust kernel binary env precedence (FOUNDRY_KERNEL_* > MDN_FOUNDRY_KE
     rmSync(dataDir, { recursive: true, force: true });
     try { await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const doc1 = makeDoc('CkptOps', '1');
   const doc2 = makeDoc('CkptOps', '2');
@@ -523,7 +524,7 @@ test('122d: End-to-end PG + Rust kernel hardening (SQL sandbox, edge scopes, Sce
       await db.close();
     }
   });
-  await db.initialize();
+  await initializeDatabase(db);
   await initializeTimeSeries(db);
 
   const doc = makeDoc('HardOps', '1');

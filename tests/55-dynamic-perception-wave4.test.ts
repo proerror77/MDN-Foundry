@@ -12,6 +12,7 @@ import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { ExecutionTrace, initializeExecutionTrace } from '../packages/runtime/execution-trace.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -155,7 +156,7 @@ async function wave4Fixture() {
     try { await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE'); } finally { await db.close(); }
   };
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     await initializeActionUndo(db);
     await initializeEffects(db);
     await initializeAutomation(db);

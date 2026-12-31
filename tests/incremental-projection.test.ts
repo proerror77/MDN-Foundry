@@ -14,6 +14,7 @@ import { OntologyAgent } from '../packages/runtime/agent.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { CityConfirmationRequired } from '../packages/runtime/clarification.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Governance } from '../packages/runtime/governance.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -297,7 +298,7 @@ async function createTestEnv(ontologyId: string, embedOverride?: (text: string) 
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   const schema = 'eigos_proj_' + randomUUID().replaceAll('-', '');
   const db = new Database(url, schema);
-  await db.initialize();
+  await initializeDatabase(db);
   const metadata = new Metadata(db, ontologyId);
   const makeRuntime = (doc: OntologyDocument) => {
     const embedDef = doc.functionTypes.find(f => f.apiName === 'embedBookingText')! as OntologyDocument['functionTypes'][number] & {
@@ -1540,7 +1541,7 @@ test('Zero-downtime online storage upgrade classification and fail-closed guard'
     // 2. Once initialized (modern schema), classification becomes 'online' and online upgrade succeeds
     // WITHOUT acquiring ACCESS EXCLUSIVE locks — proven by holding active ACCESS SHARE locks on
     // objects, releases, links, and tasks concurrently on a second PG connection!
-    await rawDb.initialize();
+    await initializeDatabase(rawDb);
     const modernClass = await classifyPublicationStorageUpgrade(rawDb);
     assert.equal(modernClass.mode, 'online');
     assert.equal(modernClass.freshDatabase, false);

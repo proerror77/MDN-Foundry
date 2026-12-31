@@ -21,11 +21,12 @@ const load = <T>(path: string): Promise<T> => import(pathToFileURL(join(engineRo
 
 test('unchanged Engine reuses a signed prepared receipt and rejects competing native prepares under the publication lock', async t => {
   const [
-    { Database }, { Metadata }, { Ontology }, { loadInstallation }, { SolutionInstaller, packageSolution },
+    { Database }, { initializeDatabase }, { Metadata }, { Ontology }, { loadInstallation }, { SolutionInstaller, packageSolution },
     { trialScenariosSchema }, { Access, businessGrants, setGrants }, { Objects }, { digest },
     { createHostApp }, { readConfig },
   ] = await Promise.all([
     load<typeof import('../../packages/runtime/database.js')>('packages/runtime/database.js'),
+    load<typeof import('../../packages/runtime/schema.js')>('packages/runtime/schema.js'),
     load<typeof import('../../packages/runtime/metadata.js')>('packages/runtime/metadata.js'),
     load<typeof import('../../packages/ontology/model.js')>('packages/ontology/model.js'),
     load<typeof import('../../packages/runtime/installation.js')>('packages/runtime/installation.js'),
@@ -96,7 +97,7 @@ test('unchanged Engine reuses a signed prepared receipt and rejects competing na
     try { await db.query(`DROP SCHEMA ${db.schema} CASCADE`); }
     finally { await Promise.all([db.close(), reader.close()]); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
   const bindings = installation.assemble(db);
   const meta = new Metadata(db, ontology);
   const observed = new Metadata(reader, ontology);
@@ -255,11 +256,12 @@ test('unchanged Engine reuses a signed prepared receipt and rejects competing na
 
 test('supersede_prepared_solution_upgrade fails closed on all negative cases and completes the Blocker 2 stale-suite re-prepare flow on unchanged Engine', async t => {
   const [
-    { Database }, { Metadata }, { Ontology }, { loadInstallation }, { SolutionInstaller, packageSolution },
+    { Database }, { initializeDatabase }, { Metadata }, { Ontology }, { loadInstallation }, { SolutionInstaller, packageSolution },
     { trialScenariosSchema }, { Access, businessGrants, setGrants }, { Objects }, { digest },
     { createHostApp }, { readConfig }, { installOwnerIsolation },
   ] = await Promise.all([
     load<typeof import('../../packages/runtime/database.js')>('packages/runtime/database.js'),
+    load<typeof import('../../packages/runtime/schema.js')>('packages/runtime/schema.js'),
     load<typeof import('../../packages/runtime/metadata.js')>('packages/runtime/metadata.js'),
     load<typeof import('../../packages/ontology/model.js')>('packages/ontology/model.js'),
     load<typeof import('../../packages/runtime/installation.js')>('packages/runtime/installation.js'),
@@ -332,7 +334,7 @@ test('supersede_prepared_solution_upgrade fails closed on all negative cases and
     try { await db.query(`DROP SCHEMA ${db.schema} CASCADE`); }
     finally { await Promise.all([db.close(), reader.close()]); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
   const bindings = installation.assemble(db);
   const meta = new Metadata(db, ontology);
   const observed = new Metadata(reader, ontology);

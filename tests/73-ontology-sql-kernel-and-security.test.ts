@@ -16,6 +16,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { KernelClient, KernelFailed } from '../packages/runtime/kernel/client.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
@@ -215,7 +216,7 @@ test('73: Ontology SQL Engine (DataFusion 56), pre-query masking side-channel pr
       await db.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`);
     } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
 
   const metadata = new Metadata(db, sqlSuiteDoc.id);
   const runtime = assembleRuntime(db, new Ontology(sqlSuiteDoc).resolvedDocument.functionTypes, new Map(), new Map());

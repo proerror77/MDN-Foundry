@@ -7,6 +7,7 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { ComponentSourceEgress } from '../packages/runtime/component-source-egress.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { SemanticIndexer } from '../packages/runtime/semantic-indexer.js';
@@ -119,7 +120,7 @@ test('retiring a semantic index removes it from every publication and unblocks c
   assert.equal(new URL(url).password, 'synthetic-only');
   const db = new Database(url, 'eigos_retire_' + randomUUID().replaceAll('-', ''));
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const metadata = new Metadata(db, 'RetireNotes');
     await setGrants(db, 'publisher', [{ resource: 'RetireNotes', permission: 'manage_definition' }]);
     const publisher = await Access.load(db, { owner: 'publisher', scopes: [] });

@@ -20,6 +20,7 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { Applications } from '../packages/runtime/applications.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import type { KernelClient } from '../packages/runtime/kernel/client.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -239,7 +240,7 @@ async function openTestDb() {
       await db.close();
     }
   };
-  await db.initialize();
+  await initializeDatabase(db);
   return { db, schema, close };
 }
 

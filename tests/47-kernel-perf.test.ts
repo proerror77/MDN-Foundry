@@ -10,6 +10,7 @@ import { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions } from
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import {
   aggregateWithKernel, evaluateWithKernel, KernelClient, KernelFailed,
 } from '../packages/runtime/kernel/client.js';
@@ -119,7 +120,7 @@ async function createFixture() {
     finally { await db.close(); }
   };
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const metadata = new Metadata(db, fixtureDocument.id);
     const capabilities = assembleRuntime(db, new Ontology(fixtureDocument).resolvedDocument.functionTypes, new Map(), new Map());
     await setGrants(db, 'kperf-publisher', [{ resource: fixtureDocument.id, permission: 'manage_definition' }]);

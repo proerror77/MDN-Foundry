@@ -17,6 +17,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import type { GenericDecisionMemory } from '../packages/runtime/decision-loop.js';
 import { InboundListeners, initializeInboundListeners } from '../packages/runtime/inbound-listeners.js';
 import { Indexing } from '../packages/runtime/indexing.js';
@@ -384,7 +385,7 @@ async function wave2Fixture(handlers = wave2Handlers()) {
     try { await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE'); } finally { await db.close(); }
   };
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const doc = wave2Document();
     const metadata = new Metadata(db, doc.id);
     const producerOnly = {

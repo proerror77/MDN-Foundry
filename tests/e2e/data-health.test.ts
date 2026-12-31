@@ -55,6 +55,7 @@ const e2eOntology: OntologyDocument = {
 test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, evaluate, stall, cooldown dedup, recovery, fail-closed, TimeSeries & 0 LLM calls', async t => {
   const [
     { Database },
+    { initializeDatabase },
     { Metadata },
     { Access, businessGrants, resource, setGrants },
     { assembleRuntime },
@@ -64,6 +65,7 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
     { installOwnerIsolation },
   ] = await Promise.all([
     load<typeof import('../../packages/runtime/database.js')>('packages/runtime/database.js'),
+    load<typeof import('../../packages/runtime/schema.js')>('packages/runtime/schema.js'),
     load<typeof import('../../packages/runtime/metadata.js')>('packages/runtime/metadata.js'),
     load<typeof import('../../packages/runtime/access.js')>('packages/runtime/access.js'),
     load<typeof import('../../packages/runtime/assembly.js')>('packages/runtime/assembly.js'),
@@ -115,7 +117,7 @@ test('compiled dist/engine gateway HTTP loopback E2E: Data Health register, eval
     }
   });
 
-  await db.initialize();
+  await initializeDatabase(db);
   await installOwnerIsolation(db);
   const capabilities = {
     ...assembleRuntime(

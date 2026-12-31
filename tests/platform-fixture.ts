@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Access,businessGrants,setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
@@ -30,7 +31,7 @@ export async function fixture() {
   const db=new Database(url,schema);
   const close=async()=>{try{await db.query('DROP SCHEMA IF EXISTS '+db.schema+' CASCADE');}finally{await db.close();}};
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const metadata=new Metadata(db,definition.id),capabilities=platformRuntime(db);
     await setGrants(db,'publisher',[{resource:definition.id,permission:'manage_definition'}]);
     const publisher=await Access.load(db,{owner:'publisher',scopes:[]});

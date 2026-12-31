@@ -6,6 +6,7 @@ import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { boundedReads, createBoundedReadsScope, FUNCTION_READ_CONCURRENCY, withScenarioEvaluation } from '../packages/runtime/functions.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { Objects } from '../packages/runtime/objects.js';
@@ -135,7 +136,7 @@ test('a JavaScript Function that fans out over every object reads at most four a
   };
   const db = testDatabase('eigos_fanout');
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const capabilities = assembleRuntime(db, definition.functionTypes, new Map([['ReadEveryItem', async (_input, context) => {
       const items = await Promise.all(Array.from({ length: 30 }, (_, i) => context.objects.read({ type: 'Item', id: String(i) })));
       return { count: items.length };
@@ -262,7 +263,7 @@ test('Functions.invoke cancels unstarted queued reads and drains active reads st
   };
   const db = testDatabase('eigos_drain_order');
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const capabilities = assembleRuntime(db, definition.functionTypes, new Map([['FailingFanOut', async (_input, context) => {
       const items = await Promise.all(Array.from({ length: 24 }, (_, i) => context.objects.read({ type: 'Item', id: String(i) })));
       return { count: items.length };
@@ -351,7 +352,7 @@ test('Postgres transaction/savepoint rollback and connection reuse see zero quer
   };
   const db = testDatabase('eigos_savepoint_drain');
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const startedReads: string[] = [];
     const queriesAfterSavepointRollback: string[] = [];
     const queriesAfterConnectionRelease: string[] = [];

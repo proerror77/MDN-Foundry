@@ -539,6 +539,7 @@ async function main() {
   const impFoundry = (rel) => import(pathToFileURL(join(foundryEngineDir, rel)).href);
   const [
     { Database },
+    { initializeDatabase },
     { Metadata },
     { Access, setGrants, businessGrants },
     { assembleRuntime },
@@ -553,6 +554,7 @@ async function main() {
     { DEFAULT_CONTROL_PLANE_ENDPOINTS, foundryHttpJson, parseFoundryEngineDescriptor, pollFoundryHealth },
   ] = await Promise.all([
     impFoundry('packages/runtime/database.js'),
+    impFoundry('packages/runtime/schema.js'),
     impFoundry('packages/runtime/metadata.js'),
     impFoundry('packages/runtime/access.js'),
     impFoundry('packages/runtime/assembly.js'),
@@ -612,7 +614,7 @@ async function main() {
       scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
     };
     foundryDb = new Database(pg.foundryDbUrl, foundrySchema);
-    await foundryDb.initialize();
+    await initializeDatabase(foundryDb);
 
     const docV1 = buildForgeOntologyDoc('1.0.0', { includeAuditTag: false });
     const ontV1 = new Ontology(docV1);

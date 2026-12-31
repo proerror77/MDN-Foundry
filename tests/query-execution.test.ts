@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, digest, type Principal } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { PublishedOntology } from '../packages/runtime/metadata.js';
 import type {
   AcceptQuery, QueryAttempt, QueryAttemptControl, QueryAttemptSettlement, QueryBudgetRef, QueryJob, ResultManifest,
@@ -101,7 +102,7 @@ test('internal query execution on PostgreSQL', { timeout: 60_000 }, async t => {
   t.after(async () => {
     try { await db.query(`DROP SCHEMA ${db.schema} CASCADE`); } finally { await db.close(); }
   });
-  await db.initialize();
+  await initializeDatabase(db);
   const existing = await db.query('SELECT to_regclass($1) AS relation', [schema + '.query_jobs']);
   assert.equal(existing.rows[0]?.relation, null);
   await Promise.all([initializeQueryExecution(db), initializeQueryExecution(db)]);

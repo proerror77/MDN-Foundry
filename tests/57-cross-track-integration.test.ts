@@ -14,6 +14,7 @@ import { Access, businessGrants, resource, setGrants } from '../packages/runtime
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { followLinksAsOf, readObjectAsOf } from '../packages/runtime/bitemporal.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { KernelClient } from '../packages/runtime/kernel/client.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
@@ -282,7 +283,7 @@ test('Cross-track integration: cross-scope links + edge properties survive trans
   const db = new Database(pgUrl, schema);
   let kernel: KernelClient | undefined;
   try {
-    await db.initialize();
+    await initializeDatabase(db);
     const docV1 = buildCrossTrackDocument('1.0.0', false);
     const metadata = new Metadata(db, docV1.id);
     const runtimeV1 = makeRuntime(db, docV1);
@@ -501,7 +502,7 @@ test('In-place publish under active NOSUPERUSER NOBYPASSRLS Owner RLS (with owne
   const adminDb = new Database(pgUrl, schema);
   let cliRlsDb: Database | undefined;
   try {
-    await adminDb.initialize();
+    await initializeDatabase(adminDb);
     const docV1 = buildCrossTrackDocument('1.0.0', false);
     const runtime = makeRuntime(adminDb, docV1);
     await setGrants(adminDb, 'deployment', [
@@ -609,7 +610,7 @@ test('Regression (PR #17 Finding 4): SemanticSearch.enableAutoIndex + SemanticIn
   const adminDb = new Database(pgUrl, schema);
   let rlsDb: Database | undefined;
   try {
-    await adminDb.initialize();
+    await initializeDatabase(adminDb);
     const doc = buildCrossTrackDocument('1.0.0', false);
     doc.objectTypes.push({
       apiName: 'SharedGuide',

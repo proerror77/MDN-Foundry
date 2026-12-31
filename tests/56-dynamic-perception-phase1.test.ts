@@ -22,6 +22,7 @@ import { consumerLag } from '../packages/runtime/change-feed.js';
 import { ChangeSubscriptions, type ChangeWake } from '../packages/runtime/change-subscriptions.js';
 import { ComponentFunctions } from '../packages/runtime/component-functions.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { KernelClient, queryWithKernel } from '../packages/runtime/kernel/client.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -78,7 +79,7 @@ function phase1Document(): OntologyDocument {
 async function createPhase1Db() {
   const schema = 'eigos_p1_' + randomUUID().replaceAll('-', '').slice(0, 12);
   const db = new Database(process.env.EIGOS_TEST_DATABASE_URL!, schema);
-  await db.initialize();
+  await initializeDatabase(db);
   await initializeActionUndo(db);
   await initializeEffects(db);
   await initializeAutomation(db);

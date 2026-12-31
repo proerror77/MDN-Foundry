@@ -12,6 +12,7 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { CandidateBundles } from '../packages/runtime/candidate-bundles.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { Indexing } from '../packages/runtime/indexing.js';
 import { Metadata } from '../packages/runtime/metadata.js';
@@ -176,7 +177,7 @@ async function createIsolatedCustomerEnv(tag: string) {
   const url = process.env.EIGOS_TEST_DATABASE_URL!;
   const schema = `eigos_d4a_${tag}_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const db = new Database(url, schema);
-  await db.initialize();
+  await initializeDatabase(db);
   const metadata = new Metadata(db, 'CrmRevenue');
   const doc = crmOntologyDoc('1.0.0');
   const capabilities = assembleRuntime(

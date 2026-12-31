@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, type Principal } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
+import { initializeDatabase } from '../packages/runtime/schema.js';
 import { PublishedOntology } from '../packages/runtime/metadata.js';
 import type { QueryAttemptControl } from '../packages/runtime/query-execution/contracts.js';
 import { parquetQueryResultCodec, type QueryResultCodec, type ResultRow } from '../packages/runtime/query-execution/result-codec.js';
@@ -54,7 +55,7 @@ test('verified local query results on PostgreSQL', { timeout: 60_000 }, async t 
       await rm(root, { recursive: true, force: true });
     }
   });
-  await db.initialize();
+  await initializeDatabase(db);
   await initializeQueryExecution(db);
 
   const installation = { tenantId: randomUUID(), installationId: 'installation-1' };
