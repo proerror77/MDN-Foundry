@@ -4292,7 +4292,8 @@ export class Automation {
   private async cancelProposalTask(client: Sql, owner: string, taskId: string) {
     await this.db.query(
       `UPDATE ${this.db.schema}.tasks SET state='canceled',token=NULL,lease_until=NULL,updated_at=now()
-        WHERE owner=$1 AND id=$2 AND state IN ('submitted','working','input-required')`,
+        WHERE owner=$1 AND id=$2 AND state IN ('submitted','working','input-required')
+        RETURNING pg_notify('eigos_tasks','ready')`,
       [owner, taskId], client,
     );
   }
