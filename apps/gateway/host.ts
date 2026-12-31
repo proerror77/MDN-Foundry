@@ -1490,6 +1490,15 @@ export function createHostApp(config: Config, db: Database, capabilities: Instal
       if (!member && !readScope) access.require(model.document.id, 'view_definition', model.document.id);
       const document = access.describe(model, member);
       const base = query || names ? discoverOntology(model, document, { query, names }) : ontologyIndex(model, document);
+      if ('resources' in base) {
+        // Contracts can name definitions that were filtered out of the catalogue,
+        // including Action results, rules and Function dependencies. Match only
+        // returned identifiers, never the search text or requested names.
+        const identifiers = new Set(JSON.stringify(base.resources).match(/[A-Za-z0-9]+/g));
+        for (const collection of [model.objects, model.interfaces, model.links, model.actions, model.functions, model.sources]) {
+          for (const name of identifiers) access.observeRequestClassification(collection.get(name)?.classification);
+        }
+      }
       const sqlHints = {
         dialect: 'Ontology SQL (DataFusion)',
         ...(document.objectTypes.length ? { objectTypes: document.objectTypes.slice(0, 16).map(t => `"${t.apiName}"`) } : {}),

@@ -21,6 +21,8 @@ or cannot be measured. It logs one `classification_unavailable` warning with onl
 
 The gateway records queries, SQL, Functions, code mode and filtered discovery.
 Named definitions contribute to the label, including the ontology, object types, interfaces, links, actions and Functions.
+Discovery includes references in the returned contracts, such as Action results and Function dependencies.
+An identifier in a returned description can conservatively raise the label. The requested names alone do not.
 An empty catalogue or evaluation set can still name the ontology. SQL read evidence includes the ontology and every named relation, even when rows are denied.
 
 A masked property can keep its name and have a null value. Its name alone does not raise the label.
