@@ -3035,3 +3035,35 @@ test('agent_run preserves uncertainty and stops retries after the author client 
   assert.equal((await f.sweep(60)).swept, 0);
   assert.equal(f.requests.length, 1);
 });
+
+test('agent_run keeps a terminal unknown refusal closed for explicit sweeps too', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  f.replies.push('disconnect', { status: 409, body: { code: 'idempotency_key_reused' } });
+  await item.send();
+  await f.sweep(2);
+  const now = new Date(Date.now() + 20 * 60_000);
+  assert.equal((await f.dispatcher().sweepPendingDeliveriesForWorker(f.metadata, { now, includeUnknown: true })).swept, 0);
+  assert.equal((await f.dispatcher().sweepPendingDeliveries(f.accessA, f.model, { includeUnknown: true }, { now })).swept, 0);
+  assert.equal((await item.state()).delivery_state, 'delivery_unknown');
+  assert.equal(f.requests.length, 2);
+});
+
+test('agent_run records a missing starter credential without sending or retrying forever', async t => {
+  const f = await agentRuleFixture(t);
+  await f.register();
+  await f.save();
+  const item = await f.trigger();
+  const worker = new NotificationEgressDispatcher(f.rlsDb, {
+    allowLocalHttp: true, allowedSecretRefs: ['run-starter'],
+    secrets: { get: async () => { throw new Error('Private credential diagnostic'); } },
+  });
+  assert.equal((await worker.sweepPendingDeliveriesForWorker(f.metadata)).rejected, 1);
+  assert.equal((await f.sweep(5)).swept, 0);
+  const row = await item.state();
+  assert.match(row.last_error, /credential/i);
+  assert.doesNotMatch(row.last_error, /Private/);
+  assert.equal(f.requests.length, 0);
+});
