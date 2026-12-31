@@ -23,7 +23,7 @@ const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
 const hr: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['HR'] };
 const mixed: Classification = { sensitivity: 'CONFIDENTIAL', compartments: ['Finance', 'HR'] };
 
-async function gateway(t: TestContext) {
+async function gateway(t: TestContext, idClassification?: Classification) {
   const { db, metadata, publisher, close } = await fixture();
   t.after(async () => {
     await flushFunctionInvocations(db);
@@ -34,7 +34,7 @@ async function gateway(t: TestContext) {
     id: 'PlatformFixture', version: '2', interfaceTypes: [], linkTypes: [], dataSources: [], actionTypes: [],
     objectTypes: ['TestRecord', 'Payroll'].map(apiName => ({
       apiName, displayName: apiName, description: 'Record', primaryKey: 'id', titleProperty: 'name', interfaces: {},
-      properties: { id: text, name: text, label: { description: 'Row label', required: false, schema: { type: 'object',
+      properties: { id: { ...text, classification: idClassification }, name: text, label: { description: 'Row label', required: false, schema: { type: 'object',
         properties: { sensitivity: { type: 'string' }, compartments: { type: 'array', items: { type: 'string' } } } } } },
       ...(apiName === 'Payroll' && { classification: hr, classificationProperty: 'label' }),
     })),
@@ -49,7 +49,7 @@ async function gateway(t: TestContext) {
   const callbackRead: FunctionHandler = async (input, ctx) => {
     const session = await functionCallbacks.open(db, ctx);
     try {
-      const response = await fetch(session.callback.url, { method: 'POST', headers: { 'content-type': 'application/json' },
+      const response = await fetch(session.callback.url, { method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
         body: JSON.stringify({ token: session.callback.token, operation: 'get', arguments: { type: input.type, id: 'one' } }) });
       const answer = await response.json();
       assert.ok(answer.result, JSON.stringify(answer.error));
@@ -67,7 +67,7 @@ async function gateway(t: TestContext) {
   }]]));
   const model = await metadata.publish(doc, runtime, publisher);
   await setGrants(db, principal.owner, businessGrants(model));
-  await db.query(`INSERT INTO ${db.schema}.security_memberships VALUES ($1,'marking','HR'),($1,'marking','Finance')`, [principal.owner]);
+  await db.query(`INSERT INTO ${db.schema}.security_memberships VALUES ($1,'marking','HR'),($1,'marking','Finance'),($1,'marking','Identifiers')`, [principal.owner]);
   const graph = new Objects(db, model, await Access.load(db, principal));
   for (const type of ['TestRecord', 'Payroll']) await graph.create({ type, id: 'one' }, { id: 'one', name: 'sample' });
   const token = 'classification-fixture-token-for-tests-01';
@@ -196,14 +196,14 @@ test('component callback sessions label only their own sequential and concurrent
     assert.equal(JSON.parse(body).ref.type, type);
     return result._meta?.[key];
   };
-  assert.equal((await read('TestRecord') as Classification).sensitivity, 'INTERNAL');
+  assert.deepEqual(await read('TestRecord'), internal);
   const labels = [await read('Payroll'), ...await Promise.all([read('Payroll'), read('TestRecord')]), await read('TestRecord')];
   assert.deepEqual(labels, [hr, hr, internal, internal]);
 });
 
 for (const transport of ['HTTP', 'MCP']) {
   test(transport + ' includes the scanned materialization cursor even after the live rows are gone', async t => {
-    const { graph, model, db, post, call } = await gateway(t);
+    const { graph, model, db, post, call } = await gateway(t, { ...internal, compartments: ['Identifiers'] });
     const type = 'Payroll';
     await graph.createBatch(Array.from({ length: 100 }, (_, index) => {
       const id = String(index).padStart(3, '0');
@@ -229,6 +229,9 @@ for (const transport of ['HTTP', 'MCP']) {
     const last = await read(first.body.cursor);
     assert.deepEqual(last.body.items, []);
     assert.equal(last.body.cursor, undefined);
-    assert.deepEqual([first.label, last.label], [mixed, internal]);
+    const access = await Access.load(db, principal);
+    const measured = await access.measureEgress(() => new Materializations(db).read(access, model, id), internal);
+    assert.deepEqual(measured.classification, internal, 'the cursor observation belongs to the request only');
+    assert.deepEqual([first.label, last.label], [{ ...mixed, compartments: ['Finance', 'HR', 'Identifiers'] }, internal]);
   });
 }
