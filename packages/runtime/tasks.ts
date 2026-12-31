@@ -505,15 +505,19 @@ export class Tasks {
   async nextInboxDelay() {
     const table = `${this.db.schema}.tasks`;
     // A full owner's ready inbox cannot run. Slot releases notify us, but lease expiry has no writer.
+    // Only called after an empty claim. Already-due rows may be locked, so retry them at
+    // 250 ms without taking locks here or delaying an earlier upcoming deadline.
     const result = await this.db.query<{ delay_ms: number }>(`
-      SELECT GREATEST(10, LEAST(5000, CEIL(EXTRACT(EPOCH FROM (MIN(due)-now()))*1000)))::int AS delay_ms
+      SELECT GREATEST(10, LEAST(5000, MIN(CASE WHEN due<=now() THEN 250
+        ELSE CEIL(EXTRACT(EPOCH FROM (due-now()))*1000) END)))::int AS delay_ms
       FROM (
-        SELECT MIN(t.available_at) AS due FROM ${table} t
+        SELECT t.available_at AS due FROM ${table} t
         WHERE t.state='submitted' AND t.conversation_id IS NOT NULL
+          AND t.available_at<now()+interval '5 seconds'
           AND ${headOfConversation(table)} AND ${withinShare(table)}
         UNION ALL
-        SELECT MIN(t.lease_until) FROM ${table} t
-        WHERE t.state='working' AND NOT (${scheduled})
+        SELECT t.lease_until FROM ${table} t
+        WHERE t.state='working' AND NOT (${scheduled}) AND t.lease_until<now()+interval '5 seconds'
           AND (t.lease_until>=now() OR (t.attempts<t.max_attempts AND ${atHead(table)} AND ${withinShare(table)}))
       ) deadlines`, [this.ownerSlots]);
     return result.rows[0]!.delay_ms;
