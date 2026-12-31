@@ -105,6 +105,20 @@ test('only the verified service can use a signed MCP request, with person-specif
   assert.doesNotMatch(second.text, /person-row|service-row|isError":true/);
   assert.deepEqual((await db.query(`SELECT person_owner,client_id,service_owner FROM ${db.schema}.on_behalf_of_audit ORDER BY person_owner`)).rows,
     [person.owner, owner('second')].sort().map(person_owner => ({ person_owner, client_id: clientId, service_owner: serviceOwner })));
+  const submitted = [];
+  for (const client of [clientId, 'other', undefined]) {
+    const task = await host.tasks.submit({ ...person, clientId: client }, { requestId: randomUUID(), message: 'Review record' });
+    submitted.push(task.id);
+  }
+  const list = async () => (await post(assertion(token), token, '/mcp/admin', 'ontology_tasks', {})).text;
+  const recent = await list();
+  assert.ok(recent.includes(submitted[0]!));
+  assert.ok(!recent.includes(submitted[1]!) && !recent.includes(submitted[2]!));
+  // The owner has a full page of newer tasks for another client.
+  await db.query(`INSERT INTO ${db.schema}.tasks(id,owner,request_id,input_digest,input,release,scopes)
+    SELECT gen_random_uuid(),owner,gen_random_uuid()::text,input_digest,input,release,scopes
+    FROM ${db.schema}.tasks CROSS JOIN generate_series(1,100) WHERE id=$1`, [submitted[1]]);
+  assert.ok((await list()).includes(submitted[0]!));
   for (const name of ['approve_scenario_review', 'reject_scenario_review', 'publish_workflow']) {
     const result = await post(assertion(token), token, '/mcp/admin', 'ontology_' + name, {
       id: randomUUID(), revision: 1, ...(name === 'publish_workflow' ? { targetType: 'TestRecord' } : { snapshot: 'a'.repeat(64) }),
@@ -190,6 +204,29 @@ test('a deferred Action cannot decide a review under an application-specific nam
       assert.throws(() => service.action(reviewModel, a.apiName), PermissionDenied);
     }
   }
+});
+
+test('delegated access keeps the task binding on the person and derived readers', async t => {
+  const { db, metadata, services } = await decisionFixture(t);
+  const delegated = { ...person, onBehalfOf: true as const };
+  const tasks = new Tasks(db, metadata);
+  const own = await tasks.submit(delegated, { requestId: randomUUID(), message: 'Review record' });
+  const unbound = await tasks.submit({ ...person, clientId: undefined }, { requestId: randomUUID(), message: 'Review record' });
+  const foreign = await tasks.submit({ ...person, clientId: 'other' }, { requestId: randomUUID(), message: 'Review record' });
+  const list = async (actor: typeof person) => {
+    const result = await services.get('tasks')!.invoke(actor, {}) as { items: { id: string }[] };
+    return result.items.map(item => item.id).sort();
+  };
+  assert.deepEqual(await list(person), [own.id, unbound.id, foreign.id].sort());
+  const view = await Access.load(db, delegated);
+  const catalog = view.forSharedCatalog();
+  for (const access of [view, await view.fork(), await catalog.asActor()]) {
+    await assert.rejects(tasks.get(access.principal, foreign.id), NotFound);
+    await assert.rejects(tasks.get(access.principal, unbound.id), NotFound);
+    assert.equal((await tasks.get(access.principal, own.id)).id, own.id);
+  }
+  assert.equal(catalog.principal.onBehalfOf, true);
+  assert.deepEqual(await list(delegated), [own.id]);
 });
 
 test('a delegated task reader, responder and canceller must have started the task with this client', async t => {
