@@ -1667,6 +1667,13 @@ export class Access {
     }
     return allowed;
   }
+  /** A masked cell still returns its field name. Keep this separate from permission probes. */
+  projectedCell(model: Ontology, type: string, field: string, properties: Record<string, unknown>, historical = false) {
+    const visible = historical ? this.snapshotCellAllowed(model, type, field, properties)
+      : this.cell(model, type, field, properties);
+    if (!visible) this.observeClassification(model.object(type).properties[field]?.classification);
+    return visible ? properties[field] : null;
+  }
   /** A locked historical draft snapshot has current policy dependencies, not a fictitious live row. */
   maskHistoricalSnapshot(model: Ontology, type: string, properties: Record<string,unknown>) {
     this.read(model,type);
@@ -1675,11 +1682,7 @@ export class Access {
     for (const marking of markingsOf(this.policies.get(model.document.id+'/'+type),properties)) this.readMarkings.add(marking);
     this.recordCapturedRead(model, type, properties);
     return Object.fromEntries(Object.entries(properties).filter(([field])=>model.object(type).properties[field])
-      .map(([field,value])=>{
-        const ok = this.visibleCell(model,type,field,properties);
-        if (ok) this.recordCapturedRead(model, type, properties, field);
-        return [field, ok ? value : null];
-      }));
+      .map(([field]) => [field, this.projectedCell(model, type, field, properties, true)]));
   }
   rowSql(model: Ontology, type: string, values: unknown[], column = 'properties') {
     this.trackSecurity(model,type);
@@ -1887,7 +1890,9 @@ export class Access {
       if (limited || egressScopes.getStore()?.request) this.observeClassification(item.classification);
       return true;
     };
-    const ontologyVisible = modelVisible({ classification: model.document.classification });
+    // The ID, version and definition digest survive even an empty catalogue.
+    this.observeClassification(model.document.classification);
+    const ontologyVisible = !enforceCbac || this.canSeeModelData(model.document.classification);
     document.objectTypes = ontologyVisible ? document.objectTypes.filter(type => include('object', type.apiName) && visibleInCatalogue('object', type.apiName) &&
       this.canDefine(model, 'object', type.apiName) && (!this.principal.memberAccess || !executable || this.canRead(model, type.apiName)) && modelVisible(type)) : [];
     document.interfaceTypes = ontologyVisible ? document.interfaceTypes.filter(type => include('interface', type.apiName) && this.canDefine(model, 'interface', type.apiName) && modelVisible(type)) : [];

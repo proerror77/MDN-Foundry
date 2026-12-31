@@ -535,7 +535,8 @@ export class Objects {
     this.access.read(this.model,ref.type);
     if (!this.access.rowAllowed(this.model,ref.type,properties)) return null;
     this.access.readRow(this.model,ref.type,properties);
-    return Object.fromEntries(Object.entries(properties).filter(([field])=>this.model.object(ref.type).properties[field]).map(([field,value])=>[field,this.access.cell(this.model,ref.type,field,properties)?value:null]));
+    return Object.fromEntries(Object.keys(properties).filter(field => this.model.object(ref.type).properties[field])
+      .map(field => [field, this.access.projectedCell(this.model, ref.type, field, properties)]));
   }
   private visible(object: ObjectData): ObjectData {
     this.access.readRow(this.model,object.ref.type,object.properties);
@@ -1188,8 +1189,10 @@ export class Objects {
   async query(input: Query): Promise<{ items: ObjectData[]; cursor?: string }> {
     this.requireExclusive('set query');
     const args = querySchema.parse(input);
+    const result = args.asOf
+      ? await queryObjectsAsOf(this, args, args.asOf)
+      : await observeDecisionRead(this, { kind: 'query', input: args }, () => this.queryPage(args), observedPage);
     if (args.asOf) {
-      const result = await queryObjectsAsOf(this, args, args.asOf);
       const viewLabel = combineClassification(this.model.document.classification, this.model.interfaces.get(args.type)?.classification);
       if (this.access.canSeeModelData(viewLabel)) {
         const fields = queryFields(args);
@@ -1197,9 +1200,14 @@ export class Objects {
         this.observeQueryFields(args.type, types, fields);
         this.recordSetQueryFields(args.type, types, fields);
       }
-      return result;
     }
-    return observeDecisionRead(this, { kind: 'query', input: args }, () => this.queryPage(args), observedPage);
+    // An interface can give an otherwise visible field a classified alias.
+    const contract = this.model.interfaces.get(args.type);
+    if (contract) {
+      const projected = new Set(result.items.flatMap(item => Object.keys(item.properties)));
+      for (const field of projected) this.access.observeClassification(contract.properties[field]?.classification);
+    }
+    return result;
   }
   /**
    * One page of a query. A query the reference evaluates completely (it filters, orders, or reads derived properties or
@@ -1418,7 +1426,7 @@ export class Objects {
   private storedViewValue(object: ObjectData, view: string, field: string, local: string) {
     if (!this.visibleViewField(view, field)) return null;
     if (!Object.hasOwn(object.properties, local)) return undefined;
-    return this.access.cell(this.model, object.ref.type, local, object.properties) ? object.properties[local] : null;
+    return this.access.projectedCell(this.model, object.ref.type, local, object.properties);
   }
   private visibleViewField(view: string, field: string) {
     const iface = this.model.interfaces.get(view);
