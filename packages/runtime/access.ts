@@ -478,10 +478,14 @@ export class Access {
     return cached;
   }
   private egressScope() { return egressScopes.getStore()?.instances?.get(this.egressKey); }
+  /** Metadata added to a gateway response must not alter Foundry's own model admission. */
+  observeRequestClassification(label?: Classification) {
+    const request = egressScopes.getStore()?.request;
+    if (request && label) request.observed = combineClassification(request.observed, label);
+  }
   observeClassification(label?: Classification) {
     if (!label) return;
-    const request = egressScopes.getStore()?.request;
-    if (request) request.observed = combineClassification(request.observed, label);
+    this.observeRequestClassification(label);
     this.observedClassification = combineClassification(this.observedClassification, label);
     const scope = this.egressScope();
     if (scope) scope.classification = combineClassification(scope.classification, label);
@@ -1667,13 +1671,6 @@ export class Access {
     }
     return allowed;
   }
-  /** A masked cell still returns its field name. Keep this separate from permission probes. */
-  projectedCell(model: Ontology, type: string, field: string, properties: Record<string, unknown>, historical = false) {
-    const visible = historical ? this.snapshotCellAllowed(model, type, field, properties)
-      : this.cell(model, type, field, properties);
-    if (!visible) this.observeClassification(model.object(type).properties[field]?.classification);
-    return visible ? properties[field] : null;
-  }
   /** A locked historical draft snapshot has current policy dependencies, not a fictitious live row. */
   maskHistoricalSnapshot(model: Ontology, type: string, properties: Record<string,unknown>) {
     this.read(model,type);
@@ -1682,7 +1679,11 @@ export class Access {
     for (const marking of markingsOf(this.policies.get(model.document.id+'/'+type),properties)) this.readMarkings.add(marking);
     this.recordCapturedRead(model, type, properties);
     return Object.fromEntries(Object.entries(properties).filter(([field])=>model.object(type).properties[field])
-      .map(([field]) => [field, this.projectedCell(model, type, field, properties, true)]));
+      .map(([field,value])=>{
+        const ok = this.visibleCell(model,type,field,properties);
+        if (ok) this.recordCapturedRead(model, type, properties, field);
+        return [field, ok ? value : null];
+      }));
   }
   rowSql(model: Ontology, type: string, values: unknown[], column = 'properties') {
     this.trackSecurity(model,type);
@@ -1887,12 +1888,13 @@ export class Access {
     const modelVisible = (item: { classification?: Classification }) => {
       if (!enforceCbac) return true;
       if (!this.canSeeModelData(item.classification)) return false;
-      if (limited || egressScopes.getStore()?.request) this.observeClassification(item.classification);
+      if (limited) this.observeClassification(item.classification);
+      else this.observeRequestClassification(item.classification);
       return true;
     };
     // The ID, version and definition digest survive even an empty catalogue.
-    this.observeClassification(model.document.classification);
-    const ontologyVisible = !enforceCbac || this.canSeeModelData(model.document.classification);
+    this.observeRequestClassification(model.document.classification);
+    const ontologyVisible = modelVisible({ classification: model.document.classification });
     document.objectTypes = ontologyVisible ? document.objectTypes.filter(type => include('object', type.apiName) && visibleInCatalogue('object', type.apiName) &&
       this.canDefine(model, 'object', type.apiName) && (!this.principal.memberAccess || !executable || this.canRead(model, type.apiName)) && modelVisible(type)) : [];
     document.interfaceTypes = ontologyVisible ? document.interfaceTypes.filter(type => include('interface', type.apiName) && this.canDefine(model, 'interface', type.apiName) && modelVisible(type)) : [];

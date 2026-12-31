@@ -642,10 +642,10 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
 
   // Read evidence names the ontology and every requested relation, even when
   // rows are denied. Plans and errors can mention them before any row is read.
-  access.observeClassification(model.document.classification);
-  for (const type of parsed.objectTypes) access.observeClassification(model.object(type).classification);
-  for (const name of parsed.interfaces) access.observeClassification(model.interfaces.get(name)?.classification);
-  for (const name of parsed.linkTypes) access.observeClassification(model.links.get(name)?.classification);
+  access.observeRequestClassification(model.document.classification);
+  for (const type of parsed.objectTypes) access.observeRequestClassification(model.object(type).classification);
+  for (const name of parsed.interfaces) access.observeRequestClassification(model.interfaces.get(name)?.classification);
+  for (const name of parsed.linkTypes) access.observeRequestClassification(model.links.get(name)?.classification);
 
   // 2. Merge DECLARE defaults with caller parameters and verify all referenced parameters are bound
   const mergedParams: Record<string, SqlParamValue> = { ...parsed.declaredDefaults };
@@ -698,6 +698,7 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     const contract = model.interfaces.get(ifaceName)!;
     const ifaceLabel = combineClassification(model.document.classification, contract.classification);
     const ifaceVisible = canSeeClassification(access, ifaceLabel);
+    if (ifaceVisible) access.observeClassification(ifaceLabel);
 
     const colKinds = new Map<string, KernelKind>();
     for (const [propName, propDef] of Object.entries(contract.properties)) {
@@ -780,6 +781,7 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     access.read(model, link.to.type);
     const linkLabel = combineClassification(model.document.classification, link.classification);
     const visible = canSeeClassification(access, linkLabel);
+    if (visible) access.observeClassification(linkLabel);
     const fromRule = compiler.compileRule(link.from.type);
     const toRule = compiler.compileRule(link.to.type);
     linkSpecs.push({
@@ -817,45 +819,10 @@ export async function executeOntologySql(options: ExecuteOntologySqlOptions): Pr
     ...(options.explain ? { explain: true } : {}),
   };
 
-  // NULL masks the value, but column names also occur in plans and in the
-  // kernel's valid-field suggestions. Only measure names exposed by this result.
-  const observeColumnNames = (text: string) => {
-    const names = new Set(text.match(/[A-Za-z0-9_]+/g));
-    for (const spec of objectSpecs) {
-      const type = model.object(spec.name);
-      for (const column of spec.columns) {
-        if (column.hidden && names.has(column.name)) {
-          access.observeClassification(combineClassification(model.document.classification, type.classification,
-            type.properties[column.name]?.classification));
-        }
-      }
-    }
-    for (const spec of interfaceSpecs) {
-      const contract = model.interfaces.get(spec.name)!;
-      for (const column of spec.columns) {
-        if (names.has(column.name)) {
-          access.observeClassification(combineClassification(model.document.classification, contract.classification,
-            contract.properties[column.name]?.classification));
-        }
-      }
-      for (const impl of spec.implementations) {
-        const type = model.object(impl.objectType);
-        for (const column of impl.columns) {
-          if (column.hidden && column.source && names.has(column.source)) {
-            access.observeClassification(combineClassification(model.document.classification, type.classification,
-              type.properties[column.source]?.classification));
-          }
-        }
-      }
-    }
-  };
-
   let response;
   try {
     response = await kernel.sqlQuery(payload);
-    observeColumnNames([...response.columns.map(column => column.name), response.explainPlan].join(' '));
   } catch (error) {
-    if (error instanceof Error) observeColumnNames(error.message);
     if (error instanceof KernelFailed) {
       if (error.lost) registry?.lost?.(db, model);
       throw new ServiceUnavailable(error.message);

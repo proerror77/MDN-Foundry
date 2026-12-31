@@ -341,18 +341,18 @@ test('measured responses on HTTP and MCP', async t => {
       const onlyFieldHidden = missing.length === 1 && missing[0] === 'field';
       const masked = new Set<string>();
       const verify = (operation: string, body: string, classification?: Classification) => {
-        if (onlyFieldHidden) {
-          assert.doesNotMatch(body, /sample-OnlyWithFieldMark/, operation);
-          if (body.includes('specialField')) {
-            masked.add(operation);
-            if (!classification || classification.compartments.includes('field')) missed.push(operation + ' raised a masked field');
-          }
+        assert.doesNotMatch(body, /sample-OnlyWithFieldMark/, operation);
+        // With the ontology denied, SQL can still return a column header but no rows.
+        const maskedColumn = onlyFieldHidden || operation === 'query_ontology_sql';
+        if (maskedColumn && body.includes('specialField')) {
+          masked.add(operation);
+          if (!classification || classification.compartments.includes('field')) missed.push(operation + ' raised a masked field');
         }
         if (!classification) return; // Unknown labels already prevent model forwarding.
         for (const [name, compartment] of Object.entries(classifiedNames)) {
           // A masked key has no value. Time series errors also echo unknown
           // names, which the control below checks on both transports.
-          if (name === 'specialField' && missing.includes('field')) continue;
+          if (name === 'specialField' && (maskedColumn || missing.includes('field'))) continue;
           if (body.includes(name) && !classification.compartments.includes(compartment)) missed.push(operation + ' missed ' + name);
         }
       };
