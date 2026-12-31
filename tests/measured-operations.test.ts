@@ -124,7 +124,10 @@ test('every measured operation covers each classified name it returns on both tr
   }
   for (const [name, input] of Object.entries(tools)) {
     const response = await post('/mcp/admin', { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: input } });
-    const { result } = await response.json() as { result: { content: unknown; _meta?: Record<string, Classification>; isError?: boolean } };
+    const text = await response.text();
+    const envelope = response.headers.get('content-type')?.includes('text/event-stream')
+      ? text.split('\n').filter(line => line.startsWith('data:')).at(-1)?.slice(5) : text;
+    const { result } = JSON.parse(envelope!) as { result: { content: unknown; _meta?: Record<string, Classification>; isError?: boolean } };
     assert.ok(result, name);
     if (result.isError) t.diagnostic(name + ' ' + JSON.stringify(result.content).slice(0, 125));
     check(name, JSON.stringify(result.content), result._meta?.['mdn.foundry/classification']);
