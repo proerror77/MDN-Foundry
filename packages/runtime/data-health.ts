@@ -3516,7 +3516,18 @@ export class DataHealthEngine {
     const scopeOwner = access.principal.owner;
     access.requireWriteScope(scopeOwner);
     access.require(model.document.id, 'view_definition', model.document.id);
+    return this.persistAlertDeliveryOutcome(access, model, raw, options);
+  }
 
+  // Public callers must pass the checks above. The worker must also be able to
+  // close a claimed alert when revocation itself prevents delivery.
+  private async persistAlertDeliveryOutcome(
+    access: Access,
+    model: PublishedOntology,
+    raw: unknown,
+    options?: EvaluateDataHealthOptions,
+  ): Promise<DataHealthDeliveryRecordResult> {
+    const scopeOwner = access.principal.owner;
     const parsed = recordAlertDeliveryServiceSchema.safeParse(raw);
     if (!parsed.success) {
       const detail = parsed.error.issues.map(i => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ');
@@ -4106,6 +4117,7 @@ export class DataHealthEngine {
         try {
           const allowed = await this.db.withOwner(access.actorOwner, () => this.db.transaction(async tx => {
             await access.refresh(tx);
+            access.requireWriteScope(access.principal.owner);
             await this.authorizeAlertDelivery(access, model, alert.notificationId, tx);
           })).then(() => true, error => {
             if (error instanceof PermissionDenied || error instanceof NotFound) return false;
@@ -4135,7 +4147,7 @@ export class DataHealthEngine {
           clearInterval(leaseHeartbeat);
           await renewingLease;
         }
-        const recorded = await this.recordAlertDeliveryOutcome(
+        const recorded = await this.persistAlertDeliveryOutcome(
           access,
           model,
           {

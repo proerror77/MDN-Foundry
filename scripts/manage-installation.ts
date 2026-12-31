@@ -2,7 +2,7 @@ import { createPublicKey } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { classificationSchema } from '../packages/ontology/classification.js';
+import { classificationSchema, combineClassification } from '../packages/ontology/classification.js';
 import { foundryEnv } from '../packages/core/env-compat.js';
 import { openInstallation } from '../packages/runtime/open-installation.js';
 import type { Installation } from '../packages/runtime/installation.js';
@@ -96,7 +96,7 @@ export async function manageInstallation(installation: Installation, [command, a
         }
         const table = adminOrPrimary.schema + '.client_clearances';
         if (argument === 'set') {
-          const clearance = classificationSchema.parse(JSON.parse(json!));
+          const clearance = combineClassification(classificationSchema.parse(JSON.parse(json!)));
           await adminOrPrimary.query(`INSERT INTO ${table}(client_id,clearance) VALUES($1,$2)
             ON CONFLICT(client_id) DO UPDATE SET clearance=excluded.clearance`, [clientId, clearance]);
         } else if (argument === 'remove') {

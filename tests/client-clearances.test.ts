@@ -7,12 +7,15 @@ import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { createHostApp } from '../apps/gateway/host.js';
 import { readConfig } from '../packages/core/config.js';
-import { NotFound, PermissionDenied } from '../packages/core/identity.js';
+import { digest, NotFound, PermissionDenied } from '../packages/core/identity.js';
 import { foundryObjectTypeRid, foundryPropertyRid } from '../packages/core/rid.js';
 import type { Classification } from '../packages/ontology/classification.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Applications } from '../packages/runtime/applications.js';
+import { Effects } from '../packages/runtime/effects.js';
+import { Tasks } from '../packages/runtime/tasks.js';
+import { getHotReadCacheStats, ontologyServices } from '../packages/runtime/services.js';
 import { DataHealthEngine } from '../packages/runtime/data-health.js';
 import { NotificationEgressDispatcher } from '../packages/runtime/notification-egress.js';
 import { Pipelines } from '../packages/runtime/pipelines.js';
@@ -21,6 +24,7 @@ import { Automation } from '../packages/runtime/automation.js';
 import type { Database, Sql } from '../packages/runtime/database.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
 import type { FunctionHandler } from '../packages/runtime/functions.js';
+import { flushFunctionInvocations } from '../packages/runtime/function-invocations.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { ResourceCatalog } from '../packages/runtime/resource-catalog.js';
@@ -126,7 +130,10 @@ test('model and client limits intersect through nested measurements and derived 
 
 async function catalog(t: TestContext) {
   const { db, close, metadata, publisher } = await fixture();
-  t.after(close);
+  t.after(async () => {
+    await flushFunctionInvocations(db);
+    await close();
+  });
   const text = { description: 'Text', schema: { type: 'string' }, required: true };
   const base = { displayName: 'Record', description: 'Test record', primaryKey: 'id', titleProperty: 'name', interfaces: {} };
   const document: OntologyDocument = {
@@ -282,6 +289,8 @@ test('installation admin sets, shows and removes only the requested client clear
   assert.equal((await Access.load(db, limited)).canSeeModelData(confidential), false);
   assert.deepEqual(await command('show', limited.clientId), { clientId: limited.clientId, clearance: internal });
   assert.equal((await command('show', other.clientId)).clearance, null);
+  await command('set', limited.clientId, JSON.stringify({ ...internal, compartments: ['IT', 'HR', 'IT'] }));
+  assert.deepEqual((await command('show', limited.clientId)).clearance.compartments, ['HR', 'IT']);
   await command('remove', limited.clientId);
   assert.equal((await command('show', limited.clientId)).clearance, null);
   assert.ok((await Access.load(db, limited)).canSeeModelData(confidential));
@@ -375,8 +384,8 @@ test('default and saved object views hide classified fields', async t => {
   assert.deepEqual(await read(limited), ['id']);
 });
 
-test('a classified pipeline output is hidden in both list and get', async t => {
-  const { db, model, close, publisher } = await fixture();
+test('a classified pipeline output is hidden in list, get and the warmed cache of another client', async t => {
+  const { db, model, close, publisher, metadata, capabilities } = await fixture();
   t.after(close);
   const pipelines = new Pipelines(db, { snapshotStorageRoot: tmpdir() });
   const pipeline = await pipelines.register(publisher, model, { name: 'classified', version: '1.0.0',
@@ -389,9 +398,19 @@ test('a classified pipeline output is hidden in both list and get', async t => {
   assert.equal((await pipelines.list(publisher, model)).length, 1);
   assert.deepEqual(await pipelines.list(reader, model), []);
   await assert.rejects(pipelines.get(reader, model, pipeline.id), PermissionDenied);
+  const list = ontologyServices(db, metadata, { ...capabilities, projectTaskResult: value => value },
+    capabilities.functions, capabilities.effects, capabilities.actions, model.document.id,
+    { dataConnections: { snapshotStorageRoot: tmpdir() } }).get('list_pipelines')!;
+  const read = (clientId: string) => list.invoke({ ...principal, owner: publisher.actorOwner, clientId }, {});
+  assert.match(JSON.stringify(await read(other.clientId)), /classified/);
+  const hits = getHotReadCacheStats(db).hits;
+  assert.match(JSON.stringify(await read(other.clientId)), /classified/);
+  assert.equal(getHotReadCacheStats(db).hits, hits + 1);
+  assert.deepEqual(await read(limited.clientId), { items: [] });
+  assert.equal(getHotReadCacheStats(db).hits, hits + 1);
 });
 
-for (const lane of ['legacy', 'f3', 'f3-secret'] as const) {
+for (const lane of ['legacy', 'legacy-revoked', 'f3', 'f3-secret'] as const) {
   test('queued health alerts reauthorize the saved client before delivery via ' + lane, async t => {
     const { db, metadata, model } = await catalog(t);
     await cap(db, high);
@@ -411,17 +430,23 @@ for (const lane of ['legacy', 'f3', 'f3-secret'] as const) {
       url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/test',
       ...(lane === 'f3-secret' ? { bearerTokenSecretRef: 'test-ref' } : {}),
     });
-    const engine = new DataHealthEngine(db, { externalEgressOwner: lane === 'legacy' ? 'legacy' : 'f3' });
+    const engine = new DataHealthEngine(db, { externalEgressOwner: lane.startsWith('legacy') ? 'legacy' : 'f3' });
     const check = await engine.registerCheck(actor, model, { name: 'health', kind: 'freshness',
       target: { kind: 'object_type', objectType: 'PrivateRecord' }, config: { maxStalenessSeconds: 1 }, egressTarget });
     const result = await engine.evaluateCheck(actor, model, { checkId: check.id }, { now: new Date(Date.now() + 60000) });
     assert.equal(result.alert.action, 'emitted');
-    if (lane !== 'f3-secret') await cap(db);
-    const sweep = () => lane === 'legacy' ? engine.sweepPendingAlertsForWorker(metadata, {
+    if (lane === 'legacy-revoked') await setGrants(db, principal.owner, []);
+    else if (lane !== 'f3-secret') await cap(db);
+    const sweep = () => lane.startsWith('legacy') ? engine.sweepPendingAlertsForWorker(metadata, {
       async deliver() { calls++; return { attemptId: randomUUID(), outcome: 'delivered', receiptId: 'test-receipt' }; },
     }) : dispatcher.sweepPendingDeliveriesForWorker(metadata, { now: new Date(Date.now() + 120000) });
-    await sweep();
+    const outcome = await sweep();
     assert.equal(calls, lane === 'f3-secret' ? 1 : 0);
+    if (lane === 'legacy-revoked') {
+      assert.equal(outcome.rejected, 1);
+      assert.equal((await sweep()).swept, 0);
+      await setGrants(db, principal.owner, businessGrants(model));
+    }
     assert.equal((await engine.listAlerts(await Access.load(db, other), model, { checkId: check.id }))[0]!.deliveryState,
       lane === 'f3-secret' ? 'delivered' : 'rejected');
     assert.equal((await sweep()).swept, 0);
@@ -430,3 +455,72 @@ for (const lane of ['legacy', 'f3', 'f3-secret'] as const) {
     assert.equal(notification.client_id, limited.clientId);
   });
 }
+
+async function produceCappedWork(t: TestContext, clearance: Classification) {
+  const { db, model, metadata, runtime } = await catalog(t);
+  await cap(db, clearance);
+  const author = await Access.load(db, limited);
+  const graph = new Objects(db, model, author);
+  await graph.read({ type: 'TestRecord', id: 'one' });
+  const saved = await author.finalDataRequirements();
+  const tasks = new Tasks(db, metadata);
+  const task = await tasks.submit(limited, { requestId: randomUUID(), message: 'Read one record' });
+  const claimed = await tasks.claim();
+  assert.equal(claimed?.id, task.id);
+  await tasks.finish(claimed!, 'completed', { value: 1 }, undefined, saved);
+  const requestId = randomUUID();
+  await runtime.actions.apply(author, model, 'CopyRecord', { id: 'copied' }, requestId);
+  let delivered = 0;
+  const handlers = new Map([['RecordUpdated', async () => { delivered++; }]]);
+  const effects = new Effects(db, handlers);
+  await db.transaction(tx => effects.enqueue(tx, author, model, 'CopyRecord', requestId,
+    [{ name: 'RecordUpdated', handler: 'RecordUpdated', payload: {} }]));
+  const row = async () => (await db.query(`SELECT requirements, state, attempts, error FROM ${db.schema}.action_effects WHERE request_id=$1`, [requestId])).rows[0]!;
+  return { db, model, metadata, task, saved, author, tasks, effects, handlers, row, calls: () => delivered };
+}
+
+test('capped object evidence preserves the previous policy digest for queued effects and task results', async t => {
+  const { db, saved, tasks, task, row, effects, calls } = await produceCappedWork(t, internal);
+  const previousDigest = digest({ policies: [], security: { subject: limited.owner, groups: [], markings: [] } });
+  for (const requirements of [saved, (await row()).requirements]) {
+    const evidence = requirements.find((r: { security?: string }) => r.security);
+    assert.equal(evidence.security, previousDigest);
+    assert.deepEqual(evidence.clientClearance, internal);
+  }
+  assert.deepEqual((await tasks.get(limited, task.id)).result, { value: 1 });
+  assert.ok(await effects.runOne());
+  assert.equal((await row()).state, 'completed');
+  assert.equal(calls(), 1);
+  await cap(db, { sensitivity: 'PUBLIC', compartments: [] });
+  assert.equal((await tasks.get(limited, task.id)).result, null);
+  assert.equal(await (await Access.load(db, limited)).canReturn((await row()).requirements), false);
+});
+
+test('queued effects and cached visibility treat clearance compartments as a set', async t => {
+  const { db, saved, author, row, effects, calls } = await produceCappedWork(t, { ...internal, compartments: ['IT', 'HR', 'IT'] });
+  await cap(db, { ...internal, compartments: ['HR', 'IT'] });
+  const reader = await Access.load(db, limited);
+  assert.ok(await effects.runOne());
+  assert.equal((await row()).state, 'completed');
+  assert.equal(calls(), 1);
+  assert.equal(reader.visibilityDigest, author.visibilityDigest);
+  assert.ok(await reader.canReturn(saved));
+  assert.deepEqual(saved.find(r => r.security)?.clientClearance?.compartments, ['HR', 'IT']);
+  await cap(db, { ...internal, compartments: ['IT'] });
+  assert.equal(await reader.canReturn(saved), false);
+  assert.notEqual(reader.visibilityDigest, author.visibilityDigest);
+});
+
+test('uncapped object views retain the property names shown by describe for secured values', async t => {
+  const { db, close, model } = await fixture();
+  t.after(close);
+  const app = new Applications(db);
+  await db.query(`INSERT INTO ${db.schema}.property_security(ontology,type,property) VALUES ($1,'TestRecord','name')`, [model.document.id]);
+  const reader = await Access.load(db, other);
+  assert.equal(reader.cellVisibility(model, 'TestRecord', 'name').visible, false);
+  const columns = Object.keys(reader.describe(model).objectTypes[0]!.properties);
+  assert.deepEqual(columns, ['id', 'name']);
+  assert.deepEqual((await app.view(reader, model, 'TestRecord')).properties, columns);
+  await app.saveView(reader, model, { type: 'TestRecord', title: 'Saved', properties: columns, links: [], actions: [], revision: 0 });
+  assert.deepEqual((await app.view(reader, model, 'TestRecord')).properties, columns);
+});

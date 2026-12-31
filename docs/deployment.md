@@ -35,17 +35,17 @@ manage-installation client-clearance show reporting
 manage-installation client-clearance remove reporting
 ```
 
-A client without a row keeps its existing access. A cap can only narrow it.
+A client without a row keeps its existing access. Object views keep the column names that an uncapped caller can see in the definition. Property permissions still protect the values.
+A cap can only narrow access. Compartment order and repeated names have no effect.
 Model and client limits use the lower sensitivity and the compartments they share.
 For limited clients, `list_resources` and `resource_lineage` use the definitions visible through `describe_ontology`.
 This filters definition names, property counts and lineage references. It does not classify user-supplied names of saved sets or rules.
 Changes apply on the next permission refresh, including when a worker resumes saved work.
 Older records without a client identity cannot be attributed retroactively. Re-save those rules and schedules under the intended client.
 
-During a rolling upgrade or rollback, the previous engine can still read new work records.
-It ignores client limits and does not record the client on new work.
-Keep capped clients and their workers on the new engine if the limits must apply.
-After upgrading again, re-save any rules and schedules created by the previous engine.
+The policy digest in a saved object requirement stays compatible with 0.20.3. New engines record the authoring cap separately. They reject a saved read if the current cap is stricter or the previous read had no cap. Cache keys and saved query snapshots include the cap. Recreate a query snapshot after a change of visibility.
+
+Version 0.20.3 can complete queued effects and read saved task results. It ignores the cap and does not record the client on new work. Before a rollback, pause capped clients and drain their queues on the new workers if the cap must remain in force. Retain the additive columns. Re-save rules and schedules created by the previous engine after upgrading again.
 
 ## Accepting a local Query Kernel with Object Set bounds
 
