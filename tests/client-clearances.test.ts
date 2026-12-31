@@ -534,3 +534,32 @@ test('function_versions excludes functions above the caller cap', async t => {
   assert.match(list, /ListRecords/);
   assert.doesNotMatch(list, /PrivateConstant/);
 });
+
+for (const transport of ['HTTP', 'MCP']) {
+  test(transport + ' keeps the label of a capped object with a masked null property', async t => {
+    const { db, model, runtime } = await catalog(t);
+    const config = readConfig({ DATABASE_URL: process.env.EIGOS_TEST_DATABASE_URL!, EIGOS_AUTH_MODE: 'development', EIGOS_DEV_TOKEN: 'fixture-token-'.repeat(3) });
+    const host = createHostApp(config, db, { ...runtime, projectTaskResult: value => value },
+      model.document.id, async token => token === limited.clientId ? limited : other);
+    const server = host.app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise<void>(done => server.close(() => done())));
+    const input = { object: { type: 'TestRecord', id: 'one' } };
+    const mcp = transport === 'MCP';
+    const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + (mcp ? '/mcp/admin' : '/ontology/services/read_object');
+    for (const client of [limited, other]) {
+      const response = await fetch(url, {
+        method: 'POST', headers: { authorization: 'Bearer ' + client.clientId, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify(mcp ? { jsonrpc: '2.0', id: randomUUID(), method: 'tools/call',
+          params: { name: 'ontology_read_object', arguments: input } } : input),
+      });
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      const data = mcp ? JSON.parse(body.result.content[0].text) : body;
+      const label = mcp ? body.result._meta?.['mdn.foundry/classification'] : JSON.parse(response.headers.get('mdn-classification') ?? 'null');
+      assert.equal(data.properties.name, 'visible');
+      assert.equal(data.properties.note, client === limited ? null : 'classified-field');
+      assert.deepEqual(label, client === limited ? internal : confidential);
+    }
+  });
+}
