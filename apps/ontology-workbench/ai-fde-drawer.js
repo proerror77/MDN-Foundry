@@ -110,6 +110,13 @@ export function isTerminalTurnStatus(status) {
   return TERMINAL_TURN_STATUSES.has(normalized);
 }
 
+const TURN_STATUS_LABELS = {
+  requires_action: '需确认操作',
+  blocked: '已阻塞',
+  failed: '执行失败',
+  cancelled: '已取消',
+};
+
 /**
  * Context-aware default AI FDE mode routing by active Workbench page.
  */
@@ -1378,6 +1385,7 @@ function mapEventTypeToTerminalStatus(eventType, payload, ev) {
   if (t === 'session.goal.blocked') return 'blocked';
   if (
     t === 'requires_action' ||
+    t === 'approval.requested' ||
     t === 'session.requires_action' ||
     t === 'turn.requires_action' ||
     t === 'action.required' ||
@@ -1433,19 +1441,29 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
   const relevant = events.filter((e) => Number(e?.seq ?? 0) > afterSeq);
   let maxSeq = afterSeq;
   let assistantText = null;
-  let assistantSeq = afterSeq;
   let eventStatus = null;
   let blockerText = null;
-  let requiredAction = null;
+  let approvalRequested = false;
 
   for (const ev of relevant) {
     const seq = Number(ev?.seq ?? maxSeq);
     if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
     const type = String(ev?.event_type ?? ev?.type ?? '');
     const payload = ev?.payload && typeof ev.payload === 'object' ? ev.payload : ev;
+    // Agents also emits final and idle after a tool call. Only a no-tool summary is a plain answer.
+    if (type === 'agent.final' || type === 'session.loop.idle' || type === 'session.status_idle') continue;
+    if (type === 'session_loop.turn_summary') {
+      if (Array.isArray(payload.tool_calls) && !payload.tool_calls.length) {
+        assistantText = extractTextFromMessageField(payload.final_message);
+        if (assistantText) eventStatus = 'idle';
+      } else {
+        eventStatus ??= 'running';
+      }
+      continue;
+    }
+    if (type === 'approval.requested') approvalRequested = true;
     if (type === 'session.goal.completed') {
-      const summary = extractTextFromMessageField(payload?.summary) ?? extractTextFromMessageField(payload?.reason);
-      if (summary && !assistantText) assistantText = summary;
+      assistantText = extractTextFromMessageField(payload.summary) ?? extractTextFromMessageField(payload.reason) ?? assistantText;
     }
     const isAssistant =
       type === 'assistant.message' ||
@@ -1459,19 +1477,16 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
         extractTextFromMessageField(payload?.message) ??
         extractTextFromMessageField(payload?.content) ??
         extractTextFromMessageField(payload?.text);
-      if (txt) {
-        assistantText = txt;
-        assistantSeq = seq;
-      }
+      if (txt) assistantText = txt;
     }
     const mappedStatus = mapEventTypeToTerminalStatus(type, payload, ev);
     if (mappedStatus) {
       eventStatus = mappedStatus;
       const detail =
+        extractTextFromMessageField(payload?.error) ??
         extractTextFromMessageField(payload?.message) ??
         extractTextFromMessageField(payload?.reason) ??
         extractTextFromMessageField(payload?.blocker) ??
-        extractTextFromMessageField(payload?.error) ??
         extractTextFromMessageField(payload?.detail) ??
         extractTextFromMessageField(payload?.prompt) ??
         extractTextFromMessageField(payload?.question) ??
@@ -1479,8 +1494,6 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
         extractTextFromMessageField(ev?.message) ??
         extractTextFromMessageField(ev?.error);
       if (detail && mappedStatus !== 'completed' && mappedStatus !== 'running') blockerText = detail;
-      const actionCandidate = payload?.required_action ?? payload?.action ?? payload?.pending_approval ?? payload?.proposal_id ?? null;
-      if (actionCandidate) requiredAction = actionCandidate;
     }
   }
 
@@ -1498,47 +1511,43 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
   );
   if (!blockerText) {
     blockerText =
+      extractTextFromMessageField(eventsObj?.error) ??
       extractTextFromMessageField(eventsObj?.reason) ??
       extractTextFromMessageField(eventsObj?.blocker) ??
-      extractTextFromMessageField(eventsObj?.error) ??
       extractTextFromMessageField(eventsObj?.prompt) ??
+      extractTextFromMessageField(respObj?.error) ??
       extractTextFromMessageField(respObj?.reason) ??
       extractTextFromMessageField(respObj?.blocker) ??
-      extractTextFromMessageField(respObj?.error) ??
       extractTextFromMessageField(respObj?.prompt) ??
       null;
   }
-  if (!requiredAction) {
-    requiredAction =
-      eventsObj?.required_action ??
-      eventsObj?.pending_approval ??
-      respObj?.required_action ??
-      respObj?.pending_approval ??
-      null;
-  }
 
-  const status = eventStatus ?? wrapperStatus ?? (assistantText ? 'completed' : null);
+  // A queued session can still be idle in the POST snapshot or the events envelope.
+  const status = eventStatus ?? (wrapperStatus === 'idle' ? null : wrapperStatus) ?? (assistantText ? 'idle' : null);
   const terminal = Boolean(assistantText) || isTerminalTurnStatus(status);
   return {
     terminal,
     status,
     replyText: assistantText,
     blockerText,
-    requiredAction,
-    seq: assistantText ? Math.max(maxSeq, assistantSeq) : maxSeq,
+    approvalRequested,
+    seq: maxSeq,
   };
 }
 
-function extractAssistantReplyFromEvents(eventsRaw, afterSeq = -1) {
-  const outcome = inspectSessionTurnOutcome(eventsRaw, afterSeq);
-  if (outcome.replyText) {
-    return { text: outcome.replyText, seq: outcome.seq };
+function formatChatHistory(pairs) {
+  let history = '';
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const { question, answer } = pairs[i];
+    const remaining = 6000 - history.length - (history ? 1 : 0) - '问：\n答：'.length;
+    if (history && remaining <= question.length + 1) break;
+    // Keep some of both sides even if the newest question alone exceeds the budget.
+    const prompt = question.length < remaining - 1 ? question : question.slice(0, 3000) + '…';
+    const available = remaining - prompt.length;
+    const reply = answer.length <= available ? answer : answer.slice(0, available - 1) + '…';
+    history = `问：${prompt}\n答：${reply}` + (history ? '\n' + history : '');
   }
-  return null;
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return history ? `[对话历史]\n${history.toWellFormed()}` : '';
 }
 
 export function createAiFdeDrawer(ctx) {
@@ -1599,10 +1608,7 @@ export function createAiFdeDrawer(ctx) {
     uploading: false,
     dragDepth: 0,
     // Chat state (per-mode session isolation)
-    sessionId: null,
-    lastEventSeq: -1,
-    sessionByMode: new Map(), // mode -> { sessionId, lastEventSeq }
-    messages: [],
+    sessionByMode: new Map(),
     sending: false,
     composerText: '',
     // Data Integration autonomous loop state
@@ -1708,6 +1714,8 @@ export function createAiFdeDrawer(ctx) {
   let attachmentsEl = null;
   let composerEl = null;
   let composerWrapEl = null;
+  let waitsEl = null;
+  const waits = new Set();
 
   const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? navigator.userAgent ?? '');
 
@@ -1721,7 +1729,7 @@ export function createAiFdeDrawer(ctx) {
   const getSessionSlot = (mode) => {
     let slot = drawerState.sessionByMode.get(mode);
     if (!slot) {
-      slot = { sessionId: null, lastEventSeq: -1 };
+      slot = { sessionId: null, lastEventSeq: -1, pairs: [], messages: [] };
       drawerState.sessionByMode.set(mode, slot);
     }
     return slot;
@@ -1834,9 +1842,6 @@ export function createAiFdeDrawer(ctx) {
       drawerState.modePinnedInCurrentOpen = true;
     }
     drawerState.activeMode = modeId;
-    const slot = getSessionSlot(modeId);
-    drawerState.sessionId = slot.sessionId;
-    drawerState.lastEventSeq = slot.lastEventSeq;
     renderModeBar();
     renderBody();
   };
@@ -1876,7 +1881,7 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const pushMessage = (msg) => {
-    drawerState.messages.push({
+    getSessionSlot(msg.mode ?? drawerState.activeMode).messages.push({
       id: msg.id ?? `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       role: msg.role,
       text: msg.text ?? '',
@@ -2219,21 +2224,61 @@ export function createAiFdeDrawer(ctx) {
     return qs ? `?${qs}` : '';
   };
 
-  /**
-   * Send one turn to MDN-Agents governed session under an explicit mode, reading inline reply or polling /events cleanly.
-   * Stops polling immediately on any terminal turn state (`requires_action`, `blocked`, `completed`, `failed`, `cancelled`, `idle`).
-   */
-  const requestAiFdeTurn = async ({ mode, message, title, context = {}, attachments = [], resetSession = false }) => {
-    const slot = getSessionSlot(mode);
-    if (resetSession) {
-      slot.sessionId = null;
-      slot.lastEventSeq = -1;
+  const waitForTurn = async (mode, sessionId, afterSeq, response) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    waits.add(controller);
+    const stop = () => controller.abort(new DOMException('已停止等待，MDN-Agents 中的任务可能仍在运行。', 'AbortError'));
+    const row = element('div', { class: 'aifde-inline-chips' },
+      element('span', { role: 'status', class: 'subtle' }, `${MODE_BY_ID.get(mode)?.label ?? mode} · 任务仍在运行…`),
+      button('停止等待', stop, 'aifde-btn-sm'),
+    );
+    waitsEl.append(row);
+    const timeout = setTimeout(() => controller.abort(new Error('已等待 10 分钟，任务可能仍在 MDN-Agents 中运行。')), 600_000);
+    let pause;
+    let delay = 250;
+    let failures = 0;
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        let events;
+        try {
+          events = await request(`/workbench/aifde/sessions/${encodeURIComponent(sessionId)}/events`, undefined, { signal });
+          failures = 0;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error.status === 401 || error.status === 403) throw error;
+          if (++failures >= 3) throw new Error(`连续 3 次读取会话失败，任务可能仍在运行。\n${error.message}`);
+        }
+        signal.throwIfAborted();
+        if (!failures) {
+          const outcome = inspectSessionTurnOutcome(events, afterSeq, response);
+          if (outcome.terminal) return outcome;
+          afterSeq = outcome.seq;
+        }
+        await new Promise(resolve => {
+          signal.onabort = resolve;
+          pause = setTimeout(resolve, delay);
+        });
+        signal.onabort = null;
+        delay = Math.min(delay * 2, 5000);
+      }
+    } finally {
+      clearTimeout(pause);
+      clearTimeout(timeout);
+      waits.delete(controller);
+      row.remove();
     }
+  };
 
+  // Chat can continue an open task. Each independent repair round omits the chat slot.
+  const requestAiFdeTurn = async ({ mode, message, title, context = {}, attachments = [], slot }) => {
+    const authKey = getAuthKey();
     const defaultMcp = drawerState.status.defaults?.mcpServerId;
     const activeOntology = state.ontology ?? drawerState.status.defaults?.ontology ?? undefined;
+    let sessionId = slot?.sessionId;
     let response;
-    if (!slot.sessionId) {
+    if (!sessionId) {
       response = await request('/workbench/aifde/sessions', {
         title: title || `Foundry Workbench · ${activeOntology ?? 'Ontology'} (${mode})`,
         mode,
@@ -2244,140 +2289,75 @@ export function createAiFdeDrawer(ctx) {
         attachments,
         message,
       });
-      slot.sessionId = response?.id ?? response?.session_id ?? null;
-      slot.lastEventSeq = -1;
+      sessionId = response?.id ?? response?.session_id ?? null;
     } else {
-      const sessionId = slot.sessionId;
       try {
         response = await request(`/workbench/aifde/sessions/${encodeURIComponent(sessionId)}/messages`, {
           mode, message, context, attachments,
         });
       } catch (error) {
-        // A failed poll may follow an accepted turn. Only offer recovery for a rejected send.
-        if (error.status === 403 && error.code === 'forbidden') error.deniedSession = { mode, sessionId };
+        // Only a rejected send can restore the draft. A failed poll may follow an accepted message.
+        if (error.status === 403 && error.code === 'forbidden') error.deniedSession = true;
         throw error;
       }
     }
 
-    if (drawerState.sessionByMode.get(mode) !== slot) throw new Error('工作台登录已更改。');
-    if (mode === drawerState.activeMode) {
-      drawerState.sessionId = slot.sessionId;
-      drawerState.lastEventSeq = slot.lastEventSeq;
+    if (getAuthKey() !== authKey || (slot && drawerState.sessionByMode.get(mode) !== slot)) throw new Error('工作台登录已更改。');
+    const inlineReply = [response?.reply, response?.assistant_message, response?.message_reply]
+      .map(extractTextFromMessageField).find(Boolean);
+    const afterSeq = slot?.lastEventSeq ?? -1;
+    // Do not reuse a session if the wait is stopped or lost: its task could still finish later.
+    if (slot) {
+      slot.sessionId = null;
+      slot.lastEventSeq = -1;
     }
-
-    const inlineReply =
-      (typeof response?.reply === 'string' && response.reply.trim()) ||
-      (typeof response?.assistant_message === 'string' && response.assistant_message.trim()) ||
-      (typeof response?.message_reply === 'string' && response.message_reply.trim()) ||
-      null;
-    const inlineStatus = normalizeTurnStatusValue(
-      response?.status ?? response?.session_status ?? response?.turn_status ?? response?.state,
-    );
-    const inlineBlocker =
-      extractTextFromMessageField(response?.reason) ??
-      extractTextFromMessageField(response?.blocker) ??
-      extractTextFromMessageField(response?.error) ??
-      extractTextFromMessageField(response?.prompt) ??
-      null;
-
-    if (inlineReply) {
-      return {
-        sessionId: slot.sessionId,
-        replyText: inlineReply,
-        status: inlineStatus ?? 'completed',
-        blockerText: inlineBlocker,
-        requiredAction: response?.required_action ?? response?.pending_approval ?? null,
-        terminal: true,
-      };
+    const outcome = inlineReply || !sessionId
+      ? inspectSessionTurnOutcome([], afterSeq, response)
+      : await waitForTurn(mode, sessionId, afterSeq, response);
+    if (slot && !['completed', 'failed', 'cancelled', 'terminated'].includes(outcome.status)) {
+      slot.sessionId = sessionId;
+      slot.lastEventSeq = outcome.seq;
     }
+    const blockerText = outcome.approvalRequested
+      ? `${outcome.blockerText ?? '此操作需要审批。'}\n请在 MDN-Agents 中审批。`
+      : outcome.blockerText;
+    return { ...outcome, sessionId, replyText: inlineReply ?? outcome.replyText, blockerText };
+  };
 
-    if (slot.sessionId) {
-      // Short fast schedule for synchronous/mock backends; extends cleanly when upstream reports an active running status
-      const fastDelays = [0, 120, 220, 350, 500];
-      const activeExtraDelays = [700, 1000, 1200, 1500, 1500, 1500, 2000, 2000, 2000, 2000, 2000, 2000];
-      let latestOutcome = null;
-      const pollOnce = async () => {
-        if (drawerState.sessionByMode.get(mode) !== slot) throw new Error('工作台登录已更改。');
-        const events = await request(`/workbench/aifde/sessions/${encodeURIComponent(slot.sessionId)}/events`);
-        if (drawerState.sessionByMode.get(mode) !== slot) throw new Error('工作台登录已更改。');
-        // A newly queued session can still be idle in the POST snapshot.
-        return inspectSessionTurnOutcome(events, slot.lastEventSeq, inlineStatus === 'idle' ? null : response);
-      };
-
-      let sawActiveStatus = inlineStatus === 'idle' || response?.event_type === 'user.message';
-      for (const delayMs of fastDelays) {
-        if (delayMs > 0) await sleep(delayMs);
-        try {
-          const outcome = await pollOnce();
-          latestOutcome = outcome;
-          if (outcome.seq > slot.lastEventSeq) {
-            slot.lastEventSeq = outcome.seq;
-            if (mode === drawerState.activeMode) drawerState.lastEventSeq = slot.lastEventSeq;
-          }
-          if (outcome.terminal) {
-            return {
-              sessionId: slot.sessionId,
-              replyText: outcome.replyText,
-              status: outcome.status,
-              blockerText: outcome.blockerText ?? inlineBlocker,
-              requiredAction: outcome.requiredAction,
-              terminal: true,
-            };
-          }
-          if (outcome.status && !isTerminalTurnStatus(outcome.status)) {
-            sawActiveStatus = true;
-          }
-        } catch {
-          break;
-        }
-      }
-
-      if (sawActiveStatus && !latestOutcome?.terminal) {
-        for (const delayMs of activeExtraDelays) {
-          await sleep(delayMs);
-          try {
-            const outcome = await pollOnce();
-            latestOutcome = outcome;
-            if (outcome.seq > slot.lastEventSeq) {
-              slot.lastEventSeq = outcome.seq;
-              if (mode === drawerState.activeMode) drawerState.lastEventSeq = slot.lastEventSeq;
-            }
-            if (outcome.terminal) {
-              return {
-                sessionId: slot.sessionId,
-                replyText: outcome.replyText,
-                status: outcome.status,
-                blockerText: outcome.blockerText ?? inlineBlocker,
-                requiredAction: outcome.requiredAction,
-                terminal: true,
-              };
-            }
-          } catch {
-            break;
-          }
-        }
-      }
-
-      if (latestOutcome) {
-        return {
-          sessionId: slot.sessionId,
-          replyText: latestOutcome.replyText,
-          status: latestOutcome.status ?? inlineStatus,
-          blockerText: latestOutcome.blockerText ?? inlineBlocker,
-          requiredAction: latestOutcome.requiredAction,
-          terminal: Boolean(latestOutcome.terminal || isTerminalTurnStatus(inlineStatus)),
-        };
-      }
+  const requestRepairDraft = async (loop, options) => {
+    const trace = loop.trace.at(-1);
+    const message = loop.iterations === 1 ? options.message : [
+      options.message,
+      '[上一轮草案]',
+      loop.lastDraft,
+      '[校验诊断]',
+      loop.diagnostic,
+      '请根据诊断修正草案，按原要求返回完整的 JSON。',
+    ].join('\n');
+    let turn;
+    try {
+      turn = await requestAiFdeTurn({ ...options, message });
+    } catch (error) {
+      trace.status = 'failed';
+      trace.message = `第 ${trace.iteration} 轮：${error.message}`;
+      return null;
     }
-
-    return {
-      sessionId: slot.sessionId,
-      replyText: null,
-      status: inlineStatus,
-      blockerText: inlineBlocker,
-      requiredAction: response?.required_action ?? response?.pending_approval ?? null,
-      terminal: isTerminalTurnStatus(inlineStatus),
-    };
+    if (!turn.replyText || ['failed', 'blocked', 'requires_action', 'cancelled'].includes(turn.status)) {
+      trace.status = 'failed';
+      trace.message = `第 ${trace.iteration} 轮：${TURN_STATUS_LABELS[turn.status] ?? '无回复'}`;
+      trace.detail = turn.blockerText || turn.replyText || '上游 AI FDE 未返回有效内容';
+      return null;
+    }
+    // Preserve even malformed JSON so the next session can fix the exact draft.
+    loop.lastDraft = turn.replyText;
+    const extracted = extractStructuredJsonFromReply(turn.replyText);
+    if (!extracted.ok) {
+      trace.status = trace.iteration < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
+      trace.message = `第 ${trace.iteration} 轮：JSON 解析失败`;
+      trace.detail = extracted.error;
+      loop.diagnostic = extracted.error;
+    }
+    return extracted;
   };
 
   const refreshProposals = async () => {
@@ -2834,7 +2814,13 @@ export function createAiFdeDrawer(ctx) {
     };
 
     const userIntent = drawerState.diInstruction.trim();
-    let lastDiagnostic = null;
+    const task = [
+      '[AI FDE 模式: data_integration · 隔离草稿干跑循环]',
+      `请基于以下暂存文件与目标本体 DataSource 生成一个合法的 MDN-Foundry Pipeline Builder DAG JSON（仅输出 \`\`\`json ... \`\`\` 代码块，字段包含 name, version, targetDatasource, definition: { fullSyncBehavior, primaryInput, inputs, steps, expectations }）。`,
+      `可用 step.kind：${STEP_KINDS.join(', ')}。`,
+      userIntent ? `用户补充要求：${userIntent}` : '',
+      `上下文：${JSON.stringify(schemaBrief)}`,
+    ].filter(Boolean).join('\n');
 
     try {
       for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
@@ -2850,28 +2836,10 @@ export function createAiFdeDrawer(ctx) {
 
         let rawSpec = null;
         if (drawerState.status.configured && drawerState.status.healthy) {
-          const prompt =
-            iter === 1
-              ? [
-                  '[AI FDE 模式: data_integration · 隔离草稿干跑循环]',
-                  `请基于以下暂存文件与目标本体 DataSource 生成一个合法的 MDN-Foundry Pipeline Builder DAG JSON（仅输出 \`\`\`json ... \`\`\` 代码块，字段包含 name, version, targetDatasource, definition: { fullSyncBehavior, primaryInput, inputs, steps, expectations }）。`,
-                  `可用 step.kind：${STEP_KINDS.join(', ')}。`,
-                  userIntent ? `用户补充要求：${userIntent}` : '',
-                  `上下文：${JSON.stringify(schemaBrief)}`,
-                ]
-                  .filter(Boolean)
-                  .join('\n')
-              : [
-                  `[第 ${iter - 1} 轮干跑自修反馈]`,
-                  `上一轮 preview_pipeline 干跑未通过，具体诊断如下：`,
-                  lastDiagnostic,
-                  `请修正上述问题，返回完整修复后的 Pipeline Builder DAG JSON（\`\`\`json ... \`\`\` 代码块），确保 0 隔离行且所有质量门禁通过。`,
-                ].join('\n');
-
-          const turn = await requestAiFdeTurn({
+          const extracted = await requestRepairDraft(loop, {
             mode: 'data_integration',
             title: `数据集成自修 · ${att.filename} → ${targetDsName}`,
-            message: prompt,
+            message: task,
             context: {
               ontology: state.ontology,
               targetDatasource: targetDsName,
@@ -2885,31 +2853,9 @@ export function createAiFdeDrawer(ctx) {
                 rowCount: att.rowCount,
               },
             ],
-            resetSession: iter === 1,
           });
-
-          if (!turn.replyText) {
-            traceEntry.status = 'failed';
-            traceEntry.message =
-              turn.status === 'requires_action' || turn.status === 'blocked'
-                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
-                : `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
-            traceEntry.detail = turn.blockerText || '';
-            lastDiagnostic = turn.blockerText || 'AI FDE returned empty response';
-            renderBody();
-            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
-              break;
-            }
-            continue;
-          }
-          const extracted = extractStructuredJsonFromReply(turn.replyText);
-          if (!extracted.ok) {
-            traceEntry.status = 'repaired';
-            traceEntry.message = `第 ${iter} 轮：JSON 解析失败 → 自动反馈 AI FDE 修正`;
-            traceEntry.detail = extracted.error;
-            lastDiagnostic = `JSON parse error: ${extracted.error}`;
-            continue;
-          }
+          if (!extracted) return;
+          if (!extracted.ok) continue;
           rawSpec = extracted.value;
         } else {
           rawSpec = buildLocalFallbackPipelineSpec(att, targetDsName);
@@ -2930,7 +2876,7 @@ export function createAiFdeDrawer(ctx) {
               ? `第 ${iter} 轮：草案结构校验失败 → 自动反馈 AI FDE 修正`
               : `第 ${iter} 轮：草案结构校验失败`;
           traceEntry.detail = errMsg;
-          lastDiagnostic = `Pipeline spec schema validation failed: ${errMsg}`;
+          loop.diagnostic = `Pipeline spec schema validation failed: ${errMsg}`;
           renderBody();
           continue;
         }
@@ -2998,7 +2944,7 @@ export function createAiFdeDrawer(ctx) {
           traceEntry.detail = qSamples[0]
             ? `${qSamples[0].reasonCode} — ${qSamples[0].reasonDetail}`
             : expSummary || '干跑未通过质量校验';
-          lastDiagnostic = diagText;
+          loop.diagnostic = diagText;
           renderBody();
         } catch (previewErr) {
           const errMsg = previewErr?.message || String(previewErr);
@@ -3008,7 +2954,7 @@ export function createAiFdeDrawer(ctx) {
               ? `第 ${iter} 轮：preview_pipeline 校验报错 → 自动反馈 AI FDE 修正`
               : `第 ${iter} 轮：preview_pipeline 校验报错`;
           traceEntry.detail = errMsg;
-          lastDiagnostic = `preview_pipeline execution error: ${errMsg}`;
+          loop.diagnostic = `preview_pipeline execution error: ${errMsg}`;
           renderBody();
         }
       }
@@ -3209,7 +3155,14 @@ export function createAiFdeDrawer(ctx) {
         actionTypes: (baseDoc.actionTypes ?? []).map((at) => at.apiName),
       };
 
-      let lastValidationError = null;
+      const task = [
+        '[AI FDE 模式: ontology_editing · 隔离分支起草与校验]',
+        `请基于当前本体定义与用户意图，返回一个合法的本体分支补丁 JSON（仅输出 \`\`\`json ... \`\`\` 代码块）。`,
+        `补丁格式支持：addObjectTypes, updateObjectTypes([{ apiName, addProperties, updateProperties, removeProperties }]), addLinkTypes, addActionTypes。`,
+        `注意：所有 apiName / 属性名必须匹配 /^[A-Za-z][A-Za-z0-9]*$/，对象类型必须声明合法的 primaryKey、titleProperty 与 properties。`,
+        `用户意图：${instruction}`,
+        `当前本体摘要：${JSON.stringify(ontologySummary)}`,
+      ].join('\n');
 
       for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
         loop.iterations = iter;
@@ -3227,58 +3180,18 @@ export function createAiFdeDrawer(ctx) {
 
         let patchObj = null;
         if (drawerState.status.configured && drawerState.status.healthy) {
-          const prompt =
-            iter === 1
-              ? [
-                  '[AI FDE 模式: ontology_editing · 隔离分支起草与校验]',
-                  `请基于当前本体定义与用户意图，返回一个合法的本体分支补丁 JSON（仅输出 \`\`\`json ... \`\`\` 代码块）。`,
-                  `补丁格式支持：addObjectTypes, updateObjectTypes([{ apiName, addProperties, updateProperties, removeProperties }]), addLinkTypes, addActionTypes。`,
-                  `注意：所有 apiName / 属性名必须匹配 /^[A-Za-z][A-Za-z0-9]*$/，对象类型必须声明合法的 primaryKey、titleProperty 与 properties。`,
-                  `用户意图：${instruction}`,
-                  `当前本体摘要：${JSON.stringify(ontologySummary)}`,
-                ].join('\n')
-              : [
-                  `[第 ${iter - 1} 轮隔离分支校验失败反馈]`,
-                  `Foundry 隔离分支（branch=${loop.branch.id}）校验拒绝了上一轮补丁，真实错误信息如下：`,
-                  lastValidationError,
-                  `请修复上述 Schema / 引用错误，返回完整修复后的本体补丁 JSON（\`\`\`json ... \`\`\` 代码块）。`,
-                ].join('\n');
-
-          const turn = await requestAiFdeTurn({
+          const extracted = await requestRepairDraft(loop, {
             mode: 'ontology_editing',
             title: `本体隔离分支 · ${state.ontology}`,
-            message: prompt,
+            message: task,
             context: {
               ontology: state.ontology,
               branchId: loop.branch.id,
               iteration: iter,
             },
-            resetSession: iter === 1,
           });
-
-          if (!turn.replyText) {
-            traceEntry.status = 'failed';
-            traceEntry.message =
-              turn.status === 'requires_action' || turn.status === 'blocked'
-                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
-                : `第 ${iter} 轮：AI FDE 未返回有效内容`;
-            traceEntry.detail = turn.blockerText || '';
-            lastValidationError = turn.blockerText || 'AI FDE returned empty response';
-            renderBody();
-            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
-              break;
-            }
-            continue;
-          }
-          const extracted = extractStructuredJsonFromReply(turn.replyText);
-          if (!extracted.ok) {
-            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
-            traceEntry.message = `第 ${iter} 轮：补丁 JSON 解析失败 → 自动反馈 AI FDE 修正`;
-            traceEntry.detail = extracted.error;
-            lastValidationError = extracted.error;
-            renderBody();
-            continue;
-          }
+          if (!extracted) return;
+          if (!extracted.ok) continue;
           patchObj = extracted.value;
         } else {
           throw new Error('本体建模自治起草需要已连接的 MDN-Agents 上游服务。');
@@ -3322,7 +3235,7 @@ export function createAiFdeDrawer(ctx) {
               ? `第 ${iter} 轮：隔离分支校验失败 → 自动反馈 AI FDE 修正`
               : `第 ${iter} 轮：隔离分支校验失败（已达最大自修轮次）`;
           traceEntry.detail = errMsg;
-          lastValidationError = errMsg;
+          loop.diagnostic = errMsg;
           renderBody();
         }
       }
@@ -3464,7 +3377,12 @@ export function createAiFdeDrawer(ctx) {
       })),
     };
 
-    let lastDiagnostic = null;
+    const task = [
+      '[AI FDE 模式: functions_editing · 隔离沙箱编译与单测闭环]',
+      '请根据用户需求起草一个纯函数及单元测试用例，严格输出 ```json ... ``` 代码块，字段为：{ "name": "CamelCase函数名", "kind": "row_transform|query_function", "language": "javascript|typescript", "version": "1.0.0", "description": "...", "targetObjectType": "可选", "source": "纯函数源码（禁止 process/require/fs/fetch/eval/Function）", "testCases": [{ "name": "...", "input": {...}, "expectedOutput": {...} }] }。',
+      `用户需求：${instruction}`,
+      `当前本体摘要：${JSON.stringify(schemaBrief)}`,
+    ].join('\n');
 
     try {
       for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
@@ -3483,59 +3401,18 @@ export function createAiFdeDrawer(ctx) {
 
         let rawDraft = null;
         if (drawerState.status.configured && drawerState.status.healthy) {
-          const prompt =
-            iter === 1
-              ? [
-                  '[AI FDE 模式: functions_editing · 隔离沙箱编译与单测闭环]',
-                  '请根据用户需求起草一个纯函数及单元测试用例，严格输出 ```json ... ``` 代码块，字段为：{ "name": "CamelCase函数名", "kind": "row_transform|query_function", "language": "javascript|typescript", "version": "1.0.0", "description": "...", "targetObjectType": "可选", "source": "纯函数源码（禁止 process/require/fs/fetch/eval/Function）", "testCases": [{ "name": "...", "input": {...}, "expectedOutput": {...} }] }。',
-                  `用户需求：${instruction}`,
-                  `当前本体摘要：${JSON.stringify(schemaBrief)}`,
-                ].join('\n')
-              : [
-                  `[第 ${iter - 1} 轮沙箱单测自修反馈]`,
-                  '上一轮 /workbench/aifde/functions/sandbox-test 校验未通过，具体诊断如下：',
-                  lastDiagnostic,
-                  '请修复代码或边界逻辑，返回完整修正后的 JSON（```json ... ``` 代码块），确保所有单元测试全部通过且不含危险全局调用。',
-                ].join('\n');
-
-          const turn = await requestAiFdeTurn({
+          const extracted = await requestRepairDraft(loop, {
             mode: 'functions_editing',
             title: `函数编写自修 · ${state.ontology ?? 'Ontology'}`,
-            message: prompt,
+            message: task,
             context: {
               ontology: state.ontology,
               functionKind: fnKind,
               iteration: iter,
             },
-            resetSession: iter === 1,
           });
-
-          if (!turn.replyText) {
-            traceEntry.status =
-              turn.status === 'requires_action' || turn.status === 'blocked' || iter >= MAX_AUTONOMOUS_LOOP_ITERATIONS
-                ? 'failed'
-                : 'repaired';
-            traceEntry.message =
-              turn.status === 'requires_action' || turn.status === 'blocked'
-                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
-                : `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
-            traceEntry.detail = turn.blockerText || '';
-            lastDiagnostic = turn.blockerText || 'AI FDE returned empty response';
-            renderBody();
-            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
-              break;
-            }
-            continue;
-          }
-          const extracted = extractStructuredJsonFromReply(turn.replyText);
-          if (!extracted.ok) {
-            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
-            traceEntry.message = `第 ${iter} 轮：JSON 解析失败 → 自动反馈 AI FDE 修正`;
-            traceEntry.detail = extracted.error;
-            lastDiagnostic = `JSON parse error: ${extracted.error}`;
-            renderBody();
-            continue;
-          }
+          if (!extracted) return;
+          if (!extracted.ok) continue;
           rawDraft = extracted.value;
         } else {
           rawDraft = buildLocalFallbackFunctionDraft(instruction, fnKind);
@@ -3617,7 +3494,7 @@ export function createAiFdeDrawer(ctx) {
             ? `第 ${iter} 轮：沙箱单测失败 (${failCount}/${totalCount} 未通过) → 自动反馈 AI FDE 修正`
             : `第 ${iter} 轮：沙箱单测失败 (${failCount}/${totalCount} 未通过，已达最大自修轮次)`;
         traceEntry.detail = firstDiag;
-        lastDiagnostic = JSON.stringify(
+        loop.diagnostic = JSON.stringify(
           diags.length ? diags : [{ stage: 'runtime', error: firstDiag }],
           null,
           2,
@@ -3783,7 +3660,12 @@ export function createAiFdeDrawer(ctx) {
       })),
     };
 
-    let lastDiagnostic = null;
+    const task = [
+      '[AI FDE 模式: workshop_builder · Workshop 视图声明式构建与只读校验]',
+      '请基于真实本体 Schema 生成声明式 Workshop SolutionView JSON（仅输出 ```json ... ``` 代码块），字段包含：{ "id": "slug-id", "title": "中文视图标题", "version": "1.0.0", "description": "...", "objectType": "真实ObjectType", "kpis": [{ "id": "...", "title": "...", "objectType": "...", "metric": "count", "where": {} }], "columns": ["真实字段"], "filters": [{ "property": "真实字段", "label": "...", "op": "eq", "values": [...] }], "inspectorFields": ["真实字段"], "actions": ["真实Action名称"] }。',
+      `用户需求：${instruction}`,
+      `当前本体真实 Schema：${JSON.stringify(ontologyBrief)}`,
+    ].join('\n');
 
     try {
       for (let iter = 1; iter <= MAX_AUTONOMOUS_LOOP_ITERATIONS; iter++) {
@@ -3802,58 +3684,17 @@ export function createAiFdeDrawer(ctx) {
 
         let rawViewSpec = null;
         if (drawerState.status.configured && drawerState.status.healthy) {
-          const prompt =
-            iter === 1
-              ? [
-                  '[AI FDE 模式: workshop_builder · Workshop 视图声明式构建与只读校验]',
-                  '请基于真实本体 Schema 生成声明式 Workshop SolutionView JSON（仅输出 ```json ... ``` 代码块），字段包含：{ "id": "slug-id", "title": "中文视图标题", "version": "1.0.0", "description": "...", "objectType": "真实ObjectType", "kpis": [{ "id": "...", "title": "...", "objectType": "...", "metric": "count", "where": {} }], "columns": ["真实字段"], "filters": [{ "property": "真实字段", "label": "...", "op": "eq", "values": [...] }], "inspectorFields": ["真实字段"], "actions": ["真实Action名称"] }。',
-                  `用户需求：${instruction}`,
-                  `当前本体真实 Schema：${JSON.stringify(ontologyBrief)}`,
-                ].join('\n')
-              : [
-                  `[第 ${iter - 1} 轮 Workshop 视图校验自修反馈]`,
-                  '上一轮 /workbench/aifde/workshop/validate-view 校验发现以下 Schema / 绑定错误：',
-                  lastDiagnostic,
-                  '请严格参照真实本体 objectTypes / properties / actionTypes 修正上述错误，返回完整修复后的 JSON（```json ... ``` 代码块）。',
-                ].join('\n');
-
-          const turn = await requestAiFdeTurn({
+          const extracted = await requestRepairDraft(loop, {
             mode: 'workshop_builder',
             title: `应用构建自修 · ${state.ontology ?? 'Ontology'}`,
-            message: prompt,
+            message: task,
             context: {
               ontology: state.ontology,
               iteration: iter,
             },
-            resetSession: iter === 1,
           });
-
-          if (!turn.replyText) {
-            traceEntry.status =
-              turn.status === 'requires_action' || turn.status === 'blocked' || iter >= MAX_AUTONOMOUS_LOOP_ITERATIONS
-                ? 'failed'
-                : 'repaired';
-            traceEntry.message =
-              turn.status === 'requires_action' || turn.status === 'blocked'
-                ? `第 ${iter} 轮：上游要求人工确认或策略阻塞 (${turn.status})`
-                : `第 ${iter} 轮：上游 AI FDE 未返回有效内容`;
-            traceEntry.detail = turn.blockerText || '';
-            lastDiagnostic = turn.blockerText || 'AI FDE returned empty response';
-            renderBody();
-            if (turn.status === 'requires_action' || turn.status === 'blocked' || turn.status === 'cancelled') {
-              break;
-            }
-            continue;
-          }
-          const extracted = extractStructuredJsonFromReply(turn.replyText);
-          if (!extracted.ok) {
-            traceEntry.status = iter < MAX_AUTONOMOUS_LOOP_ITERATIONS ? 'repaired' : 'failed';
-            traceEntry.message = `第 ${iter} 轮：JSON 解析失败 → 自动反馈 AI FDE 修正`;
-            traceEntry.detail = extracted.error;
-            lastDiagnostic = `JSON parse error: ${extracted.error}`;
-            renderBody();
-            continue;
-          }
+          if (!extracted) return;
+          if (!extracted.ok) continue;
           rawViewSpec = extracted.value?.viewSpec && typeof extracted.value.viewSpec === 'object'
             ? extracted.value.viewSpec
             : extracted.value;
@@ -3906,7 +3747,7 @@ export function createAiFdeDrawer(ctx) {
             ? `第 ${iter} 轮：字段校验失败 (${firstErr.slice(0, 72)}) → 自动反馈 AI FDE 修正`
             : `第 ${iter} 轮：字段校验失败（已达最大自修轮次）`;
         traceEntry.detail = errs.map((e) => `${e.path}: ${e.message}`).join('；') || firstErr;
-        lastDiagnostic = JSON.stringify(errs.length ? errs : [{ path: 'viewSpec', message: firstErr }], null, 2);
+        loop.diagnostic = JSON.stringify(errs.length ? errs : [{ path: 'viewSpec', message: firstErr }], null, 2);
         renderBody();
       }
 
@@ -4302,6 +4143,11 @@ export function createAiFdeDrawer(ctx) {
     const sendMode = drawerState.activeMode;
     const sendSlot = getSessionSlot(sendMode);
     const stillSignedIn = () => drawerState.sessionByMode.get(sendMode) === sendSlot;
+    const restoreDraft = () => {
+      if (drawerState.activeMode !== sendMode || drawerState.composerText) return;
+      drawerState.composerText = text;
+      if (composerEl) composerEl.value = text;
+    };
     const activeAttachments = attachmentsOverride ?? drawerState.attachments;
     const live = getLiveContext();
     const activeModeMeta = getActiveModeMeta();
@@ -4309,9 +4155,7 @@ export function createAiFdeDrawer(ctx) {
       mode: drawerState.activeMode,
     });
     const modeHeader = `[AI FDE 模式: ${activeModeMeta.id} (${activeModeMeta.label} · ${activeModeMeta.scopePill})]`;
-    const composedMessage = contextPrefix
-      ? `${modeHeader}\n${contextPrefix}\n\n[用户指令]\n${text}`
-      : `${modeHeader}\n\n[用户指令]\n${text}`;
+    const prefix = [modeHeader, contextPrefix, formatChatHistory(sendSlot.pairs)].filter(Boolean).join('\n');
 
     drawerState.composerText = '';
     if (composerEl) composerEl.value = '';
@@ -4322,9 +4166,10 @@ export function createAiFdeDrawer(ctx) {
     try {
       if (drawerState.status.configured && drawerState.status.healthy) {
         const turn = await requestAiFdeTurn({
-          mode: drawerState.activeMode,
+          mode: sendMode,
+          slot: sendSlot,
           title: `Foundry Workbench · ${live.ontology ?? 'Ontology'} (${activeModeMeta.label})`,
-          message: composedMessage,
+          message: `${prefix}\n\n[用户指令]\n${text}`,
           context: {
             ontology: live.ontology,
             target_ontology: live.ontology,
@@ -4349,31 +4194,20 @@ export function createAiFdeDrawer(ctx) {
           })),
         });
         if (!stillSignedIn()) return;
-        if (turn.status === 'failed' && turn.blockerText === 'session runtime budget exceeded policy default') {
-          throw Object.assign(new Error('会话已超过运行时限。'), {
-            deniedSession: { mode: activeModeMeta.id, sessionId: turn.sessionId },
-          });
+        if (turn.status === 'failed') {
+          restoreDraft();
+        } else if (turn.replyText && !['requires_action', 'blocked', 'cancelled'].includes(turn.status)) {
+          sendSlot.pairs.push({ question: text, answer: turn.replyText });
+          if (sendSlot.pairs.length > 6) sendSlot.pairs.shift();
         }
-        const statusLabelMap = {
-          requires_action: '需确认操作',
-          blocked: '已阻塞',
-          failed: '执行失败',
-          cancelled: '已取消',
-        };
-        const statusTag = turn.status && statusLabelMap[turn.status] ? ` · ${statusLabelMap[turn.status]}` : '';
-        const primaryReply =
-          turn.replyText ??
-          turn.blockerText ??
-          (turn.status === 'requires_action'
-            ? '上游助手请求人工确认或补充信息，请检查当前上下文或切换到「FDE 提案 & 审批」确认。'
-            : turn.status === 'blocked'
-              ? '当前操作已被治理策略或模式范围限制阻塞，请确认模式或检查权限。'
-              : '已通过 MDN-Agents 受治理会话提交上下文。如需生成可审计的四眼变更方案，可点击下方「生成只读 FDE 提案」。');
+        const statusLabel = TURN_STATUS_LABELS[turn.status];
+        const statusTag = statusLabel ? ` · ${statusLabel}` : '';
+        const primaryReply = turn.replyText ?? turn.blockerText ?? statusLabel ?? 'MDN-Agents 未返回回复内容。';
         const extraDetails =
           turn.replyText && turn.blockerText && turn.blockerText !== turn.replyText
-            ? `${statusLabelMap[turn.status] ?? '状态提示'}：${turn.blockerText}`
+            ? `${statusLabel ?? '状态提示'}：${turn.blockerText}`
             : null;
-        const extractedSql = drawerState.activeMode === 'exploration' ? extractSqlBlockFromReply(primaryReply) : null;
+        const extractedSql = sendMode === 'exploration' && turn.replyText ? extractSqlBlockFromReply(turn.replyText) : null;
         const msgActions = [];
         if (extractedSql && loadQueryIntoSqlStudio) {
           msgActions.push({
@@ -4386,23 +4220,8 @@ export function createAiFdeDrawer(ctx) {
             },
           });
         }
-        if (turn.status === 'requires_action') {
-          msgActions.push({
-            label: '查看待审批提案',
-            primary: !extractedSql,
-            onClick: () => setTab('proposals'),
-          });
-        } else if (!turn.replyText && !turn.blockerText) {
-          msgActions.push({
-            label: '生成只读 FDE 提案',
-            primary: !extractedSql,
-            onClick: async () => {
-              setTab('proposals');
-              await submitDraftProposal({ title: text.slice(0, 64), goal: text, attachments: activeAttachments });
-            },
-          });
-        }
         pushMessage({
+          mode: sendMode,
           role: 'assistant',
           meta: `MDN-Agents · ${activeModeMeta.label}${statusTag} · ${String(turn.sessionId ?? '').slice(0, 8)}`,
           text: primaryReply,
@@ -4463,31 +4282,18 @@ export function createAiFdeDrawer(ctx) {
       }
     } catch (error) {
       if (!stillSignedIn()) return;
-      const denied = error.deniedSession;
-      if (denied && drawerState.sessionByMode.get(denied.mode)?.sessionId === denied.sessionId) {
-        if (drawerState.activeMode === denied.mode && !drawerState.composerText) {
-          drawerState.composerText = text;
-          if (composerEl) composerEl.value = text;
-        }
+      if (error.status === 403) {
+        if (error.deniedSession) restoreDraft();
+        drawerState.sessionByMode.clear();
+        drawerState.sending = false;
         pushMessage({
+          mode: sendMode,
           role: 'system',
-          text: '此会话已超时或当前身份无法继续。可新建会话，确认内容后再发送。旧消息不会转移。',
-          actions: [{
-            label: '新建会话',
-            primary: true,
-            onClick: () => {
-              if (drawerState.sending || drawerState.sessionByMode.get(denied.mode)?.sessionId !== denied.sessionId) return;
-              drawerState.sessionByMode.delete(denied.mode);
-              if (drawerState.activeMode === denied.mode) {
-                drawerState.sessionId = null;
-                drawerState.lastEventSeq = -1;
-              }
-              notice('下次发送将新建会话。');
-            },
-          }],
+          text: '当前身份无法继续此会话。下次发送将新建会话，旧消息不会转移。',
         });
       } else {
-        pushMessage({ role: 'system', text: `请求失败：${error.message || '未知错误'}` });
+        const message = error.name === 'AbortError' ? error.message : `请求失败：${error.message || '未知错误'}`;
+        pushMessage({ mode: sendMode, role: 'system', text: message });
       }
     } finally {
       if (stillSignedIn()) {
@@ -4502,6 +4308,7 @@ export function createAiFdeDrawer(ctx) {
     composerWrapEl.hidden = drawerState.tab !== 'chat';
     const sendBtn = composerWrapEl.querySelector('.aifde-send-btn');
     if (sendBtn) sendBtn.disabled = drawerState.sending;
+    composerWrapEl.querySelector('.aifde-new-chat').disabled = drawerState.sending;
   };
 
   // =========================================================================
@@ -5136,6 +4943,7 @@ export function createAiFdeDrawer(ctx) {
 
   const renderChatTab = () => {
     const items = [];
+    const { messages } = getSessionSlot(drawerState.activeMode);
     const suggestedForPage = resolveDefaultModeForPage(state?.page);
     if (
       drawerState.modePinnedInCurrentOpen &&
@@ -5182,7 +4990,7 @@ export function createAiFdeDrawer(ctx) {
       (drawerState.activeMode === 'functions_editing' && drawerState.fnLoop.trace.length > 0) ||
       (drawerState.activeMode === 'workshop_builder' && drawerState.wsLoop.trace.length > 0);
 
-    if (!drawerState.messages.length && !activeLoopHasTrace) {
+    if (!messages.length && !activeLoopHasTrace) {
       items.push(
         element(
           'div',
@@ -5205,7 +5013,7 @@ export function createAiFdeDrawer(ctx) {
         ),
       );
     } else {
-      for (const msg of drawerState.messages) {
+      for (const msg of messages) {
         items.push(
           element(
             'article',
@@ -6063,9 +5871,6 @@ export function createAiFdeDrawer(ctx) {
     const suggested = resolveDefaultModeForPage(page);
     if (!MODE_BY_ID.has(suggested)) return;
     drawerState.activeMode = suggested;
-    const slot = getSessionSlot(suggested);
-    drawerState.sessionId = slot.sessionId;
-    drawerState.lastEventSeq = slot.lastEventSeq;
   };
 
   const setOpen = (nextOpen) => {
@@ -6334,6 +6139,15 @@ export function createAiFdeDrawer(ctx) {
     const composerActions = element(
       'div',
       { class: 'aifde-composer-actions' },
+      element('button', {
+        type: 'button',
+        class: 'aifde-btn-sm aifde-new-chat',
+        onclick: () => {
+          drawerState.sessionByMode.delete(drawerState.activeMode);
+          renderBody();
+          composerEl.focus();
+        },
+      }, '新会话'),
       element(
         'button',
         {
@@ -6371,7 +6185,8 @@ export function createAiFdeDrawer(ctx) {
       ),
     );
 
-    composerWrapEl = element('div', { class: 'aifde-composer' }, dropHint, composerEl, composerActions);
+    waitsEl = element('div', { 'aria-live': 'polite' });
+    composerWrapEl = element('div', { class: 'aifde-composer' }, waitsEl, dropHint, composerEl, composerActions);
 
     // 9. Full-drawer Drag-and-Drop Overlay
     dropOverlay = element(
@@ -6517,11 +6332,9 @@ export function createAiFdeDrawer(ctx) {
     },
     onDisconnected: () => {
       drawerState.open = false;
-      drawerState.sessionId = null;
-      drawerState.lastEventSeq = -1;
+      for (const controller of waits) controller.abort();
       drawerState.sessionByMode.clear();
       drawerState.sending = false;
-      drawerState.messages = [];
       drawerState.composerText = '';
       if (composerEl) composerEl.value = '';
       bodyEl?.replaceChildren();

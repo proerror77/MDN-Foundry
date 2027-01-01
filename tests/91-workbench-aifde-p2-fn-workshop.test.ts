@@ -201,7 +201,7 @@ async function startP2MockMdnAgents(
   opts: { reviewerToken?: string } = {},
 ) {
   const reviewerToken = opts.reviewerToken ?? 'mdn-agents-p2-reviewer-token';
-  const sessions = new Map<string, { id: string; mode: string; turn: number; events: Array<Record<string, unknown>> }>();
+  const sessions = new Map<string, { mode: string; prompt: string; reply: string }>();
   const proposals = new Map<string, Record<string, unknown>>();
   const receiptCalls: RecordedReceiptCall[] = [];
   let seqCounter = 0;
@@ -225,7 +225,7 @@ async function startP2MockMdnAgents(
     res.end(JSON.stringify(payload));
   };
 
-  const buildAssistantReply = (mode: string, turn: number, userMessage: string): string => {
+  const buildAssistantReply = (mode: string, turn: number): string => {
     if (mode === 'functions_editing') {
       if (turn === 1) {
         return `已起草初版行变换函数 \`classifyDealRisk\`：\n\`\`\`json\n${JSON.stringify({
@@ -239,7 +239,6 @@ async function startP2MockMdnAgents(
           testCases: FN_TEST_CASES,
         })}\n\`\`\``;
       }
-      assert.match(userMessage, /100000|riskTier|不匹配|medium|high/i, 'Turn 2 must receive concrete sandbox assertion failure diagnostic');
       return `已根据沙箱诊断修复边界条件（改为 \`amount >= 100000\`）：\n\`\`\`json\n${JSON.stringify({
         name: 'classifyDealRisk',
         kind: 'row_transform',
@@ -255,7 +254,6 @@ async function startP2MockMdnAgents(
       if (turn === 1) {
         return `已起草初版 Workshop 商机视图：\n\`\`\`json\n${JSON.stringify(BUGGY_WORKSHOP_VIEW_SPEC)}\n\`\`\``;
       }
-      assert.match(userMessage, /nonExistentField|unknown_property/i, 'Turn 2 must receive exact unknown property diagnostic');
       return `已移除不存在字段 \`nonExistentField\` 并对齐真实 \`CustomerDeal\` 属性：\n\`\`\`json\n${JSON.stringify(VALID_WORKSHOP_VIEW_SPEC)}\n\`\`\``;
     }
     return `已收到模式 ${mode} 的消息。`;
@@ -286,37 +284,15 @@ async function startP2MockMdnAgents(
       const body = (await readJson(req)) ?? {};
       const id = `sess-p2-${++seqCounter}`;
       const mode = typeof body.mode === 'string' ? body.mode : 'exploration';
-      const sess = { id, mode, turn: 0, events: [] as Array<Record<string, unknown>> };
-      if (typeof body.message === 'string' && body.message.trim()) {
-        sess.turn += 1;
-        sess.events.push({ seq: ++seqCounter, event_type: 'user.message', payload: { message: body.message } });
-        sess.events.push({
-          seq: ++seqCounter,
-          event_type: 'assistant.message',
-          payload: { message: buildAssistantReply(mode, sess.turn, body.message) },
-        });
-      }
-      sessions.set(id, sess);
+      const round = [...sessions.values()].filter(s => s.mode === mode).length + 1;
+      sessions.set(id, { mode, prompt: String(body.message), reply: buildAssistantReply(mode, round) });
       sendJson(res, 201, { id, created_by: req.headers['x-mdn-agents-subject'], mode, title: body.title ?? 'P2 Session' });
       return;
     }
 
     const msgMatch = /^\/api\/sessions\/([A-Za-z0-9_-]+)\/messages$/.exec(url.pathname);
     if (req.method === 'POST' && msgMatch) {
-      const sess = sessions.get(msgMatch[1]!);
-      if (!sess) {
-        sendJson(res, 404, { error: 'session not found' });
-        return;
-      }
-      const body = (await readJson(req)) ?? {};
-      const msg = typeof body.message === 'string' ? body.message : '';
-      const mode = typeof body.mode === 'string' ? body.mode : sess.mode;
-      sess.turn += 1;
-      sess.events.push({ seq: ++seqCounter, event_type: 'user.message', payload: { message: msg } });
-      const reply = buildAssistantReply(mode, sess.turn, msg);
-      sess.events.push({ seq: ++seqCounter, event_type: 'assistant.message', payload: { message: reply } });
-      sendJson(res, 200, { ok: true, seq: seqCounter, reply });
-      return;
+      return sendJson(res, 400, { error: 'session is terminal and cannot enqueue session loop work' });
     }
 
     const evtMatch = /^\/api\/sessions\/([A-Za-z0-9_-]+)\/events$/.exec(url.pathname);
@@ -326,7 +302,11 @@ async function startP2MockMdnAgents(
         sendJson(res, 404, { error: 'session not found' });
         return;
       }
-      sendJson(res, 200, { events: sess.events });
+      sendJson(res, 200, { events: [
+        { seq: 1, event_type: 'user.message', payload: { message: sess.prompt } },
+        { seq: 2, event_type: 'session.goal.completed', payload: { summary: sess.reply } },
+        { seq: 3, event_type: 'session.status_terminated' },
+      ] });
       return;
     }
 
@@ -432,6 +412,15 @@ async function startP2MockMdnAgents(
     reviewerToken,
     proposals,
     receiptCalls,
+    checkRepair(mode: string, diagnostic: RegExp) {
+      const rounds = [...sessions.values()].filter(s => s.mode === mode);
+      assert.equal(rounds.length, 2, `${mode} must create a session per round`);
+      const { prompt, reply } = rounds[0]!;
+      const repair = rounds[1]!.prompt;
+      assert.ok(repair.includes(prompt), 'repeat the complete task');
+      assert.ok(repair.includes(reply), 'include the previous draft');
+      assert.match(repair.replace(prompt, '').replace(reply, ''), diagnostic);
+    },
     seedProposal(proposal: Record<string, unknown>) {
       proposals.set(String(proposal.id), proposal);
     },
@@ -932,6 +921,7 @@ test('Playwright Chrome E2E (1440x900): 8-mode bar, Functions Editing 2-iter sel
   const fnTraceText = await page.locator('[data-testid="aifde-fn-trace"]').textContent();
   assert.match(fnTraceText ?? '', /第 1 轮：沙箱单测失败/);
   assert.match(fnTraceText ?? '', /第 2 轮：编译与单测全部通过 \(2\/2\)/);
+  mock.checkRepair('functions_editing', /100000|riskTier|不匹配|medium|high/i);
   const codeText = await page.locator('[data-testid="aifde-fn-code-preview"]').textContent();
   assert.match(codeText ?? '', /amount >= 100000/);
 
@@ -995,6 +985,7 @@ test('Playwright Chrome E2E (1440x900): 8-mode bar, Functions Editing 2-iter sel
   assert.match(wsTraceText ?? '', /第 1 轮：字段校验失败/);
   assert.match(wsTraceText ?? '', /nonExistentField/);
   assert.match(wsTraceText ?? '', /第 2 轮：Schema 与本体绑定校验通过/);
+  mock.checkRepair('workshop_builder', /nonExistentField|unknown_property/i);
 
   // Launch Instant Read-Only Preview in left Workshop pane!
   await page.locator('[data-testid="aifde-ws-preview-btn"]').click();

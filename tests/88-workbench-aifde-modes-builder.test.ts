@@ -127,22 +127,74 @@ interface RecordedUpstreamCall {
   body?: Record<string, unknown>;
 }
 
+type TurnEvent = { event_type: string; payload?: Record<string, unknown> };
+const cause = 'provider request failed with status 503 Service Unavailable: provider returned an error';
+const approvalReason = 'shell.exec requires approval by config/policy.stage1.yaml';
+
+// Trimmed event streams from the Agents API with a scripted model.
+const turns = {
+  DONE: [
+    { event_type: 'session_loop.turn_summary', payload: { tool_calls: [{ tool_name: 'complete_task' }], final_message: 'Text beside the call' } },
+    { event_type: 'agent.final', payload: { message: 'Text beside the call' } },
+    { event_type: 'session.goal.completed', payload: { summary: 'Summary 1' } },
+    { event_type: 'session.status_terminated' },
+  ],
+  PLAIN: [
+    { event_type: 'session_loop.turn_summary', payload: { tool_calls: [], final_message: 'Plain answer 2' } },
+    { event_type: 'agent.final', payload: { message: 'Plain answer 2' } },
+    { event_type: 'session.status_idle' },
+    { event_type: 'session.loop.idle' },
+  ],
+  TOOL: [
+    { event_type: 'session_loop.turn_summary', payload: { tool_calls: [{ tool_name: 'sql.get_schema' }], final_message: 'I will look first' } },
+    { event_type: 'agent.final', payload: { message: 'I will look first' } },
+    { event_type: 'session.status_idle' },
+    { event_type: 'session.loop.idle' },
+    { event_type: 'session.loop.completed' },
+  ],
+  BLOCKED: [
+    { event_type: 'session.goal.blocked', payload: { reason: 'I need the sales region' } },
+    { event_type: 'session.status_requires_action' },
+  ],
+  APPROVAL: [
+    { event_type: 'approval.requested', payload: { action: 'shell.exec', reason: approvalReason } },
+    { event_type: 'session.status_requires_action' },
+    { event_type: 'session_loop.turn_summary', payload: { tool_calls: [{ tool_name: 'shell.exec' }], final_message: null } },
+    { event_type: 'session.status_requires_action' },
+  ],
+  FAIL: [
+    { event_type: 'session.status_failed', payload: { reason: 'session loop failed', status: 'failed' } },
+    { event_type: 'session.failed', payload: { reason: 'session loop failed', error: cause } },
+  ],
+};
+
+for (const [name, status, answer, reason] of [
+  ['DONE', 'completed', 'Summary 1', null],
+  ['PLAIN', 'idle', 'Plain answer 2', null],
+  ['TOOL', 'running', null, null],
+  ['BLOCKED', 'blocked', null, 'I need the sales region'],
+  ['APPROVAL', 'requires_action', null, approvalReason],
+  ['FAIL', 'failed', null, cause],
+] as const) {
+  test(`Agents events: ${name}`, async () => {
+    const { inspectSessionTurnOutcome } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/ai-fde-drawer.js')).href);
+    const stream = [{ event_type: 'session.status_running' }, ...turns[name]].map((e, seq) => ({ ...e, seq }));
+    const result = inspectSessionTurnOutcome(stream);
+    assert.equal(result.terminal, name !== 'TOOL');
+    assert.equal(result.status, status);
+    assert.equal(result.replyText, answer);
+    assert.equal(result.blockerText, reason);
+  });
+}
+
 async function startAutonomousMockMdnAgents(
   t: import('node:test').TestContext,
-  opts: { supportModesEndpoint?: boolean; denyFirstFollowup?: boolean } = {},
+  opts: { supportModesEndpoint?: boolean; denyFirstFollowup?: boolean; nextTurn?: () => TurnEvent[] } = {},
 ) {
   const supportModes = opts.supportModesEndpoint !== false;
   const recorded: RecordedUpstreamCall[] = [];
   const proposals: Array<Record<string, unknown>> = [];
-  const sessions = new Map<
-    string,
-    {
-      id: string;
-      mode: string;
-      turnCount: number;
-      events: Array<Record<string, unknown>>;
-    }
-  >();
+  const sessions = new Map<string, (TurnEvent & { seq: number })[]>();
   let sessionSeq = 1;
   let proposalSeq = 2001;
 
@@ -292,16 +344,11 @@ async function startAutonomousMockMdnAgents(
     return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
   };
 
-  const makeReplyForTurn = (mode: string, turn: number, prompt: string): string => {
+  const makeReplyForTurn = (mode: string, turn: number): string => {
     if (mode === 'data_integration') {
       if (turn === 1) {
         return `已基于样本列结构起草首版 Pipeline Builder DAG：\n\`\`\`json\n${JSON.stringify(buggyPipelineSpec, null, 2)}\n\`\`\``;
       }
-      // Verify Turn 2 received real Foundry quarantine diagnostics
-      assert.ok(
-        prompt.includes('quarantinedRows') || prompt.includes('status-enum-lower'),
-        `Expected real quarantine diagnostic in turn 2 prompt, got: ${prompt}`,
-      );
       return `已根据干跑隔离行诊断补充 normalize (lowercase + trim) 与 deduplicate 步骤：\n\`\`\`json\n${JSON.stringify(repairedPipelineSpec, null, 2)}\n\`\`\``;
     }
 
@@ -309,11 +356,6 @@ async function startAutonomousMockMdnAgents(
       if (turn === 1) {
         return `已起草首版隔离分支补丁：\n\`\`\`json\n${JSON.stringify(buggyOntologyPatch, null, 2)}\n\`\`\``;
       }
-      // Verify Turn 2 received the real Foundry validation error
-      assert.ok(
-        prompt.includes('MissingRiskAlertType') || prompt.includes('unknown') || prompt.includes('校验失败'),
-        `Expected real Foundry branch validation error in turn 2 prompt, got: ${prompt}`,
-      );
       return `已修复缺失的目标对象类型 RiskAlert 并更新关系目标：\n\`\`\`json\n${JSON.stringify(repairedOntologyPatch, null, 2)}\n\`\`\``;
     }
 
@@ -384,41 +426,31 @@ async function startAutonomousMockMdnAgents(
       )) return json(403, { error: 'no verified creator' });
       return json(200, { id: detail[1], created_by: 'modes-admin' });
     }
-    if (req.method === 'POST' && parsedUrl.pathname === '/api/sessions') {
-      const input = body ?? {};
-      const sid = `sess-mode-${sessionSeq++}`;
-      const mode = String(input.mode ?? 'exploration');
-      const prompt = String(input.message ?? '');
-      const reply = makeReplyForTurn(mode, 1, prompt);
-      sessions.set(sid, {
-        id: sid,
-        mode,
-        turnCount: 1,
-        events: [{ seq: 1, event_type: 'assistant.message', payload: { message: reply } }],
-      });
-      // Return via /events polling for turn 1 to exercise the real polling path too
-      return json(200, { id: sid, created_by: req.headers['x-mdn-agents-subject'], session_id: sid, mode });
-    }
-
     const msgMatch = /^\/api\/sessions\/([^/]+)\/messages$/.exec(parsedUrl.pathname);
-    if (req.method === 'POST' && msgMatch?.[1]) {
-      const sess = sessions.get(msgMatch[1]);
-      if (!sess) return json(404, { error: 'Session not found' });
-      const input = body ?? {};
-      const mode = String(input.mode ?? sess.mode);
-      sess.turnCount += 1;
-      const prompt = String(input.message ?? '');
-      const reply = makeReplyForTurn(mode, sess.turnCount, prompt);
-      const nextSeq = sess.events.length + 1;
-      sess.events.push({ seq: nextSeq, event_type: 'assistant.message', payload: { message: reply } });
-      return json(200, { session_id: sess.id, mode, reply });
+    if (req.method === 'POST' && (parsedUrl.pathname === '/api/sessions' || msgMatch)) {
+      const sid = msgMatch?.[1] ?? `sess-mode-${sessionSeq++}`;
+      const events = sessions.get(sid) ?? [];
+      if (events.some(e => e.event_type === 'session.goal.completed' || e.event_type === 'session.failed')) {
+        return json(400, { error: 'session is terminal and cannot enqueue session loop work' });
+      }
+      const mode = String(body?.mode);
+      const message = String(body?.message);
+      const user = { seq: events.length + 1, event_type: 'user.message', payload: { message } };
+      events.push(user, { seq: user.seq + 1, event_type: 'session.status_running' });
+      const round = recorded.filter(r => r.url === '/api/sessions' && r.body?.mode === mode).length;
+      const reply = opts.nextTurn?.() ?? (mode === 'exploration'
+        ? [{ event_type: 'session_loop.turn_summary', payload: { tool_calls: [], final_message: makeReplyForTurn(mode, round) } }]
+        : [{ event_type: 'session.goal.completed', payload: { summary: makeReplyForTurn(mode, round) } }]);
+      for (const event of reply) events.push({ ...event, seq: events.length + 1 });
+      sessions.set(sid, events);
+      return json(200, msgMatch ? user : { id: sid, created_by: req.headers['x-mdn-agents-subject'], status: 'idle' });
     }
 
     const eventsMatch = /^\/api\/sessions\/([^/]+)\/events$/.exec(parsedUrl.pathname);
     if (req.method === 'GET' && eventsMatch?.[1]) {
       const sess = sessions.get(eventsMatch[1]);
       if (!sess) return json(404, { error: 'Session not found' });
-      return json(200, sess.events);
+      return json(200, sess);
     }
 
     return json(404, { error: `Unhandled mock route: ${req.method} ${url}` });
@@ -428,7 +460,15 @@ async function startAutonomousMockMdnAgents(
   await once(server, 'listening');
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { baseUrl, recorded, proposals };
+  function checkRepair(mode: string, diagnostic: RegExp) {
+    const prompts = recorded.filter(r => r.url === '/api/sessions' && r.body?.mode === mode).map(r => String(r.body?.message));
+    assert.equal(prompts.length, 2, `${mode} must create a session per round`);
+    assert.ok(prompts[1]!.includes(prompts[0]!), 'repeat the complete task');
+    const draft = makeReplyForTurn(mode, 1);
+    assert.ok(prompts[1]!.includes(draft), 'include the previous draft');
+    assert.match(prompts[1]!.replace(prompts[0]!, '').replace(draft, ''), diagnostic);
+  }
+  return { baseUrl, recorded, proposals, checkRepair };
 }
 
 async function setupModesLabHost(
@@ -679,6 +719,165 @@ test('Gateway /workbench/aifde/modes fallback, mode allowlist validation, and st
   assert.equal(createdProp.verification_receipt.verified, true);
 });
 
+async function openChat(t: import('node:test').TestContext) {
+  let turn: TurnEvent[] = turns.DONE;
+  const mock = await startAutonomousMockMdnAgents(t, { nextTurn: () => turn });
+  const lab = await setupModesLabHost(t, { baseUrl: mock.baseUrl, token: 'modes-test' });
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(12_000);
+  await page.clock.install();
+  await page.goto(`${lab.origin}/workbench/`);
+  async function connect() {
+    await page.locator('#welcome-connect').click();
+    await page.locator('#login input[type="password"]').fill(lab.adminToken);
+    await page.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
+    await page.locator('#ai-fde-toggle .aifde-dot.connected').waitFor();
+    await page.locator('#ai-fde-toggle').click();
+  }
+  await connect();
+  const composer = page.locator('.aifde-composer-input');
+  const posts = () => mock.recorded.filter(r => r.method === 'POST' && r.url.startsWith('/api/sessions'));
+  const lastPrompt = () => String(posts().at(-1)?.body?.message);
+  async function send(question: string, events: TurnEvent[], wait = true) {
+    turn = events;
+    await composer.fill(question);
+    await page.locator('.aifde-send-btn').click();
+    if (wait) await page.locator('.aifde-send-btn:enabled').waitFor();
+  }
+  return { page, composer, connect, posts, send, lastPrompt, setTurn: (events: TurnEvent[]) => { turn = events; } };
+}
+
+test('Agents chat: completed and failed sessions close, open tasks continue, and only answers carry over', async t => {
+  const { page, composer, posts, send, lastPrompt } = await openChat(t);
+  const reply = () => page.locator('.aifde-msg-assistant').last().innerText();
+  await send('first question', turns.DONE);
+  assert.match(await reply(), /Summary 1/);
+  await send('second question', turns.PLAIN);
+  assert.deepEqual(posts().map(p => p.url), ['/api/sessions', '/api/sessions']);
+  assert.match(lastPrompt(), /\[对话历史\][\s\S]*first question[\s\S]*Summary 1[\s\S]*\[用户指令\]\nsecond question/);
+  assert.match(await reply(), /Plain answer 2/);
+  await send('missing input', turns.BLOCKED);
+  assert.match(await reply(), /已阻塞[\s\S]*I need the sales region/);
+  await send('needs permission', turns.APPROVAL);
+  assert.ok((await reply()).includes(approvalReason));
+  assert.match(await reply(), /请在 MDN-Agents 中审批/);
+  assert.equal(await page.getByText('查看待审批提案').count(), 0);
+  await send('failed question', turns.FAIL);
+  assert.deepEqual(posts().slice(2).map(p => p.url), Array(3).fill('/api/sessions/sess-mode-2/messages'));
+  assert.ok((await reply()).includes(cause));
+  assert.equal(await composer.inputValue(), 'failed question');
+  assert.equal(posts().length, 5, 'no automatic resend');
+  await send('next question', turns.DONE);
+  assert.equal(posts().at(-1)?.url, '/api/sessions');
+  assert.match(lastPrompt(), /second question[\s\S]*Plain answer 2/);
+  assert.doesNotMatch(lastPrompt(), /missing input|needs permission|failed question|session loop failed/);
+  t.diagnostic((await page.locator('.aifde-msg-assistant .aifde-msg-text').allInnerTexts()).join(' | '));
+
+  // If the POST succeeded but reading events was denied, never offer to send the accepted text again.
+  await page.route('**/workbench/aifde/sessions/*/events', route =>
+    route.fulfill({ status: 403, json: { code: 'forbidden' } }), { times: 1 });
+  await send('already accepted', turns.PLAIN);
+  assert.equal(await composer.inputValue(), '');
+  await send('new identity', turns.DONE);
+  assert.equal(posts().at(-1)?.url, '/api/sessions');
+  assert.doesNotMatch(lastPrompt(), /对话历史|first question|already accepted/);
+});
+
+test('Agents chat: history is bounded, scoped to a mode, and cleared on new chat or sign-out', async t => {
+  const { page, connect, posts, send, lastPrompt } = await openChat(t);
+  for (let i = 0; i <= 6; i++) await send(`question-${i}`, turns.PLAIN);
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  await send('another mode', turns.DONE);
+  assert.doesNotMatch(lastPrompt(), /对话历史|question-/);
+  await page.locator('[data-aifde-mode="ontology_assistant"]').click();
+  await send('long answer', [{ event_type: 'session.goal.completed', payload: { summary: 'start-' + '长'.repeat(7000) + '-end' } }]);
+  assert.doesNotMatch(lastPrompt(), /another mode|question-0/);
+  assert.deepEqual(lastPrompt().match(/question-\d/g), Array.from({ length: 6 }, (_, i) => `question-${i + 1}`));
+  await send('follow up', turns.PLAIN);
+  const history = lastPrompt().split('[对话历史]\n')[1]?.split('\n\n[用户指令]')[0] ?? '';
+  assert.match(history, /long answer[\s\S]*start-长+/);
+  assert.ok(history.length <= 6000);
+  assert.doesNotMatch(history, /-end|question-/);
+  await page.getByRole('button', { name: '新会话', exact: true }).click();
+  await send('fresh question', turns.PLAIN);
+  assert.equal(posts().at(-1)?.url, '/api/sessions');
+  assert.doesNotMatch(lastPrompt(), /对话历史|follow up/);
+  await page.locator('#logout').click();
+  await connect();
+  await send('signed in again', turns.DONE);
+  assert.equal(posts().at(-1)?.url, '/api/sessions');
+  assert.doesNotMatch(lastPrompt(), /对话历史|fresh question/);
+});
+
+test('Agents wait: a minute-long turn survives a failed poll, stopping ignores late results, and retries are bounded', async t => {
+  const { page, send, posts, lastPrompt } = await openChat(t);
+  const events = '**/workbench/aifde/sessions/*/events';
+  const sendButton = page.locator('.aifde-send-btn:enabled');
+  const stop = page.getByRole('button', { name: '停止等待', exact: true });
+  let polls = 0;
+  const start = await page.evaluate(() => Date.now());
+  await page.route(events, async route => {
+    if (++polls === 1) return route.fulfill({ status: 503, json: { error: 'transient' } });
+    if (await page.evaluate(() => Date.now()) - start < 60_000) return route.continue();
+    return route.fulfill({ json: [{ seq: 100, event_type: 'session.goal.completed', payload: { summary: 'minute result' } }] });
+  });
+  const active = page.waitForResponse(r => /\/workbench\/aifde\/sessions\/[^/]+\/events$/.test(r.url()) && r.ok());
+  await send('delayed', turns.TOOL, false);
+  await active;
+  await page.getByText(/仍在运行/).waitFor();
+  assert.equal(await page.getByText('I will look first').count(), 0);
+  await page.clock.fastForward(60_000);
+  await page.getByText('minute result').waitFor();
+  await page.unroute(events);
+
+  let release!: () => void;
+  const late = new Promise<void>(resolve => { release = resolve; });
+  await page.route(events, async route => {
+    await late;
+    await route.fulfill({ json: [{ seq: 99, event_type: 'session.goal.completed', payload: { summary: 'late reply' } }] });
+  }, { times: 1 });
+  const pending = page.waitForRequest(events);
+  await send('stopped question', turns.TOOL, false);
+  await pending;
+  await stop.click();
+  await sendButton.waitFor();
+  await send('newer question', turns.DONE);
+  release();
+  await page.getByText('Summary 1').waitFor();
+  assert.doesNotMatch(lastPrompt(), /stopped question/);
+  assert.equal(await page.getByText('late reply').count(), 0);
+  assert.equal(posts().length, 3);
+
+  polls = 0;
+  await page.route(events, route => {
+    if (++polls === 2) return route.continue();
+    return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+  });
+  await send('unavailable', turns.TOOL);
+  assert.equal(polls, 5, 'a successful poll resets the count of consecutive failures');
+  await page.getByText(/连续 3 次/).waitFor();
+  await page.unroute(events);
+  await send('timeout', turns.TOOL, false);
+  await stop.waitFor();
+  await page.clock.fastForward(600_000);
+  await sendButton.waitFor();
+  await page.getByText(/10 分钟/).waitFor();
+  assert.equal(posts().length, 5);
+});
+
+test('Agents repair: a failed turn stops the loop and shows its cause', async t => {
+  const { page, posts, setTurn } = await openChat(t);
+  setTurn(turns.FAIL);
+  await page.locator('[data-aifde-mode="functions_editing"]').click();
+  await page.getByTestId('aifde-fn-instruction').fill('compute a total');
+  await page.getByTestId('aifde-fn-run-btn').click();
+  await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
+  assert.equal(posts().length, 1);
+  assert.ok((await page.getByTestId('aifde-fn-trace').innerText()).includes(cause));
+});
+
 test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair + Pipeline Builder hydration, Ontology Branch 2-iteration self-repair + main untouched + 1440x900 screenshots', async (t) => {
   const mock = await startAutonomousMockMdnAgents(t, { supportModesEndpoint: true, denyFirstFollowup: true });
   const lab = await setupModesLabHost(t, {
@@ -784,14 +983,15 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
   const composer = page.locator('.aifde-composer-input');
   await composer.fill('保留这条草稿');
   await page.locator('.aifde-send-btn').click();
-  await page.getByRole('button', { name: '新建会话', exact: true }).click();
+  await page.getByText(/当前身份无法继续/).waitFor();
   assert.equal(rejectedMessages, 1);
   assert.equal(await composer.inputValue(), '保留这条草稿');
   const countSessions = () => mock.recorded.filter(r => r.url === '/api/sessions' && r.method === 'POST').length;
   assert.equal(countSessions(), 1, 'a rejected draft is never automatically sent to another session');
   await page.locator('.aifde-send-btn').click();
-  await loadSqlBtn.nth(1).waitFor({ state: 'visible' });
+  await page.locator('.aifde-send-btn:enabled').waitFor();
   assert.equal(countSessions(), 2);
+  assert.doesNotMatch(String(mock.recorded.filter(r => r.url === '/api/sessions').at(-1)?.body?.message), /对话历史|高金额 CustomerDeal/);
   await loadSqlBtn.last().click();
   await page.locator('#sql-studio-editor').waitFor({ state: 'visible' });
   const hydratedSql = await page.locator('#sql-studio-editor').inputValue();
@@ -839,15 +1039,7 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
   assert.ok(diReceiptText?.includes('输入 4 → 输出 4'), `Expected 4->4 row conservation in receipt: ${diReceiptText}`);
   assert.ok(diReceiptText?.includes('隔离 0 行'), `Expected 0 quarantined rows in receipt: ${diReceiptText}`);
 
-  // Verify mode='data_integration' was forwarded on both Turn 1 (/api/sessions) and Turn 2 (/api/sessions/:id/messages)
-  assert.ok(
-    mock.recorded.some((r) => r.url === '/api/sessions' && r.body?.mode === 'data_integration'),
-    'Turn 1 must send mode=data_integration on /api/sessions',
-  );
-  assert.ok(
-    mock.recorded.some((r) => /\/api\/sessions\/[^/]+\/messages$/.test(r.url) && r.body?.mode === 'data_integration'),
-    'Turn 2 repair must send mode=data_integration on /api/sessions/:id/messages',
-  );
+  mock.checkRepair('data_integration', /quarantinedRows=4/);
 
   // Click "一键载入 Pipeline Builder 画布" -> verify Pipeline Builder zero-SVG Canvas hydrates AI-generated DAG
   await page.locator('[data-testid="aifde-load-pb-btn"]').click();
@@ -927,6 +1119,7 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
   assert.ok(oeTraceText?.includes('第 2 轮') && oeTraceText?.includes('隔离分支校验通过'), `Expected Turn 2 branch pass trace: ${oeTraceText}`);
   assert.equal(await page.locator('[data-testid="aifde-oe-trace"] .aifde-loop-step').count(), 2);
   assert.equal(intentionalUpdateBranch400Count, 1, 'Expected exactly 1 real Foundry update_branch validation rejection on Turn 1');
+  mock.checkRepair('ontology_editing', /MissingRiskAlertType|unknown/i);
 
   const oeDiffText = await oeDiffCard.textContent();
   assert.ok(oeDiffText?.includes('主干 main 未变更'), `Expected main untouched badge: ${oeDiffText}`);
