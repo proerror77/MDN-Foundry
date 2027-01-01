@@ -31,7 +31,7 @@ import {
 import type { Database, Sql } from './database.js';
 import { appendTrace } from './execution-trace.js';
 import type { FunctionInvocationMetrics } from './function-invocations.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import {
   ModelEgress,
   ModelEgressDenied,

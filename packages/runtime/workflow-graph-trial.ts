@@ -11,7 +11,8 @@ import { authorizeCondition, bindWorkflowInput, configuredWorkflowSchema, execut
 import type { Database, Sql } from './database.js';
 import { withoutExternalDispatch } from './external-operations.js';
 import type { Functions } from './functions.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';

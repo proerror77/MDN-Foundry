@@ -3,7 +3,7 @@ import { Conflict, digest, requireScope } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Database, Sql } from './database.js';
 import type { Functions, FunctionContext } from './functions.js';
 import { actionEffects } from './action-values.js';

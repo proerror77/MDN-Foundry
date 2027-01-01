@@ -4,7 +4,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { valueKinds } from '../ontology/property-path.js';
 import type { Database, Sql } from './database.js';
 import { setExpressionSchema, type SetExpression } from './object-sets.js';
-import { queryFields, querySchema } from './objects.js';
+import { queryFields, querySchema } from './query-contract.js';
 import { isSharedScopeOwner } from './organizations.js';
 
 type SavedSet = { id: string; owner: string; mode: 'static' | 'dynamic'; expression: unknown; readers: string[] };

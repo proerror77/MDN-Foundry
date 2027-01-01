@@ -4,7 +4,7 @@ import { processLogTarget, validateMachineryModel, type MachineryModel, type Pro
 import { machineryEdgeSchema, machineryModelSchema, objectRefSchema, ontologyName, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { ObjectSets } from './object-sets.js';
 import { Objects } from './objects.js';
 import { processLogTables } from './process-logs.js';

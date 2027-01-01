@@ -1,7 +1,8 @@
 import type { Ontology } from '../ontology/model.js';
 import { collectDerivedWhereFields, type DerivedExpression, type ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
-import { queryFields } from './objects.js';
+import { latestCommit } from './commit-watermarks.js';
+import { queryFields } from './query-contract.js';
 
 /**
  * Commit-ordered reads of an owner's committed changes for consumers that keep their own position.
@@ -11,13 +12,6 @@ import { queryFields } from './objects.js';
  * still in progress is numbered later. Each read is bounded by a window of commits, and the caller stores the
  * returned end as its next position in the same transaction as the work it did.
  */
-
-/** The owner's last numbered commit visible to this transaction, `'0'` when none. */
-export async function latestCommit(db: Database, owner: string, client: Sql) {
-  const { rows: [row] } = await db.query(`SELECT coalesce(max(commit_seq),0)::text AS commit FROM ${db.schema}.change_commits WHERE owner=$1`,
-    [owner], client);
-  return String(row!.commit);
-}
 
 /** What a consumer's answer depends on: changes outside it cannot change the answer. */
 export type ChangeFootprint = {

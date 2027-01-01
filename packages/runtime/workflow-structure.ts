@@ -2,7 +2,7 @@ import type { z } from 'zod';
 import { Conflict, digest } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import type { configuredWorkflowSchema } from './automation.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 type Workflow = z.output<typeof configuredWorkflowSchema>;
 

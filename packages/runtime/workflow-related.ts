@@ -6,7 +6,7 @@ import { documentChunkType } from '../ontology/documents.js';
 import { ontologyName, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { configuredWorkflowSchema } from './automation.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Objects } from './objects.js';
 import { lockEdits } from './scenario-store.js';
 import type { GraphReceipt } from './workflow-graph-trial.js';

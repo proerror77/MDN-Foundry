@@ -3,7 +3,7 @@ import { FunctionFailed, ResourceExhausted, requireScope, type Principal } from 
 import { ontologyName } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Database } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export type FunctionInvocationMetrics = {
   /** Logical Function API name for this invocation (reclaim-stable scope for nested model egress). */

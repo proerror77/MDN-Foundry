@@ -11,7 +11,8 @@ import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
 import { eventPageSchema, readEventPage } from './foundry-event-page.js';
 import { Indexing, indexingStreamInputSchema } from './indexing.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { ProviderBudgetExceeded } from './provider-budgets.js';
 

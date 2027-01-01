@@ -7,7 +7,7 @@ import type { ObjectData } from '../ontology/schema.js';
 import { validator } from '../ontology/model.js';
 import { Access, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Objects, UpsertOnUnchanged } from './objects.js';
 import type { ConcurrentIndexSpec } from './online-migration.js';
 

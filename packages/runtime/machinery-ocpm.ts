@@ -4,7 +4,7 @@ import { processLogTarget, type ProcessLogTarget } from '../ontology/process-def
 import { ontologyName } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { processLogTables } from './process-logs.js';
 

@@ -20,9 +20,11 @@ import { Database } from '../packages/runtime/database.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { FullTextSearch } from '../packages/runtime/full-text-search.js';
 import { MediaSets } from '../packages/runtime/media-sets.js';
-import { Metadata, type PublishedOntology } from '../packages/runtime/metadata.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import type { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
-import { Objects, querySchema } from '../packages/runtime/objects.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { querySchema } from '../packages/runtime/query-contract.js';
 import { Organizations } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import {

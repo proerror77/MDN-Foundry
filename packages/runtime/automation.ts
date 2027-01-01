@@ -19,9 +19,11 @@ import { Access, PermissionDenied, type Requirement } from './access.js';
 import { decodePrincipal, encodePrincipalScopes } from './stored-principal.js';
 import { ModelEgressDenied } from './model-egress.js';
 import { Database, type Sql } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Actions } from './actions.js';
-import { Objects, queryFields, querySchema } from './objects.js';
+import { Objects } from './objects.js';
+import { queryFields, querySchema } from './query-contract.js';
 import {
   DEFAULT_PROCESS_MAX_FAN_OUT,
   matchingTransition,
@@ -31,9 +33,9 @@ import {
   processRuleSchema,
   processStatusSchema,
   processTarget,
-  processTriggerSchema,
   readProcessStatus,
 } from './process-automation.js';
+import { processTriggerSchema } from './process-trigger.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { documentChunkType } from '../ontology/documents.js';
 import { withoutExternalDispatch } from './external-operations.js';
@@ -53,7 +55,8 @@ import {
   resumeRuleSchema,
   ruleGuardrailsInputFields,
 } from './automate-guardrails.js';
-import { latestCommit, queryFootprint, type ChangeFootprint } from './change-feed.js';
+import { queryFootprint, type ChangeFootprint } from './change-feed.js';
+import { latestCommit } from './commit-watermarks.js';
 import { authorizeCognitive, cognitiveContextSchema, cognitiveManifest, cognitiveResultSchema, cognitiveStepSchema, workflowMerge, type CognitiveStep } from './cognitive-workflow.js';
 import { admitWorkflowLlm, ConfiguredWorkflowRejected, pinWorkflowLlm, resolveQueuedWorkflowLlm } from './configured-workflow.js';
 import { workflowLlmOverrideSchema, workflowLlmSchema, type WorkflowLlm, type WorkflowLlmDriver } from './workflow-llm.js';
@@ -63,7 +66,8 @@ import { appendTrace } from './execution-trace.js';
 import { createWorkflowCandidateRevisionRecord, initializeWorkflowRevisions, lockWorkflowHead, readRuleWorkflowPublication, readWorkflowPublicationSource,
   readWorkflowRecord, readWorkflowRevision, readWorkflowRevisionWithMeta, readWorkflowRollback, recordWorkflowPublication, retainWorkflowHead,
   rollbackReceipt, saveWorkflowRevision } from './workflow-records.js';
-import { errorDiagnostic, isTransientError, retryBackoffSeconds } from './effects.js';
+import { errorDiagnostic, retryBackoffSeconds } from './effects.js';
+import { isTransientError } from './transient-errors.js';
 
 const MAX_TRIGGER_DEPTH = 8;
 const RULE_FAILURE_THRESHOLD = 5;

@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, digest, type Principal } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
-import { PublishedOntology } from '../packages/runtime/metadata.js';
+import { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import type { QueryAttemptControl } from '../packages/runtime/query-execution/contracts.js';
 import { parquetQueryResultCodec, type QueryResultCodec, type ResultRow } from '../packages/runtime/query-execution/result-codec.js';
 import { resultLimits, type PartitionSource } from '../packages/runtime/query-execution/result-files.js';

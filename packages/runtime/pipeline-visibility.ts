@@ -1,7 +1,7 @@
 import { classificationSchema } from '../ontology/classification.js';
 import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export interface BuildVisibility {
   state: 'waiting' | 'applied' | 'failed' | 'canceled' | 'partial' | 'no_change' | 'unavailable' | 'aborted' | 'build_failed' | 'superseded';

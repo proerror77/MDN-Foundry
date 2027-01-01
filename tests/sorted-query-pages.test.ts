@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
-import { PublishedOntology } from '../packages/runtime/metadata.js';
+import { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { objectPolicySchema } from '../packages/runtime/security.js';
 import { fixture, principal } from './platform-fixture.js';

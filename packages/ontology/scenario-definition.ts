@@ -3,6 +3,7 @@ import type { OntologyDocument, ScenarioReviewRule } from './schema.js';
 
 const text=(description:string)=>({description,schema:{type:'string'},required:true});
 export const scenarioInterfaceName = 'Scenario';
+export const scenarioMetadataType = 'OntologyScenario';
 const scenarioProperties = {
   id:text('Scenario identifier'),name:text('Scenario name'),owner:text('Owning authenticated identity'),
   state:text('Proposal lifecycle state'),

@@ -4,7 +4,8 @@ import { classificationSchema } from '../ontology/classification.js';
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied, resource, type Requirement } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { workflowLlmSchema } from './workflow-llm.js';
 

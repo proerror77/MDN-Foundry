@@ -7,7 +7,7 @@ import { objectRefSchema, ontologyName, type ObjectData, type ObjectRef } from '
 import { capturingDecisionReads, observeDecisionRead, observeReadInput, observedPage } from './decision-evidence.js';
 import { Access, PermissionDenied } from './access.js';
 import { Database, type Sql } from './database.js';
-import { PublishedOntology } from './metadata.js';
+import { PublishedOntology } from './published-ontology.js';
 import {
   SHARED_PUBLIC_SCOPE,
   assertActiveOrganizationMembers,
@@ -17,7 +17,8 @@ import {
   parseOrgScopeOwner,
 } from './organizations.js';
 import { compareValues, nestedValue, orderSchema, predicateSchema, type Predicate } from './query-filter.js';
-import { Objects, querySchema } from './objects.js';
+import { Objects } from './objects.js';
+import { querySchema } from './query-contract.js';
 import { projectView } from './object-view.js';
 import { aggregateWithKernel, evaluateWithKernel } from './kernel/client.js';
 import { compareWithKernel, defaultKernelUse, encodeKernelCursor, kernelAnswer, kernelCursor, ontologyValues, referenceOffset, type KernelCursor,

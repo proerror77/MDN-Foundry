@@ -2,7 +2,8 @@ import type { ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Actions } from './actions.js';
 import type { AgentTool } from './agent.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Task, Tasks } from './tasks.js';
 
 export type AgentTaskPrompt = (

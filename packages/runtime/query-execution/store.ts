@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, digest, requireScope } from '../../core/identity.js';
 import { Access } from '../access.js';
 import type { Database, Sql } from '../database.js';
-import type { PublishedOntology } from '../metadata.js';
+import type { PublishedOntology } from '../published-ontology.js';
 import {
   acceptQuerySchema, queryAttemptFenceSchema, queryAttemptSettlementSchema, queryAttemptTargetSchema,
   queryBudgetRefSchema, queryIdentity, queryScopeSchema, queryUsageSchema, queryUuid,

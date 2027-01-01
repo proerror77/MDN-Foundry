@@ -1,7 +1,7 @@
 import { Conflict, NotFound, OptimisticLockConflict, type ExecutionActor } from '../core/identity.js';
 import type { ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { ObjectChange, LinkChange } from './action-journal.js';
 import { extractObjectUniqueKeyEntries, lockNaturalKeys, syncObjectUniqueKeys } from './unique-keys.js';
 

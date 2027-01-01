@@ -5,7 +5,7 @@ import { classificationSchema, type Classification } from '../ontology/classific
 import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Objects } from './objects.js';
 
 const readSchema = z.discriminatedUnion('kind', [

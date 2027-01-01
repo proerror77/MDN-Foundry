@@ -16,7 +16,7 @@ import { Access, type ScopedPrincipal } from './access.js';
 import type { Database, Sql } from './database.js';
 import { isPrivateOwner } from './organizations.js';
 import type { Functions } from './functions.js';
-import { type PublishedOntology } from './metadata.js';
+import { type PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { ObservationInterests } from './observation-interests.js';
 import type { ScenarioDecisionContext, ScenarioDecisionSupport } from './scenarios.js';

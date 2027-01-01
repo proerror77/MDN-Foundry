@@ -4,7 +4,7 @@ import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
 import type { Database, Sql } from './database.js';
 import { Objects } from './objects.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export const entityLookupSchema = z.strictObject({
   source: z.string().min(1).max(80),

@@ -5,7 +5,8 @@ import { objectRefSchema, ontologyName, type ObjectRef } from '../ontology/schem
 import { processLogTarget } from '../ontology/process-definition.js';
 import { Access, type Permission } from './access.js';
 import type { Database, Sql } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 
 export const migrateOntologyDataSchema = z.strictObject({

@@ -4,7 +4,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, ontologyName } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import type { Database } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { lockEdits } from './scenario-store.js';
 

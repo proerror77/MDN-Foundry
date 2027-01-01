@@ -6,7 +6,8 @@ import { Access, PermissionDenied } from './access.js';
 import { decodeWorkerPrincipal } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
 import { analyzeMachinery, listMachineryProcesses, machineryAnalysisSchema } from './machinery-analysis.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { runEvaluationSuiteSchema, type ScenarioEvaluations } from './scenario-evaluation.js';
 
 const day = 86400000;

@@ -4,7 +4,8 @@ import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import { InvalidInput, ServiceUnavailable } from '../../packages/core/identity.js';
 import { actionCallSchema } from '../../packages/ontology/invocation.js';
-import { querySchema, type Query } from '../../packages/runtime/objects.js';
+import type { Query } from '../../packages/runtime/objects.js';
+import { querySchema } from '../../packages/runtime/query-contract.js';
 
 export const codeModeInput = z.strictObject({
   code: z.string().trim().min(1).max(12_000),

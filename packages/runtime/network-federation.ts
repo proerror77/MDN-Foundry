@@ -22,7 +22,7 @@ import {
 import { safeOutboundHttpRequest } from './component-source-egress.js';
 import type { Database, Sql } from './database.js';
 import { appendTrace, type TraceAnchor } from './execution-trace.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export * from '../ontology/network-federation.js';
 export { safeOutboundHttpRequest } from './component-source-egress.js';

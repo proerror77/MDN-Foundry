@@ -22,9 +22,11 @@ import {
   validateHttpJsonUrlBase,
 } from './data-connections.js';
 import type { Database, Sql } from './database.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
-import { matchingTransition, processTriggerSchema } from './process-automation.js';
+import { matchingTransition } from './process-automation.js';
+import { processTriggerSchema } from './process-trigger.js';
 import { readProcessTransitions } from './process-logs.js';
 import {
   NOTIFICATION_DELIVERY_SEMANTICS,

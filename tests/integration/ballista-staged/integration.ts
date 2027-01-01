@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { Conflict, NotFound, PermissionDenied, digest, type Principal } from '../../../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../../../packages/runtime/access.js';
 import { Database } from '../../../packages/runtime/database.js';
-import { PublishedOntology } from '../../../packages/runtime/metadata.js';
+import { PublishedOntology } from '../../../packages/runtime/published-ontology.js';
 import { objectPolicySchema } from '../../../packages/runtime/security.js';
 import {
   BallistaStagedAdapter, ballistaStagedPlanDigest, type BallistaStagedTransport, type BallistaStagedReconciliation,

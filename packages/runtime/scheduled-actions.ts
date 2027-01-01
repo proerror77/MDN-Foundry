@@ -8,7 +8,8 @@ import { Conflict, digest, NotFound, PermissionDenied, type Principal } from '..
 import { objectRefSchema } from '../ontology/schema.js';
 import { validator } from '../ontology/model.js';
 import { Database, type Sql } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Access, TaskResult } from './access.js';
 import { Actions } from './actions.js';
 import { Objects } from './objects.js';

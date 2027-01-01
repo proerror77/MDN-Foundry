@@ -9,7 +9,7 @@ import type { ObjectRef } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
 import type { Objects } from './objects.js';
 import type { Access } from './access.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export const conflictPolicySchema = z.enum(['user_wins', 'latest_value']);
 export type ConflictPolicy = z.infer<typeof conflictPolicySchema>;

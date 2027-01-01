@@ -6,7 +6,7 @@ import { Functions } from './functions.js';
 import { Objects } from './objects.js';
 import { Tasks, type Task } from './tasks.js';
 import { Access } from './access.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { appendTrace } from './execution-trace.js';
 import { ProviderResilience, withProviderPermit } from './provider-budgets.js';
 

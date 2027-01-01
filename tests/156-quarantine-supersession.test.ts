@@ -5,7 +5,7 @@ import { jcsDigest } from '../packages/core/canonical-json.js';
 import { PermissionDenied } from '../packages/core/identity.js';
 import type { Access } from '../packages/runtime/access.js';
 import type { Database, Sql } from '../packages/runtime/database.js';
-import type { PublishedOntology } from '../packages/runtime/metadata.js';
+import type { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import { QuarantineService } from '../packages/runtime/quarantine.js';
 
 const unavailable = (err: unknown) => err instanceof PermissionDenied && err.message === 'Quarantined row is unavailable';

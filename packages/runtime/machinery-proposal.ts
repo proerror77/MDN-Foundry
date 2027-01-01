@@ -4,7 +4,7 @@ import type { MachineryModel } from '../ontology/process-definition.js';
 import type { Access, Requirement } from './access.js';
 import type { Database } from './database.js';
 import { analyzeMachinery, machineryAnalysisSchema } from './machinery-analysis.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 type Query = z.output<typeof machineryAnalysisSchema>;
 type Report = Awaited<ReturnType<typeof analyzeMachinery>>;

@@ -1,6 +1,6 @@
 import { processLogTarget } from '../ontology/process-definition.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 type Tables = { prefix: string; objects: string; links: string };
 type Target = NonNullable<ReturnType<typeof processLogTarget>>;

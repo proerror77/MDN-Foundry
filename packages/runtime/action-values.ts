@@ -2,7 +2,7 @@ import { digest } from '../core/identity.js';
 import type { LinkData, ObjectRef, Value } from '../ontology/schema.js';
 import type { ActionEffect } from './effects.js';
 import { effectHandlerName } from './action-webhooks.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export function evaluate(expression: Value, input: Record<string, unknown>): unknown {
   if ('literal' in expression) return expression.literal;

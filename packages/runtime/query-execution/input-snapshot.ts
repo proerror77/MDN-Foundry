@@ -5,9 +5,10 @@ import { processLogTarget } from '../../ontology/process-definition.js';
 import { ontologyName } from '../../ontology/schema.js';
 import { Access, type ScopedPrincipal } from '../access.js';
 import type { Database, Sql } from '../database.js';
-import { Metadata, type PublishedOntology } from '../metadata.js';
+import { Metadata } from '../metadata.js';
+import type { PublishedOntology } from '../published-ontology.js';
 import { isPrivateOwner } from '../organizations.js';
-import { scenarioMetadataType } from '../scenario-metadata.js';
+import { scenarioMetadataType } from '../../ontology/scenario-definition.js';
 import { viewTables } from '../scenario-store.js';
 import { queryIdentity, queryInputSnapshotSchema, queryScopeSchema, type QueryInputSnapshot } from './contracts.js';
 import {

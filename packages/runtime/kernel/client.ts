@@ -9,16 +9,15 @@ import { validator } from '../../ontology/model.js';
 import { processLogTarget } from '../../ontology/process-definition.js';
 import type { ObjectData, ObjectRef } from '../../ontology/schema.js';
 import type { Access } from '../access.js';
-import { latestCommit } from '../change-feed.js';
-import { commitWatermarksSql } from '../commit-watermarks.js';
+import { commitWatermarksSql, latestCommit } from '../commit-watermarks.js';
 import type { Database } from '../database.js';
-import type { PublishedOntology } from '../metadata.js';
+import type { PublishedOntology } from '../published-ontology.js';
 import { projectView } from '../object-view.js';
 import type { Objects } from '../objects.js';
 import type { z } from 'zod';
 import { compareValues, nestedValue } from '../query-filter.js';
-import type { querySchema } from '../objects.js';
-import { scenarioMetadataType } from '../scenario-metadata.js';
+import type { querySchema } from '../query-contract.js';
+import { scenarioMetadataType } from '../../ontology/scenario-definition.js';
 import {
   compileAggregate, compileFollow, compileQueryOrder, compileSet, loadedColumns, showsType, storedPushdown,
   type KernelDerived, type KernelPlan, type KernelPredicate,

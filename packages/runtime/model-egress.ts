@@ -46,7 +46,7 @@ import {
   type ValidatedSettledBreakdown,
 } from './agents-budget-ledger.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { ProviderResilience } from './provider-budgets.js';
 import { configuredDriver, type WorkflowLlmDriver } from './workflow-llm.js';
 

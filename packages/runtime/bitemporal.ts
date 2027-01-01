@@ -8,7 +8,6 @@ import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/sc
 import { DerivedProperties, type DerivedGraph } from './derived.js';
 import {
   compareFollowObjects,
-  compareUtf8,
   decodeFollowCursor,
   encodeFollowCursor,
   extractFollowOrderValues,
@@ -18,6 +17,7 @@ import {
   type FollowLinksPage,
   type FollowLinksPageOptions,
 } from './follow-cursor.js';
+import { compareUtf8 } from './utf8-order.js';
 import { configuredArchive } from './log-retention.js';
 import type { ProjectionTransform } from './metadata.js';
 import type { Objects } from './objects.js';

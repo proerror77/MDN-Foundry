@@ -6,7 +6,8 @@ import {
 } from './candidate-bundles.js';
 import type { Database, Sql } from './database.js';
 import { resolveRuntimeId } from './runtime-id.js';
-import type { Bindings, PublishedOntology } from './metadata.js';
+import type { Bindings } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export type ReleaseCheck = { name: string; passed: boolean };
 

@@ -6,7 +6,7 @@ import type { ObjectData } from '../../ontology/schema.js';
 import { Access } from '../access.js';
 import { commitWatermarksSql } from '../commit-watermarks.js';
 import type { Database } from '../database.js';
-import type { PublishedOntology } from '../metadata.js';
+import type { PublishedOntology } from '../published-ontology.js';
 import { recordQueryUsageRoute } from '../query-usage.js';
 import { KernelFailed, type KernelClient } from './client.js';
 import { defaultKernels, kernelMode, kernelRouteSample, type KernelMode, type KernelRegistry } from './registry.js';

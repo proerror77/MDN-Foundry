@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { digest, NotFound, PermissionDenied, requireScope } from '../core/identity.js';
 import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 const revision = z.number().int().positive().max(2_147_483_647);
 export const inspectWorkflowAdoptionSchema = z.strictObject({

@@ -4,7 +4,7 @@ import { profileDatabase } from '../core/database-profile.js';
 import { Conflict, digest, PermissionDenied } from '../core/identity.js';
 import type { Access } from './access.js';
 import type { Database } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Query } from './objects.js';
 import type { Task } from './tasks.js';
 

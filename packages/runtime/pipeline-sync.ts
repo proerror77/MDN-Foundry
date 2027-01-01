@@ -14,7 +14,8 @@ import {
 import { DataHealthEngine } from './data-health.js';
 import type { Database, Sql } from './database.js';
 import { Datasets } from './datasets.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Pipelines, failExpiredPipelineBuilds, pipelineDefinitionBodySchema, type PipelineBuildRecord, type PipelineDefinitionBody, type PipelineDefinitionRecord, type PipelinesOptions } from './pipelines.js';
 import { canShareFullBuild, confirmSharedCapture, sharedBuildDecision } from './pipeline-build-reuse.js';
 import { readInputVerification } from './pipeline-input-verification.js';

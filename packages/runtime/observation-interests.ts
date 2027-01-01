@@ -5,9 +5,11 @@ import { ontologyName, objectRefSchema, type ObjectRef } from '../ontology/schem
 import { validator } from '../ontology/model.js';
 import { Access, type Requirement } from './access.js';
 import { decodeWorkerPrincipal } from './stored-principal.js';
-import { latestCommit, objectsOrLinksTouched } from './change-feed.js';
+import { objectsOrLinksTouched } from './change-feed.js';
+import { latestCommit } from './commit-watermarks.js';
 import type { Database, Sql } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { eventObservation } from './event-observation.js';
 import { readProcessTransitions } from './process-logs.js';

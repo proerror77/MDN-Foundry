@@ -2,9 +2,10 @@ import { z } from 'zod';
 import { InvalidInput } from '../core/identity.js';
 import { valueKinds } from '../ontology/property-path.js';
 import type { ObjectData } from '../ontology/schema.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
+import { compareUtf8 } from './utf8-order.js';
 import { nestedValue, orderSchema } from './query-filter.js';
-import { scenarioMetadataType } from './scenario-metadata.js';
+import { scenarioMetadataType } from '../ontology/scenario-definition.js';
 
 export const DEFAULT_FOLLOW_LINKS_LIMIT = 50;
 export const DEFAULT_FOLLOW_LINKS_COMPLETE_LIMIT = 100;
@@ -148,10 +149,6 @@ export function decodeFollowCursor(
     }
   }
   return { id: parsed.data.id, vals };
-}
-
-export function compareUtf8(left: string, right: string): number {
-  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'));
 }
 
 export function extractFollowOrderValues(

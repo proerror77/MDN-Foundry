@@ -19,7 +19,8 @@ import {
 import { ComponentFunctions, componentWorld, initializeFunctionArtifacts } from './component-functions.js';
 import { DataConnections, type DataConnectionOptions } from './data-connections.js';
 import type { Database, Sql } from './database.js';
-import { canReuseProjectionInPlace, type Bindings, type Metadata, type PublishedOntology } from './metadata.js';
+import { canReuseProjectionInPlace, type Bindings, type Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import {
   checkFunctionSourceSafety,
   computeFunctionSourceDigest,
