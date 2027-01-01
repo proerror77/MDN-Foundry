@@ -928,6 +928,31 @@ test('Ownership: a delayed answer returns to the original ontology and organizat
   assert.doesNotMatch(lastPrompt(), /other organization/);
 });
 
+for (const endpoint of ['events', 'messages']) {
+  test('Ownership: a late response on ' + endpoint + ' cannot replace a newer session waiting for approval', async t => {
+    const { page, loadOntology, send, posts, sessions, lastPrompt } = await openChat(t);
+    const refused = endpoint === 'messages';
+    if (refused) await send('first question', turns.PLAIN);
+    const finish = await holdRequest(page, '**/workbench/aifde/sessions/sess-mode-1/' + endpoint,
+      () => send('earlier question', turns.PLAIN, false));
+    await loadOntology('PlatformFixture');
+    await loadOntology('AiFdeModesLab');
+    await send('newer task', turns.APPROVAL);
+    await page.getByText(/请在 MDN-Agents 中审批/).waitFor();
+    if (refused) {
+      await finish({ error: 'earlier send refused' }, 400);
+      await page.getByText(/earlier send refused/).waitFor();
+    } else {
+      await finish(sessions.get('sess-mode-1'));
+      await page.getByText('Plain answer 2', { exact: true }).waitFor();
+    }
+    await send('continue the newer task', turns.DONE);
+    assert.equal(posts().at(-1)?.url, '/api/sessions/sess-mode-2/messages');
+    if (refused) assert.doesNotMatch(await page.locator('.aifde-msg-system').innerText(), /下次发送将新建会话/);
+    else assert.match(lastPrompt(), /earlier question.*Plain answer 2/s);
+  });
+}
+
 test('Ownership: delayed local checks keep the ontology they inspected', async t => {
   const { page, loadOntology, useLocalMode } = await openChat(t);
   await useLocalMode();
@@ -1359,14 +1384,6 @@ test('Agents repair: a failed turn stops the loop and shows its cause', async t 
 });
 
 test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair + Pipeline Builder hydration, Ontology Branch 2-iteration self-repair + main untouched + 1440x900 screenshots', async (t) => {
-  const mock = await startAutonomousMockMdnAgents(t, { supportModesEndpoint: true, denyFirstFollowup: true });
-  const lab = await setupModesLabHost(t, {
-    baseUrl: mock.baseUrl,
-    token: 'mdn-agents-modes-operator-token',
-    defaultMcpServerId: 'mcp-modes-lab',
-    defaultProjectId: 'proj-modes-lab',
-  });
-
   let browser;
   try {
     browser = await chromium.launch({
@@ -1381,6 +1398,14 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
     throw err;
   }
   t.after(() => browser?.close());
+
+  const mock = await startAutonomousMockMdnAgents(t, { supportModesEndpoint: true, denyFirstFollowup: true });
+  const lab = await setupModesLabHost(t, {
+    baseUrl: mock.baseUrl,
+    token: 'mdn-agents-modes-operator-token',
+    defaultMcpServerId: 'mcp-modes-lab',
+    defaultProjectId: 'proj-modes-lab',
+  });
 
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();

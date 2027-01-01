@@ -1719,7 +1719,7 @@ export function createAiFdeDrawer(ctx) {
   let conversations = new Map();
 
   const getSessionSlot = (key = chatKey(drawerState.activeMode)) => {
-    if (!conversations.has(key)) conversations.set(key, { sessionId: null, lastEventSeq: -1, pairs: [], messages: [] });
+    if (!conversations.has(key)) conversations.set(key, { session: null, pairs: [], messages: [] });
     return conversations.get(key);
   };
 
@@ -2361,7 +2361,12 @@ export function createAiFdeDrawer(ctx) {
     }
     const defaultMcp = drawerState.status.defaults?.mcpServerId;
     const activeOntology = state.ontology ?? drawerState.status.defaults?.ontology ?? undefined;
-    let sessionId = slot?.sessionId;
+    let sessionId = slot?.session?.id;
+    const afterSeq = slot?.session?.seq ?? -1;
+    // Claim the session before sending. A late turn can fill only its own record,
+    // even if another turn has since started in the same conversation.
+    const session = {};
+    if (slot) slot.session = session;
     let response;
     if (!sessionId) {
       response = await work.request('/workbench/aifde/sessions', {
@@ -2383,18 +2388,12 @@ export function createAiFdeDrawer(ctx) {
 
     const inlineReply = [response?.reply, response?.assistant_message, response?.message_reply]
       .map(extractTextFromMessageField).find(Boolean);
-    const afterSeq = slot?.lastEventSeq ?? -1;
-    // Do not reuse a session if the wait is stopped or lost: its task could still finish later.
-    if (slot) {
-      slot.sessionId = null;
-      slot.lastEventSeq = -1;
-    }
     const outcome = inlineReply || !sessionId
       ? inspectSessionTurnOutcome([], afterSeq, response)
       : await waitForTurn(work, mode, sessionId, afterSeq, response);
     if (slot && !['completed', 'failed', 'cancelled', 'terminated'].includes(outcome.status)) {
-      slot.sessionId = sessionId;
-      slot.lastEventSeq = outcome.seq;
+      session.id = sessionId;
+      session.seq = outcome.seq;
     }
     const blockerText = outcome.approvalRequested
       ? `${outcome.blockerText ?? '此操作需要审批。'}\n请在 MDN-Agents 中审批。`
@@ -4269,11 +4268,7 @@ export function createAiFdeDrawer(ctx) {
     } catch (error) {
       if (!work.owns()) return;
       let message = error.name === 'AbortError' || error.deniedSession ? error.message : `请求失败：${error.message || '未知错误'}`;
-      if (error.refusedSend && !error.deniedSession) {
-        sendSlot.sessionId = null;
-        sendSlot.lastEventSeq = -1;
-        message += '\n下次发送将新建会话。';
-      }
+      if (error.refusedSend && !error.deniedSession && work.current()) message += '\n下次发送将新建会话。';
       if (error.refusedSend || (error.status === 403 && !error.deniedSession) || error.messageTooLong) restoreDraft();
       work.reply({ role: 'system', text: message });
     } finally {
