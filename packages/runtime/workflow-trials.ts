@@ -55,6 +55,7 @@ import type { Functions } from './functions.js';
 import type { Metadata } from './metadata.js';
 import type { PublishedOntology } from './published-ontology.js';
 import {
+  ModelEgress,
   OutcomeUnknownError,
   configuredModelEgress,
   executionModelPolicy, modelClearanceDenial,
@@ -215,6 +216,7 @@ const trialDatasetSnapshotInputSchema = z.strictObject({
 });
 
 export const trialWorkflowStepSchema = z.strictObject({
+  classification: classificationSchema.optional(),
   execution: z.strictObject({
     mode: z.literal('full_workflow'),
     expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/),
@@ -354,6 +356,7 @@ export interface TrialVariantSummary {
 }
 
 export interface WorkflowTrialReceipt {
+  classification?: Classification;
   execution?: MixedExecution;
   version: 'mdn-workflow-trial-receipt-v1';
   receiptId: string;
@@ -1361,6 +1364,7 @@ export class WorkflowTrials {
     if (model.scenario) throw new Conflict('Workflow trials require the current live Ontology release');
     this.assertTrialAuthorized(access, model);
     const input = trialWorkflowStepSchema.parse(raw);
+    if (input.classification) access.requireDataClassification(input.classification);
 
     const base = await this.loadBaseWorkflowRevision(access, model, input.workflowId, input.baseRevision);
     authorizeCognitive(access, model, base.proposal);
@@ -1542,11 +1546,9 @@ export class WorkflowTrials {
         ?? base.targetType
         ?? undefined;
 
+      const targetType = caseTargetType && model.objects.has(caseTargetType) ? caseTargetType : undefined;
       if (variant.llm) {
-        const requiredClassification = workflowLlmClassification(
-          model,
-          caseTargetType && model.objects.has(caseTargetType) ? caseTargetType : undefined,
-        );
+        const requiredClassification = workflowLlmClassification(model, targetType, input.classification);
         const { owner, grant: clearance, deniedBy } = await executionModelPolicy(
           this.db,
           access,
@@ -1581,6 +1583,14 @@ export class WorkflowTrials {
           validationFn,
           effectiveModel,
         });
+      } else if (input.classification) {
+        // Keep the default driver's existing implicit local clearance.
+        const decision = await new ModelEgress(this.db, access, driver.model, driver.provider)
+          .decide(workflowLlmClassification(model, targetType, input.classification));
+        if (!decision.allowed) return this.makeBlockedCell({
+          caseName: caseItem.name, variant, reason: 'model_clearance_denied',
+          message: modelClearanceDenial(decision.deniedBy), validationFn, effectiveModel,
+        });
       }
 
       // 3. Re-check budget synchronously right before reserving a call so maxCalls/maxCostUsd
@@ -1613,6 +1623,8 @@ export class WorkflowTrials {
 
       const cellStart = performance.now();
       const branchAccess = await access.fork();
+      // A fork starts with no observed reads. Functions authorize their models against this Access.
+      if (input.classification) branchAccess.requireDataClassification(input.classification);
       branchAccess.enableObjectReadCapture();
       const session = await this.scenarios.openSession(branchAccess, TRIAL_SCENARIO_TTL_SECONDS);
       let trialScenarioId: string | null = null;
@@ -1698,6 +1710,7 @@ export class WorkflowTrials {
           scenarioId: trialScenarioId,
           object: targetData.ref,
           objectRevision: targetData.revision,
+          inputClassification: input.classification,
           configuration: variant.configuration,
           sandbox: this.db.sandboxEnabled,
           signal: batchAbort.signal,
@@ -2160,6 +2173,7 @@ export class WorkflowTrials {
     const execution = mixed ? { execution: mixed.evidence } : {};
     const inputDigest = mixed ? jcsDigest({
       ontology: model.document.id, release: model.release, workflowId: input.workflowId,
+      classification: input.classification,
       baseRevision: input.baseRevision, execution: mixed.evidence, variants: input.variants,
       cases: input.cases.map(({ name, split, object, evidence, assertions }) => ({ name, split, object, evidence, assertions })),
       budget: input.budget,
@@ -2167,6 +2181,7 @@ export class WorkflowTrials {
       ontology: model.document.id,
       release: model.release,
       workflowId: input.workflowId,
+      classification: input.classification,
       baseRevision: input.baseRevision,
       candidateRevision: resolvedCandidateRevision,
       baseConfigDigest,
@@ -2263,6 +2278,7 @@ export class WorkflowTrials {
       cellAccessRecords,
     );
     access.requireDataClassification(accessContext.classification);
+    if (input.classification) receipt.classification = classificationSchema.parse(accessContext.classification);
 
     await this.db.withOwner(access.actorOwner, async () => {
       await initializeWorkflowTrials(this.db);

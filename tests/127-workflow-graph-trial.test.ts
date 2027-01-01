@@ -275,9 +275,11 @@ for (const shape of ['cases', 'one step', 'full_workflow']) {
     await assert.rejects(read(client), /Client clearance/);
     if (shape !== 'one step') {
       assert.notEqual(receipt.inputDigest, legacy.inputDigest);
-      const { rows } = await f.db.query(`SELECT classification, access_context FROM ${f.db.schema}.workflow_trial_receipts WHERE id=$1`, [receipt.receiptId]);
-      assert.deepEqual(rows[0].classification, marked);
-      assert.deepEqual(rows[0].access_context.classification, marked);
+      const { rows: [stored] } = await f.db.query(
+        `SELECT classification, access_context FROM ${f.db.schema}.workflow_trial_receipts WHERE id=$1`, [receipt.receiptId]);
+      assert.ok(stored);
+      assert.deepEqual(stored.classification, marked);
+      assert.deepEqual(stored.access_context.classification, marked);
       const list = await f.call('list_trial_workflow_receipts', { workflowId }, client);
       assert.deepEqual(list.items.map((item: { receiptId: string }) => item.receiptId), [legacy.receiptId]);
     }

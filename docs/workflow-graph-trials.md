@@ -38,6 +38,13 @@ projection, while each challenger sees the prepared branch in its own temporary 
 versions or values stop the experiment. A branch trial cannot authorize live publication. After separate
 Ontology review and release, trial the workflow against that new active release.
 
+## Workflow step input classification
+
+Both forms of `trial_workflow_step` accept an optional top-level `classification` for all inputs,
+including `full_workflow` cases. You must hold every listed marking and your client must permit
+the label. Foundry takes the highest sensitivity and combines all compartments, so the input
+label can only tighten model access. The returned and stored receipt requires that combined clearance.
+
 ## Mixed Action and cognitive workflows
 
 Use `trial_workflow_step` for an ordered Action sequence ending in a configured cognitive proposal.

@@ -10,7 +10,7 @@ import {
   digest,
   requireScope,
 } from '../core/identity.js';
-import { combineClassification } from '../ontology/classification.js';
+import { classificationSchema, combineClassification } from '../ontology/classification.js';
 import { actionCallSchema, functionCallSchema } from '../ontology/invocation.js';
 import { objectRefSchema } from '../ontology/schema.js';
 import type { Access } from './access.js';
@@ -58,6 +58,7 @@ export const trialWorkflowStepSchema = z.strictObject({
   workflowId: z.uuid(),
   revision: z.number().int().positive(),
   object: objectRefSchema,
+  classification: classificationSchema.optional(),
   requestId: z.string().min(1).max(128).optional(),
   llmOverride: workflowLlmSchema.optional(),
   persistReceipt: z.boolean().default(true),
@@ -70,6 +71,7 @@ export const getWorkflowStepTrialReceiptSchema = z.strictObject({
 
 const trialReceiptStoredSchema = z.strictObject({
   kind: z.literal(EVOLVE_WORKFLOW_STEP_TRIAL_KIND),
+  classification: classificationSchema.optional(),
   trialId: z.uuid(),
   workflowId: z.uuid(),
   workflowRevision: z.number().int().positive(),
@@ -151,6 +153,7 @@ export class WorkflowStepTrials {
     access.require(model.document.id, 'edit_definition', model.document.id);
 
     const input = trialWorkflowStepSchema.parse(raw);
+    if (input.classification) access.requireDataClassification(input.classification);
     const snapshot = await this.db.withOwner(access.actorOwner, () =>
       readWorkflowRevision(this.db, { id: input.workflowId, owner, ontology: model.document.id }, input.revision),
     );
@@ -180,6 +183,8 @@ export class WorkflowStepTrials {
         this.driver as WorkflowLlmDriver | undefined,
         undefined,
         input.object.type,
+        undefined,
+        input.classification,
       );
       configured = {
         driver: installed,
@@ -196,10 +201,7 @@ export class WorkflowStepTrials {
 
     const effectiveModelName = configured?.configuration.model.name ?? this.driver!.model;
     const effectiveProvider = configured?.configuration.model.provider ?? this.driver!.provider ?? 'local-runtime';
-    const staticRequiredClassification = combineClassification(
-      workflowLlmClassification(model, input.object.type),
-      model.document.classification,
-    );
+    const staticRequiredClassification = workflowLlmClassification(model, input.object.type);
     const currentRequiredClassification = () =>
       combineClassification(staticRequiredClassification, access.exportedClassification());
     const egress = new ModelEgress(this.db, access, effectiveModelName, effectiveProvider, this.modelEgress);
@@ -530,6 +532,7 @@ export class WorkflowStepTrials {
 
       const receipt: WorkflowStepTrialReceipt = trialReceiptStoredSchema.parse({
         kind: EVOLVE_WORKFLOW_STEP_TRIAL_KIND,
+        ...(input.classification && { classification: currentRequiredClassification() }),
         trialId,
         workflowId: input.workflowId,
         workflowRevision: input.revision,
@@ -560,6 +563,7 @@ export class WorkflowStepTrials {
         error: null,
       });
 
+      if (receipt.classification) access.requireDataClassification(receipt.classification);
       if (input.persistReceipt) {
         await this.db.withOwner(access.actorOwner, () =>
           this.db.query(
@@ -661,6 +665,8 @@ export class WorkflowStepTrials {
       )).rows[0],
     );
     if (!row) throw new NotFound('Workflow step trial receipt not found');
-    return trialReceiptStoredSchema.parse(row.result);
+    const receipt = trialReceiptStoredSchema.parse(row.result);
+    if (receipt.classification) access.requireDataClassification(receipt.classification);
+    return receipt;
   }
 }
