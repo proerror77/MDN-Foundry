@@ -746,7 +746,12 @@ async function openChat(t: import('node:test').TestContext) {
     await page.locator('.aifde-send-btn').click();
     if (wait) await page.locator('.aifde-send-btn:enabled').waitFor();
   }
-  return { page, composer, connect, posts, send, lastPrompt, sessions: mock.sessions, setTurn: (events: TurnEvent[]) => { turn = events; } };
+  async function useLocalMode() {
+    await page.route('**/workbench/aifde/status', route => route.fulfill({ json: { configured: false } }));
+    await page.getByRole('button', { name: '刷新连接状态' }).click();
+    await page.locator('.aifde-header-status').getByText('本地 Foundry 辅助模式').waitFor();
+  }
+  return { page, composer, connect, posts, send, useLocalMode, lastPrompt, sessions: mock.sessions, setTurn: (events: TurnEvent[]) => { turn = events; } };
 }
 
 test('Agents chat: a rejected follow-up restores the draft and starts fresh on manual send', async t => {
@@ -767,7 +772,7 @@ test('Agents chat: a rejected follow-up restores the draft and starts fresh on m
 });
 
 test('Agents chat: creation and local 403s preserve both modes and show the cause', async t => {
-  const { page, composer, send, lastPrompt } = await openChat(t);
+  const { page, composer, send, useLocalMode, lastPrompt } = await openChat(t);
   await send('first mode', turns.PLAIN);
   await page.locator('[data-aifde-mode="exploration"]').click();
   await send('second mode', turns.DONE);
@@ -782,9 +787,7 @@ test('Agents chat: creation and local 403s preserve both modes and show the caus
   await send('resume first', turns.DONE);
   assert.match(lastPrompt(), /first mode.*Plain answer 2/s);
 
-  await page.route('**/workbench/aifde/status', route => route.fulfill({ json: { configured: false } }));
-  await page.getByRole('button', { name: '刷新连接状态' }).click();
-  await page.locator('.aifde-header-status').getByText('本地 Foundry 辅助模式').waitFor();
+  await useLocalMode();
   await page.locator('[data-aifde-mode="exploration"]').click();
   await page.route('**/ontology/services/analyze_change_impact', route =>
     route.fulfill({ status: 403, json: { error: 'analysis refused' } }));
@@ -792,6 +795,46 @@ test('Agents chat: creation and local 403s preserve both modes and show the caus
   assert.match(await page.locator('.aifde-msg-system').last().innerText(), /请求失败：analysis refused/);
   assert.equal(await composer.inputValue(), 'impact');
   assert.equal(await page.getByText('second mode', { exact: true }).count(), 1);
+});
+
+for (const [question, service, reply] of [
+  ['impact', 'analyze_change_impact', '执行只读影响面扫描'],
+  ['排查告警', 'list_pipeline_builds', '已完成当前本体只读巡检'],
+] as const) {
+  test(`Local chat: a delayed ${service} reply stays with its question after switching modes`, async t => {
+    const { page, send, useLocalMode } = await openChat(t);
+    await useLocalMode();
+    const exploration = page.locator('[data-aifde-mode="exploration"]');
+    const assistant = page.locator('[data-aifde-mode="ontology_assistant"]');
+    await exploration.click();
+    await page.route(`**/ontology/services/${service}`, async route => {
+      await assistant.click();
+      await route.fulfill({ json: {} });
+    }, { times: 1 });
+    await send(question, turns.DONE);
+    assert.equal(await assistant.getAttribute('aria-selected'), 'true');
+    assert.equal(await page.locator('.aifde-msg-assistant').count(), 0);
+    await exploration.click();
+    assert.equal(await page.locator('.aifde-msg-user .aifde-msg-text').last().innerText(), question);
+    assert.ok((await page.locator('.aifde-msg-assistant').last().innerText()).includes(reply));
+  });
+}
+
+test('Local chat: a delayed Machinery reply cannot repopulate a new conversation', async t => {
+  const { page } = await openChat(t);
+  const governance = page.locator('[data-aifde-mode="governance_triage"]');
+  await governance.click();
+  await page.clock.fastForward(121_000); // Expire the prefetched Machinery result.
+  const service = '**/ontology/services/machinery_processes';
+  await page.route(service, async route => {
+    await page.getByRole('button', { name: '新会话', exact: true }).click();
+    await route.fulfill({ json: { items: [{ apiName: 'previous conversation' }] } });
+  }, { times: 1 });
+  const pending = page.waitForResponse(service);
+  await page.getByRole('button', { name: '检查 Machinery 流程 SLA', exact: true }).click();
+  await (await pending).finished();
+  await governance.click();
+  assert.equal(await page.locator('.aifde-msg-assistant').count(), 0);
 });
 
 test('Agents chat: an empty no-tool summary finishes without creating a history pair', async t => {
@@ -924,6 +967,14 @@ test('Agents wait: a minute-long turn survives a failed poll, stopping ignores l
   const events = '**/workbench/aifde/sessions/*/events';
   const sendButton = page.locator('.aifde-send-btn:enabled');
   const stop = page.getByRole('button', { name: '停止等待', exact: true });
+  const switchAway = () => page.locator('[data-aifde-mode="exploration"]').click();
+  async function checkOrigin(question: string, result: RegExp) {
+    await sendButton.waitFor();
+    assert.equal(await page.locator('.aifde-msg').count(), 0);
+    await page.locator('[data-aifde-mode="ontology_assistant"]').click();
+    assert.equal(await page.locator('.aifde-msg-user .aifde-msg-text').last().innerText(), question);
+    assert.match(await page.locator('.aifde-msg').last().innerText(), result);
+  }
   let polls = 0;
   const start = await page.evaluate(() => Date.now());
   await page.route(events, async route => {
@@ -936,8 +987,9 @@ test('Agents wait: a minute-long turn survives a failed poll, stopping ignores l
   await active;
   await page.getByText(/仍在运行/).waitFor();
   assert.equal(await page.getByText('I will look first').count(), 0);
+  await switchAway();
   await page.clock.fastForward(60_000);
-  await page.getByText('minute result').waitFor();
+  await checkOrigin('delayed', /minute result/);
   await page.unroute(events);
 
   let release!: () => void;
@@ -949,8 +1001,9 @@ test('Agents wait: a minute-long turn survives a failed poll, stopping ignores l
   const pending = page.waitForRequest(events);
   await send('stopped question', turns.TOOL, false);
   await pending;
+  await switchAway();
   await stop.click();
-  await sendButton.waitFor();
+  await checkOrigin('stopped question', /已停止等待/);
   await send('newer question', turns.DONE);
   release();
   await page.getByText('Summary 1').waitFor();
@@ -963,15 +1016,16 @@ test('Agents wait: a minute-long turn survives a failed poll, stopping ignores l
     if (++polls === 2) return route.continue();
     return route.fulfill({ status: 503, json: { error: 'unavailable' } });
   });
-  await send('unavailable', turns.TOOL);
+  await send('unavailable', turns.TOOL, false);
+  await switchAway();
+  await checkOrigin('unavailable', /连续 3 次/);
   assert.equal(polls, 5, 'a successful poll resets the count of consecutive failures');
-  await page.getByText(/连续 3 次/).waitFor();
   await page.unroute(events);
   await send('timeout', turns.TOOL, false);
   await stop.waitFor();
+  await switchAway();
   await page.clock.fastForward(600_000);
-  await sendButton.waitFor();
-  await page.getByText(/10 分钟/).waitFor();
+  await checkOrigin('timeout', /10 分钟/);
   assert.equal(posts().length, 5);
 });
 

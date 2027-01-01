@@ -3872,11 +3872,21 @@ export function createAiFdeDrawer(ctx) {
   // =========================================================================
   // Local Read-Only Tools (Impact Analysis, Alerts/Quarantine Triage, Machinery SLA, Exploration SQL)
   // =========================================================================
+  const captureLocalReply = () => {
+    const mode = drawerState.activeMode;
+    const slot = getSessionSlot(mode);
+    return (msg) => {
+      // A mode switch keeps the conversation. A new chat or sign-out discards it.
+      if (drawerState.sessionByMode.get(mode) === slot) pushMessage({ ...msg, mode });
+    };
+  };
+
   const runLocalImpactAnalysis = async (targetObjectType) => {
+    const reply = captureLocalReply();
     const live = getLiveContext();
     const typeName = targetObjectType || live.objectType || state.model?.objectTypes?.[0]?.apiName;
     if (!typeName) {
-      pushMessage({
+      reply({
         role: 'assistant',
         meta: '本地 Foundry 只读分析',
         text: '当前本体尚未定义对象类型，无法执行变更影响分析。',
@@ -3909,7 +3919,7 @@ export function createAiFdeDrawer(ctx) {
       ['自动化规则', impacted.rules?.length ?? 0],
       ['关联 RID', impacted.rids?.length ?? report?.affectedRids?.length ?? report?.affected_rids?.length ?? 0],
     ];
-    pushMessage({
+    reply({
       role: 'assistant',
       meta: `Foundry 变更影响分析 · ${typeName}`,
       text: `已对对象类型「${ot?.displayName ?? typeName}」(${props.length} 个属性${sourceFields.length ? ` + ${sourceFields.length} 个源字段` : ''}) 执行只读影响面扫描：`,
@@ -3994,6 +4004,7 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const runLocalAlertsTriage = async () => {
+    const reply = captureLocalReply();
     const safeList = async (name, input = {}) => {
       try {
         const res = await service(name, input);
@@ -4047,7 +4058,7 @@ export function createAiFdeDrawer(ctx) {
           )
           .join('；')}`
       : '当前数据管道构建状态健康，未发现阻塞性告警。';
-    pushMessage({
+    reply({
       role: 'assistant',
       meta: `治理排查 · ${state.ontology}`,
       text: `已完成当前本体只读巡检：${summaryParts.join(' · ')}。`,
@@ -4060,11 +4071,12 @@ export function createAiFdeDrawer(ctx) {
   };
 
   const runMachinerySlaTriage = async () => {
+    const reply = captureLocalReply();
     try {
       const res = await service('machinery_processes', {});
       const processes = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
       if (!processes.length) {
-        pushMessage({
+        reply({
           role: 'assistant',
           meta: '治理排查 · Machinery SLA',
           text: `当前本体「${state.ontology}」尚未定义 Machinery 流程状态机，暂无 SLA 违规记录。`,
@@ -4076,7 +4088,7 @@ export function createAiFdeDrawer(ctx) {
         const stateCount = Array.isArray(p?.states) ? p.states.length : p?.stateCount ?? p?.state_count ?? 0;
         return `${name}（${stateCount} 个状态节点）`;
       });
-      pushMessage({
+      reply({
         role: 'assistant',
         meta: '治理排查 · Machinery SLA',
         text: `已扫描 ${processes.length} 个受监测 Machinery 流程：`,
@@ -4084,7 +4096,7 @@ export function createAiFdeDrawer(ctx) {
         actions: [{ label: '前往流程运行画布', onClick: () => navigate?.('processes') }],
       });
     } catch (error) {
-      pushMessage({
+      reply({
         role: 'assistant',
         meta: '治理排查 · Machinery SLA',
         text: `读取 Machinery 流程信息受限或未启用：${error?.message || '未知错误'}`,
