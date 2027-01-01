@@ -1,7 +1,7 @@
 import { Conflict, LimitExceededError, NotFound, digest } from '../core/identity.js';
 import type { ObjectRef, LinkData } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { syncScenarioMetadata } from './scenario-metadata.js';
 import { processLogTables } from './process-logs.js';
 import { persistActionEvidence } from './decision-evidence.js';

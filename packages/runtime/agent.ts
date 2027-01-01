@@ -21,14 +21,15 @@ import {
   type ModelEgressSession,
   type ModelUsageReport,
 } from './model-egress.js';
-import { PublishedOntology } from './metadata.js';
+import { PublishedOntology } from './published-ontology.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { actionCallSchema as actionCall, functionCallSchema as functionCall, completeWithActionSchema } from '../ontology/invocation.js';
 import { Database } from './database.js';
 import { Metadata, type Bindings } from './metadata.js';
 import { Access, PermissionDenied, TaskResult, type Requirement } from './access.js';
 import { Scenarios, createScenarioSchema } from './scenarios.js';
-import { Objects, querySchema } from './objects.js';
+import { Objects } from './objects.js';
+import { querySchema } from './query-contract.js';
 import { MAX_FOLLOW_CURSOR_BYTES } from './follow-cursor.js';
 import { orderSchema } from './query-filter.js';
 import { Actions } from './actions.js';

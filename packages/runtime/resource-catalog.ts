@@ -32,7 +32,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { Access } from './access.js';
 import { authorizeDatasourceAccess } from './data-connections.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { authorizePipelineAccess, pipelineDefinitionBodySchema } from './pipelines.js';
 
 /**

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { Conflict, PermissionDenied, digest } from '../core/identity.js';
 import { foundryEnv } from '../core/env-compat.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { GraphReceipt } from './workflow-graph-trial.js';
 import type { configuredWorkflowSchema } from './automation.js';
 

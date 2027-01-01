@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import { Conflict, digest } from '../packages/core/identity.js';
 import { addProcessLogs } from '../packages/ontology/process-definition.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
-import { Metadata, PublishedOntology } from '../packages/runtime/metadata.js';
+import { Metadata } from '../packages/runtime/metadata.js';
+import { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import type { ReviewedDwellContinuity } from '../packages/runtime/reviewed-dwell.js';
 
 function buildDwellOntology(version: string): OntologyDocument {

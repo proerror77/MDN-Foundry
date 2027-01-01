@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { dirname, join } from 'node:path';
 import { Access } from '../../../packages/runtime/access.js';
 import { Database } from '../../../packages/runtime/database.js';
-import { PublishedOntology } from '../../../packages/runtime/metadata.js';
+import { PublishedOntology } from '../../../packages/runtime/published-ontology.js';
 import { BallistaStagedAdapter } from '../../../packages/runtime/query-execution/ballista-staged.js';
 import { LocalInputSnapshotCatalog } from '../../../packages/runtime/query-execution/input-snapshot-catalog.js';
 import { InputSnapshotParquetCodec } from '../../../packages/runtime/query-execution/input-snapshot-parquet.js';

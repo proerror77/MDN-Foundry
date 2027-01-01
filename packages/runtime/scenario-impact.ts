@@ -4,7 +4,7 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import type { DerivedExpression, ObjectData, ObjectRef } from '../ontology/schema.js';
 import { Access, PermissionDenied } from './access.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { SHARED_PUBLIC_SCOPE, isSharedScopeOwner, parseOrgScopeOwner } from './organizations.js';
 import { lockEdits } from './scenario-store.js';

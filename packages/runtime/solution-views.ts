@@ -4,7 +4,7 @@ import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';
 import { InvalidInput, NotFound, digest } from '../core/identity.js';
 import { combineVisibility, pipelineVisibility, unknownVisibility } from './pipeline-visibility.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { ontologyName } from '../ontology/schema.js';
 import { solutionViewSpecSchema, type SolutionInstallationRecord } from './solution-packages.js';
 

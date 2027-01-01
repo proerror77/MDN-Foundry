@@ -3,7 +3,7 @@ import { Conflict, InvalidInput, NotFound, digest } from '../core/identity.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import { objectRefSchema, ontologyName, type ObjectRef } from '../ontology/schema.js';
 import { PermissionDenied } from './access.js';
-import { compareUtf8 } from './follow-cursor.js';
+import { compareUtf8 } from './utf8-order.js';
 import type { Objects } from './objects.js';
 import { readProcessTransitions } from './process-logs.js';
 
@@ -24,15 +24,6 @@ export const processStatusSchema = z.strictObject({
 });
 
 export const processRelatedPath = z.array(ontologyName).min(1).max(3);
-
-export const processTriggerSchema = z.strictObject({
-  ruleId: z.uuid(),
-  revision: z.number().int().positive(),
-  sequence: z.string().regex(/^\d{1,19}$/),
-  process: processRuleSchema,
-  relatedPath: processRelatedPath.optional(),
-  maxFanOut: maxFanOutSchema.optional(),
-});
 
 export function processTarget(graph: Objects, rule: z.output<typeof processRuleSchema>) {
   const target = processLogTarget(graph.model, rule.type);

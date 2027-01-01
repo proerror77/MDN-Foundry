@@ -2,7 +2,7 @@ import { Conflict } from '../core/identity.js';
 import type { Access } from './access.js';
 import type { ActionContinuation } from './clarification.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { recordObjectEdit } from './edit-history.js';
 import type { Task } from './tasks.js';

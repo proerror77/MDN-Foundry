@@ -12,11 +12,13 @@ import {
 } from '../core/identity.js';
 import type { ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
-import { changedObjects, latestCommit } from './change-feed.js';
+import { changedObjects } from './change-feed.js';
+import { latestCommit } from './commit-watermarks.js';
 import type { Database } from './database.js';
-import { isTransientError } from './effects.js';
+import { isTransientError } from './transient-errors.js';
 import type { Functions } from './functions.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { isPrivateOwner, isSharedScopeOwner } from './organizations.js';
 import { ProviderBudgetExceeded } from './provider-budgets.js';

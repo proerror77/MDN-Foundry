@@ -22,7 +22,7 @@ import { executeSandboxedFunction } from './sandbox-function-runner.js';
 import type { Tasks, Task } from './tasks.js';
 import { objectRefSchema, type FunctionDependencies, type ObjectRef, type OntologyDocument } from '../ontology/schema.js';
 import { legacySourceEvidence } from '../ontology/source-evidence.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Database, Sql } from './database.js';
 import type { Access } from './access.js';
 import type { ActionEffect } from './effects.js';

@@ -12,7 +12,7 @@ import { Actions } from '../packages/runtime/actions.js';
 import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { Automation, initializeAutomation } from '../packages/runtime/automation.js';
-import { latestCommit } from '../packages/runtime/change-feed.js';
+import { latestCommit } from '../packages/runtime/commit-watermarks.js';
 import { Database } from '../packages/runtime/database.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { Functions, withScenarioEvaluation, type FunctionHandler } from '../packages/runtime/functions.js';

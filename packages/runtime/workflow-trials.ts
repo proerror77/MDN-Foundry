@@ -52,7 +52,8 @@ import { authorizeCognitive, cognitiveStepSchema, type CognitiveStep } from './c
 import { workflowLlmClassification } from './configured-workflow.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import {
   OutcomeUnknownError,
   configuredModelEgress,

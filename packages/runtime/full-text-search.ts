@@ -7,7 +7,7 @@ import { propertyPathSchema } from '../ontology/property-path.js';
 import { ontologyName, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
 import { Database, type Sql } from './database.js';
-import { PublishedOntology } from './metadata.js';
+import { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { getScenarioScopeContext, isSharedScopeOwner } from './organizations.js';
 import {
@@ -19,7 +19,7 @@ import {
   regexMatches,
   tokenizeFullText,
 } from './query-filter.js';
-import { scenarioMetadataType } from './scenario-metadata.js';
+import { scenarioMetadataType } from '../ontology/scenario-definition.js';
 import { Scenarios } from './scenarios.js';
 import { buildSimpleTsQuery, PG_FULLTEXT_NORMALIZE_REGEX } from './stored-query.js';
 

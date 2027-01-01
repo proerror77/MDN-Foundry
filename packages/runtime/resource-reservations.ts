@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { Conflict, digest } from '../core/identity.js';
 import { objectRefSchema } from '../ontology/schema.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Objects } from './objects.js';
 import type { Database, Sql } from './database.js';
 

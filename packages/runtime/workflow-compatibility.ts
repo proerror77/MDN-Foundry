@@ -1,7 +1,7 @@
 import { Conflict, digest } from '../core/identity.js';
 import type { FunctionDependencies, OntologyDocument } from '../ontology/schema.js';
 import { legacySourceEvidence } from '../ontology/source-evidence.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 const propertyContract = ({schema, required, derived}: OntologyDocument['objectTypes'][number]['properties'][string]) => ({schema, required, derived});
 const actionContract = ({parameters, objectParameters, submissionCriteria, rules, result, function: fn, effects}: OntologyDocument['actionTypes'][number]) =>

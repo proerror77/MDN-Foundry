@@ -1,7 +1,7 @@
 import { Conflict } from '../core/identity.js';
 import type { ObjectData } from '../ontology/schema.js';
 import type { Access } from './access.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 /** An object as `view` shows it, as Object Set evaluation and aggregation project each member. */
 export function projectView(access: Access, model: PublishedOntology, object: ObjectData, view?: string): ObjectData {

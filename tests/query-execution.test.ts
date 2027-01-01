@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { Conflict, InvalidInput, NotFound, PermissionDenied, Unauthorized, digest, type Principal } from '../packages/core/identity.js';
 import { Access, businessGrants, setGrants } from '../packages/runtime/access.js';
 import { Database } from '../packages/runtime/database.js';
-import { PublishedOntology } from '../packages/runtime/metadata.js';
+import { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import type {
   AcceptQuery, QueryAttempt, QueryAttemptControl, QueryAttemptSettlement, QueryBudgetRef, QueryJob, ResultManifest,
 } from '../packages/runtime/query-execution/contracts.js';

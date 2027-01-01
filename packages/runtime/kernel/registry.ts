@@ -1,6 +1,6 @@
 import { foundryEnv } from '../../core/env-compat.js';
 import type { Database } from '../database.js';
-import type { PublishedOntology } from '../metadata.js';
+import type { PublishedOntology } from '../published-ontology.js';
 import { KernelClient } from './client.js';
 
 /**

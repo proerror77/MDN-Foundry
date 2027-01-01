@@ -4,7 +4,7 @@ import { Conflict, NotFound } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
 import type { OntologyDocument } from '../ontology/schema.js';
 import type { Database, Sql } from './database.js';
-import type { BindingManifest } from './metadata.js';
+import type { BindingManifest } from './published-ontology.js';
 
 export const semanticIndexName = z
   .string()

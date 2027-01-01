@@ -22,10 +22,10 @@ import {
 import { objectRefSchema } from '../ontology/schema.js';
 import { timeSeriesRefFormat, timeSeriesRefSchema } from '../ontology/time-series.js';
 import type { Access, Permission } from './access.js';
-import { latestCommit } from './change-feed.js';
+import { latestCommit } from './commit-watermarks.js';
 import type { Database, Sql } from './database.js';
 import type { KernelClient } from './kernel/client.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 
 /**

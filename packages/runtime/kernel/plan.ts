@@ -15,9 +15,9 @@ import {
 import type { Access, RowRule } from '../access.js';
 import type { aggregateSetSchema, setExpressionSchema } from '../object-sets.js';
 import type { Objects } from '../objects.js';
-import { queryFields, querySchema } from '../objects.js';
+import { queryFields, querySchema } from '../query-contract.js';
 import { predicateFields, type Predicate } from '../query-filter.js';
-import { scenarioMetadataType } from '../scenario-metadata.js';
+import { scenarioMetadataType } from '../../ontology/scenario-definition.js';
 import { isSharedScopeOwner, ORG_SCOPE_PREFIX, SHARED_PUBLIC_SCOPE } from '../organizations.js';
 import type { ObjectPolicy } from '../security.js';
 import { isNumeric, supportsStoredPredicate } from '../stored-query.js';

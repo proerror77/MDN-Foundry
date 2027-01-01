@@ -8,10 +8,12 @@ import { profileDatabase, profileSummary, type DatabaseProfile } from '../core/d
 import { Access, type Permission } from './access.js';
 import { decodeWorkerPrincipal } from './stored-principal.js';
 import type { Database, Sql } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects, upsertOnUnchangedSchema, type UpsertObjectInput } from './objects.js';
 import type { ConcurrentIndexSpec } from './online-migration.js';
 import { QuarantineService, classifyQuarantineError } from './quarantine.js';
+import { resolveSourcePath } from './source-path.js';
 import { computeUniqueKeyEntry, resolveSelectedUniqueKeys } from './unique-keys.js';
 
 export const INDEX_PARTITION_LEASES_TABLE = 'index_partition_leases' as const;
@@ -399,14 +401,6 @@ function authorize(access: Access, model: PublishedOntology, name: string) {
   if (provider) access.source(model,provider);
   return source;
 }
-export function resolveSourcePath(row: Record<string, unknown>, path: string): unknown {
-  return path.split('.').reduce<unknown>((value, key) => {
-    if (!value || typeof value !== 'object') return undefined;
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return undefined;
-    return Object.hasOwn(value, key) ? Reflect.get(value, key) : undefined;
-  }, row);
-}
-
 function extractMappedProperties(
   source: NonNullable<ReturnType<PublishedOntology['sources']['get']>>,
   row: Record<string, unknown>,

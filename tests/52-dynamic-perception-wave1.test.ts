@@ -12,13 +12,15 @@ import { Access, businessGrants, setGrants } from '../packages/runtime/access.js
 import { initializeActionUndo } from '../packages/runtime/action-journal.js';
 import { assembleRuntime } from '../packages/runtime/assembly.js';
 import { initializeAutomation } from '../packages/runtime/automation.js';
-import { consumerLag, latestCommit } from '../packages/runtime/change-feed.js';
+import { consumerLag } from '../packages/runtime/change-feed.js';
+import { latestCommit } from '../packages/runtime/commit-watermarks.js';
 import { ChangeSubscriptions, initializeChangeSubscriptions } from '../packages/runtime/change-subscriptions.js';
 import { initializeEffects } from '../packages/runtime/effects.js';
 import { aggregateWithKernel, evaluateWithKernel, followWithKernel, KernelClient, queryWithKernel } from '../packages/runtime/kernel/client.js';
 import { ArchiveCodec, initializeLogArchives, LogRetention } from '../packages/runtime/log-retention.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
-import { Objects, querySchema } from '../packages/runtime/objects.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { querySchema } from '../packages/runtime/query-contract.js';
 import { initializeObservationInterests, ObservationInterests } from '../packages/runtime/observation-interests.js';
 import { initializeScenarioLifecycle, Scenarios } from '../packages/runtime/scenarios.js';
 import { initializeSemantic, SemanticSearch } from '../packages/runtime/semantic.js';

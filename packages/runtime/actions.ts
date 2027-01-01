@@ -1,7 +1,7 @@
 import { HotEditBuffer } from './hot-edit-buffer.js';
 import { compileMachineryExecution, processLogTarget } from '../ontology/process-definition.js';
 import { documentChunkType } from '../ontology/documents.js';
-import { scenarioMetadataType } from './scenario-metadata.js';
+import { scenarioMetadataType } from '../ontology/scenario-definition.js';
 import { HotEdits, type PriorEdits } from './hot-edits.js';
 import { ResourceReservations } from './resource-reservations.js';
 import { z } from 'zod';
@@ -11,7 +11,7 @@ import { isSharedScopeOwner } from './organizations.js';
 import { timeOperation } from '../core/operation-timing.js';
 import { validator } from '../ontology/model.js';
 import { actionBatchSchema, type ActionCall, type ActionResultRead } from '../ontology/invocation.js';
-import { PublishedOntology } from './metadata.js';
+import { PublishedOntology } from './published-ontology.js';
 import { Access, type ScopedPrincipal } from './access.js';
 import { objectRefSchema, ontologyName, type ObjectRef, type ScenarioReviewRule, type Value } from '../ontology/schema.js';
 import { Database, type Sql } from './database.js';

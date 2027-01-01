@@ -9,7 +9,8 @@ import type { Database } from './database.js';
 import type { FunctionContext } from './functions.js';
 import type { FunctionInvocationMetrics } from './function-invocations.js';
 import { ObjectSets, setExpressionSchema, type SetExpression } from './object-sets.js';
-import { Objects, querySchema } from './objects.js';
+import { Objects } from './objects.js';
+import { querySchema } from './query-contract.js';
 import { TimeSeriesSync } from './time-series-sync.js';
 
 /**

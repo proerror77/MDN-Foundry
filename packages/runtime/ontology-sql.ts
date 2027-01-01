@@ -19,10 +19,10 @@ import {
   type KernelPredicate,
 } from './kernel/plan.js';
 import { defaultKernelUse, type KernelSource } from './kernel/routing.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Objects } from './objects.js';
 import { isSharedScopeOwner, ORG_SCOPE_PREFIX, SHARED_PUBLIC_SCOPE } from './organizations.js';
-import { scenarioMetadataType } from './scenario-metadata.js';
+import { scenarioMetadataType } from '../ontology/scenario-definition.js';
 import type { ObjectPolicy } from './security.js';
 
 export const ontologySqlParamSchema = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);

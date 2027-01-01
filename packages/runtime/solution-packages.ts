@@ -26,7 +26,8 @@ import {
 } from './data-connections.js';
 import type { Database, Sql } from './database.js';
 import type { ReviewedDwellContinuity } from './reviewed-dwell.js';
-import type { Bindings, Metadata, PublishedOntology } from './metadata.js';
+import type { Bindings, Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { ontologyPackageSchema } from './ontology-packages.js';
 import { organizationIdSchema } from './organizations.js';
 import {

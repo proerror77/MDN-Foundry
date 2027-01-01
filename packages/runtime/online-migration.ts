@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { Conflict, InvalidInput } from '../core/identity.js';
 import type { Ontology } from '../ontology/model.js';
 import type { Database, Sql } from './database.js';
-import { canReuseProjectionInPlace, type ProjectionTransform, type PublishedOntology } from './metadata.js';
+import { canReuseProjectionInPlace, type ProjectionTransform } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 /**
  * Zero-downtime Expand-and-Contract online schema migration runtime for MDN Foundry.

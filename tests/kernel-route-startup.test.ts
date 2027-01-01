@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import type { Database } from '../packages/runtime/database.js';
 import { KernelClient } from '../packages/runtime/kernel/client.js';
 import { KernelRegistry } from '../packages/runtime/kernel/registry.js';
-import type { PublishedOntology } from '../packages/runtime/metadata.js';
+import type { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { fixture } from './platform-fixture.js';

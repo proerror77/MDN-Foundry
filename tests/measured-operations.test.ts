@@ -18,7 +18,7 @@ import { assembleRuntime } from '../packages/runtime/assembly.js';
 import type { Database } from '../packages/runtime/database.js';
 import { DataConnections, InputSnapshots } from '../packages/runtime/data-connections.js';
 import { defaultKernels } from '../packages/runtime/kernel/registry.js';
-import type { PublishedOntology } from '../packages/runtime/metadata.js';
+import type { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import { Datasets } from '../packages/runtime/datasets.js';
 import { Materializations } from '../packages/runtime/materializations.js';
 import { MEDIA_ITEM_RID_PREFIX, MEDIA_SET_RID_PREFIX, MediaSets } from '../packages/runtime/media-sets.js';

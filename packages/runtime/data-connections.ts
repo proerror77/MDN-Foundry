@@ -27,7 +27,7 @@ import {
   internalClassification,
   type Classification,
 } from '../ontology/classification.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Access, resource } from './access.js';
 import { ComponentSourceSecrets, configuredComponentSourceSecrets } from './component-source-secrets.js';
 import type { Database, Sql } from './database.js';

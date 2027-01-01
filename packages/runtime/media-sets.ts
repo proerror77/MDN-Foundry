@@ -9,7 +9,7 @@ import {
 import { extractMediaRefs, type MediaRef } from '../ontology/media.js';
 import type { Access } from './access.js';
 import type { Database, OwnerSessionOptions, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import {
   SHARED_PUBLIC_SCOPE,
   orgScopeOwner,

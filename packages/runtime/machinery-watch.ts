@@ -6,7 +6,8 @@ import { Access } from './access.js';
 import type { ChangeFootprint } from './change-feed.js';
 import type { Database, Sql } from './database.js';
 import type { MachineryExecution } from './machinery-execution.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 import type { GeoPolygonInput, Crs } from '../ontology/geospatial.js';
 

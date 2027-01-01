@@ -29,7 +29,8 @@ import { isSandboxResource } from '../../packages/ontology/sandbox.js';
 import type { OntologyDocument } from '../../packages/ontology/schema.js';
 import { Access } from '../../packages/runtime/access.js';
 import type { Database, Sql } from '../../packages/runtime/database.js';
-import type { Metadata, PublishedOntology } from '../../packages/runtime/metadata.js';
+import type { Metadata } from '../../packages/runtime/metadata.js';
+import type { PublishedOntology } from '../../packages/runtime/published-ontology.js';
 import type { Task, Tasks } from '../../packages/runtime/tasks.js';
 import { publicError } from './public-error.js';
 

@@ -60,8 +60,10 @@ import { checkAgentCapability, discoverOntology, discoveryOptions, ontologyIndex
 import { Database, type Sql } from '../../packages/runtime/database.js';
 import { implementationDigest } from '../../packages/runtime/implementation.js';
 import { resolveRuntimeId, type OntologyRuntimeIdsInput } from '../../packages/runtime/runtime-id.js';
-import { Metadata, type PublishedOntology } from '../../packages/runtime/metadata.js';
-import { Objects, querySchema } from '../../packages/runtime/objects.js';
+import { Metadata } from '../../packages/runtime/metadata.js';
+import type { PublishedOntology } from '../../packages/runtime/published-ontology.js';
+import { Objects } from '../../packages/runtime/objects.js';
+import { querySchema } from '../../packages/runtime/query-contract.js';
 import { executeOntologySql, ontologySqlRequestSchema } from '../../packages/runtime/ontology-sql.js';
 import { Scenarios, createScenarioSchema } from '../../packages/runtime/scenarios.js';
 import { PARequests, paDispatchClaimSchema, paResponseSchema, paInboxSchema } from '../../packages/runtime/pa.js';

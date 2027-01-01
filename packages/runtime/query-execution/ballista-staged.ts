@@ -3,7 +3,7 @@ import { Conflict, InvalidInput, digest } from '../../core/identity.js';
 import { parseOntologySql, type SqlParamValue } from '../../ontology/model.js';
 import type { Access } from '../access.js';
 import type { Database } from '../database.js';
-import type { PublishedOntology } from '../metadata.js';
+import type { PublishedOntology } from '../published-ontology.js';
 import { ontologySqlParamSchema } from '../ontology-sql.js';
 import { queryIdentity, queryScopeSchema, queryUuid, type QueryUsage } from './contracts.js';
 import {

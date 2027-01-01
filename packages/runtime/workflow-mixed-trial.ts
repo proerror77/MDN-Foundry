@@ -7,7 +7,7 @@ import type { Actions } from './actions.js';
 import { authorizeCondition, configuredWorkflowSchema, executionSteps } from './automation.js';
 import type { Database, Sql } from './database.js';
 import type { Functions } from './functions.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { lockEdits } from './scenario-store.js';
 import { Scenarios } from './scenarios.js';

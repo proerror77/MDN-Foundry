@@ -1,8 +1,8 @@
 import { Conflict, digest } from '../core/identity.js';
 import { processLogTarget } from '../ontology/process-definition.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
-import { processTriggerSchema } from './process-automation.js';
+import type { PublishedOntology } from './published-ontology.js';
+import { processTriggerSchema } from './process-trigger.js';
 import { checkWorkflowDependencies } from './workflow-compatibility.js';
 
 interface Dependency {

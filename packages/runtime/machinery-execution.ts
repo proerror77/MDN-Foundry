@@ -5,7 +5,7 @@ import { objectRefSchema, ontologyName, type ObjectData, type ObjectRef } from '
 import type { Access } from './access.js';
 import type { Actions } from './actions.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 
 export const machineryNextActionsInput = z.strictObject({ object: objectRefSchema, process: ontologyName.optional() });

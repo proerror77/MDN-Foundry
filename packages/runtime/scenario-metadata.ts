@@ -1,14 +1,12 @@
-import { scenarioInterfaceName } from '../ontology/scenario-definition.js';
+import { scenarioInterfaceName, scenarioMetadataType } from '../ontology/scenario-definition.js';
 import { projectView } from './object-view.js';
 import { z } from 'zod';
 import { Conflict, NotFound, digest } from '../core/identity.js';
 import type { ObjectData, ObjectRef } from '../ontology/schema.js';
 import type { Objects, Query } from './objects.js';
-import { scopedViewTables } from './objects.js';
+import { scopedViewTables } from './scoped-view-tables.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
-
-export const scenarioMetadataType = 'OntologyScenario';
+import type { PublishedOntology } from './published-ontology.js';
 
 function asObject(model: PublishedOntology, row: Record<string, any>): ObjectData {
   // Merging advances the proposal revision after the approved changes have committed.

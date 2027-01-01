@@ -4,7 +4,7 @@ import { objectRefSchema, type ObjectRef } from '../ontology/schema.js';
 import type { Access } from './access.js';
 import { executionSteps, type Automation } from './automation.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Objects } from './objects.js';
 import { isSharedScopeOwner } from './organizations.js';
 import { canInspectRelated } from './workflow-related.js';

@@ -6,7 +6,7 @@ import { sourceWebhookEffectHandler, type ActionEffectDefinition } from '../onto
 import type { Access } from './access.js';
 import type { ConfiguredComponentSources } from './component-source-egress.js';
 import type { Functions } from './functions.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 
 export const effectHandlerName = (effect: ActionEffectDefinition) => 'webhook' in effect ? sourceWebhookEffectHandler : effect.handler;
 export const isWebhookHandler = (name: string) => name === sourceWebhookEffectHandler;

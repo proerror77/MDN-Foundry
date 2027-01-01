@@ -3,7 +3,7 @@ import { combineClassification } from '../ontology/classification.js';
 import type { Access } from './access.js';
 import { authorizeDatasourceAccess, type InputSnapshotRecord } from './data-connections.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { captureTimeSql, indexCountsSql } from './pipeline-visibility.js';
 import type { PipelineDefinitionRecord } from './pipelines.js';
 

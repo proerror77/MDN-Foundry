@@ -26,8 +26,8 @@ import { processLogTarget } from '../ontology/process-definition.js';
 import { collectDerivedWhereFields, type DerivedExpression } from '../ontology/schema.js';
 import { Access } from './access.js';
 import type { Database, Sql } from './database.js';
-import { resolveSourcePath } from './indexing.js';
-import type { PublishedOntology } from './metadata.js';
+import { resolveSourcePath } from './source-path.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Pipelines, type PipelinesOptions } from './pipelines.js';
 import { readWorkflowRecord } from './workflow-records.js';
 

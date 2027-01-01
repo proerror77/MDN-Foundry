@@ -26,7 +26,7 @@ import { admitWorkflowLlm, workflowLlmClassification } from './configured-workfl
 import type { Database } from './database.js';
 import { appendTrace } from './execution-trace.js';
 import { runWithoutComputeBridge, type Functions } from './functions.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import {
   ModelEgress,
   ModelEgressDenied,

@@ -99,7 +99,8 @@ import { machineryModelSchema, objectRefSchema, ontologyName } from '../ontology
 import { MachineryExecution, machineryNextActionsInput, machineryReplanInput } from './machinery-execution.js';
 import { Access } from './access.js';
 import { Database } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { evaluationEvidenceIds, evaluationSuiteRef, solutionEvaluationGuard } from './solution-evaluation-evidence.js';
 import { getWorkflowGraphReceipt, graphReceiptSchema, trialWorkflowGraph, trialWorkflowGraphSchema } from './workflow-graph-trial.js';
 import { ScenarioEvaluations, compareScenariosSchema, trialScenariosSchema, saveEvaluationSuiteSchema, runEvaluationSuiteSchema, promoteEvaluationSchema, evaluationCasesFromSetSchema } from './scenario-evaluation.js';

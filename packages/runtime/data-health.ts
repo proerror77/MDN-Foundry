@@ -10,7 +10,8 @@ import { classificationSchema } from '../ontology/classification.js';
 import { ontologyName } from '../ontology/schema.js';
 import type { TimeSeriesRef } from '../ontology/time-series.js';
 import { Access } from './access.js';
-import { latestCommit, type ConsumerLagEntry } from './change-feed.js';
+import type { ConsumerLagEntry } from './change-feed.js';
+import { latestCommit } from './commit-watermarks.js';
 import {
   authorizeDatasourceAccess,
   defaultDnsLookup,
@@ -24,7 +25,8 @@ import {
   datasetSchemaSpec,
 } from './datasets.js';
 import type { Database, Sql } from './database.js';
-import type { Metadata, PublishedOntology } from './metadata.js';
+import type { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { SHARED_PUBLIC_SCOPE } from './organizations.js';
 import { verifiedInputTimes } from './pipeline-input-verification.js';
 import {

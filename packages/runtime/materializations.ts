@@ -4,8 +4,9 @@ import { Conflict, InvalidInput, LimitExceededError, NotFound, digest } from '..
 import type { ObjectData, ObjectRef } from '../ontology/schema.js';
 import type { Database } from './database.js';
 import type { Access } from './access.js';
-import type { PublishedOntology } from './metadata.js';
-import { Objects, scopedViewTables } from './objects.js';
+import type { PublishedOntology } from './published-ontology.js';
+import { Objects } from './objects.js';
+import { scopedViewTables } from './scoped-view-tables.js';
 
 export interface MaterializedObjectProvenance {
   revision: number;

@@ -10,7 +10,7 @@ import { classificationSchema } from '../ontology/classification.js';
 import { Access } from './access.js';
 import { authorizeDatasourceAccess } from './data-connections.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { SHARED_PUBLIC_SCOPE } from './organizations.js';
 import { pipelineDefinitionBodySchema } from './pipelines.js';
 

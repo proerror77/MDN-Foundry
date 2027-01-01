@@ -13,8 +13,10 @@ import {
 import { ontologyName, type ObjectData } from '../../packages/ontology/schema.js';
 import { Access } from '../../packages/runtime/access.js';
 import type { Database } from '../../packages/runtime/database.js';
-import type { Metadata, PublishedOntology } from '../../packages/runtime/metadata.js';
-import { Objects, querySchema } from '../../packages/runtime/objects.js';
+import type { Metadata } from '../../packages/runtime/metadata.js';
+import type { PublishedOntology } from '../../packages/runtime/published-ontology.js';
+import { Objects } from '../../packages/runtime/objects.js';
+import { querySchema } from '../../packages/runtime/query-contract.js';
 import { organizationIdSchema } from '../../packages/runtime/organizations.js';
 import type { Scenarios } from '../../packages/runtime/scenarios.js';
 import { principalScopeFingerprint } from '../../packages/runtime/services.js';

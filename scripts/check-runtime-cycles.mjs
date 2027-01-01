@@ -9,12 +9,8 @@ import { isExportDeclaration, isImportDeclaration, SyntaxKind } from 'typescript
 // Each entry is one existing strongly connected component. It may shrink
 // or split. Do not add files to these groups or join different groups.
 const allowed = [
-  [
-    'bitemporal', 'candidate-bundles', 'change-feed', 'effects', 'follow-cursor', 'indexing',
-    'kernel/client', 'kernel/plan', 'kernel/registry', 'kernel/routing', 'metadata',
-    'object-set-compatibility', 'object-sets', 'objects', 'pipelines', 'process-automation',
-    'release-evaluation', 'reviewed-dwell', 'scenario-metadata', 'scenario-store', 'time-series-sync',
-  ],
+  ['candidate-bundles', 'indexing', 'metadata', 'pipelines', 'release-evaluation'],
+  ['objects', 'time-series-sync'],
   ['automation', 'workflow-evidence'],
   ['data-connections', 'parquet-input'],
   ['observation-interests', 'scheduled-actions'],

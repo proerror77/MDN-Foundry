@@ -6,7 +6,8 @@ import { Conflict, InvalidInput, NotFound, PermissionDenied, SourceReadFailure, 
 import { foundryEnv } from '../core/env-compat.js';
 import type { Sql } from './database.js';
 import { Database } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Access, type Requirement } from './access.js';
 import type { ScheduledCall } from './scheduled-actions.js';
 import type { CognitiveContext } from './cognitive-workflow.js';

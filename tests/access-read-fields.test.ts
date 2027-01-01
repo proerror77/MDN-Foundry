@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Access, PermissionDenied, type Requirement } from '../packages/runtime/access.js';
-import { PublishedOntology } from '../packages/runtime/metadata.js';
+import { PublishedOntology } from '../packages/runtime/published-ontology.js';
 import { ModelEgressDenied } from '../packages/runtime/model-egress.js';
 import { Objects } from '../packages/runtime/objects.js';
 import { fixture, principal } from './platform-fixture.js';

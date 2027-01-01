@@ -6,12 +6,14 @@ import { Conflict, digest, LimitExceededError, NotFound, PermissionDenied } from
 import { foundryEnv } from '../core/env-compat.js';
 import { objectRefSchema, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
-import { latestCommit } from './change-feed.js';
+import { latestCommit } from './commit-watermarks.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { Functions, type FunctionComputeBridge } from './functions.js';
-import { Objects, querySchema, scopedViewTables } from './objects.js';
-import { scenarioMetadataType } from './scenario-metadata.js';
+import { Objects } from './objects.js';
+import { querySchema } from './query-contract.js';
+import { scopedViewTables } from './scoped-view-tables.js';
+import { scenarioMetadataType } from '../ontology/scenario-definition.js';
 import {
   applyPgvectorHnswEfSearch,
   configuredHnswEfSearch,

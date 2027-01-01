@@ -13,10 +13,13 @@ import {
 import { objectRefSchema, ontologyName, type ObjectData, type ObjectRef } from '../ontology/schema.js';
 import { Access } from './access.js';
 import { readObjectAsOf } from './bitemporal.js';
-import { changedObjects, footprintChanges, latestCommit, queryFootprint } from './change-feed.js';
+import { changedObjects, footprintChanges, queryFootprint } from './change-feed.js';
+import { latestCommit } from './commit-watermarks.js';
 import type { Database, Sql } from './database.js';
-import { Metadata, type PublishedOntology } from './metadata.js';
-import { Objects, querySchema } from './objects.js';
+import { Metadata } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
+import { Objects } from './objects.js';
+import { querySchema } from './query-contract.js';
 import type { Task, Tasks } from './tasks.js';
 import { buildMdnAgentsWakeEvent, configuredMdnAgentsMaxAttempts, parseFoundryChangeWakeTask } from './agents-session-bridge.js';
 import { eventPageSchema, readEventPage } from './foundry-event-page.js';

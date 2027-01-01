@@ -17,7 +17,7 @@ import type { Access } from './access.js';
 import { configuredBlobStore, type BlobStore } from './blob-store.js';
 import type { ProbedColumnType } from './data-connections.js';
 import type { Database, Sql } from './database.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { convertNdjsonToParquet, hasNativeParquetBatch, scanParquetFile } from './parquet-input.js';
 
 /**

@@ -14,7 +14,8 @@ import { kernelMode } from '../../packages/runtime/kernel/registry.js';
 import { compareWithKernel, kernelCursor } from '../../packages/runtime/kernel/routing.js';
 import { Metadata } from '../../packages/runtime/metadata.js';
 import { ObjectSets, type SetExpression } from '../../packages/runtime/object-sets.js';
-import { Objects, querySchema } from '../../packages/runtime/objects.js';
+import { Objects } from '../../packages/runtime/objects.js';
+import { querySchema } from '../../packages/runtime/query-contract.js';
 import { fixture, principal } from '../platform-fixture.js';
 
 const binary = process.env.EIGOS_KERNEL_BIN;

@@ -32,7 +32,8 @@ import {
 } from '../packages/runtime/kernel/client.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import { ObjectSets } from '../packages/runtime/object-sets.js';
-import { Objects, querySchema } from '../packages/runtime/objects.js';
+import { Objects } from '../packages/runtime/objects.js';
+import { querySchema } from '../packages/runtime/query-contract.js';
 import { Organizations, orgScopeOwner } from '../packages/runtime/organizations.js';
 import { assertOwnerIsolation, installOwnerIsolation } from '../packages/runtime/owner-isolation.js';
 import { Scenarios } from '../packages/runtime/scenarios.js';

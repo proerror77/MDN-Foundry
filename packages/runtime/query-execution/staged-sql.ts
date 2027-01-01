@@ -11,7 +11,7 @@ import type { BlobStore } from '../blob-store.js';
 import type { Database } from '../database.js';
 import type { KernelClient } from '../kernel/client.js';
 import type { KernelSource } from '../kernel/routing.js';
-import type { PublishedOntology } from '../metadata.js';
+import type { PublishedOntology } from '../published-ontology.js';
 import type { Objects } from '../objects.js';
 import {
   executeOntologySql,

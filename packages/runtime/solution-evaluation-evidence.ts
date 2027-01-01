@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { SolutionActivationConflict, digest } from '../core/identity.js';
-import type { PublishedOntology } from './metadata.js';
+import type { PublishedOntology } from './published-ontology.js';
 import { ObjectSets } from './object-sets.js';
 import type { Access } from './access.js';
 import type { Database, Sql } from './database.js';

@@ -6,8 +6,9 @@ import { withScenarioEvaluation, type FunctionContext, type FunctionHandler } fr
 import { geometryUploadCriterion } from '../ontology/applications.js';
 import { Access } from './access.js';
 import { Database } from './database.js';
-import { Objects, querySchema } from './objects.js';
-import type { PublishedOntology } from './metadata.js';
+import { Objects } from './objects.js';
+import { querySchema } from './query-contract.js';
+import type { PublishedOntology } from './published-ontology.js';
 import type { Actions } from './actions.js';
 
 const name = z.string().min(1).max(200);
