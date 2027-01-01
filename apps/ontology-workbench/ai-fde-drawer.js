@@ -1699,15 +1699,22 @@ export function createAiFdeDrawer(ctx) {
     DEFAULT_AIFDE_MODES[0];
 
   // These endpoints return structured diagnostics on validation errors as well as on success.
-  const postValidation = async (path, input) => {
+  const postValidation = async (path, input, { signal }) => {
     const authKey = getAuthKey();
     const response = await fetch(path, {
-      method: 'POST', credentials: 'same-origin',
+      method: 'POST', credentials: 'same-origin', signal,
       headers: { ...getAuthHeaders('POST'), 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
     });
     if (response.status === 401) handleAuthExpired(authKey);
-    const result = await response.json().catch(() => ({ error: `校验服务返回无效响应（HTTP ${response.status}）` }));
+    const result = await response.json().catch(() => {
+      if (!input.testCases) return { error: `校验服务返回无效响应（HTTP ${response.status}）` };
+      const totalCount = input.testCases.length;
+      return {
+        compiled: false, passedCount: 0, failedCount: totalCount, totalCount,
+        diagnostics: [{ stage: 'runtime', error: `沙箱服务返回无效响应（HTTP ${response.status}）` }],
+      };
+    });
     return { ...result, ok: response.ok && result.ok === true };
   };
 
@@ -1715,11 +1722,12 @@ export function createAiFdeDrawer(ctx) {
   const chatKey = (mode) => JSON.stringify([state.organization, state.ontology, mode]);
   let workspace = workspaceKey();
   let signIn = getOwner();
-  let workspaceVersion = 0;
+  let workspaceRequests = new AbortController();
+  let chatReads = new AbortController();
   let conversations = new Map();
 
   const getSessionSlot = (key = chatKey(drawerState.activeMode)) => {
-    if (!conversations.has(key)) conversations.set(key, { session: null, pairs: [], messages: [] });
+    if (!conversations.has(key)) conversations.set(key, { session: null, messages: [] });
     return conversations.get(key);
   };
 
@@ -1727,13 +1735,17 @@ export function createAiFdeDrawer(ctx) {
     const changedLogin = disconnect || signIn !== getOwner();
     if (!changedLogin && workspace === workspaceKey()) return false;
     const builders = emptyBuilders();
-    if (changedLogin) conversations = new Map();
-    else {
+    if (changedLogin) {
+      conversations = new Map();
+      chatReads.abort();
+      chatReads = new AbortController();
+    } else {
       for (const key of ['diLoop', 'oeLoop', 'fnLoop', 'wsLoop']) {
         if (drawerState[key].running) builders[key].error = '组织或本体已更改，自修已停止。';
       }
     }
-    workspaceVersion++;
+    workspaceRequests.abort(new DOMException('组织或本体已更改，已停止等待。', 'AbortError'));
+    workspaceRequests = new AbortController();
     signIn = getOwner();
     workspace = workspaceKey();
     for (const [controller, isChat] of waits) {
@@ -1751,26 +1763,31 @@ export function createAiFdeDrawer(ctx) {
   // answer can outlive an organization or ontology switch, in its original slot.
   const startWork = (mode, question) => {
     const login = getOwner();
-    const version = workspaceVersion;
+    const { signal } = workspaceRequests;
     const space = workspaceKey();
     const chats = conversations;
     const key = mode && chatKey(mode);
     let slot = key && getSessionSlot(key);
     const owns = () => login === getOwner() && chats === conversations && (!key || chats.get(key) === slot);
-    const current = () => owns() && version === workspaceVersion && space === workspaceKey();
+    const current = () => owns() && !signal.aborted && space === workspaceKey();
     const check = () => {
       if (!current()) throw new DOMException('组织或本体已更改，已停止等待。', 'AbortError');
     };
-    const guarded = (operation) => async (...args) => {
+    const guarded = (operation) => async (path, input, options) => {
       check();
       try {
-        return await operation(...args);
+        // A local chat read, like a pending events read, can finish in its original conversation.
+        const read = slot && (operation === service || input === undefined);
+        return await operation(path, input, { signal: read ? chatReads.signal : signal, ...options });
       } finally {
         if (!slot) check();
       }
     };
+    let previous;
     const reply = (msg) => {
-      if (owns()) pushMessage(msg, slot);
+      if (!owns()) return;
+      previous = pushMessage(msg, slot, previous);
+      return previous;
     };
     const send = guarded(request);
     const sessionRequest = async (path, input, options) => {
@@ -1786,7 +1803,7 @@ export function createAiFdeDrawer(ctx) {
           }
           error.deniedSession = true;
           error.message = `当前身份无法继续此会话。下次发送将新建会话，旧消息不会转移。\n${error.message}`;
-          if (current()) renderBody();
+          renderBody();
         }
         throw error;
       }
@@ -1953,8 +1970,8 @@ export function createAiFdeDrawer(ctx) {
     );
   };
 
-  const pushMessage = (msg, slot = getSessionSlot()) => {
-    slot.messages.push({
+  const pushMessage = (msg, slot = getSessionSlot(), after) => {
+    const entry = {
       id: msg.id ?? `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       role: msg.role,
       text: msg.text ?? '',
@@ -1962,13 +1979,17 @@ export function createAiFdeDrawer(ctx) {
       details: msg.details ?? null,
       actions: msg.actions ?? [],
       at: msg.at ?? new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-    });
+    };
+    const index = after ? slot.messages.indexOf(after) : -1;
+    if (index < 0) slot.messages.push(entry);
+    else slot.messages.splice(index + 1, 0, entry);
     if (drawerState.tab === 'chat' && conversations.get(chatKey(drawerState.activeMode)) === slot) {
       renderBody();
       requestAnimationFrame(() => {
         if (bodyEl && conversations.get(chatKey(drawerState.activeMode)) === slot) bodyEl.scrollTop = bodyEl.scrollHeight;
       });
     }
+    return entry;
   };
 
   const suggestBestDatasourceForAttachment = (att) => {
@@ -2352,7 +2373,8 @@ export function createAiFdeDrawer(ctx) {
     if (slot) {
       const question = `\n\n[用户指令]\n${message}`;
       const remaining = MAX_AGENT_MESSAGE_BYTES - utf8.encode(prefix + question).length;
-      message = prefix + formatChatHistory(slot.pairs, remaining) + question;
+      const pairs = slot.messages.map(msg => msg.pair).filter(Boolean).slice(-6);
+      message = prefix + formatChatHistory(pairs, remaining) + question;
     }
     const size = utf8.encode(message).length;
     if (size > MAX_AGENT_MESSAGE_BYTES) {
@@ -2418,13 +2440,13 @@ export function createAiFdeDrawer(ctx) {
       trace.status = 'failed';
       trace.message = `第 ${trace.iteration} 轮：${error.message}`;
       if (error.messageTooLong) trace.detail = loop.diagnostic;
-      return null;
+      throw error;
     }
     if (!turn.replyText || ['failed', 'blocked', 'requires_action', 'cancelled'].includes(turn.status)) {
       trace.status = 'failed';
       trace.message = `第 ${trace.iteration} 轮：${TURN_STATUS_LABELS[turn.status] ?? '无回复'}`;
       trace.detail = turn.blockerText || turn.replyText || '上游 AI FDE 未返回有效内容';
-      return null;
+      throw new Error(trace.detail);
     }
     // Preserve even malformed JSON so the next session can fix the exact draft.
     loop.lastDraft = turn.replyText;
@@ -2918,7 +2940,6 @@ export function createAiFdeDrawer(ctx) {
               },
             ],
           });
-          if (!extracted) return;
           if (!extracted.ok) continue;
           rawSpec = extracted.value;
         } else {
@@ -3240,7 +3261,6 @@ export function createAiFdeDrawer(ctx) {
               iteration: iter,
             },
           });
-          if (!extracted) return;
           if (!extracted.ok) continue;
           patchObj = extracted.value;
         } else {
@@ -3448,7 +3468,6 @@ export function createAiFdeDrawer(ctx) {
               iteration: iter,
             },
           });
-          if (!extracted) return;
           if (!extracted.ok) continue;
           rawDraft = extracted.value;
         } else {
@@ -3695,7 +3714,6 @@ export function createAiFdeDrawer(ctx) {
               iteration: iter,
             },
           });
-          if (!extracted) return;
           if (!extracted.ok) continue;
           rawViewSpec = extracted.value?.viewSpec && typeof extracted.value.viewSpec === 'object'
             ? extracted.value.viewSpec
@@ -3827,10 +3845,10 @@ export function createAiFdeDrawer(ctx) {
   // =========================================================================
   // Local Read-Only Tools (Impact Analysis, Alerts/Quarantine Triage, Machinery SLA, Exploration SQL)
   // =========================================================================
-  const runLocalImpactAnalysis = async (targetObjectType) => {
-    const { reply, service } = startWork(drawerState.activeMode);
+  const runLocalImpactAnalysis = async (work = startWork(drawerState.activeMode)) => {
+    const { reply, service } = work;
     const live = getLiveContext();
-    const typeName = targetObjectType || live.objectType || state.model?.objectTypes?.[0]?.apiName;
+    const typeName = live.objectType || state.model?.objectTypes?.[0]?.apiName;
     if (!typeName) {
       reply({
         role: 'assistant',
@@ -3949,8 +3967,8 @@ export function createAiFdeDrawer(ctx) {
     });
   };
 
-  const runLocalAlertsTriage = async () => {
-    const { reply, service, request, ontology } = startWork(drawerState.activeMode);
+  const runLocalAlertsTriage = async (work = startWork(drawerState.activeMode)) => {
+    const { reply, service, request, ontology } = work;
     const failures = [];
     const safeList = async (name, input = {}) => {
       try {
@@ -4112,11 +4130,12 @@ export function createAiFdeDrawer(ctx) {
       });
       await runLocalPipelineMappingAssist(att);
     } else {
-      pushMessage({
+      const work = startWork(drawerState.activeMode);
+      work.reply({
         role: 'user',
         text: `分析文档「${att.filename}」并检查当前对象变更影响`,
       });
-      await runLocalImpactAnalysis();
+      await runLocalImpactAnalysis(work);
     }
   };
 
@@ -4129,7 +4148,6 @@ export function createAiFdeDrawer(ctx) {
     }
     const sendMode = drawerState.activeMode;
     const work = startWork(sendMode, text);
-    const sendSlot = work.slot;
     const restoreDraft = () => {
       if (!work.current() || drawerState.activeMode !== sendMode || drawerState.composerText) return;
       drawerState.composerText = text;
@@ -4146,7 +4164,7 @@ export function createAiFdeDrawer(ctx) {
     drawerState.composerText = '';
     if (composerEl) composerEl.value = '';
     drawerState.sending = work;
-    work.reply({ role: 'user', text });
+    const questionMessage = work.reply({ role: 'user', text });
     renderComposerState();
 
     try {
@@ -4183,8 +4201,7 @@ export function createAiFdeDrawer(ctx) {
         if (turn.status === 'failed') {
           restoreDraft();
         } else if (turn.replyText && !['requires_action', 'blocked', 'cancelled'].includes(turn.status)) {
-          sendSlot.pairs.push({ question: text, answer: turn.replyText });
-          if (sendSlot.pairs.length > 6) sendSlot.pairs.shift();
+          questionMessage.pair = { question: text, answer: turn.replyText };
         }
         const statusLabel = TURN_STATUS_LABELS[turn.status];
         const statusTag = statusLabel ? ` · ${statusLabel}` : '';
@@ -4237,7 +4254,7 @@ export function createAiFdeDrawer(ctx) {
         } else if (drawerState.activeMode === 'exploration' && (lowered.includes('sql') || lowered.includes('查询'))) {
           await runExplorationSqlDraft();
         } else if (lowered.includes('影响') || lowered.includes('impact')) {
-          await runLocalImpactAnalysis();
+          await runLocalImpactAnalysis(work);
         } else if (
           lowered.includes('导入') ||
           lowered.includes('映射') ||
@@ -4246,7 +4263,7 @@ export function createAiFdeDrawer(ctx) {
         ) {
           await runLocalPipelineMappingAssist();
         } else if (lowered.includes('告警') || lowered.includes('排查') || lowered.includes('错误') || lowered.includes('隔离')) {
-          await runLocalAlertsTriage();
+          await runLocalAlertsTriage(work);
         } else {
           const objectTypesCount = state.model?.objectTypes?.length ?? 0;
           const linkTypesCount = state.model?.linkTypes?.length ?? 0;

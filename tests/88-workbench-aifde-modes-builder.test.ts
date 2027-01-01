@@ -738,19 +738,19 @@ async function openChat(t: import('node:test').TestContext) {
   page.setDefaultTimeout(12_000);
   await page.clock.install();
   await page.goto(`${lab.origin}/workbench/`);
-  async function connect(second = false) {
-    await page.locator(second ? '#connect' : '#welcome-connect').click();
+  async function connect(second = false, reconnect = false) {
+    await page.locator(reconnect ? '#connect' : '#welcome-connect').click();
     await page.locator('#login input[type="password"]').fill(second ? lab.otherToken : lab.adminToken);
     await page.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
     await page.locator('#connection.connected').waitFor();
     await page.locator('#ai-fde-toggle .aifde-dot.connected').waitFor();
     await page.locator('#ai-fde-toggle').click();
   }
-  async function changeSignIn() {
+  async function changeSignIn(second = true) {
     await page.route('**/workbench/aifde/status', route => route.fulfill({ status: 401, json: { error: 'expired' } }), { times: 1 });
     await page.getByRole('button', { name: '刷新连接状态' }).click();
     await page.getByText('重新连接', { exact: true }).waitFor();
-    await connect(true);
+    await connect(second, true);
   }
   async function signInAnotherTab(second = false) {
     const tab = await context.newPage();
@@ -797,11 +797,12 @@ async function holdRequest(page: Page, url: string, start: () => Promise<void>) 
   });
   const pending = page.waitForRequest(url);
   await start();
-  await pending;
+  const held = await pending;
   return async (json: unknown, status = 200) => {
-    const done = page.waitForResponse(url);
     release({ status, json });
-    await (await done).finished();
+    const response = await held.response();
+    await response?.finished();
+    return response;
   };
 }
 
@@ -846,6 +847,32 @@ for (const repair of repairModes) {
     assert.doesNotMatch(await page.locator('#ai-fde-drawer').innerText(), /FirstOperatorDraft|old diagnostic/);
   });
 }
+
+test('Scope: expiry cancels an older follow-up even if the same account reconnects', async t => {
+  const { page, changeSignIn, send, posts, lastPrompt } = await openChat(t);
+  await send('old question', turns.PLAIN);
+  const finish = await holdRequest(page, '**/workbench/aifde/sessions/*/messages',
+    () => send('old follow-up', turns.DONE, false));
+  await changeSignIn(false);
+  const response = await finish({ code: 'csrf_invalid', error: 'expired request' }, 403);
+  await send('fresh question', turns.DONE);
+  assert.deepEqual(posts().map(post => post.url), ['/api/sessions', '/api/sessions']);
+  assert.doesNotMatch(lastPrompt(), /old question|old follow-up|Plain answer 2/);
+  assert.ok(!response, 'the abandoned POST was cancelled');
+});
+
+test('Scope: a stopped repair cannot retry after renewal in another tab', async t => {
+  const chat = await openChat(t);
+  const { page, signInAnotherTab, loadOntology, send, posts } = chat;
+  const finish = await holdRequest(page, '**/workbench/aifde/sessions', () => startRepair(chat, repairModes[2]));
+  await signInAnotherTab();
+  await loadOntology('PlatformFixture');
+  assert.match(await page.getByTestId('aifde-fn-workspace').innerText(), /本体.*停止/);
+  const response = await finish({ code: 'csrf_invalid', error: 'old repair' }, 403);
+  await send('Beta question', turns.DONE);
+  assert.deepEqual(posts().map(post => post.body?.target_ontology), ['PlatformFixture']);
+  assert.ok(!response, 'the abandoned repair was cancelled');
+});
 
 test('Ownership: a delayed CSRF rejection never retries a previous sign-in as the next person', async t => {
   const { page, changeSignIn, send, posts } = await openChat(t);
@@ -928,6 +955,88 @@ test('Ownership: a delayed answer returns to the original ontology and organizat
   assert.doesNotMatch(lastPrompt(), /other organization/);
 });
 
+test('Scope: a late answer appears beside its question while the newer one is still open', async t => {
+  const { page, send, sessions, loadOntology, lastPrompt } = await openChat(t);
+  const first = await holdRequest(page, '**/workbench/aifde/sessions/sess-mode-1/events',
+    () => send('Q1', turns.PLAIN, false));
+  await loadOntology('PlatformFixture');
+  await loadOntology('AiFdeModesLab');
+  const second = await holdRequest(page, '**/workbench/aifde/sessions/sess-mode-2/events',
+    () => send('Q2', turns.DONE, false));
+  assert.doesNotMatch(lastPrompt(), /Q1|对话历史/);
+  await first(sessions.get('sess-mode-1'));
+  await page.getByText('Plain answer 2', { exact: true }).waitFor();
+  const messages = page.locator('.aifde-msg-text');
+  const whileWaiting = await messages.allInnerTexts();
+  await second(sessions.get('sess-mode-2'));
+  await page.locator('.aifde-send-btn:enabled').waitFor();
+  assert.deepEqual(whileWaiting, ['Q1', 'Plain answer 2', 'Q2']);
+  assert.deepEqual(await messages.allInnerTexts(), ['Q1', 'Plain answer 2', 'Q2', 'Summary 1']);
+});
+
+test('Scope: a delayed local answer stays beside its original question', async t => {
+  const { page, send, loadOntology, useLocalMode } = await openChat(t);
+  await useLocalMode();
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  const first = await holdRequest(page, '**/ontology/services/analyze_change_impact',
+    () => send('impact Q1', turns.DONE, false));
+  await loadOntology('PlatformFixture');
+  await loadOntology('AiFdeModesLab');
+  await send('Q2', turns.DONE);
+  await first({});
+  await page.getByText(/执行只读影响面扫描/).waitFor();
+  const messages = await page.locator('.aifde-msg-text').allInnerTexts();
+  assert.match(messages[1]!, /执行只读影响面扫描/);
+  assert.equal(messages[2], 'Q2');
+});
+
+test('Scope: a delayed local document analysis stays with the attachment question', async t => {
+  const { page, send, useLocalMode } = await openChat(t);
+  await useLocalMode();
+  await page.locator('.aifde-file-input').setInputFiles({
+    name: 'plan.txt', mimeType: 'text/plain', buffer: Buffer.from('sample'),
+  });
+  const first = await holdRequest(page, '**/ontology/services/analyze_change_impact',
+    () => page.getByRole('button', { name: '让 AI FDE 基于文档起草变更方案' }).click());
+  await send('later question', turns.DONE);
+  await first({});
+  await page.getByText(/执行只读影响面扫描/).waitFor();
+  const messages = await page.locator('.aifde-msg-text').allInnerTexts();
+  assert.match(messages[1]!, /执行只读影响面扫描/);
+  assert.equal(messages[2], 'later question');
+});
+
+test('Scope: newest six answered pairs follow question order when the first answer arrives last', async t => {
+  const { page, send, sessions, loadOntology, lastPrompt } = await openChat(t);
+  const first = await holdRequest(page, '**/workbench/aifde/sessions/sess-mode-1/events',
+    () => send('Q1', turns.PLAIN, false));
+  await loadOntology('PlatformFixture');
+  await loadOntology('AiFdeModesLab');
+  for (let i = 2; i <= 7; i++) {
+    await send('Q' + i, [{ event_type: 'session.goal.completed', payload: { summary: 'A' + i } }]);
+  }
+  await first(sessions.get('sess-mode-1'));
+  await page.getByText('Plain answer 2', { exact: true }).waitFor();
+  await send('next', turns.DONE);
+  assert.deepEqual(lastPrompt().match(/[QA]\d/g), ['Q2', 'A2', 'Q3', 'A3', 'Q4', 'A4', 'Q5', 'A5', 'Q6', 'A6', 'Q7', 'A7']);
+});
+
+test('Scope: a late event 403 clears the chat currently on screen', async t => {
+  const { page, send, loadOntology, lastPrompt } = await openChat(t);
+  const first = await holdRequest(page, '**/workbench/aifde/sessions/sess-mode-1/events',
+    () => send('Alpha question', turns.PLAIN, false));
+  await loadOntology('PlatformFixture');
+  await send('Beta question', turns.DONE);
+  await page.getByText('Summary 1', { exact: true }).waitFor();
+  await first({ error: 'Alpha denied' }, 403);
+  await page.locator('.aifde-msg-text').first().waitFor({ state: 'detached' });
+  assert.deepEqual(await page.locator('.aifde-msg-text').allInnerTexts(), []);
+  await send('Beta again', turns.DONE);
+  assert.doesNotMatch(lastPrompt(), /Beta question|Alpha question|对话历史/);
+  await loadOntology('AiFdeModesLab');
+  assert.match(await page.locator('.aifde-msg-system').innerText(), /Alpha denied/);
+});
+
 for (const endpoint of ['events', 'messages']) {
   test('Ownership: a late response on ' + endpoint + ' cannot replace a newer session waiting for approval', async t => {
     const { page, loadOntology, send, posts, sessions, lastPrompt } = await openChat(t);
@@ -940,15 +1049,14 @@ for (const endpoint of ['events', 'messages']) {
     await send('newer task', turns.APPROVAL);
     await page.getByText(/请在 MDN-Agents 中审批/).waitFor();
     if (refused) {
-      await finish({ error: 'earlier send refused' }, 400);
-      await page.getByText(/earlier send refused/).waitFor();
+      assert.ok(!await finish({ error: 'earlier send refused' }, 400), 'the original POST was cancelled');
     } else {
       await finish(sessions.get('sess-mode-1'));
       await page.getByText('Plain answer 2', { exact: true }).waitFor();
     }
     await send('continue the newer task', turns.DONE);
     assert.equal(posts().at(-1)?.url, '/api/sessions/sess-mode-2/messages');
-    if (refused) assert.doesNotMatch(await page.locator('.aifde-msg-system').innerText(), /下次发送将新建会话/);
+    if (refused) assert.doesNotMatch(await page.locator('.aifde-chat-stream').innerText(), /下次发送将新建会话/);
     else assert.match(lastPrompt(), /earlier question.*Plain answer 2/s);
   });
 }
@@ -1372,15 +1480,75 @@ test('Agents wait: a minute-long turn survives a failed poll, stopping ignores l
   assert.equal(posts().length, 5);
 });
 
+async function watchNotices(page: Page) {
+  const notice = page.locator('#notice');
+  await notice.evaluate(el => {
+    let count = 0;
+    new MutationObserver(changes => {
+      count += changes.length;
+      el.setAttribute('data-count', String(count));
+    }).observe(el, { childList: true });
+  });
+  let expectedCount = 0;
+  return async (message: RegExp) => {
+    await notice.filter({ hasText: message }).waitFor();
+    assert.equal(await notice.getAttribute('data-count'), String(++expectedCount));
+  };
+}
+
+for (const repair of repairModes) {
+  test('Scope: ' + repair[1] + ' reports a refused draft once while another mode is open', async t => {
+    const chat = await openChat(t);
+    const { page } = chat;
+    const finish = await holdRequest(page, '**/workbench/aifde/sessions', () => startRepair(chat, repair));
+    await page.locator('[data-aifde-mode="exploration"]').click();
+    const expectNotice = await watchNotices(page);
+    await finish({ error: 'draft refused' }, 403);
+    await expectNotice(/draft refused/);
+    assert.equal(await page.getByTestId('aifde-' + repair[0] + '-workspace').count(), 0);
+  });
+}
+
+test('Scope: a non-JSON sandbox failure counts all cases and reports the repair limit once', async t => {
+  const { page, setTurn } = await openChat(t);
+  const draft = JSON.stringify({ name: 'example', source: 'return 1', testCases: [{ name: 'one', input: {}, expectedOutput: 1 }] });
+  setTurn([{ event_type: 'session.goal.completed', payload: { summary: draft } }]);
+  await page.route(repairModes[2][2], route => route.fulfill({ status: 502, contentType: 'text/plain', body: 'bad gateway' }));
+  await page.locator('[data-aifde-mode="functions_editing"]').click();
+  await page.getByTestId('aifde-fn-instruction').fill('run one test');
+  const expectNotice = await watchNotices(page);
+  await page.getByTestId('aifde-fn-run-btn').click();
+  await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
+  await expectNotice(/沙箱自修达到上限/);
+  assert.match(await page.getByTestId('aifde-fn-receipt').innerText(), /未通过 \(0\/1\)/);
+  assert.match(await page.getByTestId('aifde-fn-trace').innerText(), /1\/1 未通过.*HTTP 502/s);
+});
+
+test('Scope: repair success and a service error each have one notice', async t => {
+  const chat = await openChat(t);
+  const { page } = chat;
+  await page.route(repairModes[2][2], route => route.fulfill({ json: { ok: true, passedCount: 1, totalCount: 1 } }));
+  const expectNotice = await watchNotices(page);
+  await startRepair(chat, repairModes[2]);
+  await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
+  await expectNotice(/沙箱校验通过/);
+  await page.route('**/ontology/services/create_branch', route => route.fulfill({ status: 400, json: { error: 'cannot create branch' } }));
+  await startRepair(chat, repairModes[1]);
+  await page.locator('[data-testid="aifde-oe-run-btn"]:enabled').waitFor();
+  await expectNotice(/cannot create branch/);
+});
+
 test('Agents repair: a failed turn stops the loop and shows its cause', async t => {
   const { page, posts, setTurn } = await openChat(t);
   setTurn(turns.FAIL);
   await page.locator('[data-aifde-mode="functions_editing"]').click();
   await page.getByTestId('aifde-fn-instruction').fill('compute a total');
+  const expectNotice = await watchNotices(page);
   await page.getByTestId('aifde-fn-run-btn').click();
   await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
   assert.equal(posts().length, 1);
   assert.ok((await page.getByTestId('aifde-fn-trace').innerText()).includes(cause));
+  await expectNotice(/provider request failed with status 503/);
 });
 
 test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair + Pipeline Builder hydration, Ontology Branch 2-iteration self-repair + main untouched + 1440x900 screenshots', async (t) => {
