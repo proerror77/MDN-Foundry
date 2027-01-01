@@ -1,5 +1,5 @@
 import { Conflict, digest } from '../core/identity.js';
-import { combineClassification, internalClassification } from '../ontology/classification.js';
+import { combineClassification, internalClassification, type Classification } from '../ontology/classification.js';
 import { cognitiveContextSchema, cognitiveManifest, cognitiveStepSchema, type CognitiveStep } from './cognitive-workflow.js';
 import type { Database, Sql } from './database.js';
 import type { Metadata } from './metadata.js';
@@ -30,16 +30,17 @@ export function pinWorkflowLlm(id: string, revision: number, release: string, bo
   return digest({ id, revision, release, bodyDigest: digest(body) });
 }
 
-export function workflowLlmClassification(model: PublishedOntology, targetType?: string) {
+export function workflowLlmClassification(model: PublishedOntology, targetType?: string, inputClassification?: Classification) {
   return combineClassification(internalClassification, model.document.classification,
-    targetType ? model.object(targetType).classification : undefined);
+    targetType ? model.object(targetType).classification : undefined, inputClassification);
 }
 
 export async function admitWorkflowLlm(db: Database, model: PublishedOntology, access: Access,
-  llm: NonNullable<CognitiveStep['llm']>, driver?: WorkflowLlmDriver, client?: Sql, targetType?: string, scopeOwner?: string) {
+  llm: NonNullable<CognitiveStep['llm']>, driver?: WorkflowLlmDriver, client?: Sql, targetType?: string, scopeOwner?: string,
+  inputClassification?: Classification) {
   const installed = configuredDriver(driver);
   if (!installed) throw new ConfiguredWorkflowRejected('Configured Workflow driver capability is unavailable');
-  const requiredClassification = workflowLlmClassification(model, targetType);
+  const requiredClassification = workflowLlmClassification(model, targetType, inputClassification);
   const { owner, grant: clearance, deniedBy } = await executionModelPolicy(db, access, llm.model.provider, llm.model.name, requiredClassification, client, scopeOwner);
   const admission = validateWorkflowLlmModel(llm.model, {
     owner, requiredClassification, clearance, driver: installed,

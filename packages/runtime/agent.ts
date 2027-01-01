@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { BudgetExceededError, Conflict, digest, InvalidInput, RateLimitedError, requireScope, ServiceUnavailable, TimeoutError } from '../core/identity.js';
 import { bindOperationTiming, currentWorkerRun, timeOperation } from '../core/operation-timing.js';
 import { foundryEnv } from '../core/env-compat.js';
-import { combineClassification, internalClassification, isProtected } from '../ontology/classification.js';
+import { allowsClassification, combineClassification, internalClassification, isProtected } from '../ontology/classification.js';
 import { appendTrace, type TraceEvent } from './execution-trace.js';
 import { documentChunkType, documentType } from '../ontology/documents.js';
 import {
@@ -158,7 +158,7 @@ export interface CognitiveTrialToolTraceEntry {
 
 export interface CognitiveTrialExecutionResult {
   status: 'completed' | 'failed' | 'blocked';
-  blockedReason: 'egress_policy_denied' | 'provider_budget_exceeded' | 'model_unsupported' | null;
+  blockedReason: 'model_clearance_denied' | 'egress_policy_denied' | 'provider_budget_exceeded' | 'model_unsupported' | null;
   blockedMessage: string | null;
   error: string | null;
   effectiveModel: { provider: string; name: string };
@@ -198,6 +198,7 @@ export async function runCognitiveStepTrial(params: {
   scenarioId: string;
   object: ObjectRef;
   objectRevision: number;
+  inputClassification?: Classification;
   configuration?: WorkflowLlmDriverConfiguration;
   sandbox?: boolean;
   signal?: AbortSignal;
@@ -261,13 +262,18 @@ export async function runCognitiveStepTrial(params: {
       throw new Conflict('Trial requires its original active Ontology release');
     }
   };
+  let deniedByInput = false;
   const decideEgress = async (required: Classification) => {
     await assertActive();
-    return egress.decide(required, Boolean(configuration));
+    const decision = await egress.decide(required, Boolean(configuration));
+    deniedByInput = Boolean(params.inputClassification && decision.clearance
+      && !allowsClassification(decision.clearance, params.inputClassification));
+    return decision;
   };
   let disclosed = combineClassification(
     configuration ? workflowLlmClassification(model, object.type) : internalClassification,
     model.document.classification,
+    params.inputClassification,
   );
   const view = (id?: string) => {
     if (id !== scenarioId) throw new Conflict('Workflow tools require the assigned Scenario');
@@ -320,7 +326,7 @@ export async function runCognitiveStepTrial(params: {
     if (error instanceof ModelEgressDenied) {
       return {
         status: 'blocked',
-        blockedReason: 'egress_policy_denied',
+        blockedReason: deniedByInput ? 'model_clearance_denied' : 'egress_policy_denied',
         blockedMessage: error.message,
         error: null,
         effectiveModel,
@@ -757,7 +763,7 @@ export async function runCognitiveStepTrial(params: {
     if (err instanceof ModelEgressDenied) {
       return {
         status: 'blocked',
-        blockedReason: 'egress_policy_denied',
+        blockedReason: deniedByInput ? 'model_clearance_denied' : 'egress_policy_denied',
         blockedMessage: err.message,
         error: null,
         effectiveModel,
