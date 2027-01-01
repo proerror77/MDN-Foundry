@@ -1373,6 +1373,9 @@ function extractTextFromMessageField(val) {
 
 function mapEventTypeToTerminalStatus(eventType, payload, ev) {
   const t = String(eventType ?? '').trim().toLowerCase();
+  if (t === 'session.loop.started' || t === 'session.status_running') return 'running';
+  if (t === 'session.goal.completed') return 'completed';
+  if (t === 'session.goal.blocked') return 'blocked';
   if (
     t === 'requires_action' ||
     t === 'session.requires_action' ||
@@ -1423,6 +1426,10 @@ function mapEventTypeToTerminalStatus(eventType, payload, ev) {
  */
 export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta = null) {
   const events = normalizeEventsList(eventsRaw);
+  // A delayed result from a previous turn must never answer a newer message.
+  if (responseMeta?.event_type === 'user.message' && Number.isSafeInteger(responseMeta.seq)) {
+    afterSeq = Math.max(afterSeq, responseMeta.seq);
+  }
   const relevant = events.filter((e) => Number(e?.seq ?? 0) > afterSeq);
   let maxSeq = afterSeq;
   let assistantText = null;
@@ -1436,6 +1443,10 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
     if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
     const type = String(ev?.event_type ?? ev?.type ?? '');
     const payload = ev?.payload && typeof ev.payload === 'object' ? ev.payload : ev;
+    if (type === 'session.goal.completed') {
+      const summary = extractTextFromMessageField(payload?.summary) ?? extractTextFromMessageField(payload?.reason);
+      if (summary && !assistantText) assistantText = summary;
+    }
     const isAssistant =
       type === 'assistant.message' ||
       type === 'agent.message' ||
@@ -1467,7 +1478,7 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
         extractTextFromMessageField(payload?.summary) ??
         extractTextFromMessageField(ev?.message) ??
         extractTextFromMessageField(ev?.error);
-      if (detail) blockerText = detail;
+      if (detail && mappedStatus !== 'completed' && mappedStatus !== 'running') blockerText = detail;
       const actionCandidate = payload?.required_action ?? payload?.action ?? payload?.pending_approval ?? payload?.proposal_id ?? null;
       if (actionCandidate) requiredAction = actionCandidate;
     }
@@ -2228,7 +2239,7 @@ export function createAiFdeDrawer(ctx) {
         mode,
         ...(drawerState.status.defaults?.agentId ? { agent_id: drawerState.status.defaults.agentId } : {}),
         ...(defaultMcp ? { mcp_server_id: defaultMcp } : {}),
-        ...(activeOntology ? { target_ontology: activeOntology, ontology: activeOntology } : {}),
+        ...(activeOntology ? { target_ontology: activeOntology } : {}),
         context,
         attachments,
         message,
@@ -2236,14 +2247,19 @@ export function createAiFdeDrawer(ctx) {
       slot.sessionId = response?.id ?? response?.session_id ?? null;
       slot.lastEventSeq = -1;
     } else {
-      response = await request(`/workbench/aifde/sessions/${encodeURIComponent(slot.sessionId)}/messages`, {
-        mode,
-        message,
-        context,
-        attachments,
-      });
+      const sessionId = slot.sessionId;
+      try {
+        response = await request(`/workbench/aifde/sessions/${encodeURIComponent(sessionId)}/messages`, {
+          mode, message, context, attachments,
+        });
+      } catch (error) {
+        // A failed poll may follow an accepted turn. Only offer recovery for a rejected send.
+        if (error.status === 403 && error.code === 'forbidden') error.deniedSession = { mode, sessionId };
+        throw error;
+      }
     }
 
+    if (drawerState.sessionByMode.get(mode) !== slot) throw new Error('工作台登录已更改。');
     if (mode === drawerState.activeMode) {
       drawerState.sessionId = slot.sessionId;
       drawerState.lastEventSeq = slot.lastEventSeq;
@@ -2281,11 +2297,14 @@ export function createAiFdeDrawer(ctx) {
       const activeExtraDelays = [700, 1000, 1200, 1500, 1500, 1500, 2000, 2000, 2000, 2000, 2000, 2000];
       let latestOutcome = null;
       const pollOnce = async () => {
+        if (drawerState.sessionByMode.get(mode) !== slot) throw new Error('工作台登录已更改。');
         const events = await request(`/workbench/aifde/sessions/${encodeURIComponent(slot.sessionId)}/events`);
-        return inspectSessionTurnOutcome(events, slot.lastEventSeq, response);
+        if (drawerState.sessionByMode.get(mode) !== slot) throw new Error('工作台登录已更改。');
+        // A newly queued session can still be idle in the POST snapshot.
+        return inspectSessionTurnOutcome(events, slot.lastEventSeq, inlineStatus === 'idle' ? null : response);
       };
 
-      let sawActiveStatus = false;
+      let sawActiveStatus = inlineStatus === 'idle' || response?.event_type === 'user.message';
       for (const delayMs of fastDelays) {
         if (delayMs > 0) await sleep(delayMs);
         try {
@@ -4280,6 +4299,9 @@ export function createAiFdeDrawer(ctx) {
       notice('请先连接账户后再与 AI FDE 协作。', true);
       return;
     }
+    const sendMode = drawerState.activeMode;
+    const sendSlot = getSessionSlot(sendMode);
+    const stillSignedIn = () => drawerState.sessionByMode.get(sendMode) === sendSlot;
     const activeAttachments = attachmentsOverride ?? drawerState.attachments;
     const live = getLiveContext();
     const activeModeMeta = getActiveModeMeta();
@@ -4326,6 +4348,12 @@ export function createAiFdeDrawer(ctx) {
             rowCount: a.rowCount,
           })),
         });
+        if (!stillSignedIn()) return;
+        if (turn.status === 'failed' && turn.blockerText === 'session runtime budget exceeded policy default') {
+          throw Object.assign(new Error('会话已超过运行时限。'), {
+            deniedSession: { mode: activeModeMeta.id, sessionId: turn.sessionId },
+          });
+        }
         const statusLabelMap = {
           requires_action: '需确认操作',
           blocked: '已阻塞',
@@ -4434,13 +4462,38 @@ export function createAiFdeDrawer(ctx) {
         }
       }
     } catch (error) {
-      pushMessage({
-        role: 'system',
-        text: `请求失败：${error.message || '未知错误'}`,
-      });
+      if (!stillSignedIn()) return;
+      const denied = error.deniedSession;
+      if (denied && drawerState.sessionByMode.get(denied.mode)?.sessionId === denied.sessionId) {
+        if (drawerState.activeMode === denied.mode && !drawerState.composerText) {
+          drawerState.composerText = text;
+          if (composerEl) composerEl.value = text;
+        }
+        pushMessage({
+          role: 'system',
+          text: '此会话已超时或当前身份无法继续。可新建会话，确认内容后再发送。旧消息不会转移。',
+          actions: [{
+            label: '新建会话',
+            primary: true,
+            onClick: () => {
+              if (drawerState.sending || drawerState.sessionByMode.get(denied.mode)?.sessionId !== denied.sessionId) return;
+              drawerState.sessionByMode.delete(denied.mode);
+              if (drawerState.activeMode === denied.mode) {
+                drawerState.sessionId = null;
+                drawerState.lastEventSeq = -1;
+              }
+              notice('下次发送将新建会话。');
+            },
+          }],
+        });
+      } else {
+        pushMessage({ role: 'system', text: `请求失败：${error.message || '未知错误'}` });
+      }
     } finally {
-      drawerState.sending = false;
-      renderComposerState();
+      if (stillSignedIn()) {
+        drawerState.sending = false;
+        renderComposerState();
+      }
     }
   };
 
@@ -6467,6 +6520,11 @@ export function createAiFdeDrawer(ctx) {
       drawerState.sessionId = null;
       drawerState.lastEventSeq = -1;
       drawerState.sessionByMode.clear();
+      drawerState.sending = false;
+      drawerState.messages = [];
+      drawerState.composerText = '';
+      if (composerEl) composerEl.value = '';
+      bodyEl?.replaceChildren();
       drawerState.attachments = [];
       drawerState.proposals = [];
       drawerState.selectedProposalId = null;

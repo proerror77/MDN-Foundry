@@ -18,6 +18,7 @@ import { readConfig } from '../packages/core/config.js';
 import { digest } from '../packages/core/identity.js';
 import type { OntologyDocument } from '../packages/ontology/schema.js';
 import { businessGrants, setGrants } from '../packages/runtime/access.js';
+import { upgradePublicationStorage } from '../packages/runtime/upgrade.js';
 import { Metadata } from '../packages/runtime/metadata.js';
 import {
   deriveWorkbenchCsrfToken,
@@ -181,6 +182,23 @@ test('1. Config and Tailscale identity map validation fail closed on insecure or
   assert.equal(isTailscaleIp('192.168.1.10'), false);
   assert.equal(decodeTailscaleHeaderValue('=?utf-8?b?5byg5LiJ?='), '张三');
 });
+
+for (const mode of ['online', 'maintenance'] as const) {
+  test('Workbench login survives a repeated ' + mode + ' upgrade from a schema without sessions', async t => {
+    const { db, close } = await fixture();
+    t.after(close);
+    await db.query(`DROP TABLE ${db.schema}.workbench_sessions`);
+    await db.query(`DELETE FROM ${db.schema}.schema_migrations WHERE id='workbench-sessions-v1'`);
+    await upgradePublicationStorage(db, { mode });
+    const store = new PgWorkbenchSessions(db);
+    const { sessionToken } = await store.create({
+      owner: OPERATOR_OWNER, subject: 'operator', authMethod: 'token', providerId: 'development-token',
+      scopes: ['ontology:read'],
+    });
+    await upgradePublicationStorage(db, { mode });
+    assert.equal((await store.verify(sessionToken))?.session.subject, 'operator');
+  });
+}
 
 test('2. PgWorkbenchSessions persists hashed tokens, slides idle expiry, caps absolute expiry, and isolates revocation by owner', async () => {
   const f = await fixture();

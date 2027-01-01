@@ -190,9 +190,13 @@ function computeSessionExpiries(
   };
 }
 
-export async function initializeWorkbenchSessions(db: Database): Promise<void> {
-  const s = db.schema;
-  await db.query(`
+export const WORKBENCH_SESSION_INDEXES = [
+  { name: 'workbench_sessions_owner_active', table: 'workbench_sessions', definition: '(owner, last_seen_at DESC) WHERE revoked_at IS NULL' },
+  { name: 'workbench_sessions_expiry', table: 'workbench_sessions', definition: '(absolute_expires_at)' },
+];
+
+export function workbenchSessionTableDdl(s: string): string {
+  return `
     CREATE TABLE IF NOT EXISTS ${s}.workbench_sessions (
       session_id uuid PRIMARY KEY,
       token_hash text NOT NULL UNIQUE,
@@ -213,12 +217,13 @@ export async function initializeWorkbenchSessions(db: Database): Promise<void> {
       user_agent text,
       ip_address text
     );
-    CREATE INDEX IF NOT EXISTS workbench_sessions_owner_active
-      ON ${s}.workbench_sessions(owner, last_seen_at DESC)
-      WHERE revoked_at IS NULL;
-    CREATE INDEX IF NOT EXISTS workbench_sessions_expiry
-      ON ${s}.workbench_sessions(absolute_expires_at);
-  `);
+  `;
+}
+
+export async function initializeWorkbenchSessions(db: Database): Promise<void> {
+  const indexes = WORKBENCH_SESSION_INDEXES.map(index =>
+    `CREATE INDEX IF NOT EXISTS ${index.name} ON ${db.schema}.${index.table} ${index.definition};`);
+  await db.query([workbenchSessionTableDdl(db.schema), ...indexes].join('\n'));
 }
 
 interface WorkbenchSessionRow {

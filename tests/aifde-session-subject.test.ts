@@ -115,3 +115,39 @@ test('only explicit reviewers may read another creator’s sessions and neither 
     assert.ok(calls.slice(first).every(call => call.subject === subject && !call.path.endsWith('/messages')));
   }
 });
+
+test('session creation sends one ontology field to Agents and rejects conflicting aliases before creation', async t => {
+  const bodies: Record<string, unknown>[] = [];
+  const baseUrl = await listen(t, createServer(async (req, res) => {
+    let json = '';
+    for await (const chunk of req) json += chunk;
+    const body = JSON.parse(json);
+    bodies.push(body);
+    res.setHeader('content-type', 'application/json');
+    // Agents treats ontology as a serde alias for target_ontology.
+    if ('target_ontology' in body && 'ontology' in body) {
+      res.statusCode = 422;
+      return res.end(JSON.stringify({ error: 'duplicate field' }));
+    }
+    res.end(JSON.stringify({ id: 'created', created_by: req.headers['x-mdn-agents-subject'] }));
+  }));
+  const app = express();
+  app.use(express.json());
+  mountWorkbenchAiFdeProxy(app, () => ({ owner: 'owner', subject: 'person', scopes: ['ontology:read', 'ontology:write'] }),
+    { baseUrl, token: 'synthetic', defaultOntology: 'Default', env: {}, outboxReconcileIntervalMs: 0 });
+  const url = await listen(t, createServer(app)) + '/workbench/aifde/sessions';
+  const create = (body: object) => fetch(url, {
+    method: 'POST', headers: { authorization: 'Bearer synthetic', 'content-type': 'application/json' },
+    body: JSON.stringify({ message: 'hello', ...body }),
+  });
+  for (const [body, expected] of [
+    [{}, 'Default'], [{ ontology: 'Legacy' }, 'Legacy'], [{ target_ontology: 'Current' }, 'Current'],
+    [{ target_ontology: 'Same', ontology: 'Same' }, 'Same'], [{ context: { ontology: 'Context' } }, 'Context'],
+  ] as const) {
+    assert.equal((await create(body)).status, 200);
+    assert.equal(bodies.at(-1)?.target_ontology, expected);
+    assert.equal(Object.hasOwn(bodies.at(-1)!, 'ontology'), false);
+  }
+  assert.equal((await create({ ontology: 'Other', target_ontology: 'Default' })).status, 400);
+  assert.equal(bodies.length, 5);
+});

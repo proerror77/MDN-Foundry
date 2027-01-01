@@ -1,3 +1,4 @@
+import { WORKBENCH_SESSION_INDEXES, workbenchSessionTableDdl } from './workbench-sessions.js';
 import { initializeClientClearances, initializeOnBehalfOf } from './security.js';
 import { workflowRevisionSourceCheck } from './workflow-records.js';
 import { workflowGraphTrialDdl } from './workflow-graph-trial-storage.js';
@@ -2186,6 +2187,16 @@ const CURRENT_ONLINE_SCHEMA_STEPS: readonly SchemaMigrationStep[] = [
     description: 'Bind process rule notifications to registered agent workflow definitions',
     onlineSafe: true,
     apply: expandAgentRunEgress,
+  },
+  {
+    id: 'workbench-sessions-v1',
+    phase: 'expand',
+    description: 'Create Workbench login storage in installations upgraded before cookie sessions',
+    onlineSafe: true,
+    async apply(db, opts) {
+      await runLockSafeDdl(db, workbenchSessionTableDdl(db.schema), opts);
+      for (const index of WORKBENCH_SESSION_INDEXES) await createIndexConcurrently(db, index, opts);
+    },
   },
 ];
 

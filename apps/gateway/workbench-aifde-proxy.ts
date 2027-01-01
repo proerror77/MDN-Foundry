@@ -4442,6 +4442,9 @@ export function mountWorkbenchAiFdeProxy(
     req: Request, config: ResolvedAiFdeConfig, id: string, actor: Principal, authHeader?: string,
   ) => {
     const read = await fetchUpstreamJson(config, { method: 'GET', apiPath: `/api/sessions/${id}`, authHeader, actor });
+    if (!read.ok && read.status === 403) {
+      return { ok: false as const, status: 403, error: '当前身份不能访问该会话。', code: 'forbidden' };
+    }
     if (!read.ok) return read;
     const session = sessionRecord(read.data);
     if (!isPlainObject(session) || session.id !== id) {
@@ -4547,10 +4550,13 @@ export function mountWorkbenchAiFdeProxy(
       inferredScope.ontology && SAFE_ONTOLOGY_NAME_RE.test(inferredScope.ontology)
         ? inferredScope.ontology
         : config.defaultOntology;
-    if (resolvedOntology) {
-      if (!payload.target_ontology) payload.target_ontology = resolvedOntology;
-      if (!payload.ontology) payload.ontology = resolvedOntology;
+    // Agents treats ontology as an alias of target_ontology, even when both values agree.
+    if (payload.ontology && payload.target_ontology && payload.ontology !== payload.target_ontology) {
+      res.status(400).json({ error: '会话的目标本体不一致。' });
+      return;
     }
+    delete payload.ontology;
+    if (resolvedOntology) payload.target_ontology = resolvedOntology;
     const actor = principal(req);
     sanitizeSpoofableCreatorFields(payload);
     if (resolvedOntology || payload.mcp_server_id || payload.metadata) {
