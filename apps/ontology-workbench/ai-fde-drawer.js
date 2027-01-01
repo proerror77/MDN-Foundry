@@ -4,6 +4,10 @@ import { cleanDefinitionForSubmission, STEP_KINDS } from './pipeline-builder.js'
 export const MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024;
 export const MAX_AUTONOMOUS_LOOP_ITERATIONS = 3;
 
+// MDN-Agents truncates each message at this UTF-8 byte limit before the model sees it.
+const MAX_AGENT_MESSAGE_BYTES = 32_768;
+const utf8 = new TextEncoder();
+
 const DRAWER_WIDTH_STORAGE_KEY = 'foundry_workbench_aifde_width';
 const DRAWER_DEFAULT_WIDTH = 384;
 const DRAWER_MIN_WIDTH = 340;
@@ -1455,7 +1459,7 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
     if (type === 'session_loop.turn_summary') {
       if (Array.isArray(payload.tool_calls) && !payload.tool_calls.length) {
         assistantText = extractTextFromMessageField(payload.final_message);
-        if (assistantText) eventStatus = 'idle';
+        eventStatus = 'idle';
       } else {
         eventStatus ??= 'running';
       }
@@ -1535,19 +1539,31 @@ export function inspectSessionTurnOutcome(eventsRaw, afterSeq = -1, responseMeta
   };
 }
 
-function formatChatHistory(pairs) {
+function formatChatHistory(pairs, byteLimit) {
+  if (byteLimit <= 0 || !pairs.length) return '';
+  const heading = '\n[对话历史]\n';
   let history = '';
   for (let i = pairs.length - 1; i >= 0; i--) {
     const { question, answer } = pairs[i];
-    const remaining = 6000 - history.length - (history ? 1 : 0) - '问：\n答：'.length;
+    const suffix = history ? '\n' + history : '';
+    const remaining = 6000 - suffix.length - '问：\n答：'.length;
     if (history && remaining <= question.length + 1) break;
     // Keep some of both sides even if the newest question alone exceeds the budget.
     const prompt = question.length < remaining - 1 ? question : question.slice(0, 3000) + '…';
+    const prefix = `问：${prompt}\n答：`;
     const available = remaining - prompt.length;
-    const reply = answer.length <= available ? answer : answer.slice(0, available - 1) + '…';
-    history = `问：${prompt}\n答：${reply}` + (history ? '\n' + history : '');
+    let reply = answer.length <= available ? answer : answer.slice(0, available - 1) + '…';
+    const bytes = byteLimit - utf8.encode(heading + prefix + suffix).length;
+    if (utf8.encode(reply).length > bytes) {
+      const room = bytes - utf8.encode('…').length;
+      if (room <= 0) break;
+      const { read } = utf8.encodeInto(reply, new Uint8Array(room));
+      if (!read) break;
+      reply = reply.slice(0, read) + '…';
+    }
+    history = prefix + reply + suffix;
   }
-  return history ? `[对话历史]\n${history.toWellFormed()}` : '';
+  return history ? heading + history.toWellFormed() : '';
 }
 
 export function createAiFdeDrawer(ctx) {
@@ -2247,6 +2263,7 @@ export function createAiFdeDrawer(ctx) {
           failures = 0;
         } catch (error) {
           signal.throwIfAborted();
+          if (error.status === 403) error.sessionRequest = 'events';
           if (error.status === 401 || error.status === 403) throw error;
           if (++failures >= 3) throw new Error(`连续 3 次读取会话失败，任务可能仍在运行。\n${error.message}`);
         }
@@ -2272,7 +2289,17 @@ export function createAiFdeDrawer(ctx) {
   };
 
   // Chat can continue an open task. Each independent repair round omits the chat slot.
-  const requestAiFdeTurn = async ({ mode, message, title, context = {}, attachments = [], slot }) => {
+  const requestAiFdeTurn = async ({ mode, message, title, context = {}, attachments = [], slot, prefix }) => {
+    if (slot) {
+      const question = `\n\n[用户指令]\n${message}`;
+      const remaining = MAX_AGENT_MESSAGE_BYTES - utf8.encode(prefix + question).length;
+      message = prefix + formatChatHistory(slot.pairs, remaining) + question;
+    }
+    const size = utf8.encode(message).length;
+    if (size > MAX_AGENT_MESSAGE_BYTES) {
+      const reason = `消息过长（${size} 字节，上限 ${MAX_AGENT_MESSAGE_BYTES} 字节），未发送。请缩短消息或附件内容，或减少附件数量。`;
+      throw Object.assign(new Error(reason), { messageTooLong: true });
+    }
     const authKey = getAuthKey();
     const defaultMcp = drawerState.status.defaults?.mcpServerId;
     const activeOntology = state.ontology ?? drawerState.status.defaults?.ontology ?? undefined;
@@ -2296,8 +2323,7 @@ export function createAiFdeDrawer(ctx) {
           mode, message, context, attachments,
         });
       } catch (error) {
-        // Only a rejected send can restore the draft. A failed poll may follow an accepted message.
-        if (error.status === 403 && error.code === 'forbidden') error.deniedSession = true;
+        if (error.status) error.sessionRequest = 'message';
         throw error;
       }
     }
@@ -2340,6 +2366,7 @@ export function createAiFdeDrawer(ctx) {
     } catch (error) {
       trace.status = 'failed';
       trace.message = `第 ${trace.iteration} 轮：${error.message}`;
+      if (error.messageTooLong) trace.detail = loop.diagnostic;
       return null;
     }
     if (!turn.replyText || ['failed', 'blocked', 'requires_action', 'cancelled'].includes(turn.status)) {
@@ -4155,7 +4182,6 @@ export function createAiFdeDrawer(ctx) {
       mode: drawerState.activeMode,
     });
     const modeHeader = `[AI FDE 模式: ${activeModeMeta.id} (${activeModeMeta.label} · ${activeModeMeta.scopePill})]`;
-    const prefix = [modeHeader, contextPrefix, formatChatHistory(sendSlot.pairs)].filter(Boolean).join('\n');
 
     drawerState.composerText = '';
     if (composerEl) composerEl.value = '';
@@ -4169,7 +4195,8 @@ export function createAiFdeDrawer(ctx) {
           mode: sendMode,
           slot: sendSlot,
           title: `Foundry Workbench · ${live.ontology ?? 'Ontology'} (${activeModeMeta.label})`,
-          message: `${prefix}\n\n[用户指令]\n${text}`,
+          prefix: [modeHeader, contextPrefix].filter(Boolean).join('\n'),
+          message: text,
           context: {
             ontology: live.ontology,
             target_ontology: live.ontology,
@@ -4282,8 +4309,9 @@ export function createAiFdeDrawer(ctx) {
       }
     } catch (error) {
       if (!stillSignedIn()) return;
-      if (error.status === 403) {
-        if (error.deniedSession) restoreDraft();
+      const rejected = error.sessionRequest === 'message';
+      if (error.status === 403 && error.sessionRequest) {
+        if (rejected) restoreDraft();
         drawerState.sessionByMode.clear();
         drawerState.sending = false;
         pushMessage({
@@ -4292,7 +4320,13 @@ export function createAiFdeDrawer(ctx) {
           text: '当前身份无法继续此会话。下次发送将新建会话，旧消息不会转移。',
         });
       } else {
-        const message = error.name === 'AbortError' ? error.message : `请求失败：${error.message || '未知错误'}`;
+        let message = error.name === 'AbortError' ? error.message : `请求失败：${error.message || '未知错误'}`;
+        if (rejected) {
+          sendSlot.sessionId = null;
+          sendSlot.lastEventSeq = -1;
+          message += '\n下次发送将新建会话。';
+        }
+        if (rejected || error.status === 403 || error.messageTooLong) restoreDraft();
         pushMessage({ mode: sendMode, role: 'system', text: message });
       }
     } finally {

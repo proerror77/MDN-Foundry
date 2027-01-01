@@ -468,7 +468,7 @@ async function startAutonomousMockMdnAgents(
     assert.ok(prompts[1]!.includes(draft), 'include the previous draft');
     assert.match(prompts[1]!.replace(prompts[0]!, '').replace(draft, ''), diagnostic);
   }
-  return { baseUrl, recorded, proposals, checkRepair };
+  return { baseUrl, recorded, proposals, checkRepair, sessions };
 }
 
 async function setupModesLabHost(
@@ -746,8 +746,116 @@ async function openChat(t: import('node:test').TestContext) {
     await page.locator('.aifde-send-btn').click();
     if (wait) await page.locator('.aifde-send-btn:enabled').waitFor();
   }
-  return { page, composer, connect, posts, send, lastPrompt, setTurn: (events: TurnEvent[]) => { turn = events; } };
+  return { page, composer, connect, posts, send, lastPrompt, sessions: mock.sessions, setTurn: (events: TurnEvent[]) => { turn = events; } };
 }
+
+test('Agents chat: a rejected follow-up restores the draft and starts fresh on manual send', async t => {
+  const { page, composer, posts, send, lastPrompt, sessions } = await openChat(t);
+  await send('answered first', turns.PLAIN);
+  await send('awaiting approval', turns.APPROVAL);
+  const events = sessions.get('sess-mode-1')!;
+  events.push({ seq: events.length + 1, event_type: 'session.goal.completed', payload: { summary: 'approved externally' } });
+  await send('follow up', turns.DONE);
+  assert.equal(posts().length, 3, 'no automatic resend');
+  assert.equal(await composer.inputValue(), 'follow up');
+  assert.match(await page.locator('.aifde-msg-system').last().innerText(), /session is terminal.*下次发送将新建会话/s);
+  await page.locator('.aifde-send-btn').click();
+  await page.locator('.aifde-send-btn:enabled').waitFor();
+  assert.equal(posts().at(-1)?.url, '/api/sessions');
+  assert.match(lastPrompt(), /answered first.*Plain answer 2.*\[用户指令\]\nfollow up$/s);
+  assert.doesNotMatch(lastPrompt(), /awaiting approval|approved externally/);
+});
+
+test('Agents chat: creation and local 403s preserve both modes and show the cause', async t => {
+  const { page, composer, send, lastPrompt } = await openChat(t);
+  await send('first mode', turns.PLAIN);
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  await send('second mode', turns.DONE);
+  await page.route('**/workbench/aifde/sessions', route =>
+    route.fulfill({ status: 403, json: { code: 'forbidden', error: 'creation refused' } }), { times: 1 });
+  await send('draft rejected', turns.PLAIN);
+  assert.match(await page.locator('.aifde-msg-system').last().innerText(), /请求失败：creation refused/);
+  assert.equal(await composer.inputValue(), 'draft rejected');
+  await send('resume second', turns.DONE);
+  assert.match(lastPrompt(), /second mode.*Summary 1/s);
+  await page.locator('[data-aifde-mode="ontology_assistant"]').click();
+  await send('resume first', turns.DONE);
+  assert.match(lastPrompt(), /first mode.*Plain answer 2/s);
+
+  await page.route('**/workbench/aifde/status', route => route.fulfill({ json: { configured: false } }));
+  await page.getByRole('button', { name: '刷新连接状态' }).click();
+  await page.locator('.aifde-header-status').getByText('本地 Foundry 辅助模式').waitFor();
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  await page.route('**/ontology/services/analyze_change_impact', route =>
+    route.fulfill({ status: 403, json: { error: 'analysis refused' } }));
+  await send('impact', turns.DONE);
+  assert.match(await page.locator('.aifde-msg-system').last().innerText(), /请求失败：analysis refused/);
+  assert.equal(await composer.inputValue(), 'impact');
+  assert.equal(await page.getByText('second mode', { exact: true }).count(), 1);
+});
+
+test('Agents chat: an empty no-tool summary finishes without creating a history pair', async t => {
+  const { page, posts, send, lastPrompt } = await openChat(t);
+  await send('empty turn', [
+    { event_type: 'session_loop.turn_summary', payload: { tool_calls: [], final_message: null } },
+    { event_type: 'session.status_idle' },
+    { event_type: 'session.loop.idle' },
+  ]);
+  assert.equal(await page.locator('.aifde-msg-assistant .aifde-msg-text').innerText(), 'MDN-Agents 未返回回复内容。');
+  await send('try again', turns.PLAIN);
+  assert.equal(posts().at(-1)?.url, '/api/sessions/sess-mode-1/messages');
+  assert.doesNotMatch(lastPrompt(), /empty turn|对话历史/);
+});
+
+const textFiles = ['甲', '乙', '丙'].map((letter, i) => ({
+  name: `notes-${i}.txt`, mimeType: 'text/plain', buffer: Buffer.from(letter.repeat(4000)),
+}));
+
+test('Agents chat: UTF-8 budget preserves the question, both attachments and newest history', async t => {
+  const { page, send, lastPrompt } = await openChat(t);
+  for (let i = 1; i <= 6; i++) {
+    await send(`问题-${i}`, [{ event_type: 'session.goal.completed', payload: { summary: `答复-${i}` + '文'.repeat(990) } }]);
+  }
+  await page.locator('.aifde-file-input').setInputFiles(textFiles.slice(0, 2));
+  await page.locator('.aifde-file-card.doc').nth(1).waitFor();
+  const question = '请逐项比较两份附件并给出完整结论。';
+  await send(question, turns.PLAIN);
+  const prompt = lastPrompt();
+  assert.ok(Buffer.byteLength(prompt) <= 32_768, `sent ${Buffer.byteLength(prompt)} bytes`);
+  assert.ok(prompt.includes('甲'.repeat(4000)) && prompt.includes('乙'.repeat(4000)));
+  assert.ok(prompt.endsWith('[用户指令]\n' + question));
+  assert.match(prompt, /问题-5.*答复-5.*问题-6.*答复-6/s);
+  assert.doesNotMatch(prompt, /问题-[123]|答复-[123]/);
+  t.diagnostic(`With history and two attachments: ${Buffer.byteLength(prompt)} UTF-8 bytes`);
+
+  const fixed = prompt.split('\n[对话历史]')[0]! + '\n\n[用户指令]\n';
+  const exact = 'x'.repeat(32_768 - Buffer.byteLength(fixed));
+  await send(exact, turns.PLAIN);
+  assert.equal(lastPrompt(), fixed + exact, 'allow the exact limit, omitting history entirely');
+});
+
+test('Agents chat: UTF-8 overflow without history sends nothing and restores the question', async t => {
+  const { page, composer, send, posts } = await openChat(t);
+  await page.locator('.aifde-file-input').setInputFiles(textFiles);
+  await page.locator('.aifde-file-card.doc').nth(2).waitFor();
+  await send('请整理这三份文件', turns.DONE);
+  assert.equal(posts().length, 0);
+  assert.equal(await composer.inputValue(), '请整理这三份文件');
+  const error = await page.locator('.aifde-msg-system .aifde-msg-text').innerText();
+  assert.match(error, /消息过长.*3[6-9]\d{3} 字节.*32768 字节.*附件/s);
+  t.diagnostic(error);
+});
+
+test('Agents repair: UTF-8 overflow stops the second round with diagnostics visible', async t => {
+  const { page, posts, setTurn } = await openChat(t);
+  setTurn([{ event_type: 'session.goal.completed', payload: { summary: '草'.repeat(11_000) } }]);
+  await page.locator('[data-aifde-mode="functions_editing"]').click();
+  await page.getByTestId('aifde-fn-instruction').fill('compute a total');
+  await page.getByTestId('aifde-fn-run-btn').click();
+  await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
+  assert.equal(posts().length, 1);
+  assert.match(await page.getByTestId('aifde-fn-trace').innerText(), /未找到有效的 JSON.*第 2 轮.*消息过长.*32768 字节/s);
+});
 
 test('Agents chat: completed and failed sessions close, open tasks continue, and only answers carry over', async t => {
   const { page, composer, posts, send, lastPrompt } = await openChat(t);
