@@ -728,8 +728,8 @@ function handleAuthExpired(authKey) {
     ),
   );
 }
-async function recoverStaleSessionCsrf(authKey) {
-  if (state.authMode !== 'session') return false;
+async function recoverStaleSessionCsrf(authKey, owner) {
+  if (!owner || state.authMode !== 'session' || state.sessionInfo?.owner !== owner) return false;
   try {
     const res = await fetch('/workbench/session', {
       method: 'GET',
@@ -741,18 +741,13 @@ async function recoverStaleSessionCsrf(authKey) {
       return false;
     }
     const data = await res.json().catch(() => null);
-    if (!data?.authenticated || !data.csrfToken) {
-      handleAuthExpired(authKey);
-      return false;
-    }
-    const priorOwner = state.sessionInfo?.owner || state.identity?.owner || null;
-    const nextOwner = data.session?.owner || null;
-    if (priorOwner && nextOwner && priorOwner !== nextOwner) {
+    if (state.sessionInfo?.owner !== owner) return false;
+    if (!data?.authenticated || !data.csrfToken || data.session?.owner !== owner) {
       handleAuthExpired(authKey);
       return false;
     }
     state.csrfToken = data.csrfToken;
-    if (data.session) state.sessionInfo = data.session;
+    state.sessionInfo = data.session;
     return true;
   } catch {
     return false;
@@ -760,6 +755,7 @@ async function recoverStaleSessionCsrf(authKey) {
 }
 async function rawFetchJson(path, input, options = {}) {
   const authKey = currentAuthKey();
+  const owner = state.sessionInfo?.owner;
   const { headers: extraHeaders, bypassCache: _b, cache: _c, _csrfRetried = false, ...fetchOptions } = options;
   const method = fetchOptions.method || (input === undefined ? 'GET' : 'POST');
   const response = await fetch(path, {
@@ -776,8 +772,8 @@ async function rawFetchJson(path, input, options = {}) {
   const body = await response.json().catch(() => ({ error: '服务返回了无法读取的结果' }));
   if (!response.ok) {
     if (response.status === 403 && body?.code === 'csrf_invalid' && state.authMode === 'session' && !_csrfRetried) {
-      const recovered = await recoverStaleSessionCsrf(authKey);
-      if (recovered) {
+      const recovered = await recoverStaleSessionCsrf(authKey, owner);
+      if (recovered && state.sessionInfo?.owner === owner) {
         return rawFetchJson(path, input, { ...options, _csrfRetried: true });
       }
     }

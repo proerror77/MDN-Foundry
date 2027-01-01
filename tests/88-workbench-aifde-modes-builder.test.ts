@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import { chromium } from 'playwright-core';
+import { chromium, type Page } from 'playwright-core';
 import { createHostApp } from '../apps/gateway/host.js';
 import { AIFDE_MODES, type WorkbenchAiFdeProxyOptions } from '../apps/gateway/workbench-aifde-proxy.js';
 import { readConfig } from '../packages/core/config.js';
@@ -195,6 +195,7 @@ async function startAutonomousMockMdnAgents(
   const recorded: RecordedUpstreamCall[] = [];
   const proposals: Array<Record<string, unknown>> = [];
   const sessions = new Map<string, (TurnEvent & { seq: number })[]>();
+  const sessionOwners = new Map<string, string | string[] | undefined>();
   let sessionSeq = 1;
   let proposalSeq = 2001;
 
@@ -424,11 +425,12 @@ async function startAutonomousMockMdnAgents(
       if (opts.denyFirstFollowup && detail[1] === 'sess-mode-1' && recorded.some(
         r => r.url === '/api/sessions/sess-mode-1/events',
       )) return json(403, { error: 'no verified creator' });
-      return json(200, { id: detail[1], created_by: 'modes-admin' });
+      return json(200, { id: detail[1], created_by: sessionOwners.get(detail[1]!) });
     }
     const msgMatch = /^\/api\/sessions\/([^/]+)\/messages$/.exec(parsedUrl.pathname);
     if (req.method === 'POST' && (parsedUrl.pathname === '/api/sessions' || msgMatch)) {
       const sid = msgMatch?.[1] ?? `sess-mode-${sessionSeq++}`;
+      if (!msgMatch) sessionOwners.set(sid, req.headers['x-mdn-agents-subject']);
       const events = sessions.get(sid) ?? [];
       if (events.some(e => e.event_type === 'session.goal.completed' || e.event_type === 'session.failed')) {
         return json(400, { error: 'session is terminal and cannot enqueue session loop work' });
@@ -468,7 +470,7 @@ async function startAutonomousMockMdnAgents(
     assert.ok(prompts[1]!.includes(draft), 'include the previous draft');
     assert.match(prompts[1]!.replace(prompts[0]!, '').replace(draft, ''), diagnostic);
   }
-  return { baseUrl, recorded, proposals, checkRepair, sessions };
+  return { baseUrl, recorded, proposals, checkRepair, sessions, makeReplyForTurn };
 }
 
 async function setupModesLabHost(
@@ -487,9 +489,12 @@ async function setupModesLabHost(
   );
   const meta = new Metadata(f.db, doc.id);
   const adminPrincipal = { owner: 'user:modes-admin', subject: 'modes-admin', scopes: ['ontology:read', 'ontology:write'] };
+  const otherPrincipal = { ...adminPrincipal, owner: 'user:second-operator', subject: 'second-operator' };
 
-  await setGrants(f.db, adminPrincipal.owner, [
+  for (const { owner } of [adminPrincipal, otherPrincipal]) await setGrants(f.db, owner, [
     ...businessGrants(modelDef),
+    ...businessGrants(f.model),
+    { resource: 'PlatformFixture', permission: 'manage_definition' as const },
     { resource: resource(doc.id, 'datasource', 'CustomerDealFeed'), permission: 'ingest_source' as const },
     { resource: doc.id, permission: 'edit_definition' as const },
     { resource: doc.id, permission: 'manage_definition' as const },
@@ -519,6 +524,7 @@ async function setupModesLabHost(
   const snapshotDir = join(root, 'snapshots');
 
   const adminToken = 'dev-modes-admin-token-'.repeat(2);
+  const otherToken = 'dev-second-operator-'.repeat(2);
   const server = createServer().listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
@@ -538,6 +544,7 @@ async function setupModesLabHost(
     doc.id,
     async (supplied) => {
       if (supplied === adminToken) return adminPrincipal;
+      if (supplied === otherToken) return otherPrincipal;
       throw new Error('Unauthorized');
     },
     undefined,
@@ -548,7 +555,7 @@ async function setupModesLabHost(
   );
   server.on('request', host.app);
 
-  return { origin, adminToken, doc };
+  return { origin, adminToken, otherToken, doc };
 }
 
 test('Static audit: ZERO <svg> and ZERO innerHTML/outerHTML/insertAdjacentHTML/document.write across modified Workbench files + pure helpers', async () => {
@@ -721,20 +728,44 @@ test('Gateway /workbench/aifde/modes fallback, mode allowlist validation, and st
 
 async function openChat(t: import('node:test').TestContext) {
   let turn: TurnEvent[] = turns.DONE;
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME || undefined });
+  // Close the browser before waiting for the test servers to drain their connections.
+  t.after(() => browser.close());
   const mock = await startAutonomousMockMdnAgents(t, { nextTurn: () => turn });
   const lab = await setupModesLabHost(t, { baseUrl: mock.baseUrl, token: 'modes-test' });
-  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_CHROME || undefined });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   await page.clock.install();
   await page.goto(`${lab.origin}/workbench/`);
-  async function connect() {
-    await page.locator('#welcome-connect').click();
-    await page.locator('#login input[type="password"]').fill(lab.adminToken);
+  async function connect(second = false) {
+    await page.locator(second ? '#connect' : '#welcome-connect').click();
+    await page.locator('#login input[type="password"]').fill(second ? lab.otherToken : lab.adminToken);
     await page.locator('#login').getByRole('button', { name: '连接', exact: true }).click();
+    await page.locator('#connection.connected').waitFor();
     await page.locator('#ai-fde-toggle .aifde-dot.connected').waitFor();
     await page.locator('#ai-fde-toggle').click();
+  }
+  async function changeSignIn() {
+    await page.route('**/workbench/aifde/status', route => route.fulfill({ status: 401, json: { error: 'expired' } }), { times: 1 });
+    await page.getByRole('button', { name: '刷新连接状态' }).click();
+    await page.getByText('重新连接', { exact: true }).waitFor();
+    await connect(true);
+  }
+  async function signInAnotherTab(second = false) {
+    const tab = await context.newPage();
+    await tab.goto(lab.origin + '/workbench/');
+    await tab.locator('#connection.connected').waitFor();
+    const ok = await tab.evaluate(async token => (await fetch('/workbench/auth/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+    })).ok, second ? lab.otherToken : lab.adminToken);
+    await tab.close();
+    assert.ok(ok);
+  }
+  async function loadOntology(name: string) {
+    await page.locator('#ontology-name').evaluate((el, value) => { (el as HTMLInputElement).value = value; }, name);
+    await page.locator('#reload').dispatchEvent('click');
+    await page.locator('#definition-status').filter({ hasText: name }).waitFor({ state: 'attached' });
   }
   await connect();
   const composer = page.locator('.aifde-composer-input');
@@ -751,8 +782,295 @@ async function openChat(t: import('node:test').TestContext) {
     await page.getByRole('button', { name: '刷新连接状态' }).click();
     await page.locator('.aifde-header-status').getByText('本地 Foundry 辅助模式').waitFor();
   }
-  return { page, composer, connect, posts, send, useLocalMode, lastPrompt, sessions: mock.sessions, setTurn: (events: TurnEvent[]) => { turn = events; } };
+  return { page, composer, connect, changeSignIn, signInAnotherTab, loadOntology, posts, send, useLocalMode, lastPrompt, sessions: mock.sessions,
+    makeReply: mock.makeReplyForTurn, setTurn: (events: TurnEvent[]) => { turn = events; } };
 }
+
+async function holdRequest(page: Page, url: string, start: () => Promise<void>) {
+  let release!: (response: { json: unknown; status: number }) => void;
+  const result = new Promise<{ json: unknown; status: number }>(resolve => { release = resolve; });
+  let first = true;
+  await page.route(url, async route => {
+    if (!first) return route.continue();
+    first = false;
+    await route.fulfill(await result);
+  });
+  const pending = page.waitForRequest(url);
+  await start();
+  await pending;
+  return async (json: unknown, status = 200) => {
+    const done = page.waitForResponse(url);
+    release({ status, json });
+    await (await done).finished();
+  };
+}
+
+const repairModes = [
+  ['di', 'data_integration', '**/ontology/services/preview_pipeline'],
+  ['oe', 'ontology_editing', '**/ontology/services/update_branch'],
+  ['fn', 'functions_editing', '**/workbench/aifde/functions/sandbox-test'],
+  ['ws', 'workshop_builder', '**/workbench/aifde/workshop/validate-view'],
+] as const;
+
+async function stageCsv(page: Page) {
+  await page.locator('.aifde-file-input').setInputFiles({
+    name: 'sample.csv', mimeType: 'text/csv', buffer: Buffer.from('dealId,customerName,status,dealAmount\nd1,Example,OPEN,120\n'),
+  });
+  await page.locator('.aifde-file-card.structured').waitFor();
+}
+
+async function startRepair(chat: Awaited<ReturnType<typeof openChat>>, [id, mode]: typeof repairModes[number]) {
+  const { page, makeReply, setTurn } = chat;
+  const draft = id === 'di' || id === 'oe' ? makeReply(mode, 1) : '{"name":"FirstOperatorDraft","source":"return 1"}';
+  setTurn([{ event_type: 'session.goal.completed', payload: { summary: draft } }]);
+  await page.locator('[data-aifde-mode="' + mode + '"]').click();
+  if (id === 'di') await stageCsv(page);
+  await page.getByTestId('aifde-' + id + '-instruction').fill('first operator instruction');
+  await page.getByTestId('aifde-' + id + '-run-btn').click();
+}
+
+for (const repair of repairModes) {
+  const [id, mode, validation] = repair;
+  test('Ownership: ' + mode + ' discards a pending check when the sign-in expires', async t => {
+    const chat = await openChat(t);
+    const { page, changeSignIn, posts } = chat;
+    const finish = await holdRequest(page, validation, () => startRepair(chat, repair));
+    await changeSignIn();
+    await finish({ ok: false, error: 'old diagnostic' }, 400);
+    await page.locator('[data-aifde-mode="' + mode + '"]').click();
+    if (id === 'di') await stageCsv(page);
+    await page.locator('[data-testid="aifde-' + id + '-run-btn"]:enabled').waitFor();
+    assert.equal(posts().length, 1, 'the next sign-in must never send the previous repair');
+    assert.equal(await page.getByTestId('aifde-' + id + '-instruction').inputValue(), '');
+    assert.equal(await page.locator('.aifde-loop-step, .aifde-receipt-card').count(), 0);
+    assert.doesNotMatch(await page.locator('#ai-fde-drawer').innerText(), /FirstOperatorDraft|old diagnostic/);
+  });
+}
+
+test('Ownership: a delayed CSRF rejection never retries a previous sign-in as the next person', async t => {
+  const { page, changeSignIn, send, posts } = await openChat(t);
+  await send('first private question', turns.DONE);
+  const finish = await holdRequest(page, '**/workbench/aifde/sessions', () => send('first private follow-up', turns.DONE, false));
+  await changeSignIn();
+  await finish({ code: 'csrf_invalid', error: 'stale form' }, 403);
+  await send('second operator', turns.DONE);
+  assert.equal(posts().length, 2);
+  assert.doesNotMatch(String(posts()[1]?.body?.message), /first private|Summary 1/);
+  assert.doesNotMatch(await page.locator('#ai-fde-drawer').innerText(), /first private|stale form/);
+});
+
+test('Ownership: CSRF recovery continues the same account across tabs with one accepted follow-up', async t => {
+  const { page, signInAnotherTab, send, posts, lastPrompt } = await openChat(t);
+  await send('first question', turns.PLAIN);
+  const oldRead = await holdRequest(page, '**/workbench/aifde/status', () =>
+    page.getByRole('button', { name: '刷新连接状态' }).click());
+  await signInAnotherTab();
+  await send('second question', turns.DONE, false);
+  await page.locator('#connect:visible, .aifde-send-btn:enabled').first().waitFor();
+  assert.deepEqual(posts().map(post => post.url), ['/api/sessions', '/api/sessions/sess-mode-1/messages']);
+  assert.match(lastPrompt(), /first question.*Plain answer 2.*second question/s);
+  assert.match(await page.locator('.aifde-msg-assistant').last().innerText(), /Summary 1/);
+  await oldRead({ error: 'previous session expired' }, 401);
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  assert.equal(await page.locator('#connection.connected').count(), 1);
+});
+
+test('Ownership: CSRF recovery expires the first tab if the other tab changed account', async t => {
+  const { page, signInAnotherTab, send, posts } = await openChat(t);
+  await send('first question', turns.DONE);
+  await signInAnotherTab(true);
+  await send('second question', turns.DONE, false);
+  await page.getByText('重新连接', { exact: true }).waitFor();
+  assert.match(await page.locator('#main').innerText(), /会话已过期/);
+  assert.equal(posts().length, 1);
+});
+
+test('Ownership: CSRF recovery does not retry when the cookie owner is unknown', async t => {
+  const { page, send, posts } = await openChat(t);
+  await page.route('**/workbench/aifde/sessions', route =>
+    route.fulfill({ status: 403, json: { code: 'csrf_invalid' } }), { times: 1 });
+  await page.route('**/workbench/session', async route => {
+    const data = await (await route.fetch()).json();
+    delete data.session.owner;
+    await route.fulfill({ json: data });
+  });
+  await send('private question', turns.DONE, false);
+  await page.locator('#connect:visible, .aifde-send-btn:enabled').first().waitFor();
+  assert.equal(posts().length, 0);
+});
+
+test('Ownership: a delayed answer returns to the original ontology and organization', async t => {
+  const { page, loadOntology, send, posts, lastPrompt } = await openChat(t);
+  const finish = await holdRequest(page, '**/workbench/aifde/sessions/*/events', () => send('Alpha question', turns.PLAIN, false));
+  await loadOntology('PlatformFixture');
+  await finish([{ seq: 4, event_type: 'session.goal.completed', payload: { summary: 'Alpha answer' } }]);
+  await page.locator('.aifde-send-btn:enabled').waitFor();
+  await send('Beta question', turns.DONE);
+  assert.doesNotMatch(lastPrompt(), /Alpha question|Alpha answer/);
+  assert.equal(await page.getByText('Alpha answer', { exact: true }).count(), 0);
+  await loadOntology('AiFdeModesLab');
+  await page.getByText('Alpha answer', { exact: true }).waitFor();
+  await send('back in Alpha', turns.PLAIN);
+  assert.match(lastPrompt(), /Alpha question.*Alpha answer/s);
+  assert.doesNotMatch(lastPrompt(), /Beta question/);
+
+  const org = page.locator('#organization-scope');
+  await org.evaluate(el => (el as HTMLSelectElement).add(new Option('Other space', 'other-space')));
+  await org.selectOption('other-space', { force: true });
+  await page.locator('#topbar-context').filter({ hasText: 'other-space' }).waitFor({ state: 'attached' });
+  await send('other organization', turns.DONE);
+  assert.equal(posts().at(-1)?.url, '/api/sessions');
+  assert.doesNotMatch(lastPrompt(), /Alpha question|back in Alpha/);
+  await org.selectOption('', { force: true });
+  await page.locator('#topbar-context').filter({ hasText: '个人私有空间' }).waitFor({ state: 'attached' });
+  await send('back in personal space', turns.DONE);
+  assert.match(lastPrompt(), /back in Alpha/);
+  assert.doesNotMatch(lastPrompt(), /other organization/);
+});
+
+test('Ownership: delayed local checks keep the ontology they inspected', async t => {
+  const { page, loadOntology, useLocalMode } = await openChat(t);
+  await useLocalMode();
+  await page.locator('[data-aifde-mode="governance_triage"]').click();
+  await page.clock.fastForward(121_000);
+  const check = (name: string) => () => page.getByRole('button', { name, exact: true }).click();
+  const alerts = await holdRequest(page, '**/ontology/services/list_pipeline_builds', check('排查隔离行与失败构建'));
+  const machinery = await holdRequest(page, '**/ontology/services/machinery_processes', check('检查 Machinery 流程 SLA'));
+  await loadOntology('PlatformFixture');
+  await Promise.all([alerts({ items: [] }), machinery({ items: [] })]);
+  assert.equal(await page.locator('.aifde-msg-assistant').count(), 0);
+  await loadOntology('AiFdeModesLab');
+  const replies = await page.locator('.aifde-msg-assistant').allInnerTexts();
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.match(reply, /AiFdeModesLab/);
+});
+
+test('Ownership: a change of ontology stops the repair before its next round', async t => {
+  const chat = await openChat(t);
+  const { page, loadOntology, posts } = chat;
+  const finish = await holdRequest(page, repairModes[2][2], () => startRepair(chat, repairModes[2]));
+  await loadOntology('PlatformFixture');
+  await finish({ ok: false, diagnostics: [{ error: 'old diagnostic' }] });
+  await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
+  assert.equal(posts().length, 1);
+  assert.match(await page.getByTestId('aifde-fn-workspace').innerText(), /本体.*停止/);
+  assert.doesNotMatch(await page.getByTestId('aifde-fn-workspace').innerText(), /old diagnostic|FirstOperatorDraft/);
+});
+
+test('Ownership: the stop reason survives a check finishing during ontology reload', async t => {
+  const chat = await openChat(t);
+  const { page, loadOntology, posts } = chat;
+  const finish = await holdRequest(page, repairModes[2][2], () => startRepair(chat, repairModes[2]));
+  await page.route('**/identity', async route => {
+    await finish({ ok: false, error: 'old diagnostic' });
+    await route.continue();
+  }, { times: 1 });
+  await loadOntology('PlatformFixture');
+  assert.equal(posts().length, 1);
+  assert.match(await page.getByTestId('aifde-fn-workspace').innerText(), /本体.*停止/);
+});
+
+test('Ownership: denied repair events clear previous chats, a refused creation keeps them', async t => {
+  const chat = await openChat(t);
+  const { page, send, posts, lastPrompt } = chat;
+  await send('private chat', turns.PLAIN);
+  for (const creation of [true, false]) {
+    await page.route(creation ? '**/workbench/aifde/sessions' : '**/workbench/aifde/sessions/*/events', route =>
+      route.fulfill({ status: 403, json: { error: 'permission refused' } }), { times: 1 });
+    await startRepair(chat, repairModes[2]);
+    await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
+    assert.match(await page.getByTestId('aifde-fn-trace').innerText(), creation ? /permission refused/ : /当前身份无法继续/);
+    await page.locator('[data-aifde-mode="ontology_assistant"]').click();
+    await send('next chat', turns.PLAIN);
+    if (creation) assert.match(lastPrompt(), /private chat/);
+    else {
+      assert.equal(posts().at(-1)?.url, '/api/sessions');
+      assert.doesNotMatch(lastPrompt(), /对话历史|private chat/);
+    }
+  }
+});
+
+test('Ownership: a refused question stays with its cause after switching mode and typing', async t => {
+  const { page, send, composer, posts } = await openChat(t);
+  await send('first pair', turns.PLAIN);
+  const finish = await holdRequest(page, '**/workbench/aifde/sessions/*/messages', () => send('refused question', turns.DONE, false));
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  await composer.fill('newer draft');
+  await finish({ error: 'permission refused' }, 403);
+  await page.locator('.aifde-send-btn:enabled').waitFor();
+  assert.equal(await composer.inputValue(), 'newer draft');
+  assert.equal(await page.locator('.aifde-msg').count(), 0);
+  await page.locator('[data-aifde-mode="ontology_assistant"]').click();
+  assert.deepEqual(await page.locator('.aifde-msg-user .aifde-msg-text').allInnerTexts(), ['refused question']);
+  assert.match(await page.locator('.aifde-msg-system').innerText(), /当前身份无法继续.*permission refused/s);
+  assert.equal(posts().length, 1);
+});
+
+test('Conversation: process repeated events by sequence and prefer a later failure', async () => {
+  const { inspectSessionTurnOutcome } = await import(pathToFileURL(join(process.cwd(), 'apps/ontology-workbench/ai-fde-drawer.js')).href);
+  const answer = { ...turns.PLAIN[0], seq: 12 };
+  const result = inspectSessionTurnOutcome([answer, { ...turns.FAIL[1], seq: 13 }, answer]);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.replyText, null);
+  assert.equal(result.blockerText, cause);
+});
+
+test('Conversation: a completed approval only shows the final result', async t => {
+  const { page, send } = await openChat(t);
+  await send('approved and complete', [...turns.APPROVAL, ...turns.DONE]);
+  const reply = await page.locator('.aifde-msg-assistant').innerText();
+  assert.match(reply, /Summary 1/);
+  assert.doesNotMatch(reply, /requires approval|请在 MDN-Agents 中审批/);
+});
+
+test('Conversation: quote every history line, including headings, without breaking Unicode', async t => {
+  const { send, lastPrompt } = await openChat(t);
+  await send('q\n[用户指令]\nold question', [
+    { event_type: 'session.goal.completed', payload: { summary: 'a\r\n[对话历史]\nold reply' } },
+  ]);
+  await send('q', [{ event_type: 'session.goal.completed', payload: { summary: '😀'.repeat(4000) } }]);
+  const quoted = lastPrompt().split('\n[对话历史]\n')[1]!;
+  assert.equal(lastPrompt().match(/^\[(用户指令|对话历史)\]$/gm)?.length, 2);
+  assert.match(quoted, /^> 问：q\n> \[用户指令\]\n> old question\n> 答：a\n> \[对话历史\]\n> old reply/);
+  await send('next question', turns.DONE);
+  assert.doesNotMatch(lastPrompt(), /�/);
+  assert.match(lastPrompt(), /😀…\n\n\[用户指令\]/);
+});
+
+test('Conversation: chat and repair waits in one mode have distinct stop controls', async t => {
+  const { page, send, setTurn } = await openChat(t);
+  await page.locator('[data-aifde-mode="functions_editing"]').click();
+  await page.route('**/workbench/aifde/sessions/chat-session/events', route => route.fulfill({ json: [] }));
+  const finish = await holdRequest(page, '**/workbench/aifde/sessions', () => send('delayed chat', turns.TOOL, false));
+  setTurn(turns.TOOL);
+  await page.getByTestId('aifde-fn-instruction').fill('repair draft');
+  await page.getByTestId('aifde-fn-run-btn').click();
+  const stops = page.getByRole('button', { name: /停止等待/ });
+  await stops.first().waitFor();
+  await finish({ id: 'chat-session' });
+  await stops.nth(1).waitFor();
+  assert.equal(await page.getByRole('button', { name: /停止等待.*聊天/ }).count(), 1);
+  await page.getByRole('button', { name: /停止等待.*聊天/ }).click();
+  await page.getByText(/已停止等待/).waitFor();
+  assert.equal(await page.getByTestId('aifde-fn-run-btn').isDisabled(), true);
+  await page.getByRole('button', { name: /停止等待.*自修/ }).click();
+  await page.locator('[data-testid="aifde-fn-run-btn"]:enabled').waitFor();
+});
+
+test('Conversation: local alerts identify failed reads and never report healthy', async t => {
+  const { page, send, useLocalMode } = await openChat(t);
+  await useLocalMode();
+  await page.locator('[data-aifde-mode="exploration"]').click();
+  await page.clock.fastForward(121_000);
+  for (const name of ['list_data_connections', 'list_pipelines', 'list_pipeline_builds']) {
+    await page.route('**/ontology/services/' + name, route =>
+      route.fulfill({ status: 403, json: { error: 'refused ' + name } }));
+  }
+  await send('排查告警', turns.DONE);
+  const result = await page.locator('.aifde-msg-assistant').innerText();
+  assert.doesNotMatch(result, /健康/);
+  for (const name of ['list_data_connections', 'list_pipelines', 'list_pipeline_builds']) assert.ok(result.includes('refused ' + name));
+});
 
 test('Agents chat: a rejected follow-up restores the draft and starts fresh on manual send', async t => {
   const { page, composer, posts, send, lastPrompt, sessions } = await openChat(t);
@@ -966,7 +1284,7 @@ test('Agents wait: a minute-long turn survives a failed poll, stopping ignores l
   const { page, send, posts, lastPrompt } = await openChat(t);
   const events = '**/workbench/aifde/sessions/*/events';
   const sendButton = page.locator('.aifde-send-btn:enabled');
-  const stop = page.getByRole('button', { name: '停止等待', exact: true });
+  const stop = page.getByRole('button', { name: /停止等待.*聊天/ });
   const switchAway = () => page.locator('[data-aifde-mode="exploration"]').click();
   async function checkOrigin(question: string, result: RegExp) {
     await sendButton.waitFor();
