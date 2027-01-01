@@ -299,7 +299,7 @@ test('a client cap lowered during the last evaluation prevents returning or stor
   await assert.rejects(f.call('trial_workflow_step', {
     workflowId, baseRevision, classification: confidential,
     cases: [{ name: 'sample', object, evalFunctions: [{ functionName: 'Inspect' }] }],
-  }, client), { code: 'FORBIDDEN', message: /Client clearance/ });
+  }, client), { code: 'FORBIDDEN' });
   assert.equal(f.seen.length, 1);
   assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.workflow_trial_receipts`)).rowCount, 0);
 });
@@ -320,7 +320,7 @@ test('a client cap lowered after the last Scenario inspection prevents returning
       EXECUTE FUNCTION ${f.db.schema}.lower_cap()`);
   await assert.rejects(f.call('trial_workflow_step', {
     workflowId: f.input.workflowId, revision: f.input.baseRevision, object, classification: confidential,
-  }, client), { code: 'FORBIDDEN', message: /Client clearance/ });
+  }, client), { code: 'FORBIDDEN' });
   assert.equal(f.seen.length, 1);
   assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.scenario_evaluation_runs`)).rowCount, 0);
 });

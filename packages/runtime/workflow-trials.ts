@@ -19,6 +19,7 @@ import {
 } from '../core/identity.js';
 import { validator } from '../ontology/model.js';
 import {
+  allowsClassification,
   classificationSchema,
   combineClassification,
   internalClassification,
@@ -1584,10 +1585,10 @@ export class WorkflowTrials {
           effectiveModel,
         });
       } else if (input.classification) {
-        // Keep the default driver's existing implicit local clearance.
+        // Only a denial caused by the input label may skip the default driver's budget slot.
         const decision = await new ModelEgress(this.db, access, driver.model, driver.provider)
           .decide(workflowLlmClassification(model, targetType, input.classification));
-        if (!decision.allowed) return this.makeBlockedCell({
+        if (decision.clearance && !allowsClassification(decision.clearance, input.classification)) return this.makeBlockedCell({
           caseName: caseItem.name, variant, reason: 'model_clearance_denied',
           message: modelClearanceDenial(decision.deniedBy), validationFn, effectiveModel,
         });
@@ -2277,8 +2278,9 @@ export class WorkflowTrials {
       observedSnapshots,
       cellAccessRecords,
     );
+    if (input.classification) await access.refresh();
     access.requireDataClassification(accessContext.classification);
-    if (input.classification) receipt.classification = classificationSchema.parse(accessContext.classification);
+    if (input.classification) receipt.classification = accessContext.classification;
 
     await this.db.withOwner(access.actorOwner, async () => {
       await initializeWorkflowTrials(this.db);

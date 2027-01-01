@@ -563,7 +563,10 @@ export class WorkflowStepTrials {
         error: null,
       });
 
-      if (receipt.classification) access.requireDataClassification(receipt.classification);
+      if (receipt.classification) {
+        await access.refresh();
+        access.requireDataClassification(receipt.classification);
+      }
       if (input.persistReceipt) {
         await this.db.withOwner(access.actorOwner, () =>
           this.db.query(
