@@ -681,6 +681,62 @@ test('trial_workflow_step runs real cognitive step in isolated trial Scenarios w
   assert.equal(revokedReceipt.blockedCounts.egress, 1);
 });
 
+test('trial input classification joins the object label over MCP and survives pre-send reauthorization', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await f.grantClearance(baselineModel);
+  await f.grantClearance(candidateModel, true, principal.owner, { sensitivity: 'INTERNAL', compartments: [] });
+  const { driver, calls } = createSyntheticTrialDriver({
+    beforeSend: async () => { await f.grantClearance(baselineModel); },
+  });
+  const gw = await startGateway(t, f, { driver });
+  const saved = await gw.callService('save_workflow', workflowBody());
+  await gw.callService('publish_workflow', { id: saved.id, revision: saved.revision, targetType });
+  const request = {
+    workflowId: saved.id, baseRevision: saved.revision,
+    cases: [{ name: 'sample', inputs: { text: 'trial note' },
+      fixtureEdits: [{ op: 'create', object: ref('sample'), properties: { id: 'sample', name: 'seed' } }] }],
+  };
+  const trial = await gw.callMcpTool('ontology_trial_workflow_step', {
+    ...request, classification: { sensitivity: 'PUBLIC' }, variants: [{ name: 'low', llm: candidateLlm }],
+  });
+  assert.equal(trial.isError, undefined, JSON.stringify(trial.data));
+  assert.deepEqual(trial.data.classification, ownerClassification);
+  assert.equal(trial.data.results[0].status, 'completed');
+  assert.equal(trial.data.results[1].blockedReason, 'model_clearance_denied');
+  assert.equal(calls.length, 1);
+
+  // The driver now loses only the input compartment, while retaining the object's clearance.
+  await f.db.query(`INSERT INTO ${f.db.schema}.security_memberships VALUES ($1,'marking','trial')`, [principal.owner]);
+  const joined = { sensitivity: 'CONFIDENTIAL' as const, compartments: ['evolve-suite', 'trial'] };
+  await f.grantClearance(baselineModel, true, principal.owner, joined);
+  const blocked = await gw.callService('trial_workflow_step', {
+    ...request, classification: { sensitivity: 'INTERNAL', compartments: ['trial'] },
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(blocked.results[0].blockedReason, 'model_clearance_denied');
+  assert.deepEqual(blocked.results[0].toolTrace, []);
+  assert.deepEqual(blocked.classification, joined);
+});
+
+test('trial input classification also gates a step using the default driver', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await f.grantClearance(baselineModel);
+  const { driver } = createSyntheticTrialDriver();
+  const run = t.mock.method(driver, 'run');
+  const gw = await startGateway(t, f, { driver });
+  const body = workflowBody();
+  const saved = await gw.callService('save_workflow', { ...body, proposal: { ...body.proposal, llm: undefined } });
+  const trial = await gw.callService('trial_workflow_step', {
+    workflowId: saved.id, baseRevision: saved.revision, classification: { sensitivity: 'RESTRICTED' },
+    cases: [{ name: 'sample', object: ref('sample') }],
+  });
+  assert.equal(trial.results[0].blockedReason, 'model_clearance_denied');
+  assert.equal(trial.results[0].trialScenarioId, null);
+  assert.equal(run.mock.callCount(), 0);
+});
+
 test('workflow_revision candidate creation, draft isolation, four-eyes gateway apply, stale_base fail-closed, and durable outbox', async t => {
   setPublishedMode(t);
   const f = await setupEvolveInstallation(t);

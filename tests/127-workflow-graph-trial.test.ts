@@ -1,4 +1,6 @@
-import { withScenarioEvaluation } from '../packages/runtime/functions.js';
+import { withScenarioEvaluation, type FunctionHandler } from '../packages/runtime/functions.js';
+import { ComponentModels } from '../packages/runtime/component-models.js';
+import type { Classification } from '../packages/ontology/classification.js';
 import { setModelClearance } from '../packages/runtime/model-egress.js';
 import type { WorkflowLlmDriver } from '../packages/runtime/workflow-llm.js';
 import { jcsDigest } from '../packages/core/canonical-json.js';
@@ -21,7 +23,7 @@ const step = (name: string) => ({
   name, action: 'Rename', input: { object: { object: true }, revision: { property: '$revision' }, name: { literal: name } },
 });
 
-async function setup(t: TestContext, mixed = false) {
+async function setup(t: TestContext, mixed = false, inspect: FunctionHandler = async () => true) {
   if (mixed) {
     const prev = process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION;
     process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION = 'published-v1';
@@ -57,7 +59,7 @@ async function setup(t: TestContext, mixed = false) {
       objectTypes: [targetType], linkTypes: [] }],
   }];
   const runtime = assembleRuntime(f.db, document.functionTypes, new Map([
-    ['Validate', withScenarioEvaluation(async () => true)], ['Inspect', withScenarioEvaluation(async () => true)],
+    ['Validate', withScenarioEvaluation(async () => true)], ['Inspect', withScenarioEvaluation(inspect)],
   ]));
   const model = await f.metadata.publish(document, runtime, f.publisher);
   await setGrants(f.db, principal.owner, [...businessGrants(model), { permission: 'manage_definition', resource: document.id }]);
@@ -68,11 +70,11 @@ async function setup(t: TestContext, mixed = false) {
     provider: llm.provider, model: llm.name, supportedModels: [llm],
     async run() { throw new Error('Unexpected legacy driver'); },
     async runConfigured(prompt, tools, _signal, _config, authorize) {
-      await authorize();
       const { scenarioId, revision, object, ontology } = JSON.parse(prompt.split('\n').at(-1)!);
+      seen.push({ id: object.id, revision });
+      await authorize();
       assert.equal(ontology.objects[0].apiName, object.type);
       assert.deepEqual(ontology.actions.map((action: { apiName: string }) => action.apiName), ['Rename']);
-      seen.push({ id: object.id, revision });
       await tools.get('apply_action')!.invoke({ action: 'Rename', scenarioId, input: { object, revision, name: 'done' } });
       await tools.get('submit_workflow_proposal')!.invoke({});
       return { usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20, turns: 1, costUsd: 0.001 } };
@@ -202,16 +204,122 @@ test('online expansion preserves receipt owner isolation and append-only runtime
   });
 });
 
-test('mixed workflow executes each Action prefix in the proposal Scenario under model and budget gates', async t => {
-  const f = await setup(t, true);
+function fullWorkflowRequest(f: Awaited<ReturnType<typeof setup>>) {
   const { workflowId, baseRevision, expectedGeneration } = f.input;
   const execution = { mode: 'full_workflow', expectedGeneration };
   const cases = f.input.cases.map(({ name, object, revision, split }) => ({
     name, object, split, evidence: [{ object, revision }],
     assertions: [{ kind: 'object_property', property: 'name', equals: 'done' }],
   }));
-  const request = { workflowId, baseRevision, execution, cases, variants: [f.input.variants[0]],
+  return { workflowId, baseRevision, execution, cases, variants: [f.input.variants[0]],
     budget: { maxCalls: 4, maxCostUsd: 0.1, maxConcurrency: 1 } };
+}
+
+const confidential: Classification = { sensitivity: 'CONFIDENTIAL', compartments: [] };
+const internal: Classification = { sensitivity: 'INTERNAL', compartments: [] };
+
+for (const shape of ['cases', 'one step', 'full_workflow']) {
+  test(`trial input classification for ${shape}`, async t => {
+    const f = await setup(t, true);
+    const { workflowId, baseRevision } = f.input;
+    const request = shape === 'full_workflow' ? fullWorkflowRequest(f)
+      : shape === 'one step' ? { workflowId, revision: baseRevision, object }
+      : { workflowId, baseRevision, cases: [{ name: 'sample', inputs: { object, text: 'trial note' } }] };
+    const run = (changes = {}, actor = principal) => f.call('trial_workflow_step', { ...request, ...changes }, actor);
+    const client = { ...principal, clientId: 'internal-only' };
+    await f.db.query(`INSERT INTO ${f.db.schema}.client_clearances VALUES ($1,$2)`, [client.clientId, internal]);
+    const marked = { ...confidential, compartments: ['finance'] };
+    await t.test('enforces the client cap', () => assert.rejects(run({ classification: confidential }, client), /Client clearance/));
+    await t.test('checks caller markings', () => assert.rejects(run({ classification: marked }), /classification markings/));
+    await f.db.query(`INSERT INTO ${f.db.schema}.security_memberships VALUES ($1,'marking','finance')`, [principal.owner]);
+
+    const grant = (clearance: Classification) => setModelClearance(f.db, {
+      owner: principal.owner, provider: 'synthetic', model: 'fixture', clearance,
+    });
+    const checkBlocked = async (classification: Classification) => {
+      if (shape === 'one step') {
+        await assert.rejects(run({ classification }), /clearance does not cover/i);
+      } else {
+        const blocked = await run({ classification });
+        assert.equal(blocked.status, 'blocked');
+        assert.equal(blocked.budget.callsUsed, 0);
+        assert.deepEqual(blocked.classification, classification);
+        assert.equal(blocked.blockedCounts.clearance, shape === 'full_workflow' ? 4 : 1);
+        for (const cell of blocked.results) {
+          assert.equal(cell.blockedReason, 'model_clearance_denied');
+          assert.equal(cell.trialScenarioId, null);
+        }
+      }
+    };
+    await grant(internal);
+    await t.test('rejects insufficient sensitivity', () => checkBlocked(confidential));
+    await grant(confidential);
+    await t.test('rejects a missing compartment', () => checkBlocked(marked));
+    assert.equal(f.seen.length, 0);
+    assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.scenarios`)).rowCount, 0);
+
+    await grant(internal);
+    const legacy = await run();
+    assert.equal(legacy.status, 'completed');
+    assert.equal(Object.hasOwn(legacy, 'classification'), false);
+    assert.equal(f.seen.length, shape === 'full_workflow' ? 4 : 1);
+    await grant(marked);
+    const receipt = await run({ classification: marked });
+    assert.equal(receipt.status, 'completed');
+    assert.deepEqual(receipt.classification, marked);
+    assert.equal(f.seen.length, shape === 'full_workflow' ? 8 : 2);
+    const read = (actor = principal) => shape === 'one step'
+      ? f.call('get_workflow_step_trial_receipt', { trialId: receipt.trialId }, actor)
+      : f.call('get_trial_workflow_receipt', { receiptId: receipt.receiptId }, actor);
+    assert.deepEqual(await read(), receipt);
+    await assert.rejects(read(client), /Client clearance/);
+    if (shape !== 'one step') {
+      assert.notEqual(receipt.inputDigest, legacy.inputDigest);
+      const { rows } = await f.db.query(`SELECT classification, access_context FROM ${f.db.schema}.workflow_trial_receipts WHERE id=$1`, [receipt.receiptId]);
+      assert.deepEqual(rows[0].classification, marked);
+      assert.deepEqual(rows[0].access_context.classification, marked);
+      const list = await f.call('list_trial_workflow_receipts', { workflowId }, client);
+      assert.deepEqual(list.items.map((item: { receiptId: string }) => item.receiptId), [legacy.receiptId]);
+    }
+    await f.db.query(`DELETE FROM ${f.db.schema}.security_memberships WHERE subject=$1 AND name='finance'`, [principal.owner]);
+    await assert.rejects(read(), /classification markings/);
+  });
+}
+
+test('trial input classification follows the cell into a model-backed evaluation Function', async t => {
+  let calls = 0;
+  const f = await setup(t, true, async (_input, context) => {
+    const messages = [{ role: 'user', content: 'Evaluate the edit' }];
+    for await (const _chunk of models.generate('Judge', messages, context, context.signal)) { /* consume stream */ }
+    return true;
+  });
+  const models = new ComponentModels(f.db, {
+    Judge: { provider: 'synthetic', model: 'judge', endpoint: 'https://example.invalid/model', secret: 'test', maxTokens: 8 },
+  }, { get: async () => 'synthetic' }, async () => {
+    calls++;
+    return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const { workflowId, baseRevision } = f.input;
+  const run = () => f.call('trial_workflow_step', {
+    workflowId, baseRevision, classification: confidential,
+    cases: [{ name: 'sample', object, evalFunctions: [{ functionName: 'Inspect' }] }],
+  });
+  const judge = { owner: principal.owner, provider: 'synthetic', model: 'judge' };
+  await setModelClearance(f.db, { ...judge, clearance: internal });
+  const denied = await run();
+  assert.equal(denied.results[0].validation.passed, true);
+  assert.match(denied.results[0].evalFunctions[0].error, /model egress is not authorized/i);
+  assert.equal(calls, 0);
+  await setModelClearance(f.db, { ...judge, clearance: confidential });
+  const allowed = await run();
+  assert.equal(allowed.results[0].evalFunctions[0].passed, true);
+  assert.equal(calls, 1);
+});
+
+test('mixed workflow executes each Action prefix in the proposal Scenario under model and budget gates', async t => {
+  const f = await setup(t, true);
+  const request = fullWorkflowRequest(f);
+  const { execution, cases } = request;
   const run = (changes = {}) => f.call('trial_workflow_step', { ...request, ...changes });
   await assert.rejects(f.trial(), /cognitive proposal/);
   await assert.rejects(run({ execution: undefined }), /full_workflow/);
