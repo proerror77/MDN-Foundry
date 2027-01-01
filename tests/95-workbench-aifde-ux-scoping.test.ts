@@ -371,6 +371,41 @@ test('Unit: Smart default mode routing, rich ontology_assistant live context, an
     assert.equal(isTerminalTurnStatus(st), false);
   }
 
+  // Real Agents runs acknowledge the message, execute, then publish the goal summary.
+  const events = [
+    { seq: 1, event_type: 'user.message', payload: { message: 'echo' } },
+    { seq: 2, event_type: 'session.status_running', payload: { status: 'running' } },
+    { seq: 3, event_type: 'llm.response', payload: { final_message: 'unconfirmed' } },
+  ];
+  const active = drawerMod.inspectSessionTurnOutcome(events, 0, { status: 'idle' });
+  assert.equal(active.terminal, false);
+  assert.equal(active.status, 'running');
+  assert.equal(active.replyText, null);
+  const completed = drawerMod.inspectSessionTurnOutcome([
+    ...events,
+    { seq: 4, event_type: 'session.goal.completed', payload: { summary: 'OK', reason: 'OK' } },
+    { seq: 5, event_type: 'session.status_terminated', payload: { status: 'terminated' } },
+  ], active.seq);
+  assert.equal(completed.terminal, true);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.replyText, 'OK');
+  assert.equal(completed.blockerText, null);
+  assert.equal(drawerMod.inspectSessionTurnOutcome([
+    { seq: 4, event_type: 'session.goal.blocked', payload: { reason: 'needs input' } },
+  ], active.seq).blockerText, 'needs input');
+
+  const delayed = [
+    { seq: 6, event_type: 'session.goal.completed', payload: { summary: 'old' } },
+    { seq: 7, event_type: 'user.message', payload: { message: 'next' } },
+    { seq: 8, event_type: 'session.status_running' },
+  ];
+  const pending = drawerMod.inspectSessionTurnOutcome(delayed, 5, delayed[1]);
+  assert.equal(pending.terminal, false);
+  assert.equal(pending.replyText, null);
+  assert.equal(drawerMod.inspectSessionTurnOutcome([
+    ...delayed, { seq: 9, event_type: 'session.goal.completed', payload: { summary: 'new' } },
+  ], 5, delayed[1]).replyText, 'new');
+
   // Polling outcome stops cleanly on requires_action (both with and without assistant.message)
   const reqActionNoMsg = drawerMod.inspectSessionTurnOutcome(
     {
@@ -635,7 +670,7 @@ test('HTTP Integration: workbench-aifde-proxy enforces MCP-server & ontology sco
   assert.ok(sessUpstreamReq?.url.includes('mcp_server_id=mcp-personal'), `Expected forwarded mcp_server_id on /sessions: ${sessUpstreamReq?.url}`);
   assert.ok(sessUpstreamReq?.url.includes('target_ontology=PersonalLife'), `Expected forwarded target_ontology on /sessions: ${sessUpstreamReq?.url}`);
 
-  // 4. POST /sessions with mode=ontology_assistant stamps mcp_server_id + target_ontology + ontology + metadata
+  // 4. POST /sessions sends target_ontology without its duplicate alias and keeps scope metadata
   const createSessRes = await fetch(`${origin}/workbench/aifde/sessions`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
@@ -650,13 +685,12 @@ test('HTTP Integration: workbench-aifde-proxy enforces MCP-server & ontology sco
     mode: string;
     mcp_server_id: string;
     target_ontology: string;
-    ontology: string;
     metadata: Record<string, unknown>;
   };
   assert.equal(createdSess.mode, 'ontology_assistant');
   assert.equal(createdSess.mcp_server_id, 'mcp-personal');
   assert.equal(createdSess.target_ontology, 'PersonalLife');
-  assert.equal(createdSess.ontology, 'PersonalLife');
+  assert.equal(Object.hasOwn(createdSess, 'ontology'), false);
   assert.equal(createdSess.metadata.target_ontology, 'PersonalLife');
   assert.equal(createdSess.metadata.mcp_server_id, 'mcp-personal');
 

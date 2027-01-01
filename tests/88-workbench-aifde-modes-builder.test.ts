@@ -129,7 +129,7 @@ interface RecordedUpstreamCall {
 
 async function startAutonomousMockMdnAgents(
   t: import('node:test').TestContext,
-  opts: { supportModesEndpoint?: boolean } = {},
+  opts: { supportModesEndpoint?: boolean; denyFirstFollowup?: boolean } = {},
 ) {
   const supportModes = opts.supportModesEndpoint !== false;
   const recorded: RecordedUpstreamCall[] = [];
@@ -379,6 +379,9 @@ async function startAutonomousMockMdnAgents(
 
     const detail = /^\/api\/sessions\/([^/]+)$/.exec(parsedUrl.pathname);
     if (req.method === 'GET' && detail && sessions.has(detail[1]!)) {
+      if (opts.denyFirstFollowup && detail[1] === 'sess-mode-1' && recorded.some(
+        r => r.url === '/api/sessions/sess-mode-1/events',
+      )) return json(403, { error: 'no verified creator' });
       return json(200, { id: detail[1], created_by: 'modes-admin' });
     }
     if (req.method === 'POST' && parsedUrl.pathname === '/api/sessions') {
@@ -677,7 +680,7 @@ test('Gateway /workbench/aifde/modes fallback, mode allowlist validation, and st
 });
 
 test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair + Pipeline Builder hydration, Ontology Branch 2-iteration self-repair + main untouched + 1440x900 screenshots', async (t) => {
-  const mock = await startAutonomousMockMdnAgents(t, { supportModesEndpoint: true });
+  const mock = await startAutonomousMockMdnAgents(t, { supportModesEndpoint: true, denyFirstFollowup: true });
   const lab = await setupModesLabHost(t, {
     baseUrl: mock.baseUrl,
     token: 'mdn-agents-modes-operator-token',
@@ -708,6 +711,8 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
   const consoleErrors: string[] = [];
   const unexpectedHttpErrors: string[] = [];
   let intentionalUpdateBranch400Count = 0;
+  let rejectedMessages = 0;
+  const legacyPath = '/workbench/aifde/sessions/sess-mode-1/messages';
 
   page.on('pageerror', (e) => pageErrors.push(e.message));
   page.on('console', (msg) => {
@@ -717,6 +722,7 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
       if (locUrl.endsWith('/favicon.ico')) return;
       // Ignore the single expected browser network log for our intentional Turn-1 invalid branch update
       if (locUrl.includes('/ontology/services/update_branch')) return;
+      if (locUrl.endsWith(legacyPath) && text.includes('403')) return;
       consoleErrors.push(`${text} (${locUrl})`);
     }
   });
@@ -724,6 +730,10 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
     if (res.status() >= 400 && !res.url().endsWith('/favicon.ico')) {
       if (res.status() >= 400 && res.status() < 500 && res.url().includes('/ontology/services/update_branch')) {
         intentionalUpdateBranch400Count += 1;
+        return;
+      }
+      if (res.status() === 403 && res.url().endsWith(legacyPath)) {
+        rejectedMessages += 1;
         return;
       }
       unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
@@ -770,7 +780,19 @@ test('Playwright Chrome E2E: 4 modes, Data Integration 2-iteration self-repair +
   await loadSqlBtn.waitFor({ state: 'visible' });
   const expSessionReq = mock.recorded.find((r) => r.url === '/api/sessions' && r.body?.mode === 'exploration');
   assert.ok(expSessionReq, 'Exploration mode must forward mode="exploration" on POST /api/sessions');
-  await loadSqlBtn.click();
+  assert.equal(Object.hasOwn(expSessionReq.body!, 'ontology'), false);
+  const composer = page.locator('.aifde-composer-input');
+  await composer.fill('保留这条草稿');
+  await page.locator('.aifde-send-btn').click();
+  await page.getByRole('button', { name: '新建会话', exact: true }).click();
+  assert.equal(rejectedMessages, 1);
+  assert.equal(await composer.inputValue(), '保留这条草稿');
+  const countSessions = () => mock.recorded.filter(r => r.url === '/api/sessions' && r.method === 'POST').length;
+  assert.equal(countSessions(), 1, 'a rejected draft is never automatically sent to another session');
+  await page.locator('.aifde-send-btn').click();
+  await loadSqlBtn.nth(1).waitFor({ state: 'visible' });
+  assert.equal(countSessions(), 2);
+  await loadSqlBtn.last().click();
   await page.locator('#sql-studio-editor').waitFor({ state: 'visible' });
   const hydratedSql = await page.locator('#sql-studio-editor').inputValue();
   assert.ok(hydratedSql.includes('FROM "CustomerDeal"'), `Expected hydrated SQL in SQL Studio, got: ${hydratedSql}`);
