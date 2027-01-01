@@ -737,6 +737,34 @@ test('trial input classification also gates a step using the default driver', as
   assert.equal(run.mock.callCount(), 0);
 });
 
+test('a PUBLIC input label preserves the default driver denial and the challenger budget', async t => {
+  setPublishedMode(t);
+  const f = await setupEvolveInstallation(t);
+  await f.grantClearance(candidateModel);
+  const { driver, calls } = createSyntheticTrialDriver();
+  const gw = await startGateway(t, f, { driver });
+  const body = workflowBody();
+  const saved = await gw.callService('save_workflow', { ...body, proposal: { ...body.proposal, llm: undefined } });
+  const request = {
+    workflowId: saved.id, baseRevision: saved.revision,
+    cases: [{ name: 'sample', fixtureEdits: [{ op: 'create', object: ref('sample'), properties: { id: 'sample', name: 'seed' } }] }],
+    variants: [{ name: 'cleared', llm: candidateLlm }],
+    budget: { maxCalls: 1, maxConcurrency: 1 },
+  };
+  const run = async (changes = {}) => {
+    const receipt = await gw.callService('trial_workflow_step', { ...request, ...changes });
+    return {
+      status: receipt.status, callsUsed: receipt.budget.callsUsed, blockedCounts: receipt.blockedCounts,
+      cells: receipt.results.map(({ status, blockedReason }: { status: string; blockedReason: string | null }) => [status, blockedReason]),
+    };
+  };
+  const unlabelled = await run();
+  assert.equal(unlabelled.callsUsed, 1);
+  assert.deepEqual(unlabelled.cells, [['blocked', 'egress_policy_denied'], ['blocked', 'budget_calls_exceeded']]);
+  assert.deepEqual(await run({ classification: { sensitivity: 'PUBLIC' } }), unlabelled);
+  assert.equal(calls.length, 0);
+});
+
 test('workflow_revision candidate creation, draft isolation, four-eyes gateway apply, stale_base fail-closed, and durable outbox', async t => {
   setPublishedMode(t);
   const f = await setupEvolveInstallation(t);

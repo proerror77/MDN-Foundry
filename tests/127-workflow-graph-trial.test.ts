@@ -288,6 +288,43 @@ for (const shape of ['cases', 'one step', 'full_workflow']) {
   });
 }
 
+test('a client cap lowered during the last evaluation prevents returning or storing a cases receipt', async t => {
+  const client = { ...principal, clientId: 'trial-client' };
+  const f = await setup(t, true, async () => {
+    await f.db.query(`UPDATE ${f.db.schema}.client_clearances SET clearance=$2 WHERE client_id=$1`, [client.clientId, internal]);
+    return true;
+  });
+  await f.db.query(`INSERT INTO ${f.db.schema}.client_clearances VALUES ($1,$2)`, [client.clientId, confidential]);
+  const { workflowId, baseRevision } = f.input;
+  await assert.rejects(f.call('trial_workflow_step', {
+    workflowId, baseRevision, classification: confidential,
+    cases: [{ name: 'sample', object, evalFunctions: [{ functionName: 'Inspect' }] }],
+  }, client), { code: 'FORBIDDEN', message: /Client clearance/ });
+  assert.equal(f.seen.length, 1);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.workflow_trial_receipts`)).rowCount, 0);
+});
+
+test('a client cap lowered after the last Scenario inspection prevents returning or storing a one-step receipt', async t => {
+  const f = await setup(t, true);
+  const client = { ...principal, clientId: 'trial-client' };
+  await f.db.query(`INSERT INTO ${f.db.schema}.client_clearances VALUES ($1,$2)`, [client.clientId, confidential]);
+  // The completion trace is written after the last Scenario read and before the receipt.
+  await f.db.query(`
+    CREATE FUNCTION ${f.db.schema}.lower_cap() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      UPDATE ${f.db.schema}.client_clearances SET clearance='{"sensitivity":"INTERNAL"}' WHERE client_id='trial-client';
+      RETURN NEW;
+    END; $$;
+    CREATE TRIGGER lower_cap AFTER INSERT ON ${f.db.schema}.execution_trace
+      FOR EACH ROW WHEN (NEW.event->>'kind'='model' AND NEW.event->>'state'='completed')
+      EXECUTE FUNCTION ${f.db.schema}.lower_cap()`);
+  await assert.rejects(f.call('trial_workflow_step', {
+    workflowId: f.input.workflowId, revision: f.input.baseRevision, object, classification: confidential,
+  }, client), { code: 'FORBIDDEN', message: /Client clearance/ });
+  assert.equal(f.seen.length, 1);
+  assert.equal((await f.db.query(`SELECT 1 FROM ${f.db.schema}.scenario_evaluation_runs`)).rowCount, 0);
+});
+
 test('trial input classification follows the cell into a model-backed evaluation Function', async t => {
   let calls = 0;
   const f = await setup(t, true, async (_input, context) => {
