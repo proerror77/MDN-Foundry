@@ -9,6 +9,7 @@
     "apps/gateway/code-mode-worker.ts",
     "packages/core/metrics.ts",
     "packages/runtime/online-partition.ts",
+    "packages/runtime/private-inference.ts",
     "scripts/generate-ontology-sdk.ts"
   ]
 }
